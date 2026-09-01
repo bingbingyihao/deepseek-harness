@@ -18,6 +18,14 @@ mybatis-plus:
   configuration:
     map-underscore-to-camel-case: true
 
+# DeepSeek 模型接入配置
+deepseek:
+  base-url: ${DEEPSEEK_BASE_URL:https://api.deepseek.com}
+  api-key: ${DEEPSEEK_API_KEY:}
+  model: ${DEEPSEEK_MODEL:deepseek-v4-flash}
+  timeout-seconds: 300
+  thinking-enabled: true
+
 logging:
   level:
     com.deepseek.harness: INFO

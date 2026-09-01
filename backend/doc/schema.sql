@@ -2,7 +2,8 @@
 -- DeepSeek Harness MySQL 初始化脚本
 -- 数据库：deepseek_harness（UTF-8）
 -- 执行方式：mysql -u root -p deepseek_harness < schema.sql
--- 建表后由应用启动时的 DataInitializer 自动写入种子数据（工作区/会话/消息/配置）
+-- 说明：无种子数据。工作区/会话/消息由用户在前端创建；
+--       app_config 首次访问时由应用自动写入一行默认配置（deepseek-v4-flash）。
 -- =============================================================
 
 -- 工作区表
@@ -42,10 +43,10 @@ CREATE TABLE IF NOT EXISTS chat_message (
     KEY idx_session_id (session_id)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='消息表';
 
--- 应用配置表（当前只保留一行全局配置）
+-- 应用配置表（当前只保留一行全局配置，首次访问由应用自动创建）
 CREATE TABLE IF NOT EXISTS app_config (
     id         BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
-    model      VARCHAR(64)  NOT NULL DEFAULT 'deepseek-v4.1' COMMENT '当前模型',
+    model      VARCHAR(64)  NOT NULL DEFAULT 'deepseek-v4-flash' COMMENT '当前模型',
     preset     VARCHAR(32)  NOT NULL DEFAULT '标准' COMMENT '预设',
     permission VARCHAR(32)  NOT NULL DEFAULT '自动（Ask）' COMMENT '权限',
     thinking   VARCHAR(32)  NOT NULL DEFAULT '深度思考' COMMENT '推理等级',

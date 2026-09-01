@@ -8,7 +8,9 @@ import com.deepseek.harness.business.pojo.vo.MessageVO;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -20,6 +22,10 @@ import org.springframework.stereotype.Service;
 public class MessageService {
 
     private static final DateTimeFormatter HHMM = DateTimeFormatter.ofPattern("HH:mm");
+
+    /** 模型调用时注入的系统提示。 */
+    private static final String SYSTEM_PROMPT =
+            "你是 DeepSeek Harness 的编程助手，擅长解答编程问题、分析代码与给出可执行方案。" + "回答使用中文，条理清晰，必要时给出代码示例与 markdown 结构。";
 
     private final MessageMapper messageMapper;
     private final ObjectMapper objectMapper;
@@ -69,6 +75,31 @@ public class MessageService {
                 new LambdaQueryWrapper<ChatMessage>().eq(ChatMessage::getSessionId, sessionId));
         double used = Math.round((2.0 + count * 0.4) * 10) / 10.0;
         return new ContextVO(used, 128);
+    }
+
+    /**
+     * 组装模型调用所需的消息列表（OpenAI 格式）。
+     *
+     * <p>包含系统提示与最近 40 条 user/assistant 消息（已含本次新写入的用户消息），
+     * 仅取 role/content，忽略 reasoning / tools 等展示字段。
+     */
+    public List<Map<String, String>> buildLlmMessages(Long sessionId) {
+        List<ChatMessage> history = messageMapper.selectList(new LambdaQueryWrapper<ChatMessage>()
+                .eq(ChatMessage::getSessionId, sessionId)
+                .orderByAsc(ChatMessage::getId));
+        List<Map<String, String>> messages = new ArrayList<>();
+        messages.add(Map.of("role", "system", "content", SYSTEM_PROMPT));
+        List<ChatMessage> tail = history.size() > 40 ? history.subList(history.size() - 40, history.size()) : history;
+        for (ChatMessage m : tail) {
+            if (!"user".equals(m.getRole()) && !"assistant".equals(m.getRole())) {
+                continue;
+            }
+            if (m.getContent() == null || m.getContent().isBlank()) {
+                continue;
+            }
+            messages.add(Map.of("role", m.getRole(), "content", m.getContent()));
+        }
+        return messages;
     }
 
     private MessageVO toVO(ChatMessage message) {

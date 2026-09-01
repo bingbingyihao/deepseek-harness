@@ -19,7 +19,7 @@ public class ConfigService {
 
     /** 配置项的可选值（当前为代码常量，后续可改造为配置表）。 */
     private static final Map<String, List<String>> OPTIONS = Map.of(
-            "models", List.of("deepseek-v4.1", "deepseek-r1", "deepseek-v3.2"),
+            "models", List.of("deepseek-v4-flash", "deepseek-v4-pro", "deepseek-v4-flash-vision-exp"),
             "presets", List.of("标准", "PTC", "极简", "创造"),
             "permissions", List.of("自动（Ask）", "只读", "全部允许", "禁止"),
             "thinking", List.of("快速", "标准", "深度思考"));
@@ -39,12 +39,22 @@ public class ConfigService {
         return get();
     }
 
+    /**
+     * 读取全局配置；首次访问时若表为空则自动创建一行默认配置
+     * （种子数据已移除，配置行由应用自行维护）。
+     */
     private AppConfig current() {
         List<AppConfig> list =
                 configMapper.selectList(new LambdaQueryWrapper<AppConfig>().orderByAsc(AppConfig::getId));
-        if (list.isEmpty()) {
-            throw new IllegalStateException("app_config 表为空，请检查 DataInitializer 是否已执行");
+        if (!list.isEmpty()) {
+            return list.get(0);
         }
-        return list.get(0);
+        AppConfig config = new AppConfig();
+        config.setModel("deepseek-v4-flash");
+        config.setPreset("标准");
+        config.setPermission("自动（Ask）");
+        config.setThinking("深度思考");
+        configMapper.insert(config);
+        return config;
     }
 }

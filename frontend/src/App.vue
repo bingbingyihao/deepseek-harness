@@ -80,7 +80,7 @@ async function onSend(text) {
   const assistant = reactive({
     id: `a-${Date.now()}`,
     role: 'assistant',
-    model: 'deepseek-v4.1',
+    model: 'deepseek-v4-flash',
     time,
     content: '',
     reasoning: null,
