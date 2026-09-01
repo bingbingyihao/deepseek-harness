@@ -108,6 +108,7 @@ function expandAllTools() {
       <div class="assistant-body">
         <!-- eslint-disable-next-line vue/no-v-html -->
         <div class="md" @click="onContentClick" v-html="html"></div>
+        <span v-if="message.streaming" class="stream-cursor">▍</span>
       </div>
 
       <!-- 交付文件 -->
@@ -394,6 +395,19 @@ function expandAllTools() {
 /* 正文 */
 .assistant-body {
   padding-right: 4px;
+}
+
+.stream-cursor {
+  display: inline-block;
+  margin-left: 2px;
+  color: var(--dsw-accent-hover);
+  animation: cursor-blink 1s step-start infinite;
+}
+
+@keyframes cursor-blink {
+  50% {
+    opacity: 0;
+  }
 }
 
 /* 交付文件 */

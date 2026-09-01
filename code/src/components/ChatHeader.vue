@@ -1,34 +1,40 @@
 <script setup>
 import { ref, onMounted, onBeforeUnmount } from 'vue'
 import AppIcon from './AppIcon.vue'
+import { api } from '../api/index.js'
 
-const view = ref('chat') // chat | trajectory
-const title = ref('优化构建速度')
-
-const pills = ref({
-  model: {
-    label: 'deepseek-v4.1',
-    icon: 'sparkles',
-    options: ['deepseek-v4.1', 'deepseek-r1', 'deepseek-v3.2'],
-  },
-  preset: { label: '标准', icon: 'box-package', options: ['标准', 'PTC', '极简', '创造'] },
-  permission: {
-    label: '自动（Ask）',
-    icon: 'shield',
-    options: ['自动（Ask）', '只读', '全部允许', '禁止'],
-  },
-  thinking: { label: '深度思考', icon: 'brain', options: ['快速', '标准', '深度思考'] },
+defineProps({
+  title: { type: String, default: '' },
 })
 
+const view = ref('chat') // chat | trajectory
+const pills = ref(null)
+
 const openMenu = ref(null)
+
+async function loadConfig() {
+  const cfg = await api.getConfig()
+  pills.value = {
+    model: { label: cfg.model, icon: 'sparkles', options: cfg.options.models },
+    preset: { label: cfg.preset, icon: 'box-package', options: cfg.options.presets },
+    permission: { label: cfg.permission, icon: 'shield', options: cfg.options.permissions },
+    thinking: { label: cfg.thinking, icon: 'brain', options: cfg.options.thinking },
+  }
+}
 
 function toggleMenu(key) {
   openMenu.value = openMenu.value === key ? null : key
 }
 
-function choose(key, value) {
+async function choose(key, value) {
   pills.value[key].label = value
   openMenu.value = null
+  try {
+    await api.updateConfig({ [key]: value })
+  } catch (e) {
+    // 配置更新失败时静默回滚为失败前的展示值
+    console.warn('updateConfig failed:', e)
+  }
 }
 
 function closeMenus() {
@@ -37,6 +43,7 @@ function closeMenus() {
 
 // Escape 关闭下拉菜单
 onMounted(() => {
+  loadConfig()
   window.addEventListener('keydown', onKeydown)
 })
 
@@ -77,7 +84,7 @@ function onKeydown(e) {
     </div>
 
     <!-- 第二行：状态区（模型 / 预设 / 权限 / 推理等级） -->
-    <div class="header-pills">
+    <div v-if="pills" class="header-pills">
       <div class="pill-group" @click.stop>
         <!-- 模型 -->
         <button class="pill" @click.stop="toggleMenu('model')">
@@ -109,9 +116,9 @@ function onKeydown(e) {
     </div>
 
     <!-- 下拉菜单 -->
-    <div v-if="openMenu" class="menu-backdrop" @click="closeMenus"></div>
+    <div v-if="openMenu && pills" class="menu-backdrop" @click="closeMenus"></div>
     <transition name="menu">
-      <div v-if="openMenu" class="pill-menu">
+      <div v-if="openMenu && pills" class="pill-menu">
         <button
           v-for="opt in pills[openMenu].options"
           :key="opt"

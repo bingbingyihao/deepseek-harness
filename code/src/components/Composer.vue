@@ -5,16 +5,36 @@ export default {
 </script>
 
 <script setup>
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import AppIcon from './AppIcon.vue'
+import { api } from '../api/index.js'
+
+const props = defineProps({
+  sending: { type: Boolean, default: false },
+  sessionId: { type: String, default: null },
+})
+const emit = defineEmits(['send'])
 
 const input = ref('')
-const sending = ref(false)
 const attachments = ref([])
+const context = ref({ used: 0, total: 128 })
 
-// 上下文占用（模拟）
-const context = { used: 18.5, total: 128 }
-const contextPct = computed(() => Math.min(100, Math.round((context.used / context.total) * 100)))
+const contextPct = computed(() => {
+  if (!context.value.total) return 0
+  return Math.min(100, Math.round((context.value.used / context.value.total) * 100))
+})
+
+async function loadContext(id) {
+  if (!id) return
+  try {
+    context.value = await api.getContext(id)
+  } catch (e) {
+    // 上下文加载失败时保留默认值
+    console.warn('getContext failed:', e)
+  }
+}
+
+watch(() => props.sessionId, (id) => loadContext(id), { immediate: true })
 
 function handleKeydown(e) {
   if (e.key === 'Enter' && !e.shiftKey) {
@@ -25,12 +45,9 @@ function handleKeydown(e) {
 
 function send() {
   const text = input.value.trim()
-  if (!text || sending.value) return
-  sending.value = true
+  if (!text || props.sending) return
   input.value = ''
-  setTimeout(() => {
-    sending.value = false
-  }, 1600)
+  emit('send', text)
 }
 
 function addAttachment(e) {
@@ -90,7 +107,7 @@ function formatSize(bytes) {
           </div>
 
           <!-- 上下文占用条 -->
-          <div class="context-bar" title="上下文占用 18.5k / 128k tokens">
+          <div class="context-bar" :title="`上下文占用 ${context.used}k / ${context.total}k tokens`">
             <span class="context-label">上下文</span>
             <div class="context-track">
               <div class="context-fill" :style="{ width: contextPct + '%' }"></div>
@@ -101,8 +118,8 @@ function formatSize(bytes) {
           <button
             class="send-btn"
             :class="{ disabled: !input.trim() || sending }"
-            :title="sending ? '停止' : '发送（Enter）'"
-            @click="sending ? (sending = false) : send()"
+            :title="sending ? '正在生成…' : '发送（Enter）'"
+            @click="send()"
           >
             <span v-if="sending" class="send-stop"><AppIcon name="stop" :size="14" /></span>
             <AppIcon v-else name="send" :size="15" />

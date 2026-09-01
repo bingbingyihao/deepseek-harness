@@ -1,0 +1,159 @@
+// MSW 请求处理器：实现 docs/api.md 定义的全部接口
+import { http, HttpResponse, delay } from 'msw'
+import * as db from './db.js'
+import { generateReply } from './generator.js'
+
+const BASE = '/api/v1'
+
+const ok = (data) => HttpResponse.json({ code: 0, message: 'ok', data })
+const fail = (message, status = 404) =>
+  HttpResponse.json({ code: status, message, data: null }, { status })
+
+const encoder = new TextEncoder()
+const sseEvent = (event, data) =>
+  encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+
+// 格式化当前时间为 HH:mm
+function hhmm() {
+  const d = new Date()
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
+export const handlers = [
+  // ---------- 工作区 ----------
+  http.get(`${BASE}/workspaces`, async () => {
+    await delay(200)
+    return ok({ items: db.getWorkspaces() })
+  }),
+
+  // ---------- 会话 ----------
+  http.get(`${BASE}/sessions`, async ({ request }) => {
+    await delay(200)
+    const url = new URL(request.url)
+    const workspaceId = url.searchParams.get('workspaceId')
+    return ok({ items: db.getSessions(workspaceId) })
+  }),
+
+  http.post(`${BASE}/sessions`, async ({ request }) => {
+    await delay(300)
+    const body = await request.json().catch(() => ({}))
+    return ok(db.createSession(body.title))
+  }),
+
+  http.get(`${BASE}/sessions/:id`, async ({ params }) => {
+    await delay(150)
+    const session = db.getSession(params.id)
+    return session ? ok(session) : fail('会话不存在')
+  }),
+
+  http.patch(`${BASE}/sessions/:id`, async ({ params, request }) => {
+    await delay(150)
+    const body = await request.json().catch(() => ({}))
+    const session = db.renameSession(params.id, body.title)
+    return session ? ok(session) : fail('会话不存在')
+  }),
+
+  http.delete(`${BASE}/sessions/:id`, async ({ params }) => {
+    await delay(150)
+    return db.deleteSession(params.id) ? ok(null) : fail('会话不存在')
+  }),
+
+  // ---------- 消息 ----------
+  http.get(`${BASE}/sessions/:id/messages`, async ({ params }) => {
+    await delay(250)
+    if (!db.getSession(params.id)) return fail('会话不存在')
+    return ok({ items: db.getMessages(params.id) })
+  }),
+
+  // 发送消息：SSE 流式响应
+  http.post(`${BASE}/sessions/:id/messages`, async ({ params, request }) => {
+    const body = await request.json().catch(() => ({}))
+    const sessionId = params.id
+    if (!db.getSession(sessionId)) {
+      return fail('会话不存在')
+    }
+    const userText = String(body.content || '').trim()
+    if (!userText) return fail('消息内容不能为空', 400)
+
+    // 先把用户消息写入数据层
+    const userMsg = {
+      id: db.nextId('m'),
+      role: 'user',
+      time: hhmm(),
+      content: userText,
+    }
+    db.addMessage(sessionId, userMsg)
+
+    const reply = generateReply(userText)
+    const assistantMsg = {
+      id: db.nextId('m'),
+      role: 'assistant',
+      model: 'deepseek-v4.1',
+      time: hhmm(),
+      reasoning: reply.reasoning,
+      tools: reply.tools,
+      content: reply.content,
+      stats: reply.stats,
+      deliverables: reply.deliverables,
+    }
+    db.addMessage(sessionId, assistantMsg)
+
+    const stream = new ReadableStream({
+      async start(controller) {
+        const emit = (event, data) => controller.enqueue(sseEvent(event, data))
+        try {
+          await delay(400)
+          emit('reasoning_start', { summary: reply.reasoning.summary })
+          for (const [i, step] of reply.reasoning.steps.entries()) {
+            await delay(120)
+            emit('reasoning_step', { index: i, title: step.title, detail: step.detail })
+          }
+          emit('reasoning_end', {})
+          if (reply.tools) {
+            for (const tool of reply.tools) {
+              await delay(120)
+              emit('tool', tool)
+            }
+          }
+          emit('message_start', {})
+          for (const chunk of reply.chunks) {
+            await delay(60)
+            emit('message_delta', { text: chunk })
+          }
+          emit('stats', reply.stats)
+          emit('done', { messageId: assistantMsg.id })
+          controller.close()
+        } catch (e) {
+          emit('error', { message: 'mock 流式响应异常' })
+          controller.close()
+        }
+      },
+    })
+
+    return new HttpResponse(stream, {
+      headers: {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive',
+      },
+    })
+  }),
+
+  // ---------- 上下文 ----------
+  http.get(`${BASE}/sessions/:id/context`, async ({ params }) => {
+    await delay(120)
+    return ok(db.getContext(params.id))
+  }),
+
+  // ---------- 配置 ----------
+  http.get(`${BASE}/config`, async () => {
+    await delay(120)
+    return ok(db.getConfig())
+  }),
+
+  http.patch(`${BASE}/config`, async ({ request }) => {
+    await delay(120)
+    const body = await request.json().catch(() => ({}))
+    return ok(db.updateConfig(body))
+  }),
+]

@@ -5,17 +5,36 @@ export default {
 </script>
 
 <script setup>
-import { ref } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import AppIcon from './AppIcon.vue'
-import { workspaces, sessions } from '../data/mock.js'
+import { api } from '../api/index.js'
 
-const emit = defineEmits(['new-session'])
+const props = defineProps({
+  activeSessionId: { type: String, default: null },
+})
+const emit = defineEmits(['select', 'new-session'])
 
-const activeWorkspace = ref(workspaces.find((w) => w.active)?.id ?? null)
-const activeSession = ref(sessions.find((s) => s.active)?.id ?? null)
+const workspaces = ref([])
+const sessions = ref([])
+const activeWorkspace = ref(null)
 const workspaceCollapsed = ref(false)
 const sessionCollapsed = ref(false)
 const keyword = ref('')
+
+const filteredSessions = computed(() => {
+  const kw = keyword.value.trim().toLowerCase()
+  if (!kw) return sessions.value
+  return sessions.value.filter((s) => s.title.toLowerCase().includes(kw))
+})
+
+async function load() {
+  const [wsRes, sRes] = await Promise.all([api.getWorkspaces(), api.getSessions()])
+  workspaces.value = wsRes.items
+  activeWorkspace.value = wsRes.items.find((w) => w.active)?.id ?? null
+  sessions.value = sRes.items
+}
+
+onMounted(load)
 </script>
 
 <template>
@@ -73,11 +92,11 @@ const keyword = ref('')
         </button>
         <div v-show="!sessionCollapsed" class="nav-items">
           <button
-            v-for="s in sessions"
+            v-for="s in filteredSessions"
             :key="s.id"
             class="nav-item"
-            :class="{ active: s.id === activeSession }"
-            @click="activeSession = s.id"
+            :class="{ active: s.id === activeSessionId }"
+            @click="emit('select', s.id)"
           >
             <AppIcon name="message" :size="15" class="nav-item-icon" />
             <span class="nav-item-label">{{ s.title }}</span>
