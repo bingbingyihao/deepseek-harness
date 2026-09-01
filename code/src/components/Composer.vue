@@ -1,0 +1,351 @@
+<script>
+export default {
+  name: 'ChatComposer',
+}
+</script>
+
+<script setup>
+import { ref, computed } from 'vue'
+import AppIcon from './AppIcon.vue'
+
+const input = ref('')
+const sending = ref(false)
+const attachments = ref([])
+
+// 上下文占用（模拟）
+const context = { used: 18.5, total: 128 }
+const contextPct = computed(() => Math.min(100, Math.round((context.used / context.total) * 100)))
+
+function handleKeydown(e) {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault()
+    send()
+  }
+}
+
+function send() {
+  const text = input.value.trim()
+  if (!text || sending.value) return
+  sending.value = true
+  input.value = ''
+  setTimeout(() => {
+    sending.value = false
+  }, 1600)
+}
+
+function addAttachment(e) {
+  const file = e.target.files?.[0]
+  if (!file) return
+  attachments.value.push({ id: Date.now(), name: file.name, size: file.size })
+  e.target.value = ''
+}
+
+function removeAttachment(id) {
+  attachments.value = attachments.value.filter((a) => a.id !== id)
+}
+
+function formatSize(bytes) {
+  if (bytes < 1024) return bytes + ' B'
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB'
+  return (bytes / 1024 / 1024).toFixed(1) + ' MB'
+}
+</script>
+
+<template>
+  <footer class="composer-wrap">
+    <div class="composer">
+      <!-- 附件预览 -->
+      <div v-if="attachments.length" class="attachments">
+        <div v-for="a in attachments" :key="a.id" class="attachment-chip">
+          <AppIcon name="file-text" :size="14" />
+          <span class="attachment-name">{{ a.name }}</span>
+          <span class="attachment-size">{{ formatSize(a.size) }}</span>
+          <button class="attachment-remove" @click="removeAttachment(a.id)">
+            <AppIcon name="x" :size="12" />
+          </button>
+        </div>
+      </div>
+
+      <!-- 输入区 -->
+      <div class="composer-input">
+        <textarea
+          v-model="input"
+          rows="1"
+          :placeholder="'输入指令，或使用 @ 引用文件、/ 选择技能…'"
+          @keydown="handleKeydown"
+        ></textarea>
+
+        <div class="composer-toolbar">
+          <div class="composer-tools-left">
+            <label class="composer-icon-btn" title="添加附件">
+              <AppIcon name="paperclip" :size="16" />
+              <input type="file" hidden @change="addAttachment" />
+            </label>
+            <button class="composer-icon-btn" title="添加文件">
+              <AppIcon name="file-plus" :size="16" />
+            </button>
+            <button class="composer-icon-btn" title="语音输入">
+              <AppIcon name="mic" :size="16" />
+            </button>
+          </div>
+
+          <!-- 上下文占用条 -->
+          <div class="context-bar" title="上下文占用 18.5k / 128k tokens">
+            <span class="context-label">上下文</span>
+            <div class="context-track">
+              <div class="context-fill" :style="{ width: contextPct + '%' }"></div>
+            </div>
+            <span class="context-pct">{{ contextPct }}%</span>
+          </div>
+
+          <button
+            class="send-btn"
+            :class="{ disabled: !input.trim() || sending }"
+            :title="sending ? '停止' : '发送（Enter）'"
+            @click="sending ? (sending = false) : send()"
+          >
+            <span v-if="sending" class="send-stop"><AppIcon name="stop" :size="14" /></span>
+            <AppIcon v-else name="send" :size="15" />
+          </button>
+        </div>
+      </div>
+
+      <!-- 底部提示 -->
+      <div class="composer-footer">
+        <span>DeepSeek Harness · 内容由 AI 生成，请注意甄别</span>
+        <span class="composer-shortcuts">
+          <kbd>Enter</kbd> 发送 · <kbd>Shift</kbd> + <kbd>Enter</kbd> 换行
+        </span>
+      </div>
+    </div>
+  </footer>
+</template>
+
+<style scoped>
+.composer-wrap {
+  padding: 10px 20px 14px;
+  position: relative;
+}
+
+.composer {
+  max-width: 760px;
+  margin: 0 auto;
+  border: 1px solid var(--dsw-border-strong);
+  border-radius: var(--dsw-radius-xl);
+  background: var(--dsw-bg-input);
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.35);
+  transition:
+    border-color 0.2s,
+    box-shadow 0.2s;
+}
+
+.composer:focus-within {
+  border-color: var(--dsw-border-accent);
+  box-shadow:
+    0 0 0 3px var(--dsw-accent-softer),
+    0 8px 32px rgba(0, 0, 0, 0.35);
+}
+
+/* 附件 */
+.attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 12px 16px 0;
+}
+
+.attachment-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 8px 5px 10px;
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-bg-surface-2);
+  border: 1px solid var(--dsw-border);
+  color: var(--dsw-text-2);
+  font-size: 12.5px;
+}
+
+.attachment-chip > svg {
+  color: var(--dsw-accent-hover);
+}
+
+.attachment-name {
+  max-width: 180px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--dsw-text-1);
+}
+
+.attachment-size {
+  color: var(--dsw-text-3);
+  font-size: 11.5px;
+}
+
+.attachment-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  color: var(--dsw-text-3);
+  transition: all 0.15s;
+}
+
+.attachment-remove:hover {
+  background: var(--dsw-red-soft);
+  color: var(--dsw-red);
+}
+
+/* 输入 */
+.composer-input {
+  padding: 12px 14px 8px;
+}
+
+.composer-input textarea {
+  width: 100%;
+  border: none;
+  outline: none;
+  resize: none;
+  background: transparent;
+  font-size: 14.5px;
+  line-height: 1.6;
+  color: var(--dsw-text-1);
+  max-height: 200px;
+  min-height: 26px;
+}
+
+.composer-input textarea::placeholder {
+  color: var(--dsw-text-3);
+}
+
+.composer-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.composer-tools-left {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.composer-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--dsw-radius-md);
+  color: var(--dsw-text-3);
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.composer-icon-btn:hover {
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-1);
+}
+
+/* 上下文条 */
+.context-bar {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 0 4px;
+}
+
+.context-label {
+  font-size: 12px;
+  color: var(--dsw-text-3);
+  white-space: nowrap;
+}
+
+.context-track {
+  flex: 1;
+  height: 5px;
+  border-radius: 3px;
+  background: var(--dsw-bg-surface-2);
+  overflow: hidden;
+  min-width: 40px;
+}
+
+.context-fill {
+  height: 100%;
+  border-radius: 3px;
+  background: linear-gradient(90deg, var(--dsw-accent), var(--dsw-accent-hover));
+  transition: width 0.3s ease;
+}
+
+.context-pct {
+  font-size: 12px;
+  color: var(--dsw-text-3);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 发送按钮 */
+.send-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: var(--dsw-accent);
+  color: #fff;
+  transition: all 0.15s;
+  flex-shrink: 0;
+}
+
+.send-btn:hover {
+  background: var(--dsw-accent-hover);
+  box-shadow: 0 2px 12px rgba(77, 107, 254, 0.4);
+}
+
+.send-btn.disabled {
+  background: var(--dsw-bg-surface-2);
+  color: var(--dsw-text-3);
+  box-shadow: none;
+  cursor: default;
+}
+
+.send-stop {
+  display: inline-flex;
+}
+
+/* 底部提示 */
+.composer-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 16px 10px;
+  font-size: 11.5px;
+  color: var(--dsw-text-3);
+  border-top: 1px solid var(--dsw-border);
+}
+
+.composer-shortcuts {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+kbd {
+  font-family: inherit;
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--dsw-border-strong);
+  border-bottom-width: 2px;
+  background: var(--dsw-bg-surface);
+  color: var(--dsw-text-2);
+}
+</style>
