@@ -1,0 +1,53 @@
+-- =============================================================
+-- DeepSeek Harness MySQL 初始化脚本
+-- 数据库：deepseek_harness（UTF-8）
+-- 执行方式：mysql -u root -p deepseek_harness < schema.sql
+-- 建表后由应用启动时的 DataInitializer 自动写入种子数据（工作区/会话/消息/配置）
+-- =============================================================
+
+-- 工作区表
+CREATE TABLE IF NOT EXISTS workspace (
+    id         BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
+    name       VARCHAR(100) NOT NULL COMMENT '工作区名称',
+    active     TINYINT      NOT NULL DEFAULT 0 COMMENT '是否当前工作区：1 是 / 0 否',
+    created_at DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    PRIMARY KEY (id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='工作区表';
+
+-- 会话表
+CREATE TABLE IF NOT EXISTS chat_session (
+    id           BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
+    workspace_id BIGINT       NULL COMMENT '所属工作区 id（workspace.id）',
+    title        VARCHAR(100) NOT NULL COMMENT '会话标题',
+    active       TINYINT      NOT NULL DEFAULT 0 COMMENT '是否当前会话：1 是 / 0 否',
+    created_at   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    updated_at   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (id),
+    KEY idx_workspace_id (workspace_id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='会话表';
+
+-- 消息表：reasoning / tools / stats / deliverables 以 JSON 字符串存储
+CREATE TABLE IF NOT EXISTS chat_message (
+    id           BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
+    session_id   BIGINT       NOT NULL COMMENT '所属会话 id（chat_session.id）',
+    role         VARCHAR(16)  NOT NULL COMMENT '消息角色：user / assistant',
+    content      MEDIUMTEXT   NOT NULL COMMENT '消息内容（markdown）',
+    model        VARCHAR(64)  NULL COMMENT '模型标识（仅 assistant 消息）',
+    reasoning    TEXT         NULL COMMENT '思考过程 JSON：{summary, steps[]}',
+    tools        TEXT         NULL COMMENT '工具调用 JSON 数组',
+    stats        TEXT         NULL COMMENT '会话统计 JSON',
+    deliverables TEXT         NULL COMMENT '交付文件 JSON 数组',
+    created_at   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    PRIMARY KEY (id),
+    KEY idx_session_id (session_id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='消息表';
+
+-- 应用配置表（当前只保留一行全局配置）
+CREATE TABLE IF NOT EXISTS app_config (
+    id         BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
+    model      VARCHAR(64)  NOT NULL DEFAULT 'deepseek-v4.1' COMMENT '当前模型',
+    preset     VARCHAR(32)  NOT NULL DEFAULT '标准' COMMENT '预设',
+    permission VARCHAR(32)  NOT NULL DEFAULT '自动（Ask）' COMMENT '权限',
+    thinking   VARCHAR(32)  NOT NULL DEFAULT '深度思考' COMMENT '推理等级',
+    PRIMARY KEY (id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='应用配置表';

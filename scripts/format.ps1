@@ -1,7 +1,7 @@
 # ============================================================
 # One-click code formatting script (Windows PowerShell)
 # Usage:
-#   .\scripts\format.ps1          format the whole frontend
+#   .\scripts\format.ps1          format all sub-projects
 #   .\scripts\format.ps1 check    check only, do not modify files
 #
 # If blocked by execution policy, run:
@@ -11,8 +11,8 @@
 # BOM-less UTF-8 files as ANSI, which corrupts non-ASCII text.
 # ============================================================
 
-# cd to the frontend code directory (sibling of the scripts directory)
-Set-Location -Path (Join-Path $PSScriptRoot "..\code")
+# cd to repo root (parent of the scripts directory)
+Set-Location -Path (Join-Path $PSScriptRoot "..")
 
 $Mode = "apply"
 if ($args.Count -ge 1 -and $args[0] -eq "check") {
@@ -34,28 +34,40 @@ function Invoke-Tool {
     }
 }
 
+# ---------- 1. Java: backend ----------
+Step "[1/2] Java (backend)"
+Set-Location backend
+
+if (-not (Get-Command mvn -ErrorAction SilentlyContinue)) {
+    Write-Host "mvn not found. Please install Maven first."
+    $Failed = $true
+}
+elseif ($Mode -eq "check") {
+    Invoke-Tool mvn @("spotless:check")
+}
+else {
+    Invoke-Tool mvn @("spotless:apply")
+}
+Set-Location ..
+
+# ---------- 2. Frontend: frontend ----------
+Step "[2/2] Frontend (frontend)"
+Set-Location frontend
+
 if (-not (Test-Path "node_modules")) {
     Write-Host "node_modules not found, running npm install first..."
     Invoke-Tool npm @("install")
 }
 
-# ---------- ESLint (rules + Prettier integration) ----------
-Step "Lint (eslint --fix)"
 if ($Mode -eq "check") {
     Invoke-Tool npx @("eslint", ".", "--ext", ".vue,.js,.jsx,.cjs")
-}
-else {
-    Invoke-Tool npm @("run", "lint")
-}
-
-# ---------- Prettier (source formatting) ----------
-Step "Format (prettier)"
-if ($Mode -eq "check") {
     Invoke-Tool npx @("prettier", "--check", "src/")
 }
 else {
+    Invoke-Tool npm @("run", "lint")
     Invoke-Tool npm @("run", "format")
 }
+Set-Location ..
 
 Write-Host ""
 if ($Failed) {

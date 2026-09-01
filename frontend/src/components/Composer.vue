@@ -11,7 +11,7 @@ import { api } from '../api/index.js'
 
 const props = defineProps({
   sending: { type: Boolean, default: false },
-  sessionId: { type: String, default: null },
+  sessionId: { type: [String, Number], default: null },
 })
 const emit = defineEmits(['send'])
 
@@ -34,7 +34,11 @@ async function loadContext(id) {
   }
 }
 
-watch(() => props.sessionId, (id) => loadContext(id), { immediate: true })
+watch(
+  () => props.sessionId,
+  (id) => loadContext(id),
+  { immediate: true }
+)
 
 function handleKeydown(e) {
   if (e.key === 'Enter' && !e.shiftKey) {
@@ -107,7 +111,10 @@ function formatSize(bytes) {
           </div>
 
           <!-- 上下文占用条 -->
-          <div class="context-bar" :title="`上下文占用 ${context.used}k / ${context.total}k tokens`">
+          <div
+            class="context-bar"
+            :title="`上下文占用 ${context.used}k / ${context.total}k tokens`"
+          >
             <span class="context-label">上下文</span>
             <div class="context-track">
               <div class="context-fill" :style="{ width: contextPct + '%' }"></div>

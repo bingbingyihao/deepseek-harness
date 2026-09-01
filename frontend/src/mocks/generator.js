@@ -39,8 +39,20 @@ const REPLY_TEMPLATES = [
       ],
     },
     tools: [
-      { name: 'read_file', title: '读取相关配置文件', status: 'done', duration: '0.2s', detail: '扫描了项目目录，定位到 package.json、vite.config.js 等关键文件。' },
-      { name: 'run_command', title: '执行快速验证命令', status: 'done', duration: '1.4s', detail: '验证当前环境状态，输出正常。' },
+      {
+        name: 'read_file',
+        title: '读取相关配置文件',
+        status: 'done',
+        duration: '0.2s',
+        detail: '扫描了项目目录，定位到 package.json、vite.config.js 等关键文件。',
+      },
+      {
+        name: 'run_command',
+        title: '执行快速验证命令',
+        status: 'done',
+        duration: '1.4s',
+        detail: '验证当前环境状态，输出正常。',
+      },
     ],
     content: (q) => `收到你的问题：**${q.trim().slice(0, 40)}**
 

@@ -1,0 +1,23 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: deepseek-harness-server
+  datasource:
+    url: jdbc:mysql://localhost:3306/deepseek_harness
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    username: root
+    password: 123456
+  jackson:
+    # 时间字段统一输出为字符串（yyyy-MM-dd HH:mm:ss）
+    date-format: yyyy-MM-dd HH:mm:ss
+    time-zone: Asia/Shanghai
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+
+logging:
+  level:
+    com.deepseek.harness: INFO

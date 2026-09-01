@@ -1,0 +1,61 @@
+package com.deepseek.harness.business.controller;
+
+import com.deepseek.harness.business.pojo.dto.CreateSessionDTO;
+import com.deepseek.harness.business.pojo.dto.RenameSessionDTO;
+import com.deepseek.harness.business.pojo.vo.ItemsVO;
+import com.deepseek.harness.business.pojo.vo.SessionVO;
+import com.deepseek.harness.business.service.SessionService;
+import com.deepseek.harness.common.ApiResult;
+import jakarta.validation.Valid;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PatchMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+
+/** 会话 REST API。 */
+@RestController
+@RequestMapping("/api/v1/sessions")
+@RequiredArgsConstructor
+@Slf4j
+public class SessionController {
+
+    private final SessionService sessionService;
+
+    /** 会话列表（按更新时间倒序，可选的按工作区过滤）。 */
+    @GetMapping
+    public ApiResult<ItemsVO<SessionVO>> list(@RequestParam(required = false) Long workspaceId) {
+        return ApiResult.ok(new ItemsVO<>(sessionService.list(workspaceId)));
+    }
+
+    /** 新建会话。 */
+    @PostMapping
+    public ApiResult<SessionVO> create(@Valid @RequestBody CreateSessionDTO dto) {
+        return ApiResult.ok(sessionService.create(dto.getTitle()));
+    }
+
+    /** 会话详情。 */
+    @GetMapping("/{id}")
+    public ApiResult<SessionVO> get(@PathVariable Long id) {
+        return ApiResult.ok(sessionService.get(id));
+    }
+
+    /** 重命名会话。 */
+    @PatchMapping("/{id}")
+    public ApiResult<SessionVO> rename(@PathVariable Long id, @Valid @RequestBody RenameSessionDTO dto) {
+        return ApiResult.ok(sessionService.rename(id, dto.getTitle()));
+    }
+
+    /** 删除会话及其全部消息。 */
+    @DeleteMapping("/{id}")
+    public ApiResult<Void> delete(@PathVariable Long id) {
+        sessionService.delete(id);
+        return ApiResult.ok();
+    }
+}

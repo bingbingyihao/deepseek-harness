@@ -3,9 +3,10 @@ import App from './App.vue'
 import './styles/theme.css'
 import 'highlight.js/styles/github-dark.css'
 
-// 开发环境启用 MSW mock 接口（生产环境请求真实后端）
+// 默认请求真实后端（经 vite proxy 转发到 Spring Boot）；
+// 如需使用 MSW 纯前端 mock，启动时设置环境变量 VITE_ENABLE_MOCK=true
 async function bootstrap() {
-  if (import.meta.env.DEV) {
+  if (import.meta.env.DEV && import.meta.env.VITE_ENABLE_MOCK === 'true') {
     const { setupMocks } = await import('./mocks/browser.js')
     await setupMocks()
   }

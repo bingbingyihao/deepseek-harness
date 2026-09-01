@@ -35,16 +35,52 @@ const assistantReply = (id, time) => ({
     summary: '思考 4 步 · 1.2s',
     steps: [
       { title: '理解目标', detail: '用户希望了解项目启动流程并优化构建速度，当前构建耗时约 40s。' },
-      { title: '查看构建配置', detail: '读取 package.json、vite.config.js 以及构建相关脚本，确认当前构建链路。' },
-      { title: '分析性能瓶颈', detail: '重点关注依赖打包体积、是否开启预构建、插件加载数量等常见瓶颈点。' },
-      { title: '给出可执行方案', detail: '结合官方建议给出 3 条低成本、可量化的优化方案，并直接修改配置验证。' },
+      {
+        title: '查看构建配置',
+        detail: '读取 package.json、vite.config.js 以及构建相关脚本，确认当前构建链路。',
+      },
+      {
+        title: '分析性能瓶颈',
+        detail: '重点关注依赖打包体积、是否开启预构建、插件加载数量等常见瓶颈点。',
+      },
+      {
+        title: '给出可执行方案',
+        detail: '结合官方建议给出 3 条低成本、可量化的优化方案，并直接修改配置验证。',
+      },
     ],
   },
   tools: [
-    { name: 'read_file', title: '读取 package.json', status: 'done', duration: '0.2s', detail: '读取了 /package.json（文件变更）\n\n```json\n{\n  "scripts": {\n    "dev": "vite",\n    "build": "vite build"\n  }\n}\n```' },
-    { name: 'read_file', title: '读取 vite.config.js', status: 'done', duration: '0.1s', detail: '读取了 /vite.config.js（文件变更），共 8 行。' },
-    { name: 'run_command', title: 'vite build --profile', status: 'done', duration: '41.2s', detail: '执行 vite build 输出：\n\n```\n✓ 12 modules transformed.\nrendering chunks... done [18.4s]\nbuilding... done [22.8s]\n总耗时约 41s\n```' },
-    { name: 'edit_file', title: '修改 vite.config.js：开启手动 chunk 拆分', status: 'done', duration: '0.3s', detail: '已修改 /vite.config.js（文件变更），新增 build.rollupOptions.output.manualChunks 配置。' },
+    {
+      name: 'read_file',
+      title: '读取 package.json',
+      status: 'done',
+      duration: '0.2s',
+      detail:
+        '读取了 /package.json（文件变更）\n\n```json\n{\n  "scripts": {\n    "dev": "vite",\n    "build": "vite build"\n  }\n}\n```',
+    },
+    {
+      name: 'read_file',
+      title: '读取 vite.config.js',
+      status: 'done',
+      duration: '0.1s',
+      detail: '读取了 /vite.config.js（文件变更），共 8 行。',
+    },
+    {
+      name: 'run_command',
+      title: 'vite build --profile',
+      status: 'done',
+      duration: '41.2s',
+      detail:
+        '执行 vite build 输出：\n\n```\n✓ 12 modules transformed.\nrendering chunks... done [18.4s]\nbuilding... done [22.8s]\n总耗时约 41s\n```',
+    },
+    {
+      name: 'edit_file',
+      title: '修改 vite.config.js：开启手动 chunk 拆分',
+      status: 'done',
+      duration: '0.3s',
+      detail:
+        '已修改 /vite.config.js（文件变更），新增 build.rollupOptions.output.manualChunks 配置。',
+    },
   ],
   content: `已经帮你分析完了。当前构建链路是 **Vite 5 + 未拆分 vendor**，主要瓶颈有 3 个：
 
@@ -119,7 +155,8 @@ export const messagesBySession = {
       id: 'm3',
       role: 'user',
       time: hhmm(-8),
-      content: '改动已经生效，构建时间降到 12 秒了，效果很明显。顺便问下，这个项目的上下文占用大概多少？',
+      content:
+        '改动已经生效，构建时间降到 12 秒了，效果很明显。顺便问下，这个项目的上下文占用大概多少？',
     },
     {
       id: 'm4',
@@ -130,11 +167,21 @@ export const messagesBySession = {
         summary: '思考 2 步 · 0.6s',
         steps: [
           { title: '理解问题', detail: '用户确认优化生效，并询问当前会话的上下文占用情况。' },
-          { title: '计算上下文', detail: '根据会话内消息数量与 token 估算，读取 session 上下文统计。' },
+          {
+            title: '计算上下文',
+            detail: '根据会话内消息数量与 token 估算，读取 session 上下文统计。',
+          },
         ],
       },
       tools: [
-        { name: 'session_info', title: '查询会话上下文统计', status: 'done', duration: '0.1s', detail: '会话 s1 上下文统计：已用 18.5k / 128k tokens（约 14%），其中系统提示 2.1k、历史消息 16.4k。' },
+        {
+          name: 'session_info',
+          title: '查询会话上下文统计',
+          status: 'done',
+          duration: '0.1s',
+          detail:
+            '会话 s1 上下文统计：已用 18.5k / 128k tokens（约 14%），其中系统提示 2.1k、历史消息 16.4k。',
+        },
       ],
       content: `当前会话的上下文占用大概在 **14%** 左右，还有很充足的空间：
 
@@ -174,8 +221,7 @@ export const contextBySession = {
   s6: { used: 0.8, total: 128 },
 }
 
-export const getContext = (sessionId) =>
-  contextBySession[sessionId] || { used: 0, total: 128 }
+export const getContext = (sessionId) => contextBySession[sessionId] || { used: 0, total: 128 }
 
 // ---------- 配置 ----------
 export const config = {
@@ -258,4 +304,5 @@ export const setActiveSession = (id) => {
   for (const s of sessions) s.active = s.id === id
 }
 
-export const getDefaultSessionId = () => sessions.find((s) => s.active)?.id || sessions[0]?.id || null
+export const getDefaultSessionId = () =>
+  sessions.find((s) => s.active)?.id || sessions[0]?.id || null

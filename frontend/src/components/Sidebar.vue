@@ -10,7 +10,7 @@ import AppIcon from './AppIcon.vue'
 import { api } from '../api/index.js'
 
 const props = defineProps({
-  activeSessionId: { type: String, default: null },
+  activeSessionId: { type: [String, Number], default: null },
 })
 const emit = defineEmits(['select', 'new-session'])
 

@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, nextTick, onMounted, watch } from 'vue'
+import { ref, reactive, computed, nextTick, onMounted, watch } from 'vue'
 import Sidebar from './components/Sidebar.vue'
 import ChatHeader from './components/ChatHeader.vue'
 import MessageItem from './components/MessageItem.vue'
@@ -13,9 +13,7 @@ const messageList = ref([])
 const loading = ref(false)
 const sending = ref(false)
 
-const currentSession = computed(
-  () => sessions.value.find((s) => s.id === sessionId.value) || null
-)
+const currentSession = computed(() => sessions.value.find((s) => s.id === sessionId.value) || null)
 
 function scrollToBottom(behavior = 'smooth') {
   nextTick(() => {
@@ -79,7 +77,7 @@ async function onSend(text) {
   scrollToBottom()
 
   // 创建助手占位消息，随 SSE 事件增量更新
-  const assistant = ref({
+  const assistant = reactive({
     id: `a-${Date.now()}`,
     role: 'assistant',
     model: 'deepseek-v4.1',
@@ -91,38 +89,38 @@ async function onSend(text) {
     deliverables: null,
     streaming: true,
   })
-  messageList.value.push(assistant.value)
+  messageList.value.push(assistant)
   sending.value = true
 
   try {
     await streamChat(sessionId.value, text, {
       reasoning_start: (d) => {
-        assistant.value.reasoning = { summary: d.summary, steps: [] }
+        assistant.reasoning = { summary: d.summary, steps: [] }
       },
       reasoning_step: (d) => {
-        assistant.value.reasoning.steps.push({ title: d.title, detail: d.detail })
+        assistant.reasoning.steps.push({ title: d.title, detail: d.detail })
       },
       reasoning_end: () => {},
       tool: (d) => {
-        assistant.value.tools = [...(assistant.value.tools || []), d]
+        assistant.tools = [...(assistant.tools || []), d]
       },
       message_delta: (d) => {
-        assistant.value.content += d.text
+        assistant.content += d.text
       },
       stats: (d) => {
-        assistant.value.stats = d
+        assistant.stats = d
       },
       done: () => {
-        assistant.value.streaming = false
+        assistant.streaming = false
       },
       error: (d) => {
-        assistant.value.streaming = false
-        assistant.value.content += `\n\n> 出错了：${d.message}`
+        assistant.streaming = false
+        assistant.content += `\n\n> 出错了：${d.message}`
       },
     })
   } catch (e) {
-    assistant.value.streaming = false
-    assistant.value.content += `\n\n> 发送失败：${e.message}`
+    assistant.streaming = false
+    assistant.content += `\n\n> 发送失败：${e.message}`
   } finally {
     sending.value = false
   }
