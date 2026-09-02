@@ -8,10 +8,10 @@ yarn-error.log*
 pnpm-debug.log*
 
 # ============================================================
-# Vite / build output (frontend lives in code/)
+# Vite / build output (frontend lives in frontend/)
 # ============================================================
-code/dist/
-code/dist-ssr/
+frontend/dist/
+frontend/dist-ssr/
 *.local
 
 # Logs
