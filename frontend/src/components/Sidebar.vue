@@ -8,19 +8,24 @@ export default {
 import { ref, computed, onMounted } from 'vue'
 import AppIcon from './AppIcon.vue'
 import { api } from '../api/index.js'
+import { confirmDialog } from '../utils/modal.js'
 
 const props = defineProps({
   activeSessionId: { type: [String, Number], default: null },
   // 会话列表由父组件（App）统一管理并在刷新后下发，避免两侧数据不同步
   sessions: { type: Array, default: () => [] },
 })
-const emit = defineEmits(['select', 'new-session'])
+const emit = defineEmits(['select', 'new-session', 'delete', 'delete-many'])
 
 const workspaces = ref([])
 const activeWorkspace = ref(null)
 const workspaceCollapsed = ref(false)
 const sessionCollapsed = ref(false)
 const keyword = ref('')
+
+// 批量删除选择模式
+const selectionMode = ref(false)
+const selectedIds = ref([])
 
 const filteredSessions = computed(() => {
   const kw = keyword.value.trim().toLowerCase()
@@ -35,19 +40,80 @@ async function load() {
 }
 
 onMounted(load)
+
+function toggleSelectionMode() {
+  selectionMode.value = !selectionMode.value
+  selectedIds.value = []
+}
+
+function toggleSelect(id) {
+  selectedIds.value = selectedIds.value.includes(id)
+    ? selectedIds.value.filter((x) => x !== id)
+    : [...selectedIds.value, id]
+}
+
+function isSelected(id) {
+  return selectedIds.value.includes(id)
+}
+
+/** 会话项点击：选择模式下切换勾选，否则进入会话。 */
+function onItemClick(s) {
+  if (selectionMode.value) {
+    toggleSelect(s.id)
+    return
+  }
+  emit('select', s.id)
+}
+
+async function onSingleDelete(s) {
+  const name = s.title || '新会话'
+  const ok = await confirmDialog({
+    title: '删除会话',
+    message: `删除会话「${name}」？删除后不可恢复。`,
+    danger: true,
+    confirmText: '删除',
+  })
+  if (ok) emit('delete', s.id)
+}
+
+async function onDeleteSelected() {
+  const ids = [...selectedIds.value]
+  if (!ids.length) return
+  const ok = await confirmDialog({
+    title: '批量删除会话',
+    message: `确定删除选中的 ${ids.length} 个会话？删除后不可恢复。`,
+    danger: true,
+    confirmText: '删除',
+  })
+  if (ok) {
+    emit('delete-many', ids)
+    selectionMode.value = false
+    selectedIds.value = []
+  }
+}
 </script>
 
 <template>
   <aside class="sidebar">
-    <!-- 顶部：Logo + 新建会话 -->
+    <!-- 顶部：Logo + 操作（批量选择 / 新建会话） -->
     <div class="sidebar-header">
       <div class="brand">
         <span class="brand-logo"><AppIcon name="whale" :size="18" /></span>
         <span class="brand-name">DeepSeek Harness</span>
       </div>
-      <button class="icon-btn new-session" title="新建会话" @click="emit('new-session')">
-        <AppIcon name="plus" :size="18" />
-      </button>
+      <div class="sidebar-actions">
+        <button
+          class="icon-btn new-session"
+          :class="{ active: selectionMode }"
+          :title="selectionMode ? '退出批量选择' : '批量删除'"
+          @click="toggleSelectionMode"
+        >
+          <AppIcon name="check-square" :size="16" />
+        </button>
+        <button class="icon-btn new-session" title="新建会话" @click="emit('new-session')">
+          <AppIcon name="plus" :size="18" />
+        </button>
+      </div>
     </div>
 
     <!-- 搜索 -->
@@ -95,16 +161,40 @@ onMounted(load)
             v-for="s in filteredSessions"
             :key="s.id"
             class="nav-item"
-            :class="{ active: s.id === activeSessionId }"
-            @click="emit('select', s.id)"
+            :class="{ active: !selectionMode && s.id === activeSessionId }"
+            @click="onItemClick(s)"
           >
-            <AppIcon name="message" :size="15" class="nav-item-icon" />
+            <span
+              v-if="selectionMode"
+              class="nav-item-check"
+              :class="{ checked: isSelected(s.id) }"
+            >
+              <AppIcon v-if="isSelected(s.id)" name="check" :size="12" />
+            </span>
+            <AppIcon v-else name="message" :size="15" class="nav-item-icon" />
             <span class="nav-item-label">{{ s.title || '新会话' }}</span>
-            <span class="nav-item-time">{{ s.time }}</span>
+            <span v-if="!selectionMode" class="nav-item-time">{{ s.time }}</span>
+            <span
+              v-if="!selectionMode"
+              class="nav-item-delete"
+              title="删除会话"
+              @click.stop="onSingleDelete(s)"
+            >
+              <AppIcon name="trash" :size="13" />
+            </span>
           </button>
         </div>
       </div>
     </nav>
+
+    <!-- 批量删除操作栏 -->
+    <div v-if="selectionMode" class="batch-bar">
+      <span class="batch-count">已选 {{ selectedIds.length }} 项</span>
+      <button class="batch-btn danger" :disabled="!selectedIds.length" @click="onDeleteSelected">
+        删除
+      </button>
+      <button class="batch-btn" @click="toggleSelectionMode">取消</button>
+    </div>
 
     <!-- 底部：连接状态 -->
     <div class="sidebar-footer">
@@ -168,7 +258,18 @@ onMounted(load)
   color: var(--dsw-text-2);
 }
 
+.sidebar-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
 .new-session:hover {
+  color: var(--dsw-accent-hover);
+  background: var(--dsw-accent-softer);
+}
+
+.new-session.active {
   color: var(--dsw-accent-hover);
   background: var(--dsw-accent-softer);
 }
@@ -329,6 +430,100 @@ onMounted(load)
   font-size: 11px;
   color: var(--dsw-text-3);
   flex-shrink: 0;
+}
+
+/* 单选删除按钮：悬浮显示 */
+.nav-item-delete {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  color: var(--dsw-text-3);
+  opacity: 0;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition:
+    opacity 0.13s,
+    color 0.13s,
+    background 0.13s;
+}
+
+.nav-item:hover .nav-item-delete {
+  opacity: 1;
+}
+
+.nav-item-delete:hover {
+  color: var(--dsw-red);
+  background: var(--dsw-red-soft);
+}
+
+/* 批量选择复选框 */
+.nav-item-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  border: 1px solid var(--dsw-border-strong);
+  background: var(--dsw-bg-surface);
+  color: #fff;
+  flex-shrink: 0;
+  transition: all 0.13s;
+}
+
+.nav-item-check.checked {
+  background: var(--dsw-accent);
+  border-color: var(--dsw-accent);
+}
+
+/* 批量删除操作栏 */
+.batch-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--dsw-border);
+  background: var(--dsw-bg-surface);
+}
+
+.batch-count {
+  flex: 1;
+  font-size: 12px;
+  color: var(--dsw-text-3);
+  white-space: nowrap;
+}
+
+.batch-btn {
+  padding: 4px 12px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  color: var(--dsw-text-2);
+  border: 1px solid var(--dsw-border);
+  transition: all 0.15s;
+}
+
+.batch-btn:hover {
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-1);
+}
+
+.batch-btn.danger {
+  color: var(--dsw-red);
+  border-color: var(--dsw-red-soft);
+  background: var(--dsw-red-soft);
+}
+
+.batch-btn.danger:hover {
+  background: var(--dsw-red);
+  color: #fff;
+}
+
+.batch-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
 }
 
 /* 底部状态 */

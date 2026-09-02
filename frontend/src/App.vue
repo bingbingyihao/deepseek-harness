@@ -4,7 +4,9 @@ import Sidebar from './components/Sidebar.vue'
 import ChatHeader from './components/ChatHeader.vue'
 import MessageItem from './components/MessageItem.vue'
 import Composer from './components/Composer.vue'
+import FeedbackHost from './components/FeedbackHost.vue'
 import { api, streamChat } from './api/index.js'
+import { showMessage } from './utils/message.js'
 
 const listEl = ref(null)
 const composerEl = ref(null)
@@ -109,6 +111,35 @@ function onSelectSession(id) {
 // 新建会话：只做路由跳转进入空会话；真正的会话在发出第一条消息时才创建
 function onNewSession() {
   resetToEmpty()
+}
+
+/** 删除单个会话；若删除的是当前会话则回到空会话。 */
+async function onDeleteSession(id) {
+  const session = sessions.value.find((s) => s.id === id)
+  try {
+    await api.deleteSession(id)
+  } catch (e) {
+    console.warn('deleteSession failed:', e)
+    showMessage(`删除失败：${e.message}`, 'error')
+    return
+  }
+  showMessage(`已删除会话「${session?.title || '新会话'}」`)
+  if (id === sessionId.value) resetToEmpty()
+  refreshSessions()
+}
+
+/** 批量删除会话；若包含当前会话则回到空会话。 */
+async function onDeleteSessions(ids) {
+  try {
+    await Promise.all(ids.map((id) => api.deleteSession(id)))
+  } catch (e) {
+    console.warn('deleteSessions failed:', e)
+    showMessage(`删除失败：${e.message}`, 'error')
+    return
+  }
+  showMessage(`已删除 ${ids.length} 个会话`)
+  if (ids.includes(sessionId.value)) resetToEmpty()
+  refreshSessions()
 }
 
 /** 空会话发出第一条消息时创建会话并同步地址栏。 */
@@ -221,6 +252,8 @@ onBeforeUnmount(() => {
       :sessions="sessions"
       @select="onSelectSession"
       @new-session="onNewSession"
+      @delete="onDeleteSession"
+      @delete-many="onDeleteSessions"
     />
     <main class="main">
       <ChatHeader :title="currentSession?.title || '新会话'" />
@@ -232,6 +265,7 @@ onBeforeUnmount(() => {
       </div>
       <Composer ref="composerEl" :sending="sending" :session-id="sessionId" @send="onSend" />
     </main>
+    <FeedbackHost />
   </div>
 </template>
 
