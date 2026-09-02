@@ -9,6 +9,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import lombok.RequiredArgsConstructor;
@@ -30,18 +31,28 @@ public class MessageService {
     private final MessageMapper messageMapper;
     private final ObjectMapper objectMapper;
 
-    /** 会话消息列表（按发送顺序）。 */
+    /**
+     * 会话消息列表（按发送顺序），仅返回前端可展示的消息：
+     * user 消息 + 最终 assistant 消息（不含 tool_calls 的中间轮次）。
+     */
     public List<MessageVO> listBySession(Long sessionId) {
         return messageMapper
                 .selectList(new LambdaQueryWrapper<ChatMessage>()
                         .eq(ChatMessage::getSessionId, sessionId)
+                        .and(w -> w.eq(ChatMessage::getRole, "user")
+                                .or(q -> q.eq(ChatMessage::getRole, "assistant").isNull(ChatMessage::getToolCalls)))
                         .orderByAsc(ChatMessage::getId))
                 .stream()
                 .map(this::toVO)
                 .toList();
     }
 
-    /** 保存一条消息并返回回填主键后的实体。 */
+    /**
+     * 保存一条消息并返回回填主键后的实体。
+     *
+     * @param toolCalls 含工具调用的 assistant 消息的 OpenAI tool_calls JSON（其余角色传 null）
+     * @param toolCallId role=tool 时关联的 tool_call id（其余角色传 null）
+     */
     public ChatMessage save(
             Long sessionId,
             String role,
@@ -50,7 +61,9 @@ public class MessageService {
             String reasoning,
             String tools,
             String stats,
-            String deliverables) {
+            String deliverables,
+            String toolCalls,
+            String toolCallId) {
         ChatMessage message = new ChatMessage();
         message.setSessionId(sessionId);
         message.setRole(role);
@@ -58,6 +71,8 @@ public class MessageService {
         message.setModel(model);
         message.setReasoning(reasoning);
         message.setTools(tools);
+        message.setToolCalls(toolCalls);
+        message.setToolCallId(toolCallId);
         message.setStats(stats);
         message.setDeliverables(deliverables);
         message.setCreatedAt(LocalDateTime.now());
@@ -92,24 +107,51 @@ public class MessageService {
     /**
      * 组装模型调用所需的消息列表（OpenAI 格式）。
      *
-     * <p>包含系统提示与最近 40 条 user/assistant 消息（已含本次新写入的用户消息），
-     * 仅取 role/content，忽略 reasoning / tools 等展示字段。
+     * <p>包含系统提示与最近的历史消息（已含本次新写入的用户消息）。历史中保留工具调用轮次：
+     * 含 tool_calls 的 assistant 消息原样透传，后续 role=tool 的消息作为工具结果回传，
+     * 保证模型能"看到"上一轮它调用过哪些工具及结果。展示用的最终 assistant 消息只回传正文。
      */
-    public List<Map<String, String>> buildLlmMessages(Long sessionId) {
+    public List<Map<String, Object>> buildLlmMessages(Long sessionId) {
         List<ChatMessage> history = messageMapper.selectList(new LambdaQueryWrapper<ChatMessage>()
                 .eq(ChatMessage::getSessionId, sessionId)
                 .orderByAsc(ChatMessage::getId));
-        List<Map<String, String>> messages = new ArrayList<>();
+
+        List<Map<String, Object>> messages = new ArrayList<>();
         messages.add(Map.of("role", "system", "content", SYSTEM_PROMPT));
-        List<ChatMessage> tail = history.size() > 40 ? history.subList(history.size() - 40, history.size()) : history;
-        for (ChatMessage m : tail) {
-            if (!"user".equals(m.getRole()) && !"assistant".equals(m.getRole())) {
-                continue;
+
+        // 截取尾部最多 100 条；为保证 assistant(tool_calls)+tool 成对完整，
+        // 起始位置前移到一个 user 消息之后
+        int start = Math.max(0, history.size() - 100);
+        while (start > 0 && !"user".equals(history.get(start - 1).getRole())) {
+            start--;
+        }
+        for (int i = start; i < history.size(); i++) {
+            ChatMessage m = history.get(i);
+            switch (m.getRole() == null ? "" : m.getRole()) {
+                case "user" -> {
+                    if (isBlank(m.getContent())) continue;
+                    messages.add(Map.of("role", "user", "content", m.getContent()));
+                }
+                case "assistant" -> {
+                    Map<String, Object> msg = new LinkedHashMap<>();
+                    msg.put("role", "assistant");
+                    msg.put("content", m.getContent() == null ? "" : m.getContent());
+                    if (!isBlank(m.getToolCalls())) {
+                        msg.put("tool_calls", parse(m.getToolCalls()));
+                    }
+                    messages.add(msg);
+                }
+                case "tool" -> messages.add(Map.of(
+                        "role",
+                        "tool",
+                        "tool_call_id",
+                        m.getToolCallId() == null ? "" : m.getToolCallId(),
+                        "content",
+                        m.getContent()));
+                default -> {
+                    // 未知角色忽略
+                }
             }
-            if (m.getContent() == null || m.getContent().isBlank()) {
-                continue;
-            }
-            messages.add(Map.of("role", m.getRole(), "content", m.getContent()));
         }
         return messages;
     }
@@ -128,12 +170,20 @@ public class MessageService {
     }
 
     private Object parseJson(String json) {
-        if (json == null || json.isBlank()) return null;
+        if (isBlank(json)) return null;
         try {
             return objectMapper.readValue(json, Object.class);
         } catch (Exception e) {
             log.warn("解析消息 JSON 失败: {}", e.getMessage());
             return null;
         }
+    }
+
+    private Object parse(String json) {
+        return parseJson(json);
+    }
+
+    private boolean isBlank(String s) {
+        return s == null || s.isBlank();
     }
 }

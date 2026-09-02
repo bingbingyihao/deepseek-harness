@@ -22,11 +22,12 @@ Base URL：`/api/v1`（开发环境由 MSW 拦截，生产环境由网关/后端
 ### 数据模型
 
 ```ts
-// 工作区
+// 工作区：由会话按文件夹路径自动生成（同一路径复用），前端只读展示、不手工新增/编辑
 interface Workspace {
   id: string
-  name: string
-  active: boolean // 是否为当前工作区
+  name: string // 自动取路径末尾目录名
+  path: string // 根目录（绝对路径），文件/命令类工具的执行范围
+  active: boolean // 预留标记
 }
 
 // 会话
@@ -34,6 +35,7 @@ interface Session {
   id: string
   uuid: string      // 会话唯一标识，地址栏路由用（/session/:uuid）
   title: string     // 空字符串表示未命名，首次对话后自动用首条消息命名
+  workspaceId: string | null // 所属工作区 id；新会话选择文件夹后由服务端绑定
   active: boolean   // 是否为当前会话
   updatedAt: string // ISO 时间
 }
@@ -46,11 +48,12 @@ interface ReasoningStep {
 
 // 工具调用
 interface ToolCall {
-  name: string     // 工具名：read_file / edit_file / run_command / session_info ...
+  id: string          // 工具调用 id，前端按 id 合并 running → done 状态
+  name: string        // 工具名：session_info / list_files / read_file / search_files / edit_file / run_command ...
   title: string
   status: 'running' | 'done'
-  duration: string // 展示用耗时
-  detail: string   // 详情（Markdown/代码）
+  duration: string    // 展示用耗时（done 时有）
+  detail: string      // 执行结果详情（Markdown/代码，done 时有）
 }
 
 // 会话统计
@@ -97,6 +100,10 @@ interface ContextInfo {
 
 ## 工作区
 
+> 交互说明：工作区**不手工新增/编辑**，由会话承载——新建会话先选择文件夹，
+> 后端按绝对路径复用/自动创建工作区并绑定到会话；删除会话后若该工作区不再关联
+> 任何会话，则一并删除工作区记录。前端仅作只读分组展示。
+
 ### 获取工作区列表
 
 `GET /api/v1/workspaces`
@@ -106,10 +113,33 @@ interface ContextInfo {
 ```json
 {
   "items": [
-    { "id": "ws1", "name": "deepseek-harness-clone", "active": true }
+    { "id": 1, "name": "deepseek-harness-clone", "path": "D:/code/deepseek-harness-clone", "active": true }
   ]
 }
 ```
+
+### 目录浏览（文件夹选择器）
+
+`GET /api/v1/workspaces/browse?path=`
+
+浏览器无法读取本地文件夹绝对路径，由后端逐层列出目录供选择器导航。`path` 缺省或为空表示
+文件系统根（根视图：Windows 为盘符列表，Unix 为 `/`）。响应 `data`：
+
+根视图：
+
+```json
+{ "path": "", "parent": null, "dirs": [], "drives": ["C:\\", "D:\\"] }
+```
+
+目录（含盘符根，如 `D:/`）：
+
+```json
+{ "path": "D:/code", "parent": "D:/", "dirs": ["D:/code/deepseek-harness", "D:/code/agent-docs"], "drives": [] }
+```
+
+- `parent`：`null` 表示已位于根视图、无更上层（前端应禁用「上一级」）；盘符根（如 `C:\`）的
+  `parent` 为空串，表示上一级是根视图；其余为上级目录绝对路径。
+- `drives` 非空仅出现在根视图（Windows 盘符列表）。
 
 ---
 
@@ -132,10 +162,23 @@ interface ContextInfo {
 请求体：
 
 ```json
-{ "title": "" }
+{ "path": "D:/code/my-project" }
 ```
 
-`title` 可缺省或传空，此时会话为未命名（前端展示「新会话」占位），发出第一条消息后由服务端自动用首条消息命名。响应 `data`：`Session`
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| title | string | 可选，缺省/空表示未命名，发出首条消息后自动命名 |
+| path | string | 可选，工作区文件夹绝对路径；传入时按路径复用/自动创建工作区并绑定 |
+
+前端流程：新会话为空会话草稿，用户先在底部选择文件夹得到 `path`，发送首条消息时
+用该 `path` 创建会话。响应 `data`：`Session`（含 `workspaceId`）。
+
+### 为会话绑定工作区文件夹
+
+`POST /api/v1/sessions/:id/workspace`
+
+请求体：`{ "path": "D:/code/my-project" }`。用于旧数据（已存在但未绑定文件夹的会话）
+补绑，行为同上（按路径复用/自动创建）。响应 `data`：`Session`。
 
 ### 获取会话详情
 
@@ -160,6 +203,8 @@ interface ContextInfo {
 `DELETE /api/v1/sessions/:id`
 
 响应 `data`：`null`
+
+> 工作区由会话承载：若删除后该会话所属工作区不再关联任何会话，服务端会一并删除该工作区记录。
 
 ---
 
@@ -188,7 +233,7 @@ interface ContextInfo {
 | `reasoning_start` | `{ "summary": "思考 4 步 · 1.2s" }` | 思考阶段开始，附摘要 |
 | `reasoning_step` | `{ "index": 0, "title": "...", "detail": "..." }` | 思考步骤（逐个下发） |
 | `reasoning_end` | `{}` | 思考阶段结束 |
-| `tool` | `ToolCall` | 工具调用（每次一个，`status` 可能为 `running`，随后再发一条 `done` 状态） |
+| `tool` | `ToolCall` | 工具调用：先 `status=running`，执行结束再发同 `id` 的 `status=done`；前端按 id 合并 |
 | `message_start` | `{}` | 正文开始 |
 | `message_delta` | `{ "text": "..." }` | 正文增量片段（流式） |
 | `stats` | `MessageStats` | 会话统计 |
@@ -251,3 +296,25 @@ data: {"text":"优化"}
 ```
 
 响应 `data`：更新后的完整配置（结构同 GET）。
+
+---
+
+## 内置工具
+
+服务端在对话请求中把当前会话权限允许的内置工具以 OpenAI `tools` 参数下发给模型，
+模型可发起 `tool_calls`；执行完成后结果以 `role=tool` 回传并继续生成。工具调用会以
+`tool` SSE 事件（running → done）实时展示，并随最终 assistant 消息持久化到 `tools` 字段。
+
+| 工具 | 类别 | 说明 |
+| --- | --- | --- |
+| `session_info` | 信息 | 当前会话标题 / 轮次 / 上下文占用 |
+| `list_files` | 只读 | 列出工作区目录（可选递归） |
+| `read_file` | 只读 | 读取工作区内文本文件 |
+| `search_files` | 只读 | 按关键字搜索文件名 / 文本内容 |
+| `edit_file` | 写操作 | 工作区内文件字符串替换（old_text 需唯一） |
+| `run_command` | 写操作 | 工作区目录内执行 shell 命令（默认 30s 超时） |
+
+权限（`config.permission`）→ 工具类别：`禁止` 不下发任何工具；`只读` 仅下发信息 + 只读类；
+`全部允许` 与 `自动（Ask）` 下发全部（Ask 的逐次人工审批留待后续版本）。
+文件/命令类工具的根目录取当前会话所属工作区的 `path`；未绑定路径时文件操作会返回错误。
+

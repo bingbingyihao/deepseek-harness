@@ -8,11 +8,16 @@ const hhmm = (offsetMin = 0) => {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 
-// ---------- 工作区 ----------
+// ---------- 工作区（按路径复用；随会话自动生成/清理）----------
 export const workspaces = [
-  { id: 'ws1', name: 'deepseek-harness-clone', active: true },
-  { id: 'ws2', name: 'agent-docs', active: false },
-  { id: 'ws3', name: 'website', active: false },
+  {
+    id: 'ws1',
+    name: 'deepseek-harness-clone',
+    path: 'D:/code/deepseek-harness-clone',
+    active: true,
+  },
+  { id: 'ws2', name: 'agent-docs', path: 'D:/code/agent-docs', active: false },
+  { id: 'ws3', name: 'website', path: 'D:/code/website', active: false },
 ]
 
 // ---------- 会话 ----------
@@ -30,6 +35,7 @@ export const sessions = [
     title: '优化构建速度',
     time: '10 分钟前',
     active: true,
+    workspaceId: 'ws1',
     updatedAt: iso(-10),
   },
   {
@@ -38,6 +44,7 @@ export const sessions = [
     title: '配置多模型接入',
     time: '昨天',
     active: false,
+    workspaceId: 'ws1',
     updatedAt: iso(-60 * 24),
   },
   {
@@ -46,6 +53,7 @@ export const sessions = [
     title: '插件开发指南',
     time: '2 天前',
     active: false,
+    workspaceId: 'ws2',
     updatedAt: iso(-60 * 48),
   },
   {
@@ -54,6 +62,7 @@ export const sessions = [
     title: '权限策略调整',
     time: '3 天前',
     active: false,
+    workspaceId: 'ws2',
     updatedAt: iso(-60 * 72),
   },
   {
@@ -62,6 +71,7 @@ export const sessions = [
     title: '工作流编排设计',
     time: '上周',
     active: false,
+    workspaceId: 'ws3',
     updatedAt: iso(-60 * 24 * 7),
   },
   {
@@ -70,6 +80,7 @@ export const sessions = [
     title: '子代理任务拆分',
     time: '上周',
     active: false,
+    workspaceId: 'ws3',
     updatedAt: iso(-60 * 24 * 8),
   },
 ]
@@ -304,27 +315,64 @@ export const nextId = (prefix) => `${prefix}${++idCounter}`
 
 export const getWorkspaces = () => workspaces
 
+/** 按路径复用工作区（与后端 WorkspaceService.findOrCreateByPath 一致）。 */
+const findOrCreateByPath = (path) => {
+  if (!path) return null
+  const absolute = String(path).trim()
+  const existing = workspaces.find((w) => w.path === absolute)
+  if (existing) return existing
+  const parts = absolute.split(/[\\/]/).filter(Boolean)
+  const workspace = {
+    id: nextId('ws'),
+    name: parts.length ? parts[parts.length - 1] : 'workspace',
+    path: absolute,
+    active: false,
+  }
+  workspaces.push(workspace)
+  return workspace
+}
+
+/** 工作区没有任何会话时删除（与后端 SessionService 级联清理一致）。 */
+const cleanupOrphanWorkspace = (workspaceId) => {
+  if (!workspaceId) return
+  if (sessions.some((s) => s.workspaceId === workspaceId)) return
+  const idx = workspaces.findIndex((w) => w.id === workspaceId)
+  if (idx !== -1) workspaces.splice(idx, 1)
+}
+
 export const getSessions = (workspaceId) => {
-  // mock 阶段暂不区分工作区
-  return workspaceId ? sessions : sessions
+  return workspaceId ? sessions.filter((s) => s.workspaceId === workspaceId) : sessions
 }
 
 export const getSession = (id) => sessions.find((s) => s.id === id) || null
 
 export const getSessionByUuid = (uuid) => sessions.find((s) => s.uuid === uuid) || null
 
-export const createSession = (title) => {
+export const createSession = (path) => {
+  const workspace = findOrCreateByPath(path)
   const session = {
     id: nextId('s'),
     uuid: uuidv4(),
-    title: title || '',
+    title: '',
     time: '刚刚',
     active: false,
+    workspaceId: workspace ? workspace.id : null,
     updatedAt: iso(0),
   }
   sessions.unshift(session)
   messagesBySession[session.id] = []
   return session
+}
+
+/** 为已存在但未绑定工作区的会话绑定文件夹（按路径复用）。 */
+export const bindSessionWorkspace = (id, path) => {
+  const s = getSession(id)
+  if (!s) return null
+  const workspace = findOrCreateByPath(path)
+  cleanupOrphanWorkspace(s.workspaceId)
+  s.workspaceId = workspace ? workspace.id : null
+  s.updatedAt = iso(0)
+  return s
 }
 
 // 未命名会话自动用用户首条消息的首行命名（与后端 SessionService.onMessage 一致）
@@ -352,8 +400,10 @@ export const renameSession = (id, title) => {
 export const deleteSession = (id) => {
   const idx = sessions.findIndex((s) => s.id === id)
   if (idx === -1) return false
+  const workspaceId = sessions[idx].workspaceId
   sessions.splice(idx, 1)
   delete messagesBySession[id]
+  cleanupOrphanWorkspace(workspaceId) // 工作区无会话时一并清理
   return true
 }
 

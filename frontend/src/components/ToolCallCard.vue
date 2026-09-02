@@ -10,6 +10,8 @@ const expanded = ref(false)
 
 const toolMeta = {
   read_file: { icon: 'file-search', color: 'var(--dsw-purple)' },
+  list_files: { icon: 'folder', color: 'var(--dsw-amber)' },
+  search_files: { icon: 'file-search', color: 'var(--dsw-purple)' },
   edit_file: { icon: 'file-modified', color: 'var(--dsw-accent)' },
   run_command: { icon: 'terminal', color: 'var(--dsw-green)' },
   session_info: { icon: 'database', color: 'var(--dsw-amber)' },

@@ -18,18 +18,25 @@ async function request(path, options = {}) {
 }
 
 export const api = {
-  // 工作区
+  // 工作区（只读：会话内按文件夹自动生成，这里仅用于查看与目录浏览）
   getWorkspaces: () => request('/workspaces'),
+  // 文件夹选择器：逐层列出目录
+  browseWorkspaceDirs: (path) =>
+    request(`/workspaces/browse${path ? `?path=${encodeURIComponent(path)}` : ''}`),
 
   // 会话
   getSessions: (workspaceId) =>
     request(`/sessions${workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : ''}`),
-  createSession: (title) =>
-    request('/sessions', { method: 'POST', body: JSON.stringify({ title }) }),
+  // 新建会话：path 为工作区文件夹绝对路径，后端按路径复用/自动创建工作区
+  createSession: (path, title = '') =>
+    request('/sessions', { method: 'POST', body: JSON.stringify({ title, path }) }),
   getSession: (id) => request(`/sessions/${id}`),
   getSessionByUuid: (uuid) => request(`/sessions/by-uuid/${encodeURIComponent(uuid)}`),
   renameSession: (id, title) =>
     request(`/sessions/${id}`, { method: 'PATCH', body: JSON.stringify({ title }) }),
+  // 为已存在但尚未绑定工作区的会话绑定文件夹
+  bindSessionWorkspace: (id, path) =>
+    request(`/sessions/${id}/workspace`, { method: 'POST', body: JSON.stringify({ path }) }),
   deleteSession: (id) => request(`/sessions/${id}`, { method: 'DELETE' }),
 
   // 消息

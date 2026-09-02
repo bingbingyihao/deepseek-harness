@@ -16,6 +16,9 @@ public class Workspace {
 
     private String name;
 
+    /** 工作区根目录（绝对路径），文件/命令类工具的执行范围。 */
+    private String path;
+
     private Boolean active;
 
     private LocalDateTime createdAt;

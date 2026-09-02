@@ -1,5 +1,6 @@
 package com.deepseek.harness.business.controller;
 
+import com.deepseek.harness.business.pojo.dto.BindWorkspaceDTO;
 import com.deepseek.harness.business.pojo.dto.CreateSessionDTO;
 import com.deepseek.harness.business.pojo.dto.RenameSessionDTO;
 import com.deepseek.harness.business.pojo.vo.ItemsVO;
@@ -34,10 +35,10 @@ public class SessionController {
         return ApiResult.ok(new ItemsVO<>(sessionService.list(workspaceId)));
     }
 
-    /** 新建会话。 */
+    /** 新建会话（path 为工作区文件夹，可选；后端按路径复用/自动创建工作区）。 */
     @PostMapping
     public ApiResult<SessionVO> create(@Valid @RequestBody CreateSessionDTO dto) {
-        return ApiResult.ok(sessionService.create(dto.getTitle()));
+        return ApiResult.ok(sessionService.create(dto.getTitle(), dto.getPath()));
     }
 
     /** 会话详情。 */
@@ -50,6 +51,12 @@ public class SessionController {
     @GetMapping("/by-uuid/{uuid}")
     public ApiResult<SessionVO> getByUuid(@PathVariable String uuid) {
         return ApiResult.ok(sessionService.getByUuid(uuid));
+    }
+
+    /** 为会话绑定工作区文件夹（按路径复用；用于旧数据补绑）。 */
+    @PostMapping("/{id}/workspace")
+    public ApiResult<SessionVO> bindWorkspace(@PathVariable Long id, @Valid @RequestBody BindWorkspaceDTO dto) {
+        return ApiResult.ok(sessionService.bindWorkspace(id, dto.getPath()));
     }
 
     /** 重命名会话。 */

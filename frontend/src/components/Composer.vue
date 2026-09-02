@@ -12,8 +12,14 @@ import { api } from '../api/index.js'
 const props = defineProps({
   sending: { type: Boolean, default: false },
   sessionId: { type: [String, Number], default: null },
+  // 当前上下文缺少工作区时，聊天框切换为“选择文件夹”入口
+  needsFolder: { type: Boolean, default: false },
+  // 当前生效的文件夹路径（已绑定工作区的路径，或新会话已选未绑定的路径）
+  folderPath: { type: String, default: '' },
+  // 是否允许更换文件夹（仅“已选未绑定”状态）
+  folderChangeable: { type: Boolean, default: false },
 })
-const emit = defineEmits(['send'])
+const emit = defineEmits(['send', 'pick-folder'])
 
 const input = ref('')
 const attachments = ref([])
@@ -48,8 +54,9 @@ function handleKeydown(e) {
 }
 
 function send() {
+  if (props.needsFolder || props.sending) return
   const text = input.value.trim()
-  if (!text || props.sending) return
+  if (!text) return
   input.value = ''
   emit('send', text)
 }
@@ -81,7 +88,33 @@ function formatSize(bytes) {
 
 <template>
   <footer class="composer-wrap">
-    <div class="composer">
+    <!-- 无工作区：聊天框切换为“选择文件夹”入口 -->
+    <div v-if="needsFolder" class="composer folder-pick">
+      <div class="folder-pick-icon">
+        <AppIcon name="folder" :size="26" />
+      </div>
+      <div class="folder-pick-text">
+        <span class="folder-pick-title">新会话需要一个文件夹作为工作区</span>
+        <span class="folder-pick-desc">AI 的文件 / 命令工具将以该文件夹为根目录</span>
+      </div>
+      <button class="folder-pick-btn" @click="emit('pick-folder')">选择文件夹…</button>
+    </div>
+
+    <div v-else class="composer">
+      <!-- 当前工作区路径（绑定后只读；已选未绑定可更换） -->
+      <div v-if="folderPath" class="folder-chip">
+        <AppIcon name="folder" :size="13" class="folder-chip-icon" />
+        <span class="folder-chip-path" :title="folderPath">{{ folderPath }}</span>
+        <button
+          v-if="folderChangeable"
+          class="folder-chip-change"
+          title="更换文件夹"
+          @click="emit('pick-folder')"
+        >
+          更换
+        </button>
+      </div>
+
       <!-- 附件预览 -->
       <div v-if="attachments.length" class="attachments">
         <div v-for="a in attachments" :key="a.id" class="attachment-chip">
@@ -175,6 +208,103 @@ function formatSize(bytes) {
   box-shadow:
     0 0 0 3px var(--dsw-accent-softer),
     var(--dsw-shadow-composer);
+}
+
+/* 选择文件夹模式（新会话无工作区时替代输入框） */
+.composer.folder-pick {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 16px 20px;
+  cursor: pointer;
+}
+
+.composer.folder-pick:hover {
+  border-color: var(--dsw-border-accent);
+}
+
+.folder-pick-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 46px;
+  height: 46px;
+  border-radius: 12px;
+  background: var(--dsw-accent-softer);
+  color: var(--dsw-accent-hover);
+  flex-shrink: 0;
+}
+
+.folder-pick-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.folder-pick-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--dsw-text-1);
+}
+
+.folder-pick-desc {
+  font-size: 12px;
+  color: var(--dsw-text-3);
+}
+
+.folder-pick-btn {
+  padding: 7px 16px;
+  border-radius: 9px;
+  background: var(--dsw-accent);
+  color: #fff;
+  font-size: 13px;
+  flex-shrink: 0;
+  transition: all 0.15s;
+}
+
+.folder-pick-btn:hover {
+  background: var(--dsw-accent-hover);
+}
+
+/* 当前工作区路径条 */
+.folder-chip {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 16px 0;
+  font-size: 12px;
+  color: var(--dsw-text-3);
+}
+
+.folder-chip-icon {
+  color: var(--dsw-amber);
+  flex-shrink: 0;
+}
+
+.folder-chip-path {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-family: var(--dsw-font-mono);
+}
+
+.folder-chip-change {
+  padding: 2px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--dsw-border);
+  color: var(--dsw-text-2);
+  font-size: 11.5px;
+  flex-shrink: 0;
+  transition: all 0.13s;
+}
+
+.folder-chip-change:hover {
+  border-color: var(--dsw-border-accent);
+  color: var(--dsw-accent-hover);
 }
 
 /* 附件 */

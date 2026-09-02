@@ -15,6 +15,9 @@ public class SessionVO {
 
     private String title;
 
+    /** 所属工作区 id（按路径复用；会话无工作区时为 null）。 */
+    private Long workspaceId;
+
     private Boolean active;
 
     private String time;

@@ -5,41 +5,63 @@ export default {
 </script>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, reactive, computed } from 'vue'
 import AppIcon from './AppIcon.vue'
-import { api } from '../api/index.js'
 import { confirmDialog } from '../utils/modal.js'
+import { showMessage } from '../utils/message.js'
 
 const props = defineProps({
   activeSessionId: { type: [String, Number], default: null },
-  // 会话列表由父组件（App）统一管理并在刷新后下发，避免两侧数据不同步
+  // 会话/工作区列表由父组件（App）统一管理并在刷新后下发，避免两侧数据不同步
   sessions: { type: Array, default: () => [] },
+  workspaces: { type: Array, default: () => [] },
 })
 const emit = defineEmits(['select', 'new-session', 'delete', 'delete-many'])
 
-const workspaces = ref([])
-const activeWorkspace = ref(null)
-const workspaceCollapsed = ref(false)
-const sessionCollapsed = ref(false)
 const keyword = ref('')
-
 // 批量删除选择模式
 const selectionMode = ref(false)
 const selectedIds = ref([])
+// 各工作区分组折叠状态（key = 工作区 id 或 'orphan'）
+const collapsedKeys = reactive(new Set())
 
-const filteredSessions = computed(() => {
+/** 按工作区分组的会话：工作区为只读分组头，会话挂在各自工作区下。 */
+const groups = computed(() => {
   const kw = keyword.value.trim().toLowerCase()
-  if (!kw) return props.sessions
-  return props.sessions.filter((s) => s.title.toLowerCase().includes(kw))
+  const byWs = new Map()
+  const orphans = []
+  for (const s of props.sessions) {
+    const title = s.title || '新会话'
+    if (kw && !title.toLowerCase().includes(kw)) continue
+    const ws = s.workspaceId != null ? props.workspaces.find((w) => w.id === s.workspaceId) : null
+    if (ws) {
+      const arr = byWs.get(ws.id) || []
+      arr.push(s)
+      byWs.set(ws.id, arr)
+    } else {
+      orphans.push(s)
+    }
+  }
+  const out = []
+  for (const w of props.workspaces) {
+    const items = byWs.get(w.id) || []
+    if (kw && !items.length) continue // 搜索时隐藏空分组
+    out.push({ key: w.id, ws: w, items })
+  }
+  if (orphans.length) out.push({ key: 'orphan', ws: null, items: orphans })
+  return out
 })
 
-async function load() {
-  const wsRes = await api.getWorkspaces()
-  workspaces.value = wsRes.items
-  activeWorkspace.value = wsRes.items.find((w) => w.active)?.id ?? null
+const hasAnySession = computed(() => props.sessions.length > 0)
+
+function isCollapsed(key) {
+  return collapsedKeys.has(key)
 }
 
-onMounted(load)
+function toggleGroup(key) {
+  if (collapsedKeys.has(key)) collapsedKeys.delete(key)
+  else collapsedKeys.add(key)
+}
 
 function toggleSelectionMode() {
   selectionMode.value = !selectionMode.value
@@ -122,69 +144,59 @@ async function onDeleteSelected() {
       <input v-model="keyword" type="text" placeholder="搜索会话…" />
     </div>
 
-    <!-- 导航 -->
+    <!-- 按工作区分组的会话 -->
     <nav class="sidebar-nav">
-      <!-- 工作区 -->
-      <div class="nav-group">
-        <button class="nav-group-title" @click="workspaceCollapsed = !workspaceCollapsed">
-          <AppIcon :name="workspaceCollapsed ? 'chevron-right' : 'chevron-down'" :size="14" />
-          <span>工作区</span>
-          <span class="nav-group-count">{{ workspaces.length }}</span>
-        </button>
-        <div v-show="!workspaceCollapsed" class="nav-items">
-          <button
-            v-for="ws in workspaces"
-            :key="ws.id"
-            class="nav-item"
-            :class="{ active: ws.id === activeWorkspace }"
-            @click="activeWorkspace = ws.id"
-          >
-            <span
-              class="ws-dot"
-              :style="{ background: ws.active ? 'var(--dsw-accent)' : 'var(--dsw-text-3)' }"
-            ></span>
-            <span class="nav-item-label">{{ ws.name }}</span>
-            <AppIcon name="more-horizontal" :size="14" class="nav-item-more" />
-          </button>
-        </div>
+      <div v-if="!hasAnySession" class="sidebar-empty">
+        <AppIcon name="message" :size="20" class="sidebar-empty-icon" />
+        <span>暂无会话</span>
+        <span class="sidebar-empty-sub">点击右上角 + 新建会话，先选择一个文件夹作为工作区</span>
       </div>
 
-      <!-- 会话 -->
-      <div class="nav-group">
-        <button class="nav-group-title" @click="sessionCollapsed = !sessionCollapsed">
-          <AppIcon :name="sessionCollapsed ? 'chevron-right' : 'chevron-down'" :size="14" />
-          <span>会话</span>
-          <span class="nav-group-count">{{ sessions.length }}</span>
-        </button>
-        <div v-show="!sessionCollapsed" class="nav-items">
-          <button
-            v-for="s in filteredSessions"
-            :key="s.id"
-            class="nav-item"
-            :class="{ active: !selectionMode && s.id === activeSessionId }"
-            @click="onItemClick(s)"
-          >
-            <span
-              v-if="selectionMode"
-              class="nav-item-check"
-              :class="{ checked: isSelected(s.id) }"
-            >
-              <AppIcon v-if="isSelected(s.id)" name="check" :size="12" />
-            </span>
-            <AppIcon v-else name="message" :size="15" class="nav-item-icon" />
-            <span class="nav-item-label">{{ s.title || '新会话' }}</span>
-            <span v-if="!selectionMode" class="nav-item-time">{{ s.time }}</span>
-            <span
-              v-if="!selectionMode"
-              class="nav-item-delete"
-              title="删除会话"
-              @click.stop="onSingleDelete(s)"
-            >
-              <AppIcon name="trash" :size="13" />
-            </span>
+      <template v-else>
+        <div v-for="g in groups" :key="g.key" class="nav-group">
+          <!-- 工作区分组头（只读展示，点击展开/收起） -->
+          <button class="nav-group-title" :title="g.ws?.path || ''" @click="toggleGroup(g.key)">
+            <AppIcon :name="isCollapsed(g.key) ? 'chevron-right' : 'chevron-down'" :size="14" />
+            <AppIcon name="folder" :size="14" class="ws-header-icon" />
+            <span class="nav-group-label">{{ g.ws ? g.ws.name : '未关联工作区' }}</span>
+            <span class="nav-group-count">{{ g.items.length }}</span>
           </button>
+
+          <div v-show="!isCollapsed(g.key)" class="nav-items">
+            <div v-if="g.ws?.path" class="ws-path" :title="g.ws.path">
+              <span>{{ g.ws.path }}</span>
+            </div>
+            <div v-if="!g.items.length" class="ws-empty-hint">（该工作区暂无会话）</div>
+
+            <button
+              v-for="s in g.items"
+              :key="s.id"
+              class="nav-item"
+              :class="{ active: !selectionMode && s.id === activeSessionId }"
+              @click="onItemClick(s)"
+            >
+              <span
+                v-if="selectionMode"
+                class="nav-item-check"
+                :class="{ checked: isSelected(s.id) }"
+              >
+                <AppIcon v-if="isSelected(s.id)" name="check" :size="12" />
+              </span>
+              <AppIcon v-else name="message" :size="15" class="nav-item-icon" />
+              <span class="nav-item-label">{{ s.title || '新会话' }}</span>
+              <span v-if="!selectionMode" class="nav-item-time">{{ s.time }}</span>
+              <span
+                v-if="!selectionMode"
+                class="nav-item-delete"
+                title="删除会话"
+                @click.stop="onSingleDelete(s)"
+              >
+                <AppIcon name="trash" :size="13" />
+              </span>
+            </button>
+          </div>
         </div>
-      </div>
+      </template>
     </nav>
 
     <!-- 批量删除操作栏 -->
@@ -316,42 +328,72 @@ async function onDeleteSelected() {
 }
 
 .nav-group {
-  margin-bottom: 6px;
+  margin-bottom: 2px;
 }
 
 .nav-group-title {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   width: 100%;
   padding: 7px 8px;
   border-radius: var(--dsw-radius-sm);
-  color: var(--dsw-text-3);
-  font-size: 12px;
+  color: var(--dsw-text-2);
+  font-size: 13px;
   font-weight: 500;
-  letter-spacing: 0.5px;
-  text-transform: uppercase;
-  transition: color 0.15s;
+  text-align: left;
+  transition: all 0.15s;
 }
 
 .nav-group-title:hover {
+  background: var(--dsw-bg-hover);
   color: var(--dsw-text-1);
 }
 
+.ws-header-icon {
+  color: var(--dsw-amber);
+  flex-shrink: 0;
+}
+
+.nav-group-label {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .nav-group-count {
-  margin-left: auto;
   font-size: 11px;
   color: var(--dsw-text-3);
   background: var(--dsw-overlay-strong);
   padding: 0 6px;
   border-radius: var(--dsw-radius-pill);
   line-height: 16px;
+  flex-shrink: 0;
 }
 
 .nav-items {
   display: flex;
   flex-direction: column;
   gap: 1px;
+  padding-left: 10px;
+}
+
+.ws-path {
+  padding: 3px 9px 5px;
+  font-family: var(--dsw-font-mono);
+  font-size: 10.5px;
+  color: var(--dsw-text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ws-empty-hint {
+  padding: 4px 9px 6px;
+  font-size: 11.5px;
+  color: var(--dsw-text-3);
 }
 
 .nav-item {
@@ -383,20 +425,12 @@ async function onDeleteSelected() {
 .nav-item.active::before {
   content: '';
   position: absolute;
-  left: -8px;
+  left: -10px;
   top: 7px;
   bottom: 7px;
   width: 3px;
   border-radius: 3px;
   background: var(--dsw-accent);
-}
-
-.ws-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  flex-shrink: 0;
-  background: var(--dsw-text-3);
 }
 
 .nav-item-icon {
@@ -414,16 +448,6 @@ async function onDeleteSelected() {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.nav-item-more {
-  opacity: 0;
-  color: var(--dsw-text-3);
-  transition: opacity 0.13s;
-}
-
-.nav-item:hover .nav-item-more {
-  opacity: 1;
 }
 
 .nav-item-time {
@@ -477,6 +501,28 @@ async function onDeleteSelected() {
 .nav-item-check.checked {
   background: var(--dsw-accent);
   border-color: var(--dsw-accent);
+}
+
+/* 空状态 */
+.sidebar-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 48px 16px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--dsw-text-3);
+}
+
+.sidebar-empty-icon {
+  color: var(--dsw-text-3);
+  opacity: 0.6;
+}
+
+.sidebar-empty-sub {
+  font-size: 11.5px;
+  line-height: 1.6;
 }
 
 /* 批量删除操作栏 */

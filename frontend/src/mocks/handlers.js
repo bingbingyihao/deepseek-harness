@@ -20,10 +20,18 @@ function hhmm() {
 }
 
 export const handlers = [
-  // ---------- 工作区 ----------
+  // ---------- 工作区（只读列表 + 目录浏览）----------
   http.get(`${BASE}/workspaces`, async () => {
     await delay(200)
     return ok({ items: db.getWorkspaces() })
+  }),
+
+  // 目录浏览（mock 无真实文件系统，返回空目录；请使用真实后端验证）
+  http.get(`${BASE}/workspaces/browse`, async ({ request }) => {
+    await delay(150)
+    const url = new URL(request.url)
+    const path = url.searchParams.get('path')
+    return ok({ path: path || 'mock:/home', parent: null, dirs: [], drives: [] })
   }),
 
   // ---------- 会话 ----------
@@ -34,10 +42,12 @@ export const handlers = [
     return ok({ items: db.getSessions(workspaceId) })
   }),
 
+  // 新建会话：path 为工作区文件夹，按路径复用/自动创建工作区
   http.post(`${BASE}/sessions`, async ({ request }) => {
     await delay(300)
     const body = await request.json().catch(() => ({}))
-    return ok(db.createSession(body.title))
+    const session = db.createSession(body.path)
+    return session ? ok(session) : fail('创建失败', 400)
   }),
 
   // 按 uuid 查询会话（URL 深链用），放在 /:id 之前
@@ -50,6 +60,14 @@ export const handlers = [
   http.get(`${BASE}/sessions/:id`, async ({ params }) => {
     await delay(150)
     const session = db.getSession(params.id)
+    return session ? ok(session) : fail('会话不存在')
+  }),
+
+  // 为已存在但未绑定工作区的会话绑定文件夹
+  http.post(`${BASE}/sessions/:id/workspace`, async ({ params, request }) => {
+    await delay(200)
+    const body = await request.json().catch(() => ({}))
+    const session = db.bindSessionWorkspace(params.id, body.path)
     return session ? ok(session) : fail('会话不存在')
   }),
 
@@ -94,13 +112,15 @@ export const handlers = [
     db.autoTitleSession(sessionId, userText)
 
     const reply = generateReply(userText)
+    // 给工具补稳定 id，便于前端按 id 合并 running/done 状态
+    const tools = (reply.tools || []).map((t, i) => ({ ...t, id: `t${Date.now()}-${i}` }))
     const assistantMsg = {
       id: db.nextId('m'),
       role: 'assistant',
       model: 'deepseek-v4.1',
       time: hhmm(),
       reasoning: reply.reasoning,
-      tools: reply.tools,
+      tools,
       content: reply.content,
       stats: reply.stats,
       deliverables: reply.deliverables,
@@ -118,11 +138,9 @@ export const handlers = [
             emit('reasoning_step', { index: i, title: step.title, detail: step.detail })
           }
           emit('reasoning_end', {})
-          if (reply.tools) {
-            for (const tool of reply.tools) {
-              await delay(120)
-              emit('tool', tool)
-            }
+          for (const tool of tools) {
+            await delay(120)
+            emit('tool', tool)
           }
           emit('message_start', {})
           for (const chunk of reply.chunks) {

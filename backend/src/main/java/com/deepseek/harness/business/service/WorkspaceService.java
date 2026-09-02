@@ -2,9 +2,22 @@ package com.deepseek.harness.business.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.deepseek.harness.business.dao.WorkspaceMapper;
+import com.deepseek.harness.business.pojo.dto.UpdateWorkspaceDTO;
 import com.deepseek.harness.business.pojo.entity.Workspace;
 import com.deepseek.harness.business.pojo.vo.WorkspaceVO;
+import com.deepseek.harness.common.BizException;
+import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.stream.Stream;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 
@@ -18,7 +31,143 @@ public class WorkspaceService {
     /** 工作区列表（按创建顺序）。 */
     public List<WorkspaceVO> list() {
         return workspaceMapper.selectList(new LambdaQueryWrapper<Workspace>().orderByAsc(Workspace::getId)).stream()
-                .map(w -> new WorkspaceVO(w.getId(), w.getName(), w.getActive()))
+                .map(this::toVO)
                 .toList();
+    }
+
+    /** 工作区详情。 */
+    public WorkspaceVO get(Long id) {
+        return toVO(require(id));
+    }
+
+    /** 新建工作区（名称必填，根目录路径可空）。 */
+    public WorkspaceVO create(String name, String path) {
+        Workspace workspace = new Workspace();
+        workspace.setName(name.trim());
+        workspace.setPath(path == null || path.isBlank() ? null : path.trim());
+        workspace.setActive(false);
+        workspace.setCreatedAt(LocalDateTime.now());
+        workspaceMapper.insert(workspace);
+        return toVO(workspace);
+    }
+
+    /**
+     * 按根目录路径查找工作区，不存在则自动创建（名称取目录名）。
+     *
+     * <p>新会话选择文件夹时调用：同一文件夹只对应一个工作区，多个会话可共享；
+     * 工作区由会话承载，删除其最后一个会话时会被清理（见 SessionService.delete）。
+     */
+    public Workspace findOrCreateByPath(String path) {
+        if (path == null || path.isBlank()) {
+            throw new BizException(400, "请选择工作区文件夹");
+        }
+        Path base;
+        try {
+            base = Path.of(path.trim()).toAbsolutePath().normalize();
+        } catch (Exception e) {
+            throw new BizException(400, "无效的路径: " + path);
+        }
+        if (!Files.isDirectory(base)) {
+            throw new BizException(400, "目录不存在或不可访问: " + base);
+        }
+        String absolute = base.toString();
+        Workspace existing =
+                workspaceMapper.selectOne(new LambdaQueryWrapper<Workspace>().eq(Workspace::getPath, absolute));
+        if (existing != null) {
+            return existing;
+        }
+        Workspace workspace = new Workspace();
+        workspace.setName(baseName(base.getFileName()));
+        workspace.setPath(absolute);
+        workspace.setActive(false);
+        workspace.setCreatedAt(LocalDateTime.now());
+        workspaceMapper.insert(workspace);
+        return workspace;
+    }
+
+    /** 取路径末尾目录名（用于工作区自动命名）。 */
+    private String baseName(Path fileName) {
+        return fileName == null ? "workspace" : fileName.toString();
+    }
+
+    /**
+     * 目录浏览（供前端文件夹选择器逐层导航）。
+     *
+     * <p>层级模型：最顶层是"文件系统根"虚拟视图（Windows 盘符 / Unix 的 /），path 缺省或为空时
+     * 返回该视图；进入盘符根（如 C:\）后返回其子目录，parent 为空串表示上一级是根视图；
+     * 一般目录的 parent 是其上级路径。parent 为 null 仅出现在根视图，表示已无可再上。
+     */
+    public Map<String, Object> browse(String path) {
+        String raw = path == null ? "" : path.trim();
+        if (raw.isEmpty()) {
+            Map<String, Object> root = new HashMap<>();
+            root.put("path", "");
+            root.put("parent", null);
+            root.put("dirs", List.of());
+            root.put("drives", listRoots());
+            return root;
+        }
+
+        Path base;
+        try {
+            base = Path.of(raw).toAbsolutePath().normalize();
+        } catch (Exception e) {
+            throw new BizException(400, "无效的路径: " + path);
+        }
+        if (!Files.isDirectory(base)) {
+            throw new BizException(400, "目录不存在或不可访问: " + base);
+        }
+
+        List<String> dirs = new ArrayList<>();
+        try (Stream<Path> stream = Files.list(base)) {
+            stream.filter(Files::isDirectory)
+                    .sorted(Comparator.comparing(p -> p.getFileName().toString().toLowerCase(Locale.ROOT)))
+                    .forEach(p -> dirs.add(p.toString()));
+        } catch (IOException e) {
+            throw new BizException(500, "读取目录失败: " + e.getMessage());
+        }
+
+        Path parent = base.getParent();
+        Map<String, Object> result = new HashMap<>();
+        result.put("path", base.toString());
+        result.put("parent", parent == null ? "" : parent.toString());
+        result.put("dirs", dirs);
+        result.put("drives", List.of());
+        return result;
+    }
+
+    /** 文件系统根列表（Windows 为盘符，Unix 为 /）。 */
+    private List<String> listRoots() {
+        return java.util.Arrays.stream(File.listRoots())
+                .map(File::toPath)
+                .map(Path::toString)
+                .toList();
+    }
+
+    /** 更新工作区（名称 / 根目录路径）。 */
+    public WorkspaceVO update(Long id, UpdateWorkspaceDTO dto) {
+        Workspace workspace = require(id);
+        if (dto.getName() != null && !dto.getName().isBlank()) {
+            workspace.setName(dto.getName().trim());
+        }
+        // path 传空字符串表示清空，传 null 表示不修改
+        if (dto.getPath() != null) {
+            workspace.setPath(dto.getPath().isBlank() ? null : dto.getPath().trim());
+        }
+        workspaceMapper.updateById(workspace);
+        return toVO(workspace);
+    }
+
+    /** 读取工作区实体；不存在时抛出 404。 */
+    public Workspace require(Long id) {
+        Workspace workspace = workspaceMapper.selectById(id);
+        if (workspace == null) {
+            throw new BizException(404, "工作区不存在");
+        }
+        return workspace;
+    }
+
+    private WorkspaceVO toVO(Workspace w) {
+        return new WorkspaceVO(w.getId(), w.getName(), w.getPath(), w.getActive());
     }
 }

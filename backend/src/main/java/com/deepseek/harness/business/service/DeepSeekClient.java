@@ -14,6 +14,8 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -26,7 +28,8 @@ import org.springframework.stereotype.Component;
  * DeepSeek API 客户端（OpenAI 兼容 {@code chat/completions}，流式）。
  *
  * <p>负责向 DeepSeek 发起真实模型调用，逐条解析上游 SSE 增量并通过回调下发：
- * reasoning_content（思考内容）与 content（正文）。
+ * reasoning_content（思考内容）、content（正文）与 tool_calls（工具调用，
+ * 流式期间按 index 累积，流结束后逐个回调）。
  */
 @Component
 @RequiredArgsConstructor
@@ -39,18 +42,27 @@ public class DeepSeekClient {
     private final HttpClient httpClient =
             HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
 
-    /** 一次流式增量。 */
+    /** 一次流式增量（正文/思考）。 */
     public record Delta(String reasoning, String content) {}
+
+    /** 一次完整（累积完成）的工具调用。 */
+    public record ToolCallRef(String id, String name, String arguments) {}
 
     /**
      * 调用 DeepSeek 对话接口（流式）。
      *
-     * @param messages 消息列表（含 system 提示，OpenAI 格式）
+     * @param messages 消息列表（含 system 提示，OpenAI 格式；可为 null）
+     * @param tools OpenAI tools 定义列表（可为 null / 空表示不提供工具）
      * @param onDelta 每个增量回调（思考 / 正文）
+     * @param onToolCall 流结束后每个工具调用回调（参数已累积完整）
      * @param onUsage 最终 usage 回调（可能为 null）
      */
     public void streamChat(
-            List<Map<String, String>> messages, Consumer<Delta> onDelta, Consumer<Map<String, Object>> onUsage) {
+            List<Map<String, Object>> messages,
+            List<Map<String, Object>> tools,
+            Consumer<Delta> onDelta,
+            Consumer<ToolCallRef> onToolCall,
+            Consumer<Map<String, Object>> onUsage) {
         if (props.getApiKey() == null || props.getApiKey().isBlank()) {
             throw new BizException(500, "未配置 DeepSeek API Key，请设置环境变量 DEEPSEEK_API_KEY");
         }
@@ -61,6 +73,11 @@ public class DeepSeekClient {
         body.put("stream", true);
         if (props.isThinkingEnabled()) {
             body.put("thinking", Map.of("type", "enabled"));
+        }
+        if (tools != null && !tools.isEmpty()) {
+            body.put("tools", tools);
+            // 不主动选择工具，由模型自行判断
+            body.put("tool_choice", "auto");
         }
 
         HttpRequest request;
@@ -94,6 +111,11 @@ public class DeepSeekClient {
             throw new BizException(502, "模型调用失败（HTTP " + response.statusCode() + "）");
         }
 
+        // tool_calls 流式累积：index -> id/name/arguments 片段
+        Map<Integer, String> callIds = new HashMap<>();
+        Map<Integer, String> callNames = new HashMap<>();
+        Map<Integer, StringBuilder> callArgs = new HashMap<>();
+
         try (BufferedReader reader =
                 new BufferedReader(new InputStreamReader(response.body(), StandardCharsets.UTF_8))) {
             String line;
@@ -103,7 +125,7 @@ public class DeepSeekClient {
                 }
                 String data = line.substring(5).trim();
                 if (data.isEmpty() || data.equals("[DONE]")) {
-                    continue;
+                    break;
                 }
                 JsonNode node = objectMapper.readTree(data);
                 if (node.has("error") && !node.get("error").isNull()) {
@@ -117,6 +139,22 @@ public class DeepSeekClient {
                     if (reasoning != null || content != null) {
                         onDelta.accept(new Delta(reasoning, content));
                     }
+                    JsonNode toolCalls = delta.path("tool_calls");
+                    if (toolCalls.isArray()) {
+                        for (JsonNode tc : toolCalls) {
+                            int index = tc.path("index").asInt(0);
+                            String id = textOrNull(tc, "id");
+                            JsonNode fn = tc.path("function");
+                            String name = textOrNull(fn, "name");
+                            String args = textOrNull(fn, "arguments");
+                            if (id != null) callIds.put(index, id);
+                            if (name != null) callNames.put(index, name);
+                            if (args != null) {
+                                callArgs.computeIfAbsent(index, k -> new StringBuilder())
+                                        .append(args);
+                            }
+                        }
+                    }
                 }
                 JsonNode usage = node.path("usage");
                 if (onUsage != null && usage.isObject() && usage.size() > 0) {
@@ -127,6 +165,18 @@ public class DeepSeekClient {
             }
         } catch (IOException e) {
             throw new BizException(502, "读取模型流失败: " + e.getMessage());
+        }
+
+        // 流结束后按 index 顺序回调累积完成的工具调用
+        List<Integer> indexes = new ArrayList<>(callArgs.keySet());
+        indexes.sort(Integer::compareTo);
+        for (Integer index : indexes) {
+            if (callNames.containsKey(index) && onToolCall != null) {
+                onToolCall.accept(new ToolCallRef(
+                        callIds.getOrDefault(index, ""),
+                        callNames.get(index),
+                        callArgs.get(index).toString()));
+            }
         }
     }
 

@@ -1,24 +1,47 @@
 <script setup>
-import { ref, reactive, computed, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
+import { ref, reactive, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import Sidebar from './components/Sidebar.vue'
 import ChatHeader from './components/ChatHeader.vue'
 import MessageItem from './components/MessageItem.vue'
 import Composer from './components/Composer.vue'
+import DirectoryPicker from './components/DirectoryPicker.vue'
 import FeedbackHost from './components/FeedbackHost.vue'
+import AppIcon from './components/AppIcon.vue'
 import { api, streamChat } from './api/index.js'
 import { showMessage } from './utils/message.js'
 
 const listEl = ref(null)
 const composerEl = ref(null)
-const sessionId = ref(null) // 当前会话 id；空会话（未选择）时为 null
+const sessionId = ref(null) // 当前会话 id；未创建会话（空会话草稿）时为 null
 const sessions = ref([])
+const workspaces = ref([])
 const messageList = ref([])
 const loading = ref(false)
 const sending = ref(false)
+const pickerOpen = ref(false) // 文件夹选择器（新会话选择工作区用）
+const pendingPath = ref('') // 已选但尚未绑定到会话的文件夹路径
 
 const currentSession = computed(() => sessions.value.find((s) => s.id === sessionId.value) || null)
+// 生效的工作区：仅当会话绑定了带根目录路径的工作区（无路径的旧工作区视为未绑定）
+const currentWorkspace = computed(() => {
+  const wsId = currentSession.value?.workspaceId
+  if (wsId == null) return null
+  const ws = workspaces.value.find((w) => w.id === wsId)
+  return ws && ws.path ? ws : null
+})
+// 当前上下文是否缺少工作区文件夹（此时聊天框切换为“选择文件夹”）
+const folderPath = computed(() => currentWorkspace.value?.path || pendingPath.value || '')
+const needsFolder = computed(() => !folderPath.value)
+// 仅“已选未绑定”时可更换文件夹；绑定后工作区随会话固定、不可再改
+const folderChangeable = computed(() => !currentWorkspace.value && !!pendingPath.value)
 
-// ---------- 地址栏路由：/ 空会话，/session/:uuid 指定会话 ----------
+const headerTitle = computed(() => {
+  if (currentSession.value) return currentSession.value.title || '新会话'
+  const parts = folderPath.value.split(/[\\/]/).filter(Boolean)
+  return parts.length ? parts[parts.length - 1] : '新会话'
+})
+
+// ---------- 地址栏路由：/ 空会话（草稿），/session/:uuid 指定会话 ----------
 function uuidFromUrl() {
   const m = window.location.pathname.match(/^\/session\/([0-9a-fA-F-]{36})$/)
   return m ? m[1] : null
@@ -60,16 +83,21 @@ async function loadMessages(id) {
   }
 }
 
-/** 打开指定会话并同步地址栏。 */
+/** 打开指定会话并同步地址栏；深链会话不在本地列表时补插，保证分组与标题一致。 */
 async function openSession(session) {
   sessionId.value = session.id
+  pendingPath.value = ''
+  if (!sessions.value.some((s) => s.id === session.id)) {
+    sessions.value.unshift(session)
+  }
   navigateTo(session.uuid)
   await loadMessages(session.id)
 }
 
-/** 回到空会话：仅清空当前状态并跳转 /，不创建后端记录。 */
+/** 回到空会话（新会话草稿）：仅清空本地状态并跳转 /，不创建后端记录。 */
 function resetToEmpty() {
   sessionId.value = null
+  pendingPath.value = ''
   messageList.value = []
   navigateTo(null)
 }
@@ -83,10 +111,20 @@ async function refreshSessions() {
   }
 }
 
+async function refreshWorkspaces() {
+  try {
+    const { items } = await api.getWorkspaces()
+    workspaces.value = items
+  } catch (e) {
+    console.warn('getWorkspaces failed:', e)
+  }
+}
+
 async function init() {
-  await refreshSessions()
+  await Promise.all([refreshSessions(), refreshWorkspaces()])
+
   const uuid = uuidFromUrl()
-  if (!uuid) return // 无 uuid：保持空会话
+  if (!uuid) return // 无 uuid：保持空会话（新会话草稿，等待选文件夹）
 
   const hit = sessions.value.find((s) => s.uuid === uuid)
   if (hit) {
@@ -108,9 +146,20 @@ function onSelectSession(id) {
   if (session) openSession(session)
 }
 
-// 新建会话：只做路由跳转进入空会话；真正的会话在发出第一条消息时才创建
+// 新建会话：进入空会话草稿；真正创建发生在用户选好文件夹发出首条消息时
 function onNewSession() {
   resetToEmpty()
+}
+
+// 打开文件夹选择器（Composer / 空会话引导均触发此事件）
+function onOpenPicker() {
+  pickerOpen.value = true
+}
+
+/** 文件夹选择完成：仅暂存路径，待发首条消息时随会话创建/绑定。 */
+function onFolderPick(path) {
+  pendingPath.value = path
+  pickerOpen.value = false
 }
 
 /** 删除单个会话；若删除的是当前会话则回到空会话。 */
@@ -125,7 +174,8 @@ async function onDeleteSession(id) {
   }
   showMessage(`已删除会话「${session?.title || '新会话'}」`)
   if (id === sessionId.value) resetToEmpty()
-  refreshSessions()
+  await refreshSessions()
+  await refreshWorkspaces() // 工作区随会话清理
 }
 
 /** 批量删除会话；若包含当前会话则回到空会话。 */
@@ -139,18 +189,35 @@ async function onDeleteSessions(ids) {
   }
   showMessage(`已删除 ${ids.length} 个会话`)
   if (ids.includes(sessionId.value)) resetToEmpty()
-  refreshSessions()
+  await refreshSessions()
+  await refreshWorkspaces() // 工作区随会话清理
 }
 
-/** 空会话发出第一条消息时创建会话并同步地址栏。 */
+/**
+ * 确保当前上下文已有可对话的会话与工作区，返回 session id。
+ *
+ * <ul>
+ *   <li>空会话草稿：用已选文件夹创建会话（后端按路径复用/自动创建工作区）；
+ *   <li>已存在但未绑定文件夹的会话（旧数据）：先补绑文件夹；
+ *   <li>已绑定的会话：直接返回。
+ * </ul>
+ */
 async function ensureSession() {
-  if (sessionId.value) return sessionId.value
-  const session = await api.createSession('')
+  if (sessionId.value) {
+    if (!currentWorkspace.value && pendingPath.value) {
+      await api.bindSessionWorkspace(sessionId.value, pendingPath.value)
+      pendingPath.value = ''
+      await Promise.all([refreshSessions(), refreshWorkspaces()])
+    }
+    return sessionId.value
+  }
+  if (!pendingPath.value) throw new Error('请先选择工作区文件夹')
+  const session = await api.createSession(pendingPath.value)
   sessionId.value = session.id
   sessions.value.unshift(session)
+  pendingPath.value = ''
   navigateTo(session.uuid)
-  // 与后端对齐（标题为空、按活跃排序）
-  refreshSessions()
+  await Promise.all([refreshSessions(), refreshWorkspaces()])
   return session.id
 }
 
@@ -160,7 +227,8 @@ async function onSend(text) {
   try {
     id = await ensureSession()
   } catch (e) {
-    console.warn('createSession failed:', e)
+    console.warn('ensureSession failed:', e)
+    showMessage(e.message, 'error')
     return
   }
   const time = hhmm()
@@ -195,7 +263,12 @@ async function onSend(text) {
       },
       reasoning_end: () => {},
       tool: (d) => {
-        assistant.tools = [...(assistant.tools || []), d]
+        // 同一工具会先收到 running 再收到 done，按 id 合并更新
+        const list = assistant.tools || []
+        const i = list.findIndex((t) => t.id === d.id)
+        if (i >= 0) list.splice(i, 1, { ...list[i], ...d })
+        else list.push(d)
+        assistant.tools = [...list]
       },
       message_delta: (d) => {
         assistant.content += d.text
@@ -250,21 +323,47 @@ onBeforeUnmount(() => {
     <Sidebar
       :active-session-id="sessionId"
       :sessions="sessions"
+      :workspaces="workspaces"
       @select="onSelectSession"
       @new-session="onNewSession"
       @delete="onDeleteSession"
       @delete-many="onDeleteSessions"
     />
     <main class="main">
-      <ChatHeader :title="currentSession?.title || '新会话'" />
+      <ChatHeader :title="headerTitle" />
       <div ref="listEl" class="message-list">
         <div class="message-column">
           <div v-if="loading" class="loading-hint">加载中…</div>
-          <MessageItem v-for="m in messageList" :key="m.id" :message="m" />
+
+          <!-- 空会话引导：新会话需先选择文件夹作为工作区 -->
+          <div v-else-if="!messageList.length && needsFolder" class="ws-welcome">
+            <div class="ws-welcome-icon">
+              <AppIcon name="folder" :size="34" />
+            </div>
+            <p class="ws-welcome-title">选择文件夹，开启新会话</p>
+            <p class="ws-welcome-desc">
+              工作区由会话承载：选择后绑定到该会话；删除会话后，若没有其他会话使用同一文件夹，工作区会被自动清理。
+            </p>
+            <button class="ws-welcome-btn" @click="onOpenPicker">选择文件夹…</button>
+          </div>
+
+          <template v-else>
+            <MessageItem v-for="m in messageList" :key="m.id" :message="m" />
+          </template>
         </div>
       </div>
-      <Composer ref="composerEl" :sending="sending" :session-id="sessionId" @send="onSend" />
+      <Composer
+        ref="composerEl"
+        :sending="sending"
+        :session-id="sessionId"
+        :needs-folder="needsFolder"
+        :folder-path="folderPath"
+        :folder-changeable="folderChangeable"
+        @send="onSend"
+        @pick-folder="onOpenPicker"
+      />
     </main>
+    <DirectoryPicker v-model="pickerOpen" @select="onFolderPick" />
     <FeedbackHost />
   </div>
 </template>
@@ -301,5 +400,55 @@ onBeforeUnmount(() => {
   text-align: center;
   font-size: 13px;
   color: var(--dsw-text-3);
+}
+
+/* 空会话引导 */
+.ws-welcome {
+  padding: 96px 24px 40px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.ws-welcome-icon {
+  width: 72px;
+  height: 72px;
+  border-radius: 22px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--dsw-accent-softer);
+  color: var(--dsw-accent-hover);
+  margin-bottom: 10px;
+}
+
+.ws-welcome-title {
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--dsw-text-1);
+}
+
+.ws-welcome-desc {
+  max-width: 420px;
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: var(--dsw-text-3);
+  margin-bottom: 8px;
+}
+
+.ws-welcome-btn {
+  padding: 8px 20px;
+  border-radius: 10px;
+  background: var(--dsw-accent);
+  color: #fff;
+  font-size: 13.5px;
+  transition: all 0.15s;
+}
+
+.ws-welcome-btn:hover {
+  background: var(--dsw-accent-hover);
+  box-shadow: 0 2px 12px rgba(77, 107, 254, 0.4);
 }
 </style>
