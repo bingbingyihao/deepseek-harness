@@ -11,11 +11,12 @@ import { api } from '../api/index.js'
 
 const props = defineProps({
   activeSessionId: { type: [String, Number], default: null },
+  // 会话列表由父组件（App）统一管理并在刷新后下发，避免两侧数据不同步
+  sessions: { type: Array, default: () => [] },
 })
 const emit = defineEmits(['select', 'new-session'])
 
 const workspaces = ref([])
-const sessions = ref([])
 const activeWorkspace = ref(null)
 const workspaceCollapsed = ref(false)
 const sessionCollapsed = ref(false)
@@ -23,15 +24,14 @@ const keyword = ref('')
 
 const filteredSessions = computed(() => {
   const kw = keyword.value.trim().toLowerCase()
-  if (!kw) return sessions.value
-  return sessions.value.filter((s) => s.title.toLowerCase().includes(kw))
+  if (!kw) return props.sessions
+  return props.sessions.filter((s) => s.title.toLowerCase().includes(kw))
 })
 
 async function load() {
-  const [wsRes, sRes] = await Promise.all([api.getWorkspaces(), api.getSessions()])
+  const wsRes = await api.getWorkspaces()
   workspaces.value = wsRes.items
   activeWorkspace.value = wsRes.items.find((w) => w.active)?.id ?? null
-  sessions.value = sRes.items
 }
 
 onMounted(load)
@@ -99,7 +99,7 @@ onMounted(load)
             @click="emit('select', s.id)"
           >
             <AppIcon name="message" :size="15" class="nav-item-icon" />
-            <span class="nav-item-label">{{ s.title }}</span>
+            <span class="nav-item-label">{{ s.title || '新会话' }}</span>
             <span class="nav-item-time">{{ s.time }}</span>
           </button>
         </div>
@@ -241,7 +241,7 @@ onMounted(load)
   margin-left: auto;
   font-size: 11px;
   color: var(--dsw-text-3);
-  background: rgba(255, 255, 255, 0.05);
+  background: var(--dsw-overlay-strong);
   padding: 0 6px;
   border-radius: var(--dsw-radius-pill);
   line-height: 16px;
@@ -261,7 +261,7 @@ onMounted(load)
   padding: 7px 9px;
   border-radius: var(--dsw-radius-md);
   color: var(--dsw-text-2);
-  font-size: 13px;
+  font-size: 14px;
   text-align: left;
   transition:
     background 0.13s,

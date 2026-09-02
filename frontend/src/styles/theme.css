@@ -51,6 +51,49 @@
     -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB',
     'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif;
   --dsw-font-mono: 'SF Mono', 'JetBrains Mono', 'Cascadia Code', Consolas, 'Courier New', monospace;
+
+  /* 主题相关（深色默认值） */
+  --dsw-bg-header: rgba(14, 15, 17, 0.85);
+  --dsw-overlay: rgba(255, 255, 255, 0.02);
+  --dsw-overlay-strong: rgba(255, 255, 255, 0.05);
+  --dsw-scroll-thumb: rgba(255, 255, 255, 0.12);
+  --dsw-scroll-thumb-hover: rgba(255, 255, 255, 0.22);
+  --dsw-shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.45);
+  --dsw-shadow-composer: 0 8px 32px rgba(0, 0, 0, 0.35);
+  --dsw-code-inline: #d7b5ff;
+}
+
+/* ============ 浅色主题 ============ */
+:root[data-theme='light'] {
+  --dsw-bg-base: #f5f6f8;
+  --dsw-bg-sidebar: #eceef1;
+  --dsw-bg-surface: #ffffff;
+  --dsw-bg-surface-2: #f2f3f5;
+  --dsw-bg-hover: #e9ebef;
+  --dsw-bg-input: #ffffff;
+  --dsw-bg-code: #f7f8fa;
+
+  --dsw-border: rgba(0, 0, 0, 0.08);
+  --dsw-border-strong: rgba(0, 0, 0, 0.12);
+  --dsw-border-accent: rgba(77, 107, 254, 0.4);
+
+  --dsw-text-1: #1a1d21;
+  --dsw-text-2: #4a515a;
+  --dsw-text-3: #8a919c;
+
+  --dsw-accent: #4d6bfe;
+  --dsw-accent-hover: #3a56e8;
+  --dsw-accent-soft: rgba(77, 107, 254, 0.12);
+  --dsw-accent-softer: rgba(77, 107, 254, 0.06);
+
+  --dsw-bg-header: rgba(255, 255, 255, 0.85);
+  --dsw-overlay: rgba(0, 0, 0, 0.03);
+  --dsw-overlay-strong: rgba(0, 0, 0, 0.06);
+  --dsw-scroll-thumb: rgba(0, 0, 0, 0.16);
+  --dsw-scroll-thumb-hover: rgba(0, 0, 0, 0.28);
+  --dsw-shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.14);
+  --dsw-shadow-composer: 0 8px 24px rgba(0, 0, 0, 0.07);
+  --dsw-code-inline: #9d4fd6;
 }
 
 * {
@@ -104,14 +147,14 @@ textarea {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.12);
+  background: var(--dsw-scroll-thumb);
   border-radius: 8px;
   border: 3px solid transparent;
   background-clip: content-box;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.22);
+  background: var(--dsw-scroll-thumb-hover);
   background-clip: content-box;
 }
 
@@ -264,7 +307,7 @@ textarea {
   padding: 0.4em 1em;
   border-left: 3px solid var(--dsw-border-strong);
   color: var(--dsw-text-2);
-  background: rgba(255, 255, 255, 0.02);
+  background: var(--dsw-overlay);
   border-radius: 0 var(--dsw-radius-md) var(--dsw-radius-md) 0;
 }
 
@@ -295,7 +338,7 @@ textarea {
 }
 
 .md tr:nth-child(even) td {
-  background: rgba(255, 255, 255, 0.015);
+  background: var(--dsw-overlay);
 }
 
 /* 行内代码 */
@@ -306,7 +349,7 @@ textarea {
   border-radius: 5px;
   background: var(--dsw-bg-surface-2);
   border: 1px solid var(--dsw-border);
-  color: #d7b5ff;
+  color: var(--dsw-code-inline);
 }
 
 /* 代码块 */
@@ -325,7 +368,7 @@ textarea {
   justify-content: space-between;
   padding: 7px 14px;
   border-bottom: 1px solid var(--dsw-border);
-  background: rgba(255, 255, 255, 0.025);
+  background: var(--dsw-overlay);
   font-size: 12px;
   color: var(--dsw-text-3);
   font-family: var(--dsw-font-mono);

@@ -40,6 +40,13 @@ export const handlers = [
     return ok(db.createSession(body.title))
   }),
 
+  // 按 uuid 查询会话（URL 深链用），放在 /:id 之前
+  http.get(`${BASE}/sessions/by-uuid/:uuid`, async ({ params }) => {
+    await delay(150)
+    const session = db.getSessionByUuid(params.uuid)
+    return session ? ok(session) : fail('会话不存在')
+  }),
+
   http.get(`${BASE}/sessions/:id`, async ({ params }) => {
     await delay(150)
     const session = db.getSession(params.id)
@@ -83,6 +90,8 @@ export const handlers = [
       content: userText,
     }
     db.addMessage(sessionId, userMsg)
+    // 未命名会话自动用首条消息命名（与后端行为一致）
+    db.autoTitleSession(sessionId, userText)
 
     const reply = generateReply(userText)
     const assistantMsg = {

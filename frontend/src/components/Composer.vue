@@ -65,6 +65,13 @@ function removeAttachment(id) {
   attachments.value = attachments.value.filter((a) => a.id !== id)
 }
 
+// 供父组件（App）在流式回复结束后刷新上下文占用
+function refreshContext() {
+  loadContext(props.sessionId)
+}
+
+defineExpose({ refreshContext })
+
 function formatSize(bytes) {
   if (bytes < 1024) return bytes + ' B'
   if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB'
@@ -157,7 +164,7 @@ function formatSize(bytes) {
   border: 1px solid var(--dsw-border-strong);
   border-radius: var(--dsw-radius-xl);
   background: var(--dsw-bg-input);
-  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.35);
+  box-shadow: var(--dsw-shadow-composer);
   transition:
     border-color 0.2s,
     box-shadow 0.2s;
@@ -167,7 +174,7 @@ function formatSize(bytes) {
   border-color: var(--dsw-border-accent);
   box-shadow:
     0 0 0 3px var(--dsw-accent-softer),
-    0 8px 32px rgba(0, 0, 0, 0.35);
+    var(--dsw-shadow-composer);
 }
 
 /* 附件 */

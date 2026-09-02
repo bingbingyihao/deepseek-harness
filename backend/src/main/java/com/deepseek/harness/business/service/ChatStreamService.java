@@ -44,6 +44,8 @@ public class ChatStreamService {
 
         // 先落库用户消息
         messageService.save(sessionId, "user", content, null, null, null, null, null);
+        // 未命名会话自动用首条消息命名，并刷新会话活跃时间
+        sessionService.onMessage(sessionId, content);
 
         SseEmitter emitter = new SseEmitter(0L);
         executor.execute(() -> handle(emitter, sessionId));

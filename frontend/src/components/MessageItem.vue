@@ -425,7 +425,7 @@ function expandAllTools() {
   justify-content: space-between;
   padding: 8px 14px;
   border-bottom: 1px solid var(--dsw-border);
-  background: rgba(255, 255, 255, 0.02);
+  background: var(--dsw-overlay);
 }
 
 .deliverables-title {

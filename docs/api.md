@@ -32,7 +32,8 @@ interface Workspace {
 // 会话
 interface Session {
   id: string
-  title: string
+  uuid: string      // 会话唯一标识，地址栏路由用（/session/:uuid）
+  title: string     // 空字符串表示未命名，首次对话后自动用首条消息命名
   active: boolean   // 是否为当前会话
   updatedAt: string // ISO 时间
 }
@@ -131,16 +132,22 @@ interface ContextInfo {
 请求体：
 
 ```json
-{ "title": "新会话" }
+{ "title": "" }
 ```
 
-`title` 可缺省，缺省时由服务端生成默认标题。响应 `data`：`Session`
+`title` 可缺省或传空，此时会话为未命名（前端展示「新会话」占位），发出第一条消息后由服务端自动用首条消息命名。响应 `data`：`Session`
 
 ### 获取会话详情
 
 `GET /api/v1/sessions/:id`
 
 响应 `data`：`Session`
+
+### 按 uuid 获取会话详情
+
+`GET /api/v1/sessions/by-uuid/:uuid`
+
+用于地址栏深链（如刷新 `/session/:uuid` 时列表尚未加载）。响应 `data`：`Session`
 
 ### 重命名会话
 

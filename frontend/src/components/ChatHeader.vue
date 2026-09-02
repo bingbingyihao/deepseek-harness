@@ -2,15 +2,19 @@
 import { ref, onMounted, onBeforeUnmount } from 'vue'
 import AppIcon from './AppIcon.vue'
 import { api } from '../api/index.js'
+import { getTheme, setTheme } from '../utils/theme.js'
 
 defineProps({
   title: { type: String, default: '' },
 })
 
-const view = ref('chat') // chat | trajectory
 const pills = ref(null)
-
+const pillGroupEl = ref(null)
 const openMenu = ref(null)
+const theme = ref(getTheme())
+
+// 下拉菜单可选项的 key 顺序（每个 pill 拥有独立下拉框）
+const menuKeys = ['model', 'preset', 'permission', 'thinking']
 
 async function loadConfig() {
   const cfg = await api.getConfig()
@@ -37,17 +41,31 @@ async function choose(key, value) {
   }
 }
 
+function toggleTheme() {
+  theme.value = theme.value === 'dark' ? 'light' : 'dark'
+  setTheme(theme.value)
+}
+
 function closeMenus() {
   openMenu.value = null
+}
+
+// 点击下拉框外部区域时关闭菜单
+function onDocClick(e) {
+  if (!openMenu.value) return
+  if (pillGroupEl.value?.contains(e.target)) return
+  closeMenus()
 }
 
 // Escape 关闭下拉菜单
 onMounted(() => {
   loadConfig()
+  document.addEventListener('click', onDocClick)
   window.addEventListener('keydown', onKeydown)
 })
 
 onBeforeUnmount(() => {
+  document.removeEventListener('click', onDocClick)
   window.removeEventListener('keydown', onKeydown)
 })
 
@@ -58,7 +76,7 @@ function onKeydown(e) {
 
 <template>
   <header class="chat-header">
-    <!-- 第一行：标题 + 视图切换 + 右侧操作 -->
+    <!-- 第一行：标题 + 右侧操作 -->
     <div class="header-top">
       <div class="header-title-wrap">
         <h1 class="header-title">{{ title }}</h1>
@@ -66,71 +84,46 @@ function onKeydown(e) {
       </div>
 
       <div class="header-actions">
-        <div class="view-tabs">
-          <button class="view-tab" :class="{ active: view === 'chat' }" @click="view = 'chat'">
-            对话
-          </button>
-          <button
-            class="view-tab"
-            :class="{ active: view === 'trajectory' }"
-            @click="view = 'trajectory'"
-          >
-            轨迹
-          </button>
-        </div>
+        <button
+          class="icon-btn"
+          :title="theme === 'dark' ? '切换到浅色主题' : '切换到深色主题'"
+          @click="toggleTheme"
+        >
+          <AppIcon :name="theme === 'dark' ? 'moon' : 'sun'" />
+        </button>
         <button class="icon-btn" title="会话统计"><AppIcon name="gauge" /></button>
         <button class="icon-btn" title="设置"><AppIcon name="settings" /></button>
       </div>
     </div>
 
-    <!-- 第二行：状态区（模型 / 预设 / 权限 / 推理等级） -->
+    <!-- 第二行：状态区（模型 / 预设 / 权限 / 推理等级），每个下拉框锚定在自己的 pill 下 -->
     <div v-if="pills" class="header-pills">
-      <div class="pill-group" @click.stop>
-        <!-- 模型 -->
-        <button class="pill" @click.stop="toggleMenu('model')">
-          <AppIcon name="sparkles" />
-          <span>{{ pills.model.label }}</span>
-          <AppIcon name="chevron-down" :size="12" />
-        </button>
-        <!-- 预设 -->
-        <button class="pill" @click.stop="toggleMenu('preset')">
-          <AppIcon name="box-package" />
-          <span>{{ pills.preset.label }}</span>
-          <AppIcon name="chevron-down" :size="12" />
-        </button>
-        <!-- 权限 -->
-        <button class="pill" @click.stop="toggleMenu('permission')">
-          <AppIcon name="shield" />
-          <span>{{ pills.permission.label }}</span>
-          <AppIcon name="chevron-down" :size="12" />
-        </button>
-        <!-- 推理等级 -->
-        <button class="pill" @click.stop="toggleMenu('thinking')">
-          <AppIcon name="brain" />
-          <span>{{ pills.thinking.label }}</span>
-          <AppIcon name="chevron-down" :size="12" />
-        </button>
+      <div ref="pillGroupEl" class="pill-group">
+        <div v-for="key in menuKeys" :key="key" class="pill-wrap">
+          <button class="pill" @click="toggleMenu(key)">
+            <AppIcon :name="pills[key].icon" />
+            <span>{{ pills[key].label }}</span>
+            <AppIcon name="chevron-down" :size="12" />
+          </button>
+          <transition name="menu">
+            <div v-if="openMenu === key" class="pill-menu">
+              <button
+                v-for="opt in pills[key].options"
+                :key="opt"
+                class="pill-menu-item"
+                :class="{ selected: pills[key].label === opt }"
+                @click="choose(key, opt)"
+              >
+                <span>{{ opt }}</span>
+                <AppIcon v-if="pills[key].label === opt" name="check" :size="14" />
+              </button>
+            </div>
+          </transition>
+        </div>
       </div>
 
       <span class="header-hint">@ 引用文件 · / 技能</span>
     </div>
-
-    <!-- 下拉菜单 -->
-    <div v-if="openMenu && pills" class="menu-backdrop" @click="closeMenus"></div>
-    <transition name="menu">
-      <div v-if="openMenu && pills" class="pill-menu">
-        <button
-          v-for="opt in pills[openMenu].options"
-          :key="opt"
-          class="pill-menu-item"
-          :class="{ selected: pills[openMenu].label === opt }"
-          @click="choose(openMenu, opt)"
-        >
-          <span>{{ opt }}</span>
-          <AppIcon v-if="pills[openMenu].label === opt" name="check" :size="14" />
-        </button>
-      </div>
-    </transition>
   </header>
 </template>
 
@@ -139,7 +132,7 @@ function onKeydown(e) {
   position: relative;
   padding: 12px 20px 10px;
   border-bottom: 1px solid var(--dsw-border);
-  background: rgba(14, 15, 17, 0.85);
+  background: var(--dsw-bg-header);
   backdrop-filter: blur(10px);
   z-index: 20;
 }
@@ -175,35 +168,6 @@ function onKeydown(e) {
   flex-shrink: 0;
 }
 
-.view-tabs {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  padding: 2px;
-  background: var(--dsw-bg-surface);
-  border: 1px solid var(--dsw-border);
-  border-radius: var(--dsw-radius-md);
-  margin-right: 6px;
-}
-
-.view-tab {
-  padding: 4px 12px;
-  border-radius: 6px;
-  font-size: 12.5px;
-  color: var(--dsw-text-2);
-  transition: all 0.15s;
-}
-
-.view-tab:hover {
-  color: var(--dsw-text-1);
-}
-
-.view-tab.active {
-  background: var(--dsw-bg-surface-2);
-  color: var(--dsw-text-1);
-  box-shadow: inset 0 0 0 1px var(--dsw-border);
-}
-
 .header-pills {
   display: flex;
   align-items: center;
@@ -218,29 +182,28 @@ function onKeydown(e) {
   flex-wrap: wrap;
 }
 
+/* 每个 pill 作为其下拉框的定位锚点 */
+.pill-wrap {
+  position: relative;
+}
+
 .header-hint {
   font-size: 12px;
   color: var(--dsw-text-3);
   white-space: nowrap;
 }
 
-.menu-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 29;
-}
-
 .pill-menu {
   position: absolute;
-  top: 92px;
-  left: 20px;
+  top: calc(100% + 6px);
+  left: 0;
   z-index: 30;
   min-width: 190px;
   padding: 5px;
   background: var(--dsw-bg-surface-2);
   border: 1px solid var(--dsw-border-strong);
   border-radius: var(--dsw-radius-md);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  box-shadow: var(--dsw-shadow-pop);
 }
 
 .pill-menu-item {

@@ -68,13 +68,25 @@ public class MessageService {
     /**
      * 上下文占用估算（单位 k tokens）。
      *
-     * <p>未接入真实模型前按消息条数线性估算；接入真实模型后改为从上下文窗口实时统计。
+     * <p>按会话内全部消息（正文 + 思考过程 + 工具调用）的字符数估算 token 数，
+     * 中英文混排按 2 字符 ≈ 1 token 取整；接入真实模型后可改为按窗口实时统计。
      */
     public ContextVO getContext(Long sessionId) {
-        long count = messageMapper.selectCount(
+        List<ChatMessage> messages = messageMapper.selectList(
                 new LambdaQueryWrapper<ChatMessage>().eq(ChatMessage::getSessionId, sessionId));
-        double used = Math.round((2.0 + count * 0.4) * 10) / 10.0;
+        long chars = 0;
+        for (ChatMessage m : messages) {
+            chars += len(m.getContent());
+            chars += len(m.getReasoning());
+            chars += len(m.getTools());
+        }
+        // 2 字符 ≈ 1 token，单位 k
+        double used = Math.round(chars / 2.0 / 1000.0 * 10) / 10.0;
         return new ContextVO(used, 128);
+    }
+
+    private long len(String s) {
+        return s == null ? 0 : s.length();
     }
 
     /**

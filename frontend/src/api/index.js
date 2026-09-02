@@ -27,6 +27,7 @@ export const api = {
   createSession: (title) =>
     request('/sessions', { method: 'POST', body: JSON.stringify({ title }) }),
   getSession: (id) => request(`/sessions/${id}`),
+  getSessionByUuid: (uuid) => request(`/sessions/by-uuid/${encodeURIComponent(uuid)}`),
   renameSession: (id, title) =>
     request(`/sessions/${id}`, { method: 'PATCH', body: JSON.stringify({ title }) }),
   deleteSession: (id) => request(`/sessions/${id}`, { method: 'DELETE' }),

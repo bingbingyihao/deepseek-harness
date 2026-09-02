@@ -46,6 +46,12 @@ public class SessionController {
         return ApiResult.ok(sessionService.get(id));
     }
 
+    /** 按 uuid 查询会话详情（URL 深链用）。 */
+    @GetMapping("/by-uuid/{uuid}")
+    public ApiResult<SessionVO> getByUuid(@PathVariable String uuid) {
+        return ApiResult.ok(sessionService.getByUuid(uuid));
+    }
+
     /** 重命名会话。 */
     @PatchMapping("/{id}")
     public ApiResult<SessionVO> rename(@PathVariable Long id, @Valid @RequestBody RenameSessionDTO dto) {

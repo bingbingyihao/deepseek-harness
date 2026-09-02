@@ -10,6 +10,7 @@ import com.deepseek.harness.common.BizException;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.UUID;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 
@@ -35,15 +36,58 @@ public class SessionService {
         return toVO(require(id));
     }
 
-    /** 新建会话，标题缺省时使用默认名。 */
+    /** 按 uuid 查询会话（URL 中的会话标识）。 */
+    public SessionVO getByUuid(String uuid) {
+        ChatSession session =
+                sessionMapper.selectOne(new LambdaQueryWrapper<ChatSession>().eq(ChatSession::getUuid, uuid));
+        if (session == null) {
+            throw new BizException(404, "会话不存在");
+        }
+        return toVO(session);
+    }
+
+    /**
+     * 新建会话。
+     *
+     * <p>标题缺省时存空字符串（未命名），首次对话时由 {@link #onMessage} 自动用第一条消息命名。
+     * 前端"新建会话"仅做路由跳转，不会调用本方法；真正创建发生在空会话发出第一条消息时。
+     */
     public SessionVO create(String title) {
         ChatSession session = new ChatSession();
-        session.setTitle(title == null || title.isBlank() ? "新会话" : title.trim());
+        session.setUuid(UUID.randomUUID().toString());
+        session.setTitle(title == null ? "" : title.trim());
         session.setActive(false);
         session.setCreatedAt(LocalDateTime.now());
         session.setUpdatedAt(LocalDateTime.now());
         sessionMapper.insert(session);
         return toVO(session);
+    }
+
+    /**
+     * 会话收到新消息后的更新：
+     *
+     * <ul>
+     *   <li>若会话尚未命名（标题为空或默认占位），自动取用户第一条消息的首行作为标题；
+     *   <li>刷新 updated_at，让列表按最近活跃排序。
+     * </ul>
+     */
+    public void onMessage(Long id, String content) {
+        ChatSession session = require(id);
+        if (session.getTitle() == null || session.getTitle().isBlank() || "新会话".equals(session.getTitle())) {
+            String title = summarize(content);
+            if (!title.isBlank()) {
+                session.setTitle(title);
+            }
+        }
+        session.setUpdatedAt(LocalDateTime.now());
+        sessionMapper.updateById(session);
+    }
+
+    /** 取首行并截断到 20 字作为会话标题。 */
+    private String summarize(String text) {
+        if (text == null || text.isBlank()) return "";
+        String line = text.lines().findFirst().orElse(text).trim();
+        return line.length() > 20 ? line.substring(0, 20) + "…" : line;
     }
 
     public SessionVO rename(Long id, String title) {
@@ -72,6 +116,7 @@ public class SessionService {
     private SessionVO toVO(ChatSession session) {
         return new SessionVO(
                 session.getId(),
+                session.getUuid(),
                 session.getTitle(),
                 session.getActive(),
                 relativeTime(session.getUpdatedAt()),

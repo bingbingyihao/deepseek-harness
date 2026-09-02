@@ -16,16 +16,28 @@ CREATE TABLE IF NOT EXISTS workspace (
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='工作区表';
 
 -- 会话表
+-- title 为空字符串表示未命名：首次对话时由后端自动用用户的第一条消息命名
+-- uuid 由后端代码生成并写入（SessionService.create 中 UUID.randomUUID()），不使用数据库默认值
 CREATE TABLE IF NOT EXISTS chat_session (
     id           BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
+    uuid         VARCHAR(36)  NOT NULL COMMENT '会话唯一标识（URL 中使用，由后端生成）',
     workspace_id BIGINT       NULL COMMENT '所属工作区 id（workspace.id）',
-    title        VARCHAR(100) NOT NULL COMMENT '会话标题',
+    title        VARCHAR(100) NOT NULL DEFAULT '' COMMENT '会话标题（空字符串表示未命名）',
     active       TINYINT      NOT NULL DEFAULT 0 COMMENT '是否当前会话：1 是 / 0 否',
     created_at   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     updated_at   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '更新时间',
     PRIMARY KEY (id),
+    UNIQUE KEY uk_uuid (uuid),
     KEY idx_workspace_id (workspace_id)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='会话表';
+
+-- ------------------------------------------------------------------
+-- 已有数据库迁移（仅对已按旧结构建表的环境执行）：
+-- ALTER TABLE chat_session ADD COLUMN uuid VARCHAR(36) NULL COMMENT '会话唯一标识（URL 中使用）' AFTER id;
+-- UPDATE chat_session SET uuid = UUID() WHERE uuid IS NULL;
+-- ALTER TABLE chat_session MODIFY COLUMN uuid VARCHAR(36) NOT NULL COMMENT '会话唯一标识（URL 中使用）';
+-- ALTER TABLE chat_session ADD UNIQUE KEY uk_uuid (uuid);
+-- ------------------------------------------------------------------
 
 -- 消息表：reasoning / tools / stats / deliverables 以 JSON 字符串存储
 CREATE TABLE IF NOT EXISTS chat_message (

@@ -1,5 +1,5 @@
 <script setup>
-import { ref, reactive, computed, nextTick, onMounted, watch } from 'vue'
+import { ref, reactive, computed, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
 import Sidebar from './components/Sidebar.vue'
 import ChatHeader from './components/ChatHeader.vue'
 import MessageItem from './components/MessageItem.vue'
@@ -7,13 +7,27 @@ import Composer from './components/Composer.vue'
 import { api, streamChat } from './api/index.js'
 
 const listEl = ref(null)
-const sessionId = ref(null)
+const composerEl = ref(null)
+const sessionId = ref(null) // 当前会话 id；空会话（未选择）时为 null
 const sessions = ref([])
 const messageList = ref([])
 const loading = ref(false)
 const sending = ref(false)
 
 const currentSession = computed(() => sessions.value.find((s) => s.id === sessionId.value) || null)
+
+// ---------- 地址栏路由：/ 空会话，/session/:uuid 指定会话 ----------
+function uuidFromUrl() {
+  const m = window.location.pathname.match(/^\/session\/([0-9a-fA-F-]{36})$/)
+  return m ? m[1] : null
+}
+
+function navigateTo(uuid) {
+  const path = uuid ? `/session/${uuid}` : '/'
+  if (window.location.pathname !== path) {
+    history.pushState(null, '', path)
+  }
+}
 
 function scrollToBottom(behavior = 'smooth') {
   nextTick(() => {
@@ -44,32 +58,80 @@ async function loadMessages(id) {
   }
 }
 
+/** 打开指定会话并同步地址栏。 */
+async function openSession(session) {
+  sessionId.value = session.id
+  navigateTo(session.uuid)
+  await loadMessages(session.id)
+}
+
+/** 回到空会话：仅清空当前状态并跳转 /，不创建后端记录。 */
+function resetToEmpty() {
+  sessionId.value = null
+  messageList.value = []
+  navigateTo(null)
+}
+
+async function refreshSessions() {
+  try {
+    const { items } = await api.getSessions()
+    sessions.value = items
+  } catch (e) {
+    console.warn('getSessions failed:', e)
+  }
+}
+
 async function init() {
-  const { items } = await api.getSessions()
-  sessions.value = items
-  const active = items.find((s) => s.active) || items[0]
-  if (active) {
-    sessionId.value = active.id
-    await loadMessages(active.id)
+  await refreshSessions()
+  const uuid = uuidFromUrl()
+  if (!uuid) return // 无 uuid：保持空会话
+
+  const hit = sessions.value.find((s) => s.uuid === uuid)
+  if (hit) {
+    await openSession(hit)
+    return
+  }
+  // 深链：列表中没有（如新开标签页或已被删除），按 uuid 查询
+  try {
+    const session = await api.getSessionByUuid(uuid)
+    await openSession(session)
+  } catch (e) {
+    resetToEmpty()
   }
 }
 
 function onSelectSession(id) {
   if (id === sessionId.value) return
-  sessionId.value = id
-  loadMessages(id)
+  const session = sessions.value.find((s) => s.id === id)
+  if (session) openSession(session)
 }
 
-async function onNewSession() {
-  const session = await api.createSession('新会话')
-  sessions.value.unshift(session)
+// 新建会话：只做路由跳转进入空会话；真正的会话在发出第一条消息时才创建
+function onNewSession() {
+  resetToEmpty()
+}
+
+/** 空会话发出第一条消息时创建会话并同步地址栏。 */
+async function ensureSession() {
+  if (sessionId.value) return sessionId.value
+  const session = await api.createSession('')
   sessionId.value = session.id
-  messageList.value = []
-  scrollToBottom('auto')
+  sessions.value.unshift(session)
+  navigateTo(session.uuid)
+  // 与后端对齐（标题为空、按活跃排序）
+  refreshSessions()
+  return session.id
 }
 
 async function onSend(text) {
-  if (!sessionId.value || sending.value) return
+  if (sending.value) return
+  let id
+  try {
+    id = await ensureSession()
+  } catch (e) {
+    console.warn('createSession failed:', e)
+    return
+  }
   const time = hhmm()
 
   // 追加用户消息
@@ -93,7 +155,7 @@ async function onSend(text) {
   sending.value = true
 
   try {
-    await streamChat(sessionId.value, text, {
+    await streamChat(id, text, {
       reasoning_start: (d) => {
         assistant.reasoning = { summary: d.summary, steps: [] }
       },
@@ -112,26 +174,54 @@ async function onSend(text) {
       },
       done: () => {
         assistant.streaming = false
+        // 流结束后刷新：会话标题（首条消息自动命名）/ 列表顺序 + 上下文占用
+        refreshSessions()
+        composerEl.value?.refreshContext()
       },
       error: (d) => {
         assistant.streaming = false
         assistant.content += `\n\n> 出错了：${d.message}`
+        composerEl.value?.refreshContext()
       },
     })
   } catch (e) {
     assistant.streaming = false
     assistant.content += `\n\n> 发送失败：${e.message}`
+    composerEl.value?.refreshContext()
   } finally {
     sending.value = false
   }
 }
 
-onMounted(init)
+// 浏览器前进 / 后退时同步路由
+function onPopState() {
+  const uuid = uuidFromUrl()
+  if (!uuid) {
+    resetToEmpty()
+    return
+  }
+  const hit = sessions.value.find((s) => s.uuid === uuid)
+  if (hit) openSession(hit)
+}
+
+onMounted(() => {
+  init()
+  window.addEventListener('popstate', onPopState)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('popstate', onPopState)
+})
 </script>
 
 <template>
   <div class="app">
-    <Sidebar :active-session-id="sessionId" @select="onSelectSession" @new-session="onNewSession" />
+    <Sidebar
+      :active-session-id="sessionId"
+      :sessions="sessions"
+      @select="onSelectSession"
+      @new-session="onNewSession"
+    />
     <main class="main">
       <ChatHeader :title="currentSession?.title || '新会话'" />
       <div ref="listEl" class="message-list">
@@ -140,7 +230,7 @@ onMounted(init)
           <MessageItem v-for="m in messageList" :key="m.id" :message="m" />
         </div>
       </div>
-      <Composer :sending="sending" :session-id="sessionId" @send="onSend" />
+      <Composer ref="composerEl" :sending="sending" :session-id="sessionId" @send="onSend" />
     </main>
   </div>
 </template>

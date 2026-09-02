@@ -14,6 +14,9 @@ public class ChatSession {
     @TableId(type = IdType.AUTO)
     private Long id;
 
+    /** 会话唯一标识（URL 中使用）。 */
+    private String uuid;
+
     private Long workspaceId;
 
     private String title;

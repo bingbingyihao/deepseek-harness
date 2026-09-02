@@ -16,13 +16,62 @@ export const workspaces = [
 ]
 
 // ---------- 会话 ----------
+const uuidv4 = () =>
+  crypto.randomUUID?.() ||
+  'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0
+    return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16)
+  })
+
 export const sessions = [
-  { id: 's1', title: '优化构建速度', time: '10 分钟前', active: true, updatedAt: iso(-10) },
-  { id: 's2', title: '配置多模型接入', time: '昨天', active: false, updatedAt: iso(-60 * 24) },
-  { id: 's3', title: '插件开发指南', time: '2 天前', active: false, updatedAt: iso(-60 * 48) },
-  { id: 's4', title: '权限策略调整', time: '3 天前', active: false, updatedAt: iso(-60 * 72) },
-  { id: 's5', title: '工作流编排设计', time: '上周', active: false, updatedAt: iso(-60 * 24 * 7) },
-  { id: 's6', title: '子代理任务拆分', time: '上周', active: false, updatedAt: iso(-60 * 24 * 8) },
+  {
+    id: 's1',
+    uuid: '11111111-1111-4111-8111-111111111111',
+    title: '优化构建速度',
+    time: '10 分钟前',
+    active: true,
+    updatedAt: iso(-10),
+  },
+  {
+    id: 's2',
+    uuid: '22222222-2222-4222-8222-222222222222',
+    title: '配置多模型接入',
+    time: '昨天',
+    active: false,
+    updatedAt: iso(-60 * 24),
+  },
+  {
+    id: 's3',
+    uuid: '33333333-3333-4333-8333-333333333333',
+    title: '插件开发指南',
+    time: '2 天前',
+    active: false,
+    updatedAt: iso(-60 * 48),
+  },
+  {
+    id: 's4',
+    uuid: '44444444-4444-4444-8444-444444444444',
+    title: '权限策略调整',
+    time: '3 天前',
+    active: false,
+    updatedAt: iso(-60 * 72),
+  },
+  {
+    id: 's5',
+    uuid: '55555555-5555-4555-8555-555555555555',
+    title: '工作流编排设计',
+    time: '上周',
+    active: false,
+    updatedAt: iso(-60 * 24 * 7),
+  },
+  {
+    id: 's6',
+    uuid: '66666666-6666-4666-8666-666666666666',
+    title: '子代理任务拆分',
+    time: '上周',
+    active: false,
+    updatedAt: iso(-60 * 24 * 8),
+  },
 ]
 
 // ---------- 消息（按会话分组）----------
@@ -211,17 +260,18 @@ for (const s of sessions) {
   if (!messagesBySession[s.id]) messagesBySession[s.id] = []
 }
 
-// ---------- 上下文占用 ----------
-export const contextBySession = {
-  s1: { used: 18.5, total: 128 },
-  s2: { used: 9.2, total: 128 },
-  s3: { used: 3.1, total: 128 },
-  s4: { used: 24.7, total: 128 },
-  s5: { used: 12.4, total: 128 },
-  s6: { used: 0.8, total: 128 },
+// ---------- 上下文占用（按会话内消息字符数估算，与后端口径一致：2 字符 ≈ 1 token）----------
+export const getContext = (sessionId) => {
+  const msgs = messagesBySession[sessionId] || []
+  let chars = 0
+  for (const m of msgs) {
+    chars += (m.content || '').length
+    if (m.reasoning) chars += JSON.stringify(m.reasoning).length
+    if (m.tools) chars += JSON.stringify(m.tools).length
+  }
+  const used = Math.round((chars / 2 / 1000) * 10) / 10
+  return { used, total: 128 }
 }
-
-export const getContext = (sessionId) => contextBySession[sessionId] || { used: 0, total: 128 }
 
 // ---------- 配置 ----------
 export const config = {
@@ -261,18 +311,34 @@ export const getSessions = (workspaceId) => {
 
 export const getSession = (id) => sessions.find((s) => s.id === id) || null
 
+export const getSessionByUuid = (uuid) => sessions.find((s) => s.uuid === uuid) || null
+
 export const createSession = (title) => {
   const session = {
     id: nextId('s'),
-    title: title || '新会话',
+    uuid: uuidv4(),
+    title: title || '',
     time: '刚刚',
     active: false,
     updatedAt: iso(0),
   }
   sessions.unshift(session)
   messagesBySession[session.id] = []
-  contextBySession[session.id] = { used: 0, total: 128 }
   return session
+}
+
+// 未命名会话自动用用户首条消息的首行命名（与后端 SessionService.onMessage 一致）
+export const autoTitleSession = (id, text) => {
+  const s = getSession(id)
+  if (!s) return
+  if (s.title && s.title !== '新会话') return
+  const line = String(text || '')
+    .split('\n')[0]
+    .trim()
+  if (!line) return
+  s.title = line.length > 20 ? line.slice(0, 20) + '…' : line
+  s.updatedAt = iso(0)
+  s.time = '刚刚'
 }
 
 export const renameSession = (id, title) => {
@@ -288,7 +354,6 @@ export const deleteSession = (id) => {
   if (idx === -1) return false
   sessions.splice(idx, 1)
   delete messagesBySession[id]
-  delete contextBySession[id]
   return true
 }
 
@@ -303,6 +368,3 @@ export const addMessage = (sessionId, message) => {
 export const setActiveSession = (id) => {
   for (const s of sessions) s.active = s.id === id
 }
-
-export const getDefaultSessionId = () =>
-  sessions.find((s) => s.active)?.id || sessions[0]?.id || null
