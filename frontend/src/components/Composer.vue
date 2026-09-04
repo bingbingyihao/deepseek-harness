@@ -19,7 +19,7 @@ const props = defineProps({
   // 是否允许更换文件夹（仅“已选未绑定”状态）
   folderChangeable: { type: Boolean, default: false },
 })
-const emit = defineEmits(['send', 'pick-folder'])
+const emit = defineEmits(['send', 'stop', 'pick-folder'])
 
 const input = ref('')
 const attachments = ref([])
@@ -59,6 +59,15 @@ function send() {
   if (!text) return
   input.value = ''
   emit('send', text)
+}
+
+/** 生成中点击按钮 = 停止当前生成；空闲时点击 = 发送。 */
+function onPrimaryAction() {
+  if (props.sending) {
+    emit('stop')
+    return
+  }
+  send()
 }
 
 function addAttachment(e) {
@@ -164,9 +173,9 @@ function formatSize(bytes) {
 
           <button
             class="send-btn"
-            :class="{ disabled: !input.trim() || sending }"
-            :title="sending ? '正在生成…' : '发送（Enter）'"
-            @click="send()"
+            :class="sending ? 'send-stop-active' : { disabled: !input.trim() }"
+            :title="sending ? '停止生成' : '发送（Enter）'"
+            @click="onPrimaryAction"
           >
             <span v-if="sending" class="send-stop"><AppIcon name="stop" :size="14" /></span>
             <AppIcon v-else name="send" :size="15" />
@@ -475,6 +484,17 @@ function formatSize(bytes) {
   color: var(--dsw-text-3);
   box-shadow: none;
   cursor: default;
+}
+
+/* 生成中：按钮变为醒目的“停止”态，可点击中断 */
+.send-btn.send-stop-active {
+  background: var(--dsw-red);
+  box-shadow: none;
+}
+
+.send-btn.send-stop-active:hover {
+  background: #e05555;
+  box-shadow: 0 2px 12px rgba(242, 97, 97, 0.4);
 }
 
 .send-stop {

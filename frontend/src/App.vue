@@ -18,8 +18,49 @@ const workspaces = ref([])
 const messageList = ref([])
 const loading = ref(false)
 const sending = ref(false)
+const turnStopped = ref(false) // 本轮回合是否被用户手动停止
+const bgRunning = ref(false) // 当前会话是否仍有后台生成任务（刷新/断线重连场景）
+let bgPollTimer = null
+let streamAbort = null // 当前流式请求的中断控制器（停止兜底用）
 const pickerOpen = ref(false) // 文件夹选择器（新会话选择工作区用）
 const pendingPath = ref('') // 已选但尚未绑定到会话的文件夹路径
+
+// ---------- 滚动策略：默认自动跟随到底部；用户向上浏览历史时暂停跟随，回到底部后恢复 ----------
+const autoFollow = ref(true)
+const showJump = ref(false)
+const NEAR_BOTTOM = 120 // 距底部多少以内视为“已在底部”
+
+function scrollToBottom() {
+  nextTick(() => {
+    const el = listEl.value
+    if (el) el.scrollTop = el.scrollHeight
+  })
+}
+
+function onListScroll() {
+  const el = listEl.value
+  if (!el) return
+  const dist = el.scrollHeight - el.scrollTop - el.clientHeight
+  autoFollow.value = dist <= NEAR_BOTTOM
+  showJump.value = dist > NEAR_BOTTOM
+}
+
+function jumpToBottom() {
+  autoFollow.value = true
+  showJump.value = false
+  nextTick(() => {
+    const el = listEl.value
+    if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
+  })
+}
+
+watch(
+  () => messageList.value,
+  () => {
+    if (autoFollow.value) scrollToBottom()
+  },
+  { deep: true }
+)
 
 const currentSession = computed(() => sessions.value.find((s) => s.id === sessionId.value) || null)
 // 生效的工作区：仅当会话绑定了带根目录路径的工作区（无路径的旧工作区视为未绑定）
@@ -54,19 +95,6 @@ function navigateTo(uuid) {
   }
 }
 
-function scrollToBottom(behavior = 'smooth') {
-  nextTick(() => {
-    const el = listEl.value
-    if (el) el.scrollTop = el.scrollHeight
-  })
-}
-
-watch(
-  () => messageList.value.length,
-  () => scrollToBottom(),
-  { deep: true }
-)
-
 function hhmm() {
   return new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
 }
@@ -77,10 +105,51 @@ async function loadMessages(id) {
   try {
     const { items } = await api.getMessages(id)
     messageList.value = items
-    scrollToBottom('auto')
+    // 新加载的会话默认展示最新消息
+    autoFollow.value = true
+    showJump.value = false
+    scrollToBottom()
+    // 追踪该会话是否仍有后台生成任务（如页面刷新后旧任务在后台继续执行）
+    startBgPoll(id)
   } finally {
     loading.value = false
   }
+}
+
+// ---------- 后台生成任务追踪：断线/刷新后展示状态并自动刷新到最新 ----------
+function stopBgPoll() {
+  if (bgPollTimer) {
+    clearInterval(bgPollTimer)
+    bgPollTimer = null
+  }
+  bgRunning.value = false
+}
+
+function startBgPoll(sid) {
+  stopBgPoll()
+  const tick = async () => {
+    if (!bgPollTimer || sid !== sessionId.value || sending.value) return
+    let running = false
+    try {
+      running = !!(await api.getCurrentStatus(sid))?.running
+    } catch (e) {
+      running = false
+    }
+    if (running) {
+      bgRunning.value = true
+      return
+    }
+    if (bgRunning.value) {
+      // 后台任务已结束：拉取最新消息（含刚落库的回复），随后可继续对话
+      stopBgPoll()
+      await loadMessages(sid)
+      refreshSessions()
+      return
+    }
+    stopBgPoll()
+  }
+  bgPollTimer = setInterval(tick, 2500)
+  tick()
 }
 
 /** 打开指定会话并同步地址栏；深链会话不在本地列表时补插，保证分组与标题一致。 */
@@ -96,9 +165,12 @@ async function openSession(session) {
 
 /** 回到空会话（新会话草稿）：仅清空本地状态并跳转 /，不创建后端记录。 */
 function resetToEmpty() {
+  stopBgPoll()
   sessionId.value = null
   pendingPath.value = ''
   messageList.value = []
+  autoFollow.value = true
+  showJump.value = false
   navigateTo(null)
 }
 
@@ -250,6 +322,10 @@ async function ensureSession() {
 
 async function onSend(text) {
   if (sending.value) return
+  if (bgRunning.value) {
+    showMessage('上一轮回复仍在后台生成中，完成后会自动展示，请稍候', 'error')
+    return
+  }
   let id
   try {
     id = await ensureSession()
@@ -259,6 +335,12 @@ async function onSend(text) {
     return
   }
   const time = hhmm()
+  turnStopped.value = false
+
+  // 每次提问默认开启自动跟随滚动
+  autoFollow.value = true
+  showJump.value = false
+  stopBgPoll()
 
   // 追加用户消息
   messageList.value.push({ id: `u-${Date.now()}`, role: 'user', time, content: text })
@@ -276,17 +358,22 @@ async function onSend(text) {
     stats: null,
     deliverables: null,
     streaming: true,
+    stopped: false,
   })
   messageList.value.push(assistant)
   sending.value = true
+  const ac = new AbortController()
+  streamAbort = ac
 
   try {
     await streamChat(id, text, {
       reasoning_start: (d) => {
-        assistant.reasoning = { summary: d.summary, steps: [] }
+        // 思考过程以文本流形式累积，渲染为可滚动文本块（避免成百上千条“步骤”堆叠）
+        assistant.reasoning = { summary: d.summary, text: '' }
       },
       reasoning_step: (d) => {
-        assistant.reasoning.steps.push({ title: d.title, detail: d.detail })
+        if (!assistant.reasoning) assistant.reasoning = { summary: '', text: '' }
+        assistant.reasoning.text += d.detail + '\n'
       },
       reasoning_end: () => {},
       tool: (d) => {
@@ -309,18 +396,52 @@ async function onSend(text) {
         refreshSessions()
         composerEl.value?.refreshContext()
       },
-      error: (d) => {
+      stopped: () => {
         assistant.streaming = false
-        assistant.content += `\n\n> 出错了：${d.message}`
+        assistant.stopped = true
+        refreshSessions()
         composerEl.value?.refreshContext()
       },
-    })
+      error: (d) => {
+        assistant.streaming = false
+        // 用户主动停止导致的断流不应展示为错误
+        if (!turnStopped.value) {
+          assistant.content += `\n\n> 出错了：${d.message}`
+        }
+        composerEl.value?.refreshContext()
+      },
+    }, { signal: ac.signal })
+    // 后端取消时可能直接结束连接（无 stopped/done 事件），此处兜底复位
+    assistant.streaming = false
   } catch (e) {
     assistant.streaming = false
-    assistant.content += `\n\n> 发送失败：${e.message}`
-    composerEl.value?.refreshContext()
+    if (!turnStopped.value) {
+      assistant.content += `\n\n> 发送失败：${e.message}`
+      composerEl.value?.refreshContext()
+    }
   } finally {
     sending.value = false
+    streamAbort = null
+  }
+}
+
+/** 用户点击「停止」：通知后端中断生成，本地立即结束占位消息。 */
+function onStop() {
+  if (!sending.value) return
+  turnStopped.value = true
+  const cur = messageList.value.find((m) => m.streaming)
+  if (cur) {
+    cur.streaming = false
+    cur.stopped = true
+  }
+  if (sessionId.value) {
+    api.stopChat(sessionId.value).catch((e) => {
+      console.warn('stopChat failed:', e)
+    })
+    // 兜底：后端迟迟未结束（如服务不可达）时，本地断开流式读取
+    setTimeout(() => {
+      if (sending.value) streamAbort?.abort()
+    }, 3000)
   }
 }
 
@@ -342,6 +463,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('popstate', onPopState)
+  stopBgPoll()
 })
 </script>
 
@@ -359,37 +481,57 @@ onBeforeUnmount(() => {
     />
     <main class="main">
       <ChatHeader :title="headerTitle" />
-      <div ref="listEl" class="message-list">
-        <div class="message-column">
-          <div v-if="loading" class="loading-hint">加载中…</div>
+      <div class="chat-scroll">
+        <div ref="listEl" class="message-list" @scroll.passive="onListScroll">
+          <div class="message-column">
+            <div v-if="loading" class="loading-hint">加载中…</div>
 
-          <!-- 空会话引导：新会话需先选择文件夹作为工作区 -->
-          <div v-else-if="!messageList.length && needsFolder" class="ws-welcome">
-            <div class="ws-welcome-icon">
-              <AppIcon name="folder" :size="34" />
+            <!-- 空会话引导：新会话需先选择文件夹作为工作区 -->
+            <div v-else-if="!messageList.length && needsFolder" class="ws-welcome">
+              <div class="ws-welcome-icon">
+                <AppIcon name="folder" :size="34" />
+              </div>
+              <p class="ws-welcome-title">选择文件夹，开启新会话</p>
+              <p class="ws-welcome-desc">
+                工作区由会话承载：选择后绑定到该会话；删除会话后，若没有其他会话使用同一文件夹，工作区会被自动清理。
+              </p>
+              <button class="ws-welcome-btn" @click="onOpenPicker">选择文件夹…</button>
             </div>
-            <p class="ws-welcome-title">选择文件夹，开启新会话</p>
-            <p class="ws-welcome-desc">
-              工作区由会话承载：选择后绑定到该会话；删除会话后，若没有其他会话使用同一文件夹，工作区会被自动清理。
-            </p>
-            <button class="ws-welcome-btn" @click="onOpenPicker">选择文件夹…</button>
-          </div>
 
-          <!-- 空会话引导：已在工作区下新建的空会话，直接开始输入即可 -->
-          <div v-else-if="!messageList.length" class="ws-welcome">
-            <div class="ws-welcome-icon">
-              <AppIcon name="folder" :size="34" />
+            <!-- 空会话引导：已在工作区下新建的空会话，直接开始输入即可 -->
+            <div v-else-if="!messageList.length" class="ws-welcome">
+              <div class="ws-welcome-icon">
+                <AppIcon name="folder" :size="34" />
+              </div>
+              <p class="ws-welcome-title">新会话已就绪</p>
+              <p class="ws-welcome-desc">
+                已绑定工作区「{{ currentWorkspace?.name }}」，直接输入指令开始对话。
+              </p>
             </div>
-            <p class="ws-welcome-title">新会话已就绪</p>
-            <p class="ws-welcome-desc">
-              已绑定工作区「{{ currentWorkspace?.name }}」，直接输入指令开始对话。
-            </p>
-          </div>
 
-          <template v-else>
-            <MessageItem v-for="m in messageList" :key="m.id" :message="m" />
-          </template>
+            <template v-else>
+              <MessageItem v-for="m in messageList" :key="m.id" :message="m" />
+            </template>
+          </div>
         </div>
+        <!-- 用户向上浏览时提供“回到底部”按钮 -->
+        <transition name="jump-fade">
+          <button
+            v-if="showJump"
+            class="jump-bottom"
+            title="回到底部"
+            @click="jumpToBottom"
+          >
+            <AppIcon name="chevron-down" :size="18" />
+          </button>
+        </transition>
+        <!-- 断线/刷新后后台仍在生成：展示状态提示 -->
+        <transition name="jump-fade">
+          <div v-if="bgRunning" class="bg-run-banner">
+            <span class="bg-run-dot"></span>
+            上一轮回复仍在后台生成，完成后将自动更新…
+          </div>
+        </transition>
       </div>
       <Composer
         ref="composerEl"
@@ -399,6 +541,7 @@ onBeforeUnmount(() => {
         :folder-path="folderPath"
         :folder-changeable="folderChangeable"
         @send="onSend"
+        @stop="onStop"
         @pick-folder="onOpenPicker"
       />
     </main>
@@ -422,10 +565,101 @@ onBeforeUnmount(() => {
   background: var(--dsw-bg-base);
 }
 
-.message-list {
+/* 聊天滚动区域：内部列表滚动，悬浮按钮相对该区域定位（不随内容滚动） */
+.chat-scroll {
   flex: 1;
+  min-height: 0;
+  position: relative;
+}
+
+.message-list {
+  height: 100%;
   overflow-y: auto;
   overflow-x: hidden;
+}
+
+/* 回到底部按钮 */
+.jump-bottom {
+  position: absolute;
+  right: 26px;
+  bottom: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: var(--dsw-bg-surface-2);
+  border: 1px solid var(--dsw-border-strong);
+  color: var(--dsw-text-2);
+  box-shadow: var(--dsw-shadow-pop);
+  cursor: pointer;
+  z-index: 10;
+  transition:
+    background 0.15s,
+    color 0.15s,
+    border-color 0.15s,
+    transform 0.15s;
+}
+
+.jump-bottom:hover {
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-1);
+  border-color: var(--dsw-border-accent);
+  transform: translateY(-1px);
+}
+
+/* 后台生成状态横幅 */
+.bg-run-banner {
+  position: absolute;
+  top: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  border-radius: var(--dsw-radius-pill);
+  background: var(--dsw-bg-surface-2);
+  border: 1px solid var(--dsw-border-strong);
+  color: var(--dsw-text-2);
+  font-size: 12.5px;
+  box-shadow: var(--dsw-shadow-pop);
+  white-space: nowrap;
+  z-index: 10;
+}
+
+.bg-run-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--dsw-accent);
+  animation: bg-dot-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes bg-dot-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.15);
+  }
+}
+
+.jump-fade-enter-active,
+.jump-fade-leave-active {
+  transition:
+    opacity 0.18s,
+    transform 0.18s;
+}
+
+.jump-fade-enter-from,
+.jump-fade-leave-to {
+  opacity: 0;
+  transform: translateY(8px);
 }
 
 .message-column {

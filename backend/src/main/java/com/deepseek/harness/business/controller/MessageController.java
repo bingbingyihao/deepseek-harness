@@ -7,6 +7,7 @@ import com.deepseek.harness.business.service.ChatStreamService;
 import com.deepseek.harness.business.service.MessageService;
 import com.deepseek.harness.common.ApiResult;
 import jakarta.validation.Valid;
+import java.util.Map;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.MediaType;
@@ -34,10 +35,24 @@ public class MessageController {
         return ApiResult.ok(new ItemsVO<>(messageService.listBySession(sessionId)));
     }
 
+    /** 会话是否正在生成（重连/刷新后用于判断后台任务状态）。 */
+    @GetMapping("/current")
+    public ApiResult<Map<String, Boolean>> current(@PathVariable Long sessionId) {
+        return ApiResult.ok(Map.of("running", chatStreamService.isRunning(sessionId)));
+    }
+
     /** 发送消息：返回 SSE 事件流（text/event-stream）。 */
     @PostMapping(produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter send(@PathVariable Long sessionId, @Valid @RequestBody SendMessageDTO dto) {
         log.info("收到会话 {} 的流式对话请求: {}", sessionId, dto.getContent());
         return chatStreamService.stream(sessionId, dto.getContent());
+    }
+
+    /** 中断当前正在执行的生成任务（用户点击「停止」）。 */
+    @PostMapping("/stop")
+    public ApiResult<Void> stop(@PathVariable Long sessionId) {
+        boolean stopped = chatStreamService.cancel(sessionId);
+        log.info("会话 {} 的中断请求: {}", sessionId, stopped ? "已执行" : "无进行中的任务");
+        return ApiResult.ok();
     }
 }

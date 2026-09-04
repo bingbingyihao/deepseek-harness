@@ -216,6 +216,12 @@ interface ContextInfo {
 
 响应 `data`：`{ "items": Message[] }`
 
+### 查看会话是否正在生成
+
+`GET /api/v1/sessions/:id/messages/current`
+
+用于页面刷新/重连后判断「上一轮生成是否仍在后台继续」，响应 `data`：`{ "running": true }`。若为 `true`，前端应展示进行中提示并定期轮询该接口，待 `running=false` 后重新拉取消息列表（后台任务完成时会落库最终回复）。
+
 ### 发送消息（SSE 流式）
 
 `POST /api/v1/sessions/:id/messages`
@@ -238,6 +244,7 @@ interface ContextInfo {
 | `message_delta` | `{ "text": "..." }` | 正文增量片段（流式） |
 | `stats` | `MessageStats` | 会话统计 |
 | `done` | `{ "messageId": "m123" }` | 全部结束 |
+| `stopped` | `{ "messageId": "m123" }` | 被用户主动停止（已生成的部分内容会落库） |
 | `error` | `{ "message": "..." }` | 出错终止 |
 
 事件帧格式（SSE 标准）：
@@ -248,7 +255,18 @@ data: {"text":"优化"}
 
 ```
 
+> 说明：
+> - 思考内容可能很长，后端按行聚合成 steps 下发；前端将其渲染为「可折叠 + 内部滚动」的连续文本，避免逐条堆叠。
+> - 同一会话同一时刻只允许一个生成任务：若上一轮尚未结束（如页面刷新后旧任务仍在后台执行），再次发送会返回 409。
+> - SSE 连接断开（页面关闭/刷新）不会中断后台生成，任务完成后照常落库；重连后通过 `GET /messages` 拉取完整结果。
+
 前端读取完成后，可通过 `GET /api/v1/sessions/:id/messages` 再次拉取完整消息列表（mock 会在流结束后持久化本次对话）。
+
+### 停止生成
+
+`POST /api/v1/sessions/:id/messages/stop`
+
+中断当前正在执行的生成任务：底层模型 HTTP 流会被关闭，SSE 连接随即结束；已生成的部分内容（正文/思考/工具卡片）由后台线程完成落库。无进行中的任务时返回成功（幂等）。响应 `data`：`null`。
 
 ---
 

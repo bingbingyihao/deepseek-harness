@@ -10,7 +10,7 @@ import com.deepseek.harness.business.tool.ToolResult;
 import com.deepseek.harness.common.BizException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -34,7 +35,16 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
  *
  * <p>单轮用户消息内最多执行 {@link #MAX_TOOL_ROUNDS} 次模型调用：模型请求工具 → 执行并回传结果 →
  * 再调用模型，直到模型直接给出正文。SSE 事件：reasoning_start → reasoning_step ×N →
- * tool ×N（running → done）→ message_start → message_delta ×N → stats → done。
+ * tool ×N（running → done）→ message_start → message_delta ×N → stats → done；
+ * 用户主动中断时以 stopped 结束。
+ *
+ * <p>运行管理：
+ * <ul>
+ *   <li>同一会话同时只允许一个生成任务（{@link #activeRuns}），避免断线重连后并发生成造成落库错乱；
+ *   <li>SSE 客户端断开不会终止后台生成（发送失败仅置为静默），生成完成后照常落库，便于前端重连后拉取完整结果；
+ *   <li>用户点击「停止」通过 {@link #cancel(Long)} 通知 {@link DeepSeekClient.CancelToken} 打断模型调用，
+ *       并把已生成的部分内容落库（partial）。
+ * </ul>
  *
  * <p>历史落库：含工具调用的 assistant 轮次与 role=tool 的结果均独立成行，
  * 供下一轮对话重建 OpenAI 消息序列；展示用的最终 assistant 行携带聚合的工具卡片。
@@ -45,6 +55,15 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 public class ChatStreamService {
 
     private static final int MAX_TOOL_ROUNDS = 6;
+
+    /**
+     * reasoning / tools 存库 JSON 的兜底上限（bytes）。
+     *
+     * <p>思考内容可能很长，正式列类型应为 MEDIUMTEXT（见 schema.sql 及迁移语句）。
+     * 在尚未执行列迁移的环境下，超过 TEXT(64KB) 会导致整条消息插入失败；
+     * 该兜底会把超长 JSON 精简到该阈值内，保证对话正常完成。
+     */
+    private static final int MAX_DB_JSON_BYTES = 60_000;
 
     private final SessionService sessionService;
     private final MessageService messageService;
@@ -57,6 +76,9 @@ public class ChatStreamService {
 
     private final ExecutorService executor = Executors.newCachedThreadPool();
 
+    /** 会话 → 当前活跃运行。保证同一会话并发安全（并发请求直接拒绝）。 */
+    private final Map<Long, Run> activeRuns = new ConcurrentHashMap<>();
+
     /** 单轮工具调用的结果。 */
     private record ToolRound(
             String content,
@@ -64,20 +86,77 @@ public class ChatStreamService {
             List<Map<String, Object>> callDefs,
             Map<String, Object> usage) {}
 
+    /** 一次对话运行上下文：SSE 连接 + 取消令牌 + 连接状态。 */
+    private static final class Run {
+        final Long sessionId;
+        final SseEmitter emitter;
+        final DeepSeekClient.CancelToken token = new DeepSeekClient.CancelToken();
+        final AtomicBoolean emitterDead = new AtomicBoolean(false);
+
+        Run(Long sessionId, SseEmitter emitter) {
+            this.sessionId = sessionId;
+            this.emitter = emitter;
+        }
+    }
+
     public SseEmitter stream(Long sessionId, String content) {
         sessionService.require(sessionId);
 
-        // 先落库用户消息
-        messageService.save(sessionId, "user", content, null, null, null, null, null, null, null);
-        // 未命名会话自动用首条消息命名，并刷新会话活跃时间
-        sessionService.onMessage(sessionId, content);
-
         SseEmitter emitter = new SseEmitter(0L);
-        executor.execute(() -> handle(emitter, sessionId));
+        Run run = new Run(sessionId, emitter);
+        if (activeRuns.putIfAbsent(sessionId, run) != null) {
+            // 上一轮生成尚未结束（例如前端刷新后旧任务仍在后台执行）：拒绝，防止并发生成
+            throw new BizException(409, "该会话已有生成任务正在执行，请等待完成后再发送");
+        }
+        try {
+            // 先落库用户消息
+            messageService.save(sessionId, "user", content, null, null, null, null, null, null, null);
+            // 未命名会话自动用首条消息命名，并刷新会话活跃时间
+            sessionService.onMessage(sessionId, content);
+        } catch (Exception e) {
+            activeRuns.remove(sessionId);
+            completeEmitter(run);
+            throw e;
+        }
+        executor.execute(() -> handle(run));
         return emitter;
     }
 
-    private void handle(SseEmitter emitter, Long sessionId) {
+    /**
+     * 中断指定会话当前正在执行的生成任务。
+     *
+     * @return 是否存在可中断的任务
+     */
+    public boolean cancel(Long sessionId) {
+        Run run = activeRuns.get(sessionId);
+        if (run == null) {
+            return false;
+        }
+        run.token.cancel();
+        // 立即结束 SSE 连接，让前端尽快复位；部分内容落库由后台线程完成
+        completeEmitter(run);
+        return true;
+    }
+
+    /**
+     * 会话当前是否有正在执行的生成任务。
+     *
+     * <p>页面刷新/重连后前端据此判断是否应展示「后台仍在生成」提示并轮询最新消息。
+     */
+    public boolean isRunning(Long sessionId) {
+        return activeRuns.containsKey(sessionId);
+    }
+
+    private void handle(Run run) {
+        try {
+            handleInner(run);
+        } finally {
+            activeRuns.remove(run.sessionId);
+        }
+    }
+
+    private void handleInner(Run run) {
+        Long sessionId = run.sessionId;
         long start = System.currentTimeMillis();
         ToolContext toolContext = buildToolContext(sessionId);
         List<Map<String, Object>> messages = messageService.buildLlmMessages(sessionId);
@@ -85,6 +164,7 @@ public class ChatStreamService {
 
         // 跨轮次的展示状态
         StringBuilder reasoningBuf = new StringBuilder();
+        StringBuilder streamedText = new StringBuilder();
         List<Map<String, Object>> steps = new ArrayList<>();
         AtomicBoolean reasoningStarted = new AtomicBoolean(false);
         AtomicBoolean reasoningEnded = new AtomicBoolean(false);
@@ -98,16 +178,21 @@ public class ChatStreamService {
         long aggCacheMiss = 0;
         int rounds = 0;
         String finalContent = "";
+        boolean cancelled = false;
 
         try {
             // 工具调用循环：模型要求工具时执行并回传，最多 MAX_TOOL_ROUNDS 轮
             while (rounds < MAX_TOOL_ROUNDS) {
+                if (run.token.isCancelled()) {
+                    throw new DeepSeekClient.CancelledException();
+                }
                 rounds++;
                 ToolRound round = callModel(
-                        emitter,
+                        run,
                         messages,
                         toolDefs,
                         reasoningBuf,
+                        streamedText,
                         steps,
                         reasoningStarted,
                         reasoningEnded,
@@ -125,7 +210,7 @@ public class ChatStreamService {
                 }
 
                 // 记录含工具调用的 assistant 轮次（供历史重建）
-                String callJson = objectMapper.writeValueAsString(round.callDefs());
+                String callJson = writeJson(round.callDefs());
                 messageService.save(
                         sessionId,
                         "assistant",
@@ -148,11 +233,14 @@ public class ChatStreamService {
 
                 // 逐个执行工具并回传结果
                 for (int i = 0; i < round.calls().size(); i++) {
+                    if (run.token.isCancelled()) {
+                        throw new DeepSeekClient.CancelledException();
+                    }
                     DeepSeekClient.ToolCallRef call = round.calls().get(i);
                     long toolStart = System.currentTimeMillis();
                     String title = toolTitle(call.name(), call.arguments());
 
-                    sendTool(emitter, call.id(), call.name(), title, "running", 0, null);
+                    sendTool(run, call.id(), call.name(), title, "running", 0, null);
 
                     ToolResult result = executeTool(call, toolContext);
                     long toolMs = System.currentTimeMillis() - toolStart;
@@ -160,7 +248,7 @@ public class ChatStreamService {
 
                     String detail = result.content() == null ? "" : result.content();
                     String duration = String.format("%.1fs", toolMs / 1000.0);
-                    sendTool(emitter, call.id(), call.name(), title, "done", toolMs, detail);
+                    sendTool(run, call.id(), call.name(), title, "done", toolMs, detail);
 
                     Map<String, Object> card = new LinkedHashMap<>();
                     card.put("id", call.id());
@@ -172,25 +260,9 @@ public class ChatStreamService {
                     displayTools.add(card);
 
                     // 落库 tool 结果消息
-                    messageService.save(
-                            sessionId,
-                            "tool",
-                            result.content() == null ? "" : result.content(),
-                            null,
-                            null,
-                            null,
-                            null,
-                            null,
-                            null,
-                            call.id());
+                    messageService.save(sessionId, "tool", detail, null, null, null, null, null, null, call.id());
                     // 回传模型
-                    messages.add(Map.of(
-                            "role",
-                            "tool",
-                            "tool_call_id",
-                            call.id(),
-                            "content",
-                            result.content() == null ? "" : result.content()));
+                    messages.add(Map.of("role", "tool", "tool_call_id", call.id(), "content", detail));
                 }
             }
 
@@ -200,74 +272,98 @@ public class ChatStreamService {
             }
 
             // 收尾思考（若有未结束的思考流）
-            reasoningEnd(emitter, reasoningStarted, reasoningEnded, reasoningBuf, steps);
+            reasoningEnd(run, reasoningStarted, reasoningEnded, reasoningBuf, steps);
+        } catch (DeepSeekClient.CancelledException e) {
+            // 用户主动中断：把已有内容落库，避免刷新后丢失
+            cancelled = true;
+            log.info("会话 {} 的生成被用户中断", sessionId);
+        } catch (Exception e) {
+            log.error("对话流式处理失败: {}", e.getMessage());
+            send(run, "error", Map.of("message", errorMessage(e)));
+            completeEmitter(run);
+            return;
+        }
 
-            long totalMs = System.currentTimeMillis() - start;
-            String content = finalContent.isBlank() && !displayTools.isEmpty()
+        // ---- 收尾：正常完成或中断时都尽量把已有内容落库 ----
+        long totalMs = System.currentTimeMillis() - start;
+        String content;
+        if (cancelled) {
+            content = streamedText.toString();
+            if (content.isBlank() && steps.isEmpty() && displayTools.isEmpty()) {
+                // 尚未产生任何可保存内容（例如刚发出即被中断）
+                completeEmitter(run);
+                return;
+            }
+            if (content.isBlank()) {
+                content = "（生成已中断）";
+            }
+        } else {
+            content = finalContent.isBlank() && !displayTools.isEmpty()
                     ? "（本轮通过工具完成操作）"
                     : finalContent.isBlank() ? "（模型未返回内容）" : finalContent;
-            Map<String, Object> statsMap = buildStats(
-                    aggPrompt,
-                    aggCompletion,
-                    aggCacheHit,
-                    aggCacheMiss,
-                    start,
-                    firstTokenAt.get(),
-                    steps.size(),
-                    rounds,
-                    toolTotalMs,
-                    totalMs);
-            String reasoningJson = steps.isEmpty()
-                    ? null
-                    : objectMapper.writeValueAsString(
-                            Map.of("summary", "思考 " + steps.size() + " 步 · " + formatSec(totalMs), "steps", steps));
+        }
 
+        Map<String, Object> statsMap = buildStats(
+                aggPrompt,
+                aggCompletion,
+                aggCacheHit,
+                aggCacheMiss,
+                start,
+                firstTokenAt.get(),
+                steps.size(),
+                rounds,
+                toolTotalMs,
+                totalMs);
+        String reasoningJson = steps.isEmpty()
+                ? null
+                : fitDbText(writeJson(
+                        Map.of("summary", "思考 " + steps.size() + " 步 · " + formatSec(totalMs), "steps", steps)));
+        String toolsJson = displayTools.isEmpty() ? null : fitDbText(writeJson(displayTools));
+
+        try {
             ChatMessage assistantMsg = messageService.save(
                     sessionId,
                     "assistant",
                     content,
                     deepSeekProperties.getModel(),
                     reasoningJson,
-                    displayTools.isEmpty() ? null : objectMapper.writeValueAsString(displayTools),
-                    objectMapper.writeValueAsString(statsMap),
+                    toolsJson,
+                    writeJson(statsMap),
                     null,
                     null,
                     null);
 
-            // 收尾：若无正文消息事件（纯思考无正文），补发空正文
-            if (reasoningStarted.get() && !messageStarted.get()) {
-                messageStarted.set(true);
-                send(emitter, "message_start", Map.of());
+            if (!cancelled) {
+                // 收尾：若无正文消息事件（纯思考无正文），补发空正文
+                if (reasoningStarted.get() && !messageStarted.get()) {
+                    messageStarted.set(true);
+                    send(run, "message_start", Map.of());
+                }
+                send(run, "stats", statsMap);
+                send(run, "done", Map.of("messageId", assistantMsg.getId()));
+            } else {
+                send(run, "stopped", Map.of("messageId", assistantMsg.getId()));
             }
-            send(emitter, "stats", statsMap);
-            send(emitter, "done", Map.of("messageId", assistantMsg.getId()));
-            emitter.complete();
         } catch (Exception e) {
-            log.error("对话流式处理失败: {}", e.getMessage());
-            try {
-                String msg = e instanceof BizException biz
-                        ? biz.getMessage()
-                        : (e.getMessage() != null ? e.getMessage() : "模型调用失败");
-                send(emitter, "error", Map.of("message", msg));
-                emitter.complete();
-            } catch (IOException ex) {
-                emitter.completeWithError(ex);
-            }
+            log.error("会话 {} 收尾落库失败: {}", sessionId, e.getMessage());
+            send(run, "error", Map.of("message", "保存消息失败: " + e.getMessage()));
+        } finally {
+            completeEmitter(run);
         }
     }
 
     /** 一次模型调用：返回该轮正文、工具调用列表与 usage。 */
     private ToolRound callModel(
-            SseEmitter emitter,
+            Run run,
             List<Map<String, Object>> messages,
             List<Map<String, Object>> toolDefs,
             StringBuilder reasoningBuf,
+            StringBuilder streamedText,
             List<Map<String, Object>> steps,
             AtomicBoolean reasoningStarted,
             AtomicBoolean reasoningEnded,
             AtomicBoolean messageStarted,
-            AtomicLong firstTokenAt)
-            throws IOException {
+            AtomicLong firstTokenAt) {
         StringBuilder contentBuf = new StringBuilder();
         AtomicReference<Map<String, Object>> usage = new AtomicReference<>();
         List<DeepSeekClient.ToolCallRef> calls = new ArrayList<>();
@@ -276,50 +372,47 @@ public class ChatStreamService {
                 messages,
                 toolDefs,
                 delta -> {
-                    try {
-                        if (delta.reasoning() != null) {
-                            if (!reasoningStarted.get()) {
-                                reasoningStarted.set(true);
-                                send(emitter, "reasoning_start", Map.of("summary", "深度思考中…"));
-                            }
-                            appendReasoning(emitter, steps, reasoningBuf, delta.reasoning());
+                    if (delta.reasoning() != null) {
+                        if (!reasoningStarted.get()) {
+                            reasoningStarted.set(true);
+                            send(run, "reasoning_start", Map.of("summary", "深度思考中…"));
                         }
-                        if (delta.content() != null) {
-                            if (reasoningStarted.get() && !reasoningEnded.get()) {
-                                reasoningEnded.set(true);
-                                send(emitter, "reasoning_end", Map.of());
-                            }
-                            if (!messageStarted.get()) {
-                                messageStarted.set(true);
-                                send(emitter, "message_start", Map.of());
-                            }
-                            if (firstTokenAt.get() < 0) {
-                                firstTokenAt.set(System.currentTimeMillis());
-                            }
-                            contentBuf.append(delta.content());
-                            send(emitter, "message_delta", Map.of("text", delta.content()));
+                        appendReasoning(run, steps, reasoningBuf, delta.reasoning());
+                    }
+                    if (delta.content() != null) {
+                        if (reasoningStarted.get() && !reasoningEnded.get()) {
+                            reasoningEnded.set(true);
+                            send(run, "reasoning_end", Map.of());
                         }
-                    } catch (IOException e) {
-                        throw new RuntimeException(e);
+                        if (!messageStarted.get()) {
+                            messageStarted.set(true);
+                            send(run, "message_start", Map.of());
+                        }
+                        if (firstTokenAt.get() < 0) {
+                            firstTokenAt.set(System.currentTimeMillis());
+                        }
+                        contentBuf.append(delta.content());
+                        streamedText.append(delta.content());
+                        send(run, "message_delta", Map.of("text", delta.content()));
                     }
                 },
                 calls::add,
-                usage::set);
+                usage::set,
+                run.token);
 
         return new ToolRound(contentBuf.toString(), calls, buildCallDefs(calls), usage.get());
     }
 
     private void reasoningEnd(
-            SseEmitter emitter,
+            Run run,
             AtomicBoolean reasoningStarted,
             AtomicBoolean reasoningEnded,
             StringBuilder reasoningBuf,
-            List<Map<String, Object>> steps)
-            throws IOException {
+            List<Map<String, Object>> steps) {
         if (reasoningStarted.get() && !reasoningEnded.get()) {
-            flushReasoning(emitter, steps, reasoningBuf);
+            flushReasoning(run, steps, reasoningBuf);
             reasoningEnded.set(true);
-            send(emitter, "reasoning_end", Map.of());
+            send(run, "reasoning_end", Map.of());
         }
     }
 
@@ -377,9 +470,7 @@ public class ChatStreamService {
         };
     }
 
-    private void sendTool(
-            SseEmitter emitter, String id, String name, String title, String status, long ms, String detail)
-            throws IOException {
+    private void sendTool(Run run, String id, String name, String title, String status, long ms, String detail) {
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("id", id == null || id.isBlank() ? UUID.randomUUID().toString() : id);
         data.put("name", name);
@@ -389,7 +480,7 @@ public class ChatStreamService {
             data.put("duration", String.format("%.1fs", ms / 1000.0));
             data.put("detail", detail == null ? "" : detail);
         }
-        send(emitter, "tool", data);
+        send(run, "tool", data);
     }
 
     /** 把 ToolCallRef 转成 OpenAI assistant 消息中的 tool_calls 结构。 */
@@ -449,35 +540,32 @@ public class ChatStreamService {
     }
 
     /** 累积思考内容，按行切分为 reasoning_step 逐个下发。 */
-    private void appendReasoning(
-            SseEmitter emitter, List<Map<String, Object>> steps, StringBuilder reasoningBuf, String text)
-            throws IOException {
+    private void appendReasoning(Run run, List<Map<String, Object>> steps, StringBuilder reasoningBuf, String text) {
         reasoningBuf.append(text);
         int idx;
         while ((idx = reasoningBuf.indexOf("\n")) >= 0) {
             String line = reasoningBuf.substring(0, idx).trim();
             reasoningBuf.delete(0, idx + 1);
             if (!line.isEmpty()) {
-                emitStep(emitter, steps, line);
+                emitStep(run, steps, line);
             }
         }
     }
 
     /** 思考结束时把缓冲区内未成行的剩余内容作为最后一步补发。 */
-    private void flushReasoning(SseEmitter emitter, List<Map<String, Object>> steps, StringBuilder reasoningBuf)
-            throws IOException {
+    private void flushReasoning(Run run, List<Map<String, Object>> steps, StringBuilder reasoningBuf) {
         String line = reasoningBuf.toString().trim();
         reasoningBuf.setLength(0);
         if (!line.isEmpty()) {
-            emitStep(emitter, steps, line);
+            emitStep(run, steps, line);
         }
     }
 
-    private void emitStep(SseEmitter emitter, List<Map<String, Object>> steps, String line) throws IOException {
+    private void emitStep(Run run, List<Map<String, Object>> steps, String line) {
         String title = line.length() > 24 ? line.substring(0, 24) + "…" : line;
         int index = steps.size();
         steps.add(Map.of("title", title, "detail", line));
-        send(emitter, "reasoning_step", Map.of("index", index, "title", title, "detail", line));
+        send(run, "reasoning_step", Map.of("index", index, "title", title, "detail", line));
     }
 
     /** 依据累积 usage 与耗时生成会话统计。 */
@@ -526,7 +614,85 @@ public class ChatStreamService {
         return String.format("%.1fs", ms / 1000.0);
     }
 
-    private void send(SseEmitter emitter, String name, Object data) throws IOException {
-        emitter.send(SseEmitter.event().name(name).data(data));
+    /**
+     * 落库 JSON 兜底：把 reasoning/tools JSON 精简到 {@link #MAX_DB_JSON_BYTES} 以内。
+     *
+     * <p>reasoning 结构为 {summary, steps[]}，从最早的步骤开始丢弃、保留最近的思考内容；
+     * 其余结构（如 tools 数组）无法无损精简时直接置空并告警。
+     */
+    private String fitDbText(String json) {
+        if (json == null) return null;
+        if (json.getBytes(StandardCharsets.UTF_8).length <= MAX_DB_JSON_BYTES) {
+            return json;
+        }
+        try {
+            JsonNode node = objectMapper.readTree(json);
+            JsonNode steps = node.get("steps");
+            if (steps != null && steps.isArray() && steps.size() > 0) {
+                String summary = node.path("summary").asText("");
+                // 从尾部向前累加估算体积，找到可完整保留的最大尾部子集
+                List<JsonNode> all = new ArrayList<>();
+                steps.forEach(all::add);
+                long[] suffix = new long[all.size() + 1];
+                for (int i = all.size() - 1; i >= 0; i--) {
+                    JsonNode s = all.get(i);
+                    long est = s.path("title").asText("").length()
+                            + s.path("detail").asText("").length()
+                            + 64L;
+                    suffix[i] = suffix[i + 1] + est;
+                }
+                int from = 0;
+                while (from < all.size() && suffix[from] > MAX_DB_JSON_BYTES) {
+                    from++;
+                }
+                List<JsonNode> kept = all.subList(from, all.size());
+                String slim = objectMapper.writeValueAsString(Map.of("summary", summary, "steps", kept));
+                if (slim.getBytes(StandardCharsets.UTF_8).length <= MAX_DB_JSON_BYTES) {
+                    log.warn("reasoning 超出落库上限，已精简为末尾 {} 步（建议执行 MEDIUMTEXT 列迁移）", kept.size());
+                    return slim;
+                }
+            }
+        } catch (Exception e) {
+            log.warn("reasoning 精简失败，降级为空: {}", e.getMessage());
+        }
+        log.warn("reasoning/tools 超出落库上限且无法精简，已置空存储");
+        return null;
+    }
+
+    private String writeJson(Object value) {
+        try {
+            return objectMapper.writeValueAsString(value);
+        } catch (Exception e) {
+            throw new RuntimeException("JSON 序列化失败: " + e.getMessage(), e);
+        }
+    }
+
+    private String errorMessage(Exception e) {
+        return e instanceof BizException biz ? biz.getMessage() : (e.getMessage() != null ? e.getMessage() : "模型调用失败");
+    }
+
+    /**
+     * 发送 SSE 事件；连接已断开（前端关闭/刷新）时静默置为不可发送，
+     * 但不会中断后台生成任务，任务仍会继续执行并完成落库。
+     */
+    private void send(Run run, String name, Object data) {
+        if (run.emitterDead.get()) {
+            return;
+        }
+        try {
+            run.emitter.send(SseEmitter.event().name(name).data(data));
+        } catch (Exception e) {
+            if (run.emitterDead.compareAndSet(false, true)) {
+                log.info("会话 {} 的 SSE 连接已断开，生成任务转为后台继续执行", run.sessionId);
+            }
+        }
+    }
+
+    private void completeEmitter(Run run) {
+        try {
+            run.emitter.complete();
+        } catch (Exception ignored) {
+            // 已完成/已断开的 emitter 无需处理
+        }
     }
 }

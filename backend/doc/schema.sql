@@ -54,8 +54,8 @@ CREATE TABLE IF NOT EXISTS chat_message (
     role         VARCHAR(16)  NOT NULL COMMENT '消息角色：user / assistant / tool',
     content      MEDIUMTEXT   NOT NULL COMMENT '消息内容（markdown；tool 消息为工具执行结果）',
     model        VARCHAR(64)  NULL COMMENT '模型标识（仅 assistant 消息）',
-    reasoning    TEXT         NULL COMMENT '思考过程 JSON：{summary, steps[]}',
-    tools        TEXT         NULL COMMENT '工具调用展示 JSON 数组',
+    reasoning    MEDIUMTEXT   NULL COMMENT '思考过程 JSON：{summary, steps[]}（思考内容可能很长，使用 MEDIUMTEXT）',
+    tools        MEDIUMTEXT   NULL COMMENT '工具调用展示 JSON 数组（含工具结果详情，使用 MEDIUMTEXT）',
     tool_calls   TEXT         NULL COMMENT 'OpenAI tool_calls JSON（含工具调用的 assistant 消息）',
     tool_call_id VARCHAR(64)  NULL COMMENT 'tool 消息关联的 tool_call id',
     stats        TEXT         NULL COMMENT '会话统计 JSON',
@@ -68,6 +68,9 @@ CREATE TABLE IF NOT EXISTS chat_message (
 -- 已有数据库迁移（仅对已按旧结构建表的环境执行）：
 -- ALTER TABLE chat_message ADD COLUMN tool_calls TEXT NULL COMMENT 'OpenAI tool_calls JSON' AFTER tools;
 -- ALTER TABLE chat_message ADD COLUMN tool_call_id VARCHAR(64) NULL COMMENT 'tool 消息关联的 tool_call id' AFTER tool_calls;
+-- 思考/工具详情可能超过 TEXT(64KB) 上限导致插入失败，已加宽为 MEDIUMTEXT：
+-- ALTER TABLE chat_message MODIFY COLUMN reasoning MEDIUMTEXT NULL COMMENT '思考过程 JSON：{summary, steps[]}';
+-- ALTER TABLE chat_message MODIFY COLUMN tools MEDIUMTEXT NULL COMMENT '工具调用展示 JSON 数组';
 
 -- 应用配置表（当前只保留一行全局配置，首次访问由应用自动创建）
 CREATE TABLE IF NOT EXISTS app_config (

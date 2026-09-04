@@ -49,6 +49,38 @@ public class DeepSeekClient {
     public record ToolCallRef(String id, String name, String arguments) {}
 
     /**
+     * 取消令牌：cancel() 会关闭正在读取的模型响应流，使阻塞的读取立刻返回并抛 {@link CancelledException}。
+     * 用于用户点击「停止」时打断当前模型调用（同一会话的运行由 ChatStreamService 管理）。
+     */
+    public static class CancelToken {
+        private volatile boolean cancelled;
+        private volatile InputStream stream;
+
+        public boolean isCancelled() {
+            return cancelled;
+        }
+
+        public void cancel() {
+            cancelled = true;
+            InputStream s = stream;
+            if (s != null) {
+                try {
+                    s.close();
+                } catch (IOException ignored) {
+                    // 关闭失败不影响中断状态
+                }
+            }
+        }
+    }
+
+    /** 生成被用户主动中断（区别于 API/网络错误）。 */
+    public static class CancelledException extends RuntimeException {
+        public CancelledException() {
+            super("生成已中断");
+        }
+    }
+
+    /**
      * 调用 DeepSeek 对话接口（流式）。
      *
      * @param messages 消息列表（含 system 提示，OpenAI 格式；可为 null）
@@ -56,13 +88,16 @@ public class DeepSeekClient {
      * @param onDelta 每个增量回调（思考 / 正文）
      * @param onToolCall 流结束后每个工具调用回调（参数已累积完整）
      * @param onUsage 最终 usage 回调（可能为 null）
+     * @param token 取消令牌；为 null 表示不可取消。用户中断时调用 {@link CancelToken#cancel()}，
+     *     阻塞读取会抛 {@link CancelledException}
      */
     public void streamChat(
             List<Map<String, Object>> messages,
             List<Map<String, Object>> tools,
             Consumer<Delta> onDelta,
             Consumer<ToolCallRef> onToolCall,
-            Consumer<Map<String, Object>> onUsage) {
+            Consumer<Map<String, Object>> onUsage,
+            CancelToken token) {
         if (props.getApiKey() == null || props.getApiKey().isBlank()) {
             throw new BizException(500, "未配置 DeepSeek API Key，请设置环境变量 DEEPSEEK_API_KEY");
         }
@@ -111,15 +146,23 @@ public class DeepSeekClient {
             throw new BizException(502, "模型调用失败（HTTP " + response.statusCode() + "）");
         }
 
+        // 记录响应流，便于取消令牌从其他线程关闭以打断阻塞读取
+        InputStream in = response.body();
+        if (token != null) {
+            token.stream = in;
+        }
+
         // tool_calls 流式累积：index -> id/name/arguments 片段
         Map<Integer, String> callIds = new HashMap<>();
         Map<Integer, String> callNames = new HashMap<>();
         Map<Integer, StringBuilder> callArgs = new HashMap<>();
 
-        try (BufferedReader reader =
-                new BufferedReader(new InputStreamReader(response.body(), StandardCharsets.UTF_8))) {
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
+                if (token != null && token.isCancelled()) {
+                    throw new CancelledException();
+                }
                 if (!line.startsWith("data:")) {
                     continue;
                 }
@@ -164,6 +207,10 @@ public class DeepSeekClient {
                 }
             }
         } catch (IOException e) {
+            // 用户中断导致流被关闭属正常路径
+            if (token != null && token.isCancelled()) {
+                throw new CancelledException();
+            }
             throw new BizException(502, "读取模型流失败: " + e.getMessage());
         }
 

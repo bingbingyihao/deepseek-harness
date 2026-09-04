@@ -41,6 +41,10 @@ export const api = {
 
   // 消息
   getMessages: (id) => request(`/sessions/${id}/messages`),
+  // 会话是否正在生成（刷新/重连后判断后台任务）
+  getCurrentStatus: (id) => request(`/sessions/${id}/messages/current`),
+  // 中断当前正在执行的生成任务（用户点击「停止」）
+  stopChat: (id) => request(`/sessions/${id}/messages/stop`, { method: 'POST' }),
 
   // 上下文
   getContext: (id) => request(`/sessions/${id}/context`),
@@ -51,11 +55,13 @@ export const api = {
 }
 
 // 发送消息并消费 SSE 事件流。handlers 形如 { [eventName]: (data) => void }
-export async function streamChat(sessionId, content, handlers) {
+// options.signal 可用于主动中断本次读取（AbortController）
+export async function streamChat(sessionId, content, handlers, options = {}) {
   const res = await fetch(`${BASE}/sessions/${sessionId}/messages`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ content }),
+    signal: options.signal,
   })
   if (!res.ok) {
     const err = await res.json().catch(() => null)

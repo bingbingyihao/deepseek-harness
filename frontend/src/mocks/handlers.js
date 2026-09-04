@@ -90,6 +90,12 @@ export const handlers = [
     return ok({ items: db.getMessages(params.id) })
   }),
 
+  // 会话是否正在生成（mock 无后台任务，恒为 false）
+  http.get(`${BASE}/sessions/:id/messages/current`, async () => {
+    await delay(80)
+    return ok({ running: false })
+  }),
+
   // 发送消息：SSE 流式响应
   http.post(`${BASE}/sessions/:id/messages`, async ({ params, request }) => {
     const body = await request.json().catch(() => ({}))
@@ -164,6 +170,12 @@ export const handlers = [
         Connection: 'keep-alive',
       },
     })
+  }),
+
+  // 停止生成（mock 模式下生成体量很小，直接返回成功即可）
+  http.post(`${BASE}/sessions/:id/messages/stop`, async () => {
+    await delay(80)
+    return ok(null)
   }),
 
   // ---------- 上下文 ----------

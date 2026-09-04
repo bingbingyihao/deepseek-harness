@@ -15,6 +15,18 @@ const feedback = ref(null) // 'up' | 'down' | null
 const isUser = computed(() => props.message.role === 'user')
 const html = computed(() => renderMarkdown(props.message.content))
 
+// 思考内容统一渲染为连续文本（避免逐“步骤”堆叠出成百上千条卡片）：
+// 直播阶段累积在 reasoning.text；历史消息（落库格式）为 reasoning.steps[]
+const thinkingText = computed(() => {
+  const r = props.message.reasoning
+  if (!r) return ''
+  if (typeof r.text === 'string') return r.text.replace(/\n+$/, '')
+  return (r.steps || [])
+    .map((s) => s.detail)
+    .filter((d) => d)
+    .join('\n')
+})
+
 // 代码块复制（事件委托）
 async function onContentClick(e) {
   const btn = e.target.closest('[data-copy]')
@@ -68,7 +80,7 @@ function expandAllTools() {
         <span class="assistant-model">{{ message.model }}</span>
         <span class="assistant-reason-time">
           <AppIcon name="clock" :size="12" /> 思考
-          {{ message.reasoning ? message.reasoning.summary.split(' · ')[1] : '0s' }}
+          {{ message.reasoning ? message.reasoning.summary.split(' · ')[1] || '思考中…' : '0s' }}
         </span>
       </div>
 
@@ -84,13 +96,7 @@ function expandAllTools() {
           />
         </button>
         <div v-show="reasoningOpen" class="reasoning-body">
-          <div v-for="(step, i) in message.reasoning.steps" :key="i" class="reasoning-step">
-            <span class="reasoning-step-num">{{ i + 1 }}</span>
-            <div class="reasoning-step-body">
-              <div class="reasoning-step-title">{{ step.title }}</div>
-              <div class="reasoning-step-detail">{{ step.detail }}</div>
-            </div>
-          </div>
+          <div class="reasoning-text">{{ thinkingText }}</div>
         </div>
       </div>
 
@@ -109,6 +115,12 @@ function expandAllTools() {
         <!-- eslint-disable-next-line vue/no-v-html -->
         <div class="md" @click="onContentClick" v-html="html"></div>
         <span v-if="message.streaming" class="stream-cursor">▍</span>
+      </div>
+
+      <!-- 已停止提示 -->
+      <div v-if="message.stopped" class="stopped-note">
+        <AppIcon name="stop" :size="12" />
+        <span>已停止生成</span>
       </div>
 
       <!-- 交付文件 -->
@@ -323,47 +335,37 @@ function expandAllTools() {
   color: var(--dsw-text-3);
 }
 
+/* 思考内容：可折叠 + 内部滚动（长思考过程不会被撑破版面） */
 .reasoning-body {
   margin-top: 8px;
-  padding: 10px 14px;
+  max-height: 340px;
+  overflow-y: auto;
+  padding: 12px 14px;
   border: 1px solid var(--dsw-border);
   border-left: 3px solid var(--dsw-purple);
   border-radius: 0 var(--dsw-radius-md) var(--dsw-radius-md) 0;
   background: rgba(157, 123, 250, 0.05);
 }
 
-.reasoning-step {
-  display: flex;
-  gap: 10px;
-  padding: 6px 0;
+.reasoning-text {
+  font-size: 13px;
+  line-height: 1.75;
+  color: var(--dsw-text-2);
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
-.reasoning-step-num {
+/* 已停止提示 */
+.stopped-note {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
-  background: var(--dsw-purple-soft);
-  color: var(--dsw-purple);
-  font-size: 11px;
-  font-weight: 600;
-  flex-shrink: 0;
-  margin-top: 2px;
-}
-
-.reasoning-step-title {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--dsw-text-1);
-}
-
-.reasoning-step-detail {
-  font-size: 12.5px;
-  color: var(--dsw-text-2);
-  margin-top: 1px;
-  line-height: 1.6;
+  gap: 5px;
+  margin-top: 6px;
+  padding: 3px 10px;
+  border-radius: var(--dsw-radius-pill);
+  background: var(--dsw-amber-soft);
+  color: var(--dsw-amber);
+  font-size: 12px;
 }
 
 /* 工具 */
