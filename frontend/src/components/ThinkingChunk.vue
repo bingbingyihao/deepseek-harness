@@ -1,0 +1,122 @@
+<script setup>
+import { ref, computed, watch, nextTick } from 'vue'
+import AppIcon from './AppIcon.vue'
+import { renderMarkdown } from '../utils/markdown.js'
+
+const props = defineProps({
+  // 本段思考的原始文本行（按行累积，渲染时以 markdown 展示）
+  lines: { type: Array, default: () => [] },
+  label: { type: String, default: '思考过程' },
+  // 生成过程中当前正在追加的思考片段：自动展开，结束后自动收起
+  autoOpen: { type: Boolean, default: false },
+})
+
+const expanded = ref(false)
+const bodyEl = ref(null)
+
+watch(
+  () => props.autoOpen,
+  (v) => {
+    expanded.value = !!v
+    if (v) scrollBody()
+  },
+  { immediate: true }
+)
+
+const html = computed(() => renderMarkdown(props.lines.filter(Boolean).join('\n')))
+
+// 思考内容持续追加时，让展开区跟随滚动到底部（保持看到最新思考）
+watch(
+  () => props.lines.length,
+  () => {
+    if (expanded.value && props.autoOpen) scrollBody()
+  }
+)
+
+function scrollBody() {
+  nextTick(() => {
+    const el = bodyEl.value
+    if (el) el.scrollTop = el.scrollHeight
+  })
+}
+
+function toggle() {
+  expanded.value = !expanded.value
+  if (expanded.value) scrollBody()
+}
+</script>
+
+<template>
+  <div class="think-chunk">
+    <button class="think-head" @click="toggle">
+      <span class="think-icon"><AppIcon name="eye" :size="13" /></span>
+      <span class="think-label">{{ label }}</span>
+      <span class="think-count">{{ lines.length }} 行</span>
+      <AppIcon :name="expanded ? 'chevron-up' : 'chevron-down'" :size="13" class="think-chevron" />
+    </button>
+    <div v-if="expanded" ref="bodyEl" class="think-body">
+      <!-- eslint-disable-next-line vue/no-v-html -->
+      <div class="md think-md" v-html="html"></div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.think-chunk {
+  margin: 6px 0;
+  border: 1px solid var(--dsw-border);
+  border-radius: var(--dsw-radius-md);
+  background: rgba(157, 123, 250, 0.04);
+  overflow: hidden;
+}
+
+.think-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 7px 12px;
+  text-align: left;
+  transition: background 0.13s;
+}
+
+.think-head:hover {
+  background: var(--dsw-bg-hover);
+}
+
+.think-icon {
+  display: inline-flex;
+  color: var(--dsw-purple);
+}
+
+.think-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--dsw-text-2);
+}
+
+.think-count {
+  font-size: 11px;
+  color: var(--dsw-text-3);
+  flex: 1;
+}
+
+.think-chevron {
+  color: var(--dsw-text-3);
+  flex-shrink: 0;
+}
+
+.think-body {
+  border-top: 1px solid var(--dsw-border);
+  max-height: 320px;
+  overflow-y: auto;
+  padding: 10px 14px;
+  background: rgba(157, 123, 250, 0.03);
+}
+
+.think-md {
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--dsw-text-2);
+}
+</style>

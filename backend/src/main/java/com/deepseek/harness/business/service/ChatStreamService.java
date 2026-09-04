@@ -126,6 +126,7 @@ public class ChatStreamService {
                 if (!sendTo(client, ev.name(), ev.data())) {
                     clients.remove(client);
                     completeQuiet(emitter);
+                    logClientDisconnected(1);
                     return;
                 }
             }
@@ -134,14 +135,25 @@ public class ChatStreamService {
         /** 记录事件并广播给所有存活客户端（同一会话仅一个执行线程写入）。 */
         synchronized void recordAndSend(String name, Object data) {
             log.add(new SseEvent(name, data));
+            int dropped = 0;
             List<Client> alive = new ArrayList<>(clients.size());
             for (Client c : clients) {
                 if (sendTo(c, name, data)) {
                     alive.add(c);
+                } else {
+                    dropped++;
                 }
             }
             clients.clear();
             clients.addAll(alive);
+            if (dropped > 0) {
+                logClientDisconnected(dropped);
+            }
+        }
+
+        /** 客户端断连属正常现象，仅记一行便于排查，不中断后台生成。 */
+        private void logClientDisconnected(int count) {
+            ChatStreamService.log.info("会话 {} 的 SSE 客户端连接断开（页面关闭/刷新等），已移除该客户端，生成任务继续执行（数量 {}）", sessionId, count);
         }
 
         /** 结束所有客户端连接（幂等）。 */
@@ -175,7 +187,7 @@ public class ChatStreamService {
     public SseEmitter stream(Long sessionId, String content) {
         sessionService.require(sessionId);
 
-        SseEmitter emitter = new SseEmitter(0L);
+        SseEmitter emitter = createSseEmitter(sessionId);
         Run run = new Run(sessionId);
         if (activeRuns.putIfAbsent(sessionId, run) != null) {
             // 上一轮生成尚未结束（例如前端刷新后旧任务仍在后台执行）：拒绝，防止并发生成
@@ -201,13 +213,26 @@ public class ChatStreamService {
      * 无进行中任务时立即返回空流结束。
      */
     public SseEmitter resume(Long sessionId) {
-        SseEmitter emitter = new SseEmitter(0L);
+        SseEmitter emitter = createSseEmitter(sessionId);
         Run run = activeRuns.get(sessionId);
         if (run == null) {
             Run.completeQuiet(emitter);
             return emitter;
         }
         run.attach(emitter);
+        return emitter;
+    }
+
+    /**
+     * 创建 SSE emitter：注册 onError 把客户端断连（页面关闭/刷新）当作正常事件处理，
+     * 避免底层 IOException 一路冒泡到全局异常处理打印整段堆栈。
+     */
+    private SseEmitter createSseEmitter(Long sessionId) {
+        SseEmitter emitter = new SseEmitter(0L);
+        emitter.onError(t -> log.info(
+                "会话 {} 的 SSE 客户端连接异常，已按断连处理: {}",
+                sessionId,
+                t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage()));
         return emitter;
     }
 
@@ -260,6 +285,8 @@ public class ChatStreamService {
         AtomicBoolean messageStarted = new AtomicBoolean(false);
         AtomicLong firstTokenAt = new AtomicLong(-1);
         List<Map<String, Object>> displayTools = new ArrayList<>();
+        // 每个工具卡完成时已产生的思考步数：用于把思考按“工具穿插”切成时间线块
+        List<Integer> toolStepMarks = new ArrayList<>();
         long toolTotalMs = 0;
         long aggPrompt = 0;
         long aggCompletion = 0;
@@ -347,6 +374,7 @@ public class ChatStreamService {
                     card.put("duration", duration);
                     card.put("detail", detail);
                     displayTools.add(card);
+                    toolStepMarks.add(steps.size());
 
                     // 落库 tool 结果消息
                     messageService.save(sessionId, "tool", detail, null, null, null, null, null, null, call.id());
@@ -403,10 +431,8 @@ public class ChatStreamService {
                 rounds,
                 toolTotalMs,
                 totalMs);
-        String reasoningJson = steps.isEmpty()
-                ? null
-                : fitDbText(writeJson(
-                        Map.of("summary", "思考 " + steps.size() + " 步 · " + formatSec(totalMs), "steps", steps)));
+        String reasoningJson =
+                steps.isEmpty() ? null : fitDbText(writeJson(buildReasoningJson(steps, toolStepMarks, totalMs)));
         String toolsJson = displayTools.isEmpty() ? null : fitDbText(writeJson(displayTools));
 
         try {
@@ -701,6 +727,40 @@ public class ChatStreamService {
 
     private String formatSec(long ms) {
         return String.format("%.1fs", ms / 1000.0);
+    }
+
+    /**
+     * 组装 reasoning JSON：除 summary/steps 外，附上「时间线块」顺序标记，
+     * 供前端把思考片段与工具卡按发生顺序穿插渲染（而非全部思考堆在顶部）。
+     *
+     * <p>块结构：think = steps[from, to) 的连续思考文本；tool = tools[i] 工具卡；
+     * 按实际发生顺序排列，正文始终位于最后（单独存于 content 字段）。
+     */
+    private Map<String, Object> buildReasoningJson(
+            List<Map<String, Object>> steps, List<Integer> toolStepMarks, long totalMs) {
+        Map<String, Object> reasoning = new LinkedHashMap<>();
+        reasoning.put("summary", "思考 " + steps.size() + " 步 · " + formatSec(totalMs));
+        reasoning.put("steps", steps);
+        List<Map<String, Object>> blocks = new ArrayList<>();
+        int from = 0;
+        int toolIndex = 0;
+        for (int mark : toolStepMarks) {
+            if (mark > from) {
+                blocks.add(Map.of("type", "think", "from", from, "to", mark));
+            }
+            blocks.add(Map.of("type", "tool", "i", toolIndex));
+            if (mark > from) {
+                from = mark;
+            }
+            toolIndex++;
+        }
+        if (steps.size() > from) {
+            blocks.add(Map.of("type", "think", "from", from, "to", steps.size()));
+        }
+        if (!blocks.isEmpty()) {
+            reasoning.put("blocks", blocks);
+        }
+        return reasoning;
     }
 
     /**

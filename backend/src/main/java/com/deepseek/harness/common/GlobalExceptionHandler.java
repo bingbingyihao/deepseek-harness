@@ -1,5 +1,6 @@
 package com.deepseek.harness.common;
 
+import java.io.IOException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -10,6 +11,16 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 @RestControllerAdvice
 @Slf4j
 public class GlobalExceptionHandler {
+
+    /**
+     * 连接中断（SSE 流式连接被页面关闭/刷新、网络中断等）是业务运行中的正常现象，
+     * 统一只记一行简洁日志，避免整段异常堆栈刷屏，也不向已断开的客户端写响应。
+     */
+    @ExceptionHandler(IOException.class)
+    public ResponseEntity<Void> handleIoException(IOException e) {
+        log.info("连接中断（常见于 SSE 客户端关闭/刷新），已按正常断连处理: {}", e.getMessage());
+        return ResponseEntity.status(HttpStatus.NO_CONTENT).build();
+    }
 
     @ExceptionHandler(BizException.class)
     public ResponseEntity<ApiResult<Void>> handleBizException(BizException e) {

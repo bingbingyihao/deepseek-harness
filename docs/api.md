@@ -46,6 +46,15 @@ interface ReasoningStep {
   detail: string
 }
 
+// 时间线分块（可选）：思考片段与工具卡按发生顺序穿插
+// think 引用 steps[from, to) 区间；tool 引用 tools[i]（正文始终位于消息 content 末尾）
+interface TimelineBlock {
+  type: 'think' | 'tool'
+  from?: number // think 时：steps 起始下标（含）
+  to?: number // think 时：steps 结束下标（不含）
+  i?: number // tool 时：tools 数组下标
+}
+
 // 工具调用
 interface ToolCall {
   id: string          // 工具调用 id，前端按 id 合并 running → done 状态
@@ -79,6 +88,7 @@ interface Message {
   reasoning?: {
     summary: string
     steps: ReasoningStep[]
+    blocks?: TimelineBlock[] // 时间线穿插顺序（旧数据可能缺失，前端自动降级）
   }
   tools?: ToolCall[]
   stats?: MessageStats

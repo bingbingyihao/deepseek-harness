@@ -201,6 +201,26 @@ function listSignature(list) {
   return list.map((m) => `${String(m.id)}:${(m.content || '').length}`).join('|')
 }
 
+// ---------- 时间线分块：按事件到达顺序构建“思考片段 / 工具卡”，供穿插渲染 ----------
+function ensureTimeline(m) {
+  if (!Array.isArray(m.timeline)) m.timeline = []
+}
+
+function appendThinkLine(m, line) {
+  if (!line) return
+  ensureTimeline(m)
+  const last = m.timeline[m.timeline.length - 1]
+  if (!last || last.kind !== 'think') m.timeline.push({ kind: 'think', lines: [] })
+  m.timeline[m.timeline.length - 1].lines.push(line)
+}
+
+function ensureToolSeg(m, id) {
+  ensureTimeline(m)
+  if (!m.timeline.some((s) => s.kind === 'tool' && String(s.id) === String(id))) {
+    m.timeline.push({ kind: 'tool', id })
+  }
+}
+
 async function syncIfChanged(sid, preSig) {
   if (!sid || sid !== sessionId.value) return false
   try {
@@ -247,12 +267,11 @@ async function startResume(sid) {
   const handlers = {
     reasoning_start: (d) => {
       if (!ph) ph = ensureResumePlaceholder()
-      ph.reasoning = { summary: d.summary, text: '' }
+      ph.reasoning = { summary: d.summary }
     },
     reasoning_step: (d) => {
       if (!ph) ph = ensureResumePlaceholder()
-      if (!ph.reasoning) ph.reasoning = { summary: '', text: '' }
-      ph.reasoning.text += d.detail + '\n'
+      appendThinkLine(ph, d.detail)
     },
     tool: (d) => {
       if (!ph) ph = ensureResumePlaceholder()
@@ -261,6 +280,7 @@ async function startResume(sid) {
       if (i >= 0) list.splice(i, 1, { ...list[i], ...d })
       else list.push(d)
       ph.tools = [...list]
+      ensureToolSeg(ph, d.id)
     },
     message_delta: (d) => {
       if (!ph) ph = ensureResumePlaceholder()
@@ -541,12 +561,11 @@ async function onSend(text) {
       text,
       {
         reasoning_start: (d) => {
-          // 思考过程以文本流形式累积，渲染为可滚动文本块（避免成百上千条“步骤”堆叠）
-          assistant.reasoning = { summary: d.summary, text: '' }
+          assistant.reasoning = { summary: d.summary }
         },
         reasoning_step: (d) => {
-          if (!assistant.reasoning) assistant.reasoning = { summary: '', text: '' }
-          assistant.reasoning.text += d.detail + '\n'
+          // 思考按行进入 timeline，由 MessageItem 按时间线穿插渲染为 markdown
+          appendThinkLine(assistant, d.detail)
         },
         reasoning_end: () => {},
         tool: (d) => {
@@ -556,6 +575,8 @@ async function onSend(text) {
           if (i >= 0) list.splice(i, 1, { ...list[i], ...d })
           else list.push(d)
           assistant.tools = [...list]
+          // 在时间线上为工具卡占位，保持“思考 → 工具 → 再思考”的发生顺序
+          ensureToolSeg(assistant, d.id)
         },
         message_delta: (d) => {
           assistant.content += d.text

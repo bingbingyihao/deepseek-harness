@@ -1,31 +1,76 @@
 <script setup>
-import { ref, computed, nextTick } from 'vue'
+import { ref, computed } from 'vue'
 import AppIcon from './AppIcon.vue'
 import ToolCallCard from './ToolCallCard.vue'
+import ThinkingChunk from './ThinkingChunk.vue'
 import { renderMarkdown, copyText } from '../utils/markdown.js'
 
 const props = defineProps({
   message: { type: Object, required: true },
 })
 
-const reasoningOpen = ref(false)
 const copied = ref(false)
 const feedback = ref(null) // 'up' | 'down' | null
 
 const isUser = computed(() => props.message.role === 'user')
 const html = computed(() => renderMarkdown(props.message.content))
 
-// 思考内容统一渲染为连续文本（避免逐“步骤”堆叠出成百上千条卡片）：
-// 直播阶段累积在 reasoning.text；历史消息（落库格式）为 reasoning.steps[]
-const thinkingText = computed(() => {
-  const r = props.message.reasoning
-  if (!r) return ''
-  if (typeof r.text === 'string') return r.text.replace(/\n+$/, '')
-  return (r.steps || [])
-    .map((s) => s.detail)
-    .filter((d) => d)
-    .join('\n')
+/**
+ * 把一条助手消息渲染为“时间线片段”（思考 / 工具按发生顺序穿插，正文始终在最后）：
+ * 1. 直播/续播中：使用事件驱动构建的 timeline；
+ * 2. 落库消息：按 reasoning.blocks 引用的 steps 区间与工具索引还原；
+ * 3. 旧数据兜底：整段思考 + 工具卡（保持兼容）。
+ */
+const segments = computed(() => {
+  const m = props.message
+  const tools = m.tools || []
+  const out = []
+  const pushThink = (lines) => {
+    const ls = (lines || []).filter((l) => l && String(l).trim())
+    if (ls.length) out.push({ kind: 'think', lines: ls })
+  }
+
+  // 1) 直播 / 续播
+  if (Array.isArray(m.timeline) && m.timeline.length) {
+    for (const s of m.timeline) {
+      if (s.kind === 'think') pushThink(s.lines)
+      else if (s.kind === 'tool') {
+        const tool = tools.find((t) => String(t.id) === String(s.id))
+        if (tool) out.push({ kind: 'tool', tool })
+      }
+    }
+    return out
+  }
+
+  const r = m.reasoning
+  const steps = (r && Array.isArray(r.steps) ? r.steps : []).map((s) => s.detail)
+
+  // 2) 落库消息：按 blocks 时间线穿插
+  if (r && Array.isArray(r.blocks) && r.blocks.length) {
+    for (const b of r.blocks) {
+      if (b.type === 'think') pushThink(steps.slice(b.from, b.to))
+      else if (b.type === 'tool') {
+        const tool = tools[b.i]
+        if (tool) out.push({ kind: 'tool', tool })
+      }
+    }
+    return out
+  }
+
+  // 3) 旧消息兜底：整段思考 + 工具卡
+  pushThink(steps)
+  tools.forEach((t) => out.push({ kind: 'tool', tool: t }))
+  return out
 })
+
+// 生成期间，正在被追加的最后一个思考片段自动展开
+function isAppendingThink(index) {
+  const seg = segments.value[index]
+  if (!seg || seg.kind !== 'think') return false
+  if (!props.message.streaming) return false
+  if (props.message.content) return false
+  return index === segments.value.length - 1
+}
 
 // 代码块复制（事件委托）
 async function onContentClick(e) {
@@ -50,12 +95,6 @@ async function onCopyMessage() {
     setTimeout(() => (copied.value = false), 1500)
   }
 }
-
-function expandAllTools() {
-  // 简单示意：展开首个工具卡
-  // 实际项目中可通过 provide/inject 或状态管理统一控制
-  reasoningOpen.value = true
-}
 </script>
 
 <template>
@@ -78,36 +117,18 @@ function expandAllTools() {
       <div class="assistant-head">
         <span class="assistant-avatar"><AppIcon name="whale" :size="14" /></span>
         <span class="assistant-model">{{ message.model }}</span>
-        <span class="assistant-reason-time">
-          <AppIcon name="clock" :size="12" /> 思考
-          {{ message.reasoning ? message.reasoning.summary.split(' · ')[1] || '思考中…' : '0s' }}
-        </span>
       </div>
 
-      <!-- 思考折叠 -->
-      <div v-if="message.reasoning" class="reasoning">
-        <button class="reasoning-toggle" @click="reasoningOpen = !reasoningOpen">
-          <AppIcon :name="reasoningOpen ? 'eye-off' : 'eye'" :size="14" class="reasoning-icon" />
-          <span>{{ reasoningOpen ? '隐藏思考过程' : message.reasoning.summary }}</span>
-          <AppIcon
-            :name="reasoningOpen ? 'chevron-up' : 'chevron-down'"
-            :size="14"
-            class="reasoning-chevron"
+      <!-- 时间线片段：思考 / 工具按发生顺序穿插 -->
+      <div v-if="segments.length" class="assistant-timeline">
+        <template v-for="(seg, i) in segments" :key="i">
+          <ThinkingChunk
+            v-if="seg.kind === 'think'"
+            :lines="seg.lines"
+            :auto-open="isAppendingThink(i)"
           />
-        </button>
-        <div v-show="reasoningOpen" class="reasoning-body">
-          <div class="reasoning-text">{{ thinkingText }}</div>
-        </div>
-      </div>
-
-      <!-- 工具调用 -->
-      <div v-if="message.tools?.length" class="tool-list">
-        <div class="tool-list-summary" @click="expandAllTools">
-          <span class="tool-summary-icon"><AppIcon name="wrench" :size="13" /></span>
-          <span>本轮调用 {{ message.tools.length }} 个工具</span>
-          <AppIcon name="chevron-down" :size="13" />
-        </div>
-        <ToolCallCard v-for="(t, i) in message.tools" :key="i" :tool="t" />
+          <ToolCallCard v-else-if="seg.kind === 'tool'" :tool="seg.tool" />
+        </template>
       </div>
 
       <!-- 正文 -->
@@ -232,6 +253,7 @@ function expandAllTools() {
 
 .user-bubble {
   display: flex;
+  align-items: center;
   gap: 10px;
   max-width: 88%;
 }
@@ -274,7 +296,7 @@ function expandAllTools() {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-bottom: 10px;
+  margin-bottom: 8px;
 }
 
 .assistant-avatar {
@@ -303,95 +325,9 @@ function expandAllTools() {
   color: var(--dsw-text-3);
 }
 
-/* 思考 */
-.reasoning {
-  margin-bottom: 8px;
-}
-
-.reasoning-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 12px;
-  border-radius: var(--dsw-radius-md);
-  background: var(--dsw-bg-surface);
-  border: 1px solid var(--dsw-border);
-  font-size: 12.5px;
-  color: var(--dsw-text-2);
-  transition: all 0.15s;
-  user-select: none;
-}
-
-.reasoning-toggle:hover {
-  background: var(--dsw-bg-hover);
-  color: var(--dsw-text-1);
-}
-
-.reasoning-icon {
-  color: var(--dsw-purple);
-}
-
-.reasoning-chevron {
-  color: var(--dsw-text-3);
-}
-
-/* 思考内容：可折叠 + 内部滚动（长思考过程不会被撑破版面） */
-.reasoning-body {
-  margin-top: 8px;
-  max-height: 340px;
-  overflow-y: auto;
-  padding: 12px 14px;
-  border: 1px solid var(--dsw-border);
-  border-left: 3px solid var(--dsw-purple);
-  border-radius: 0 var(--dsw-radius-md) var(--dsw-radius-md) 0;
-  background: rgba(157, 123, 250, 0.05);
-}
-
-.reasoning-text {
-  font-size: 13px;
-  line-height: 1.75;
-  color: var(--dsw-text-2);
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-/* 已停止提示 */
-.stopped-note {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  margin-top: 6px;
-  padding: 3px 10px;
-  border-radius: var(--dsw-radius-pill);
-  background: var(--dsw-amber-soft);
-  color: var(--dsw-amber);
-  font-size: 12px;
-}
-
-/* 工具 */
-.tool-list {
-  margin-bottom: 10px;
-}
-
-.tool-list-summary {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12.5px;
-  color: var(--dsw-text-3);
-  padding: 4px 8px;
-  border-radius: 6px;
-  cursor: pointer;
-  transition: color 0.15s;
-}
-
-.tool-list-summary:hover {
-  color: var(--dsw-text-1);
-}
-
-.tool-summary-icon {
-  color: var(--dsw-green);
-  display: inline-flex;
+/* 时间线片段容器（思考块与工具卡都有各自内部样式与间距） */
+.assistant-timeline {
+  margin-bottom: 4px;
 }
 
 /* 正文 */
@@ -410,6 +346,19 @@ function expandAllTools() {
   50% {
     opacity: 0;
   }
+}
+
+/* 已停止提示 */
+.stopped-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 6px;
+  padding: 3px 10px;
+  border-radius: var(--dsw-radius-pill);
+  background: var(--dsw-amber-soft);
+  color: var(--dsw-amber);
+  font-size: 12px;
 }
 
 /* 交付文件 */
