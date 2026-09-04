@@ -3,18 +3,30 @@ package com.deepseek.harness.business.tool;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.io.IOException;
 import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import org.springframework.stereotype.Component;
 
-/** 写操作工具：在工作区目录内执行 shell 命令（有超时与输出上限）。 */
+/**
+ * 写操作工具：在工作区目录内执行 shell 命令。
+ *
+ * <p>前台执行有超时（默认 30s，最大 120s）与输出上限；对 dev server 等不会结束的常驻命令，
+ * 应设置 {@code background=true} 后台运行——命令立即返回进程号，之后用 {@code process_status} /
+ * {@code process_stop} 查询与停止，避免前台一直阻塞到超时。输出字节先做编码兜底
+ * （Windows 控制台 GBK → UTF-8）再入库/回传。
+ */
 @Component
 public class RunCommandTool implements Tool {
 
     private static final int DEFAULT_TIMEOUT_SEC = 30;
     private static final int MAX_TIMEOUT_SEC = 120;
     private static final int MAX_OUTPUT_CHARS = 20_000;
+
+    private final BackgroundProcessManager backgroundProcessManager;
+
+    public RunCommandTool(BackgroundProcessManager backgroundProcessManager) {
+        this.backgroundProcessManager = backgroundProcessManager;
+    }
 
     @Override
     public String name() {
@@ -23,7 +35,10 @@ public class RunCommandTool implements Tool {
 
     @Override
     public String description() {
-        return "在工作区根目录执行 shell 命令（如 git status、npm test、mvn compile）。" + "返回退出码与输出。注意这是真实命令执行，请谨慎使用。";
+        return "在工作区根目录执行 shell 命令（如 git status、npm test、mvn compile），返回退出码与输出。"
+                + "注意这是真实命令执行，请谨慎使用。若命令是会持续运行不结束的服务/监听类进程（如 dev server、启动后端、tail -f），"
+                + "必须把 background 设为 true：命令将以后台方式启动并立即返回进程号、不会阻塞等待，"
+                + "之后用 process_status 查询日志与运行状态、用 process_stop 停止。";
     }
 
     @Override
@@ -40,10 +55,14 @@ public class RunCommandTool implements Tool {
                 Map.of(
                         "command",
                         Map.of("type", "string", "description", "要执行的 shell 命令"),
-                        "timeout_seconds",
+                        "background",
                         Map.of(
-                                "type", "integer",
-                                "description", "超时秒数（默认 30，最大 120）")),
+                                "type",
+                                "boolean",
+                                "description",
+                                "是否后台运行（默认 false）：dev server 等常驻不结束的命令必须设为 true，否则会前台阻塞直至超时"),
+                        "timeout_seconds",
+                        Map.of("type", "integer", "description", "前台执行超时秒数（默认 30，最大 120；background=true 时忽略）")),
                 "required",
                 java.util.List.of("command"),
                 "additionalProperties",
@@ -56,25 +75,54 @@ public class RunCommandTool implements Tool {
         if (command.isBlank()) {
             return ToolResult.error("command 不能为空");
         }
-        int timeout = args != null && args.get("timeout_seconds") != null
-                ? Math.min(Math.max(args.get("timeout_seconds").asInt(DEFAULT_TIMEOUT_SEC), 1), MAX_TIMEOUT_SEC)
-                : DEFAULT_TIMEOUT_SEC;
         if (ctx.root() == null) {
             return ToolResult.error("当前会话未绑定工作区目录，无法执行命令");
         }
-        String[] cmd = isWindows() ? new String[] {"cmd", "/c", command} : new String[] {"/bin/sh", "-c", command};
+        boolean background = args != null
+                && args.get("background") != null
+                && args.get("background").asBoolean(false);
+        if (background) {
+            return startBackground(command, ctx);
+        }
+        int timeout = args != null && args.get("timeout_seconds") != null
+                ? Math.min(Math.max(args.get("timeout_seconds").asInt(DEFAULT_TIMEOUT_SEC), 1), MAX_TIMEOUT_SEC)
+                : DEFAULT_TIMEOUT_SEC;
+        return runForeground(command, ctx, timeout);
+    }
+
+    /** 后台启动常驻进程：立即返回 pid，不阻塞等待命令结束。 */
+    private ToolResult startBackground(String command, ToolContext ctx) {
+        try {
+            BackgroundProcessManager.Entry entry = backgroundProcessManager.start(command, ctx.root());
+            return ToolResult.ok("已在后台启动命令：" + command + "\npid: " + entry.pid() + "\n工作目录: "
+                    + ctx.root().toAbsolutePath().normalize()
+                    + "\n\n命令已开始执行，输出会持续采集。请调用 process_status(pid=" + entry.pid()
+                    + ") 查看运行状态与最新日志（服务就绪可能需要几秒），确认启动成功后继续；"
+                    + "如不再需要可调用 process_stop(pid=" + entry.pid() + ") 停止。");
+        } catch (IOException e) {
+            return ToolResult.error("启动后台命令失败: " + e.getMessage());
+        }
+    }
+
+    /** 前台执行：等待命令结束（带超时），成功后返回退出码与输出。 */
+    private ToolResult runForeground(String command, ToolContext ctx, int timeout) {
+        String[] cmd = BackgroundProcessManager.isWindows()
+                ? new String[] {"cmd", "/c", command}
+                : new String[] {"/bin/sh", "-c", command};
         try {
             Process process = new ProcessBuilder(cmd)
                     .directory(ctx.root().toFile())
                     .redirectErrorStream(true)
                     .start();
             boolean finished = process.waitFor(timeout, TimeUnit.SECONDS);
-            String output;
             if (!finished) {
+                // 前台超时：连同子进程树一并终止，避免残留进程占用端口/句柄
+                BackgroundProcessManager.killTree(process.pid());
                 process.destroyForcibly();
-                return ToolResult.error("命令执行超时（>" + timeout + "s），已终止：" + command);
+                return ToolResult.error("命令执行超时（>" + timeout + "s），已终止：" + command
+                        + "\n提示：若该命令是 dev server 等常驻服务，请改用 background=true 后台运行。");
             }
-            output = readOutput(process.getInputStream());
+            String output = ConsoleCharsets.decode(readAllBytes(process.getInputStream()));
             int exit = process.exitValue();
             if (output.length() > MAX_OUTPUT_CHARS) {
                 output = output.substring(0, MAX_OUTPUT_CHARS) + "\n…（输出过长，已截断）";
@@ -88,13 +136,9 @@ public class RunCommandTool implements Tool {
         }
     }
 
-    private String readOutput(InputStream in) throws IOException {
+    private byte[] readAllBytes(InputStream in) throws IOException {
         try (in) {
-            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            return in.readAllBytes();
         }
-    }
-
-    private boolean isWindows() {
-        return System.getProperty("os.name", "").toLowerCase().contains("win");
     }
 }

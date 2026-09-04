@@ -16,7 +16,13 @@ const props = defineProps({
   sessions: { type: Array, default: () => [] },
   workspaces: { type: Array, default: () => [] },
 })
-const emit = defineEmits(['select', 'new-session', 'delete', 'delete-many'])
+const emit = defineEmits([
+  'select',
+  'new-session',
+  'new-workspace-session',
+  'delete',
+  'delete-many',
+])
 
 const keyword = ref('')
 // 批量删除选择模式
@@ -154,13 +160,24 @@ async function onDeleteSelected() {
 
       <template v-else>
         <div v-for="g in groups" :key="g.key" class="nav-group">
-          <!-- 工作区分组头（只读展示，点击展开/收起） -->
-          <button class="nav-group-title" :title="g.ws?.path || ''" @click="toggleGroup(g.key)">
-            <AppIcon :name="isCollapsed(g.key) ? 'chevron-right' : 'chevron-down'" :size="14" />
-            <AppIcon name="folder" :size="14" class="ws-header-icon" />
-            <span class="nav-group-label">{{ g.ws ? g.ws.name : '未关联工作区' }}</span>
-            <span class="nav-group-count">{{ g.items.length }}</span>
-          </button>
+          <!-- 工作区分组头（只读展示，点击展开/收起；可快捷在该工作区下新建会话） -->
+          <div class="nav-group-title" :title="g.ws?.path || ''">
+            <button type="button" class="nav-group-toggle" @click="toggleGroup(g.key)">
+              <AppIcon :name="isCollapsed(g.key) ? 'chevron-right' : 'chevron-down'" :size="14" />
+              <AppIcon name="folder" :size="14" class="ws-header-icon" />
+              <span class="nav-group-label">{{ g.ws ? g.ws.name : '未关联工作区' }}</span>
+              <span class="nav-group-count">{{ g.items.length }}</span>
+            </button>
+            <button
+              v-if="g.ws && !selectionMode"
+              type="button"
+              class="nav-group-add"
+              title="在此工作区新建会话"
+              @click.stop="emit('new-workspace-session', g.ws)"
+            >
+              <AppIcon name="plus" :size="13" />
+            </button>
+          </div>
 
           <div v-show="!isCollapsed(g.key)" class="nav-items">
             <div v-if="g.ws?.path" class="ws-path" :title="g.ws.path">
@@ -334,20 +351,65 @@ async function onDeleteSelected() {
 .nav-group-title {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 2px;
   width: 100%;
-  padding: 7px 8px;
+  padding: 1px 4px 1px 8px;
   border-radius: var(--dsw-radius-sm);
   color: var(--dsw-text-2);
   font-size: 13px;
   font-weight: 500;
-  text-align: left;
   transition: all 0.15s;
 }
 
 .nav-group-title:hover {
   background: var(--dsw-bg-hover);
   color: var(--dsw-text-1);
+}
+
+.nav-group-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  padding: 6px 0;
+  border: none;
+  background: none;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  border-radius: var(--dsw-radius-sm);
+}
+
+/* 工作区分组快捷新建会话按钮：悬浮显示 */
+.nav-group-add {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 5px;
+  background: none;
+  font: inherit;
+  color: var(--dsw-text-3);
+  cursor: pointer;
+  flex-shrink: 0;
+  opacity: 0;
+  transition:
+    opacity 0.13s,
+    color 0.13s,
+    background 0.13s;
+}
+
+.nav-group-title:hover .nav-group-add {
+  opacity: 1;
+}
+
+.nav-group-add:hover {
+  color: var(--dsw-accent-hover);
+  background: var(--dsw-accent-softer);
 }
 
 .ws-header-icon {

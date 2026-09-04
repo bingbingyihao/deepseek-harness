@@ -124,7 +124,16 @@ async function init() {
   await Promise.all([refreshSessions(), refreshWorkspaces()])
 
   const uuid = uuidFromUrl()
-  if (!uuid) return // 无 uuid：保持空会话（新会话草稿，等待选文件夹）
+  if (!uuid) {
+    // 首页（无 uuid）：默认加载最近活跃的会话（列表按更新时间倒序，首个即最近）；
+    // 仅在无任何历史会话时才停留在空会话草稿
+    const latest = sessions.value[0]
+    if (latest) {
+      await openSession(latest)
+      return
+    }
+    return // 无历史会话：保持空会话（新会话草稿，等待选文件夹）
+  }
 
   const hit = sessions.value.find((s) => s.uuid === uuid)
   if (hit) {
@@ -149,6 +158,24 @@ function onSelectSession(id) {
 // 新建会话：进入空会话草稿；真正创建发生在用户选好文件夹发出首条消息时
 function onNewSession() {
   resetToEmpty()
+}
+
+/** 在某工作区下快捷新建会话：复用该工作区已绑定的目录直接创建并打开，无需再次选择文件夹。 */
+async function onNewWorkspaceSession(ws) {
+  if (!ws?.path) {
+    showMessage('该工作区未绑定目录，无法直接新建会话', 'error')
+    return
+  }
+  let session
+  try {
+    session = await api.createSession(ws.path)
+  } catch (e) {
+    console.warn('createSession in workspace failed:', e)
+    showMessage(`新建会话失败：${e.message}`, 'error')
+    return
+  }
+  await openSession(session)
+  await Promise.all([refreshSessions(), refreshWorkspaces()])
 }
 
 // 打开文件夹选择器（Composer / 空会话引导均触发此事件）
@@ -326,6 +353,7 @@ onBeforeUnmount(() => {
       :workspaces="workspaces"
       @select="onSelectSession"
       @new-session="onNewSession"
+      @new-workspace-session="onNewWorkspaceSession"
       @delete="onDeleteSession"
       @delete-many="onDeleteSessions"
     />
@@ -345,6 +373,17 @@ onBeforeUnmount(() => {
               工作区由会话承载：选择后绑定到该会话；删除会话后，若没有其他会话使用同一文件夹，工作区会被自动清理。
             </p>
             <button class="ws-welcome-btn" @click="onOpenPicker">选择文件夹…</button>
+          </div>
+
+          <!-- 空会话引导：已在工作区下新建的空会话，直接开始输入即可 -->
+          <div v-else-if="!messageList.length" class="ws-welcome">
+            <div class="ws-welcome-icon">
+              <AppIcon name="folder" :size="34" />
+            </div>
+            <p class="ws-welcome-title">新会话已就绪</p>
+            <p class="ws-welcome-desc">
+              已绑定工作区「{{ currentWorkspace?.name }}」，直接输入指令开始对话。
+            </p>
           </div>
 
           <template v-else>

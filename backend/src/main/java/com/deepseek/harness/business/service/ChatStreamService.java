@@ -355,6 +355,8 @@ public class ChatStreamService {
                 } else if (node.has("command")) {
                     String cmd = node.get("command").asText();
                     shortArgs = cmd.length() > 40 ? cmd.substring(0, 40) + "…" : cmd;
+                } else if (node.has("pid")) {
+                    shortArgs = "pid " + node.get("pid").asText();
                 } else if (node.has("keyword")) {
                     shortArgs = "「" + node.get("keyword").asText() + "」";
                 }
@@ -368,6 +370,8 @@ public class ChatStreamService {
             case "search_files" -> "搜索 " + shortArgs;
             case "edit_file" -> "修改 " + shortArgs;
             case "run_command" -> "执行 " + shortArgs;
+            case "process_status" -> shortArgs.isEmpty() ? "查询后台进程列表" : "查询后台进程 " + shortArgs;
+            case "process_stop" -> "停止后台进程 " + shortArgs;
             case "session_info" -> "查询会话信息";
             default -> name;
         };

@@ -1,0 +1,237 @@
+package com.deepseek.harness.business.tool;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import org.springframework.stereotype.Component;
+
+/**
+ * 后台进程管理：供 {@code run_command(background=true)} 启动不随对话结束的常驻进程
+ * （如 dev server、后端服务），进程输出由守护线程持续采集（按字节滚动保留最近一段），
+ * 退出后记录退出码。由 {@code process_status} / {@code process_stop} 工具查询与停止。
+ *
+ * <p>进程按启动它的工作区根目录隔离：只有同一工作区下的会话才能查看/停止该工作区启动的进程。
+ */
+@Component
+public class BackgroundProcessManager {
+
+    /** 每个进程最多保留的输出字节数（超出丢弃开头）。 */
+    private static final int MAX_LOG_BYTES = 64 * 1024;
+    /** 单次返回给模型的最多日志字符数。 */
+    private static final int MAX_TAIL_CHARS = 12_000;
+
+    private final Map<Long, Entry> byPid = new ConcurrentHashMap<>();
+
+    /** 一个后台进程的运行信息与滚动输出。 */
+    public static final class Entry {
+
+        private final Process process;
+        private final long pid;
+        private final String command;
+        private final String root;
+        private final long startMillis;
+        private final ByteArrayOutputStream log = new ByteArrayOutputStream();
+        private volatile boolean running = true;
+        private volatile int exitCode = -1;
+
+        private Entry(Process process, String command, String root) {
+            this.process = process;
+            this.pid = process.pid();
+            this.command = command;
+            this.root = root;
+            this.startMillis = System.currentTimeMillis();
+        }
+
+        public long pid() {
+            return pid;
+        }
+
+        public String command() {
+            return command;
+        }
+
+        public String root() {
+            return root;
+        }
+
+        public boolean running() {
+            return running;
+        }
+
+        public int exitCode() {
+            return exitCode;
+        }
+
+        public long uptimeSeconds() {
+            return (System.currentTimeMillis() - startMillis) / 1000;
+        }
+
+        synchronized void append(byte[] data, int len) {
+            log.write(data, 0, len);
+            if (log.size() > MAX_LOG_BYTES) {
+                byte[] cur = log.toByteArray();
+                log.reset();
+                log.write(cur, cur.length - MAX_LOG_BYTES, MAX_LOG_BYTES);
+            }
+        }
+
+        synchronized byte[] snapshot() {
+            return log.toByteArray();
+        }
+
+        void exited(int code) {
+            running = false;
+            exitCode = code;
+        }
+    }
+
+    /** 在工作区目录下后台启动命令，立即返回（不阻塞等待命令结束）。 */
+    public Entry start(String command, Path root) throws IOException {
+        String[] cmd = shellCommand(command);
+        Process process = new ProcessBuilder(cmd)
+                .directory(root.toFile())
+                .redirectErrorStream(true)
+                .start();
+        Entry entry =
+                new Entry(process, command, root.toAbsolutePath().normalize().toString());
+        byPid.put(entry.pid(), entry);
+        Thread reader = new Thread(() -> pump(entry, process), "bg-process-" + entry.pid());
+        reader.setDaemon(true);
+        reader.start();
+        return entry;
+    }
+
+    /** 按 pid 查找后台进程；仅当属于同一工作区时才返回，否则返回 null。 */
+    public Entry find(Long pid, Path root) {
+        if (pid == null || root == null) {
+            return null;
+        }
+        Entry entry = byPid.get(pid);
+        if (entry == null) {
+            return null;
+        }
+        return root.toAbsolutePath().normalize().toString().equals(entry.root()) ? entry : null;
+    }
+
+    /** 列出某工作区下的全部后台进程（按 pid 升序）。 */
+    public List<Entry> list(Path root) {
+        if (root == null) {
+            return List.of();
+        }
+        String base = root.toAbsolutePath().normalize().toString();
+        List<Entry> out = new ArrayList<>();
+        for (Entry e : byPid.values()) {
+            if (base.equals(e.root())) {
+                out.add(e);
+            }
+        }
+        out.sort(Comparator.comparingLong(Entry::pid));
+        return out;
+    }
+
+    /** 停止进程（连同其子进程树），并从登记表中移除。 */
+    public void stop(Entry entry) {
+        killTree(entry.pid());
+        entry.process.destroyForcibly();
+        byPid.remove(entry.pid());
+    }
+
+    /** 生成单个进程的状态与日志文本（供 process_status 使用）。 */
+    public String describe(Entry e) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("pid: ").append(e.pid()).append("\n");
+        sb.append("命令: ").append(e.command()).append("\n");
+        sb.append("状态: ")
+                .append(e.running() ? "运行中（已启动 " + uptime(e) + "）" : "已退出（退出码 " + e.exitCode() + "）")
+                .append("\n");
+        if (e.running()) {
+            sb.append("提示: 服务可能需数秒就绪，可稍后再次调用 process_status 查看最新日志。\n");
+        }
+        String tail = ConsoleCharsets.decode(e.snapshot());
+        if (tail.length() > MAX_TAIL_CHARS) {
+            tail = "…（日志较长，仅显示末尾 " + MAX_TAIL_CHARS + " 字符）\n" + tail.substring(tail.length() - MAX_TAIL_CHARS);
+        }
+        sb.append("最新输出:\n").append(tail.isBlank() ? "（暂无输出）" : tail);
+        return sb.toString();
+    }
+
+    /** 生成某工作区全部后台进程的清单文本（供 process_status 无 pid 时使用）。 */
+    public String listText(Path root) {
+        List<Entry> entries = list(root);
+        if (entries.isEmpty()) {
+            return "当前工作区没有后台进程。需要后台运行常驻服务时，请使用 run_command 并把 background 设为 true。";
+        }
+        StringBuilder sb = new StringBuilder("当前工作区共有 " + entries.size() + " 个后台进程：\n");
+        for (Entry e : entries) {
+            sb.append("• pid=")
+                    .append(e.pid())
+                    .append(' ')
+                    .append(e.command())
+                    .append("  [")
+                    .append(e.running() ? "运行中 " + uptime(e) : "已退出（退出码 " + e.exitCode() + "）")
+                    .append("]\n");
+        }
+        sb.append("\n查看某个进程的状态与日志请调用 process_status(pid=...)。");
+        return sb.toString();
+    }
+
+    /** 终止进程树：Windows 用 taskkill /T /F 连同子进程一并结束，避免端口/句柄残留。 */
+    public static void killTree(long pid) {
+        if (isWindows()) {
+            try {
+                new ProcessBuilder("taskkill", "/PID", String.valueOf(pid), "/T", "/F")
+                        .redirectErrorStream(true)
+                        .start()
+                        .waitFor(5, TimeUnit.SECONDS);
+            } catch (IOException | InterruptedException ignored) {
+                // 进程可能已自行退出
+            }
+        }
+    }
+
+    public static boolean isWindows() {
+        return System.getProperty("os.name", "").toLowerCase().contains("win");
+    }
+
+    private static String[] shellCommand(String command) {
+        return isWindows() ? new String[] {"cmd", "/c", command} : new String[] {"/bin/sh", "-c", command};
+    }
+
+    private static String uptime(Entry e) {
+        long s = e.uptimeSeconds();
+        if (s < 60) {
+            return s + " 秒";
+        }
+        if (s < 3600) {
+            return (s / 60) + " 分 " + (s % 60) + " 秒";
+        }
+        return (s / 3600) + " 小时 " + ((s % 3600) / 60) + " 分";
+    }
+
+    private static void pump(Entry entry, Process process) {
+        try (InputStream in = process.getInputStream()) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                entry.append(buf, n);
+            }
+        } catch (IOException ignored) {
+            // 进程被强制终止导致的流关闭，忽略
+        }
+        int code;
+        try {
+            code = process.waitFor();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            code = -1;
+        }
+        entry.exited(code);
+    }
+}
