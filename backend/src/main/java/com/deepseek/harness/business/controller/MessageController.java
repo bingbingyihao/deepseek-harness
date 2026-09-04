@@ -41,6 +41,12 @@ public class MessageController {
         return ApiResult.ok(Map.of("running", chatStreamService.isRunning(sessionId)));
     }
 
+    /** 续播：接入当前正在后台生成的回合（回放已产生事件 + 实时增量），无任务则空流结束。 */
+    @GetMapping(value = "/resume", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public SseEmitter resume(@PathVariable Long sessionId) {
+        return chatStreamService.resume(sessionId);
+    }
+
     /** 发送消息：返回 SSE 事件流（text/event-stream）。 */
     @PostMapping(produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter send(@PathVariable Long sessionId, @Valid @RequestBody SendMessageDTO dto) {

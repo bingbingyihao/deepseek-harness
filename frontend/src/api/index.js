@@ -54,19 +54,8 @@ export const api = {
   updateConfig: (patch) => request('/config', { method: 'PATCH', body: JSON.stringify(patch) }),
 }
 
-// 发送消息并消费 SSE 事件流。handlers 形如 { [eventName]: (data) => void }
-// options.signal 可用于主动中断本次读取（AbortController）
-export async function streamChat(sessionId, content, handlers, options = {}) {
-  const res = await fetch(`${BASE}/sessions/${sessionId}/messages`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ content }),
-    signal: options.signal,
-  })
-  if (!res.ok) {
-    const err = await res.json().catch(() => null)
-    throw new Error(err?.message || `发送失败（${res.status}）`)
-  }
+/** 消费 SSE 响应体，按帧解析后分发到 handlers（形如 { [eventName]: (data) => void }）。 */
+async function readEventStream(res, handlers) {
   if (!res.body) throw new Error('当前环境不支持流式响应')
 
   const reader = res.body.getReader()
@@ -98,4 +87,33 @@ export async function streamChat(sessionId, content, handlers, options = {}) {
       handlers[event]?.(data)
     }
   }
+}
+
+// 发送消息并消费 SSE 事件流。handlers 形如 { [eventName]: (data) => void }
+// options.signal 可用于主动中断本次读取（AbortController）
+export async function streamChat(sessionId, content, handlers, options = {}) {
+  const res = await fetch(`${BASE}/sessions/${sessionId}/messages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content }),
+    signal: options.signal,
+  })
+  if (!res.ok) {
+    const err = await res.json().catch(() => null)
+    throw new Error(err?.message || `发送失败（${res.status}）`)
+  }
+  await readEventStream(res, handlers)
+}
+
+// 续播：若该会话有正在后台生成的回合，接入其事件流（先回放已产生事件，再继续实时增量）；
+// 无进行中任务时立即空流结束。返回的 Promise 在流结束后 resolve。
+export async function resumeChat(sessionId, handlers, options = {}) {
+  const res = await fetch(`${BASE}/sessions/${sessionId}/messages/resume`, {
+    signal: options.signal,
+  })
+  if (!res.ok) {
+    const err = await res.json().catch(() => null)
+    throw new Error(err?.message || `续播失败（${res.status}）`)
+  }
+  await readEventStream(res, handlers)
 }

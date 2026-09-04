@@ -96,6 +96,23 @@ export const handlers = [
     return ok({ running: false })
   }),
 
+  // 续播（mock 无后台生成任务，直接返回空流）
+  http.get(`${BASE}/sessions/:id/messages/resume`, async () => {
+    await delay(80)
+    const empty = new ReadableStream({
+      start(controller) {
+        controller.close()
+      },
+    })
+    return new HttpResponse(empty, {
+      headers: {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive',
+      },
+    })
+  }),
+
   // 发送消息：SSE 流式响应
   http.post(`${BASE}/sessions/:id/messages`, async ({ params, request }) => {
     const body = await request.json().catch(() => ({}))

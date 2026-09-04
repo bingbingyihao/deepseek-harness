@@ -86,16 +86,89 @@ public class ChatStreamService {
             List<Map<String, Object>> callDefs,
             Map<String, Object> usage) {}
 
-    /** 一次对话运行上下文：SSE 连接 + 取消令牌 + 连接状态。 */
+    /**
+     * 一次对话运行上下文：会话维度广播 + 取消令牌。
+     *
+     * <p>支持多个 SSE 客户端（原始发送方 + 断线重连后的续播方）：
+     * 每个事件先追加到 {@code log}（供新客户端回放），再广播给当前存活客户端；
+     * 某一客户端断连不影响其余客户端与后台生成。
+     */
     private static final class Run {
-        final Long sessionId;
-        final SseEmitter emitter;
-        final DeepSeekClient.CancelToken token = new DeepSeekClient.CancelToken();
-        final AtomicBoolean emitterDead = new AtomicBoolean(false);
+        private record SseEvent(String name, Object data) {}
 
-        Run(Long sessionId, SseEmitter emitter) {
+        private static final class Client {
+            final SseEmitter emitter;
+
+            Client(SseEmitter emitter) {
+                this.emitter = emitter;
+            }
+        }
+
+        final Long sessionId;
+        final DeepSeekClient.CancelToken token = new DeepSeekClient.CancelToken();
+        private final AtomicBoolean completed = new AtomicBoolean(false);
+        private final List<Client> clients = new ArrayList<>();
+        private final List<SseEvent> log = new ArrayList<>();
+
+        Run(Long sessionId) {
             this.sessionId = sessionId;
-            this.emitter = emitter;
+        }
+
+        /** 附加新客户端：先回放已产生的事件，随后的广播自动推送给该客户端。 */
+        synchronized void attach(SseEmitter emitter) {
+            if (completed.get()) {
+                completeQuiet(emitter);
+                return;
+            }
+            Client client = new Client(emitter);
+            clients.add(client);
+            for (SseEvent ev : log) {
+                if (!sendTo(client, ev.name(), ev.data())) {
+                    clients.remove(client);
+                    completeQuiet(emitter);
+                    return;
+                }
+            }
+        }
+
+        /** 记录事件并广播给所有存活客户端（同一会话仅一个执行线程写入）。 */
+        synchronized void recordAndSend(String name, Object data) {
+            log.add(new SseEvent(name, data));
+            List<Client> alive = new ArrayList<>(clients.size());
+            for (Client c : clients) {
+                if (sendTo(c, name, data)) {
+                    alive.add(c);
+                }
+            }
+            clients.clear();
+            clients.addAll(alive);
+        }
+
+        /** 结束所有客户端连接（幂等）。 */
+        synchronized void completeAll() {
+            completed.set(true);
+            for (Client c : clients) {
+                completeQuiet(c.emitter);
+            }
+            clients.clear();
+        }
+
+        private static boolean sendTo(Client c, String name, Object data) {
+            try {
+                c.emitter.send(SseEmitter.event().name(name).data(data));
+                return true;
+            } catch (Exception e) {
+                // 客户端连接已断开：移除该客户端，后台生成不受影响
+                return false;
+            }
+        }
+
+        private static void completeQuiet(SseEmitter emitter) {
+            try {
+                emitter.complete();
+            } catch (Exception ignored) {
+                // 已完成/已断开的 emitter 无需处理
+            }
         }
     }
 
@@ -103,7 +176,7 @@ public class ChatStreamService {
         sessionService.require(sessionId);
 
         SseEmitter emitter = new SseEmitter(0L);
-        Run run = new Run(sessionId, emitter);
+        Run run = new Run(sessionId);
         if (activeRuns.putIfAbsent(sessionId, run) != null) {
             // 上一轮生成尚未结束（例如前端刷新后旧任务仍在后台执行）：拒绝，防止并发生成
             throw new BizException(409, "该会话已有生成任务正在执行，请等待完成后再发送");
@@ -118,7 +191,23 @@ public class ChatStreamService {
             completeEmitter(run);
             throw e;
         }
+        run.attach(emitter);
         executor.execute(() -> handle(run));
+        return emitter;
+    }
+
+    /**
+     * 续播：会话存在进行中的生成任务时接入其事件流（先回放已产生事件，再继续实时增量）；
+     * 无进行中任务时立即返回空流结束。
+     */
+    public SseEmitter resume(Long sessionId) {
+        SseEmitter emitter = new SseEmitter(0L);
+        Run run = activeRuns.get(sessionId);
+        if (run == null) {
+            Run.completeQuiet(emitter);
+            return emitter;
+        }
+        run.attach(emitter);
         return emitter;
     }
 
@@ -672,27 +761,15 @@ public class ChatStreamService {
     }
 
     /**
-     * 发送 SSE 事件；连接已断开（前端关闭/刷新）时静默置为不可发送，
-     * 但不会中断后台生成任务，任务仍会继续执行并完成落库。
+     * 发送 SSE 事件：先记录到运行日志（供断线重连后的客户端回放），再广播给存活客户端。
+     * 某个客户端断连不影响后台生成任务，任务仍会继续执行并完成落库。
      */
     private void send(Run run, String name, Object data) {
-        if (run.emitterDead.get()) {
-            return;
-        }
-        try {
-            run.emitter.send(SseEmitter.event().name(name).data(data));
-        } catch (Exception e) {
-            if (run.emitterDead.compareAndSet(false, true)) {
-                log.info("会话 {} 的 SSE 连接已断开，生成任务转为后台继续执行", run.sessionId);
-            }
-        }
+        run.recordAndSend(name, data);
     }
 
+    /** 结束该运行的全部 SSE 客户端连接（幂等）。 */
     private void completeEmitter(Run run) {
-        try {
-            run.emitter.complete();
-        } catch (Exception ignored) {
-            // 已完成/已断开的 emitter 无需处理
-        }
+        run.completeAll();
     }
 }

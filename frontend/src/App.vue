@@ -7,7 +7,7 @@ import Composer from './components/Composer.vue'
 import DirectoryPicker from './components/DirectoryPicker.vue'
 import FeedbackHost from './components/FeedbackHost.vue'
 import AppIcon from './components/AppIcon.vue'
-import { api, streamChat } from './api/index.js'
+import { api, streamChat, resumeChat } from './api/index.js'
 import { showMessage } from './utils/message.js'
 
 const listEl = ref(null)
@@ -22,13 +22,18 @@ const turnStopped = ref(false) // 本轮回合是否被用户手动停止
 const bgRunning = ref(false) // 当前会话是否仍有后台生成任务（刷新/断线重连场景）
 let bgPollTimer = null
 let streamAbort = null // 当前流式请求的中断控制器（停止兜底用）
+const resumeActive = ref(false) // 是否正在通过 resume 续播某个后台生成任务
+let resumeAbort = null
 const pickerOpen = ref(false) // 文件夹选择器（新会话选择工作区用）
 const pendingPath = ref('') // 已选但尚未绑定到会话的文件夹路径
 
-// ---------- 滚动策略：默认自动跟随到底部；用户向上浏览历史时暂停跟随，回到底部后恢复 ----------
+// ---------- 滚动策略：仅“钉在底部”时才自动跟随；用户一旦上滑立即释放，避免和 AI 输出抢滚动条 ----------
+const FOLLOW_PX = 24 // 距底部 ≤ 此值视为钉在底部（新内容自动跟随）
+const JUMP_PX = 160 // 超出此距离才显示“回到底部”按钮
 const autoFollow = ref(true)
 const showJump = ref(false)
-const NEAR_BOTTOM = 120 // 距底部多少以内视为“已在底部”
+let lastUserScroll = 0 // 用户最近一次手动滚动的时刻，用于避免与自动滚动互抢
+let listElReady = null
 
 function scrollToBottom() {
   nextTick(() => {
@@ -41,23 +46,51 @@ function onListScroll() {
   const el = listEl.value
   if (!el) return
   const dist = el.scrollHeight - el.scrollTop - el.clientHeight
-  autoFollow.value = dist <= NEAR_BOTTOM
-  showJump.value = dist > NEAR_BOTTOM
+  autoFollow.value = dist <= FOLLOW_PX
+  showJump.value = dist > JUMP_PX
+  if (autoFollow.value) lastUserScroll = 0 // 回到底部后恢复跟随
+}
+
+// 用户手动上滑（滚轮）时立刻解除跟随，不等 scroll 事件，避免下一帧被强制拉回底部
+function onListWheel(e) {
+  if (e.deltaY < 0) autoFollow.value = false
+  lastUserScroll = Date.now()
+}
+
+function onListTouchStart() {
+  lastUserScroll = Date.now()
+}
+
+function onListPointerDown() {
+  lastUserScroll = Date.now()
 }
 
 function jumpToBottom() {
   autoFollow.value = true
   showJump.value = false
+  lastUserScroll = Date.now()
   nextTick(() => {
     const el = listEl.value
     if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
   })
 }
 
+function bindListEvents() {
+  const el = listEl.value
+  if (!el || listElReady) return
+  listElReady = true
+  el.addEventListener('wheel', onListWheel, { passive: true })
+  el.addEventListener('touchstart', onListTouchStart, { passive: true })
+  el.addEventListener('pointerdown', onListPointerDown, { passive: true })
+}
+
 watch(
   () => messageList.value,
   () => {
-    if (autoFollow.value) scrollToBottom()
+    // 距上次用户操作过近时不强拉（用户在滚动/拖动时 AI 仍在输出也不互抢）
+    if (!autoFollow.value) return
+    if (Date.now() - lastUserScroll < 160) return
+    scrollToBottom()
   },
   { deep: true }
 )
@@ -108,15 +141,16 @@ async function loadMessages(id) {
     // 新加载的会话默认展示最新消息
     autoFollow.value = true
     showJump.value = false
+    lastUserScroll = 0
     scrollToBottom()
-    // 追踪该会话是否仍有后台生成任务（如页面刷新后旧任务在后台继续执行）
-    startBgPoll(id)
+    // 尝试续播该会话的后台生成任务（页面刷新/断线重连场景）
+    startResume(id)
   } finally {
     loading.value = false
   }
 }
 
-// ---------- 后台生成任务追踪：断线/刷新后展示状态并自动刷新到最新 ----------
+// ---------- 后台生成任务追踪：断线/刷新后的降级兜底（resume 续播不可用时轮询） ----------
 function stopBgPoll() {
   if (bgPollTimer) {
     clearInterval(bgPollTimer)
@@ -127,8 +161,10 @@ function stopBgPoll() {
 
 function startBgPoll(sid) {
   stopBgPoll()
+  if (sid !== sessionId.value) return
   const tick = async () => {
-    if (!bgPollTimer || sid !== sessionId.value || sending.value) return
+    if (!bgPollTimer || resumeActive.value) return
+    if (sid !== sessionId.value || sending.value) return
     let running = false
     try {
       running = !!(await api.getCurrentStatus(sid))?.running
@@ -152,8 +188,139 @@ function startBgPoll(sid) {
   tick()
 }
 
+// ---------- resume 续播：把正在后台生成的这一轮“接着展示”（先回放已产生事件，再继续实时增量） ----------
+function stopResume() {
+  if (resumeAbort) {
+    resumeAbort.abort()
+    resumeAbort = null
+  }
+  resumeActive.value = false
+}
+
+function listSignature(list) {
+  return list.map((m) => `${String(m.id)}:${(m.content || '').length}`).join('|')
+}
+
+async function syncIfChanged(sid, preSig) {
+  if (!sid || sid !== sessionId.value) return false
+  try {
+    const { items } = await api.getMessages(sid)
+    if (listSignature(items) !== preSig) {
+      messageList.value = items
+      return true
+    }
+  } catch (e) {
+    // 拉取失败忽略
+  }
+  return false
+}
+
+function ensureResumePlaceholder() {
+  const ph = reactive({
+    id: `r-${Date.now()}`,
+    role: 'assistant',
+    model: 'deepseek-v4-flash',
+    time: hhmm(),
+    content: '',
+    reasoning: null,
+    tools: null,
+    stats: null,
+    deliverables: null,
+    streaming: true,
+    stopped: false,
+  })
+  messageList.value.push(ph)
+  return ph
+}
+
+async function startResume(sid) {
+  stopResume()
+  stopBgPoll()
+  if (!sid || sending.value) return
+  resumeActive.value = true
+  const preSig = listSignature(messageList.value)
+  let ph = null
+  let settled = false
+  const ac = new AbortController()
+  resumeAbort = ac
+
+  const handlers = {
+    reasoning_start: (d) => {
+      if (!ph) ph = ensureResumePlaceholder()
+      ph.reasoning = { summary: d.summary, text: '' }
+    },
+    reasoning_step: (d) => {
+      if (!ph) ph = ensureResumePlaceholder()
+      if (!ph.reasoning) ph.reasoning = { summary: '', text: '' }
+      ph.reasoning.text += d.detail + '\n'
+    },
+    tool: (d) => {
+      if (!ph) ph = ensureResumePlaceholder()
+      const list = ph.tools || []
+      const i = list.findIndex((t) => t.id === d.id)
+      if (i >= 0) list.splice(i, 1, { ...list[i], ...d })
+      else list.push(d)
+      ph.tools = [...list]
+    },
+    message_delta: (d) => {
+      if (!ph) ph = ensureResumePlaceholder()
+      ph.content += d.text
+    },
+    stats: (d) => {
+      if (ph) ph.stats = d
+    },
+    done: () => {
+      settled = true
+      if (ph) ph.streaming = false
+    },
+    stopped: () => {
+      settled = true
+      if (ph) {
+        ph.streaming = false
+        ph.stopped = true
+      }
+    },
+    error: (d) => {
+      settled = true
+      if (ph) {
+        ph.streaming = false
+        ph.content += `\n\n> 出错了：${d.message}`
+      }
+    },
+  }
+
+  try {
+    await resumeChat(sid, handlers, { signal: ac.signal })
+  } catch (e) {
+    // 连接被中止或后端不支持续播：退回轮询兜底
+    if (resumeAbort === ac) startBgPoll(sid)
+  } finally {
+    resumeActive.value = false
+    resumeAbort = null
+    if (!ph) {
+      // 无进行中任务：若 DB 恰好在加载后新增了回复，做一次同步保持一致
+      syncIfChanged(sid, preSig)
+      return
+    }
+    if (settled) {
+      // 正常收到 done/stopped：保留本地完整占位即可
+      refreshSessions()
+      return
+    }
+    // 异常收尾（如被取消/断连）：稍等后端落库后与 DB 对齐，仍未落库则轮询兜底
+    setTimeout(() => {
+      if (sid !== sessionId.value) return
+      syncIfChanged(sid, preSig).then((replaced) => {
+        if (!replaced) startBgPoll(sid)
+      })
+    }, 300)
+  }
+}
+
 /** 打开指定会话并同步地址栏；深链会话不在本地列表时补插，保证分组与标题一致。 */
 async function openSession(session) {
+  stopResume()
+  stopBgPoll()
   sessionId.value = session.id
   pendingPath.value = ''
   if (!sessions.value.some((s) => s.id === session.id)) {
@@ -165,6 +332,7 @@ async function openSession(session) {
 
 /** 回到空会话（新会话草稿）：仅清空本地状态并跳转 /，不创建后端记录。 */
 function resetToEmpty() {
+  stopResume()
   stopBgPoll()
   sessionId.value = null
   pendingPath.value = ''
@@ -322,8 +490,8 @@ async function ensureSession() {
 
 async function onSend(text) {
   if (sending.value) return
-  if (bgRunning.value) {
-    showMessage('上一轮回复仍在后台生成中，完成后会自动展示，请稍候', 'error')
+  if (resumeActive.value || bgRunning.value) {
+    showMessage('上一条回复仍在生成中，完成后即可继续发送', 'error')
     return
   }
   let id
@@ -340,7 +508,9 @@ async function onSend(text) {
   // 每次提问默认开启自动跟随滚动
   autoFollow.value = true
   showJump.value = false
+  lastUserScroll = 0
   stopBgPoll()
+  stopResume()
 
   // 追加用户消息
   messageList.value.push({ id: `u-${Date.now()}`, role: 'user', time, content: text })
@@ -366,51 +536,56 @@ async function onSend(text) {
   streamAbort = ac
 
   try {
-    await streamChat(id, text, {
-      reasoning_start: (d) => {
-        // 思考过程以文本流形式累积，渲染为可滚动文本块（避免成百上千条“步骤”堆叠）
-        assistant.reasoning = { summary: d.summary, text: '' }
+    await streamChat(
+      id,
+      text,
+      {
+        reasoning_start: (d) => {
+          // 思考过程以文本流形式累积，渲染为可滚动文本块（避免成百上千条“步骤”堆叠）
+          assistant.reasoning = { summary: d.summary, text: '' }
+        },
+        reasoning_step: (d) => {
+          if (!assistant.reasoning) assistant.reasoning = { summary: '', text: '' }
+          assistant.reasoning.text += d.detail + '\n'
+        },
+        reasoning_end: () => {},
+        tool: (d) => {
+          // 同一工具会先收到 running 再收到 done，按 id 合并更新
+          const list = assistant.tools || []
+          const i = list.findIndex((t) => t.id === d.id)
+          if (i >= 0) list.splice(i, 1, { ...list[i], ...d })
+          else list.push(d)
+          assistant.tools = [...list]
+        },
+        message_delta: (d) => {
+          assistant.content += d.text
+        },
+        stats: (d) => {
+          assistant.stats = d
+        },
+        done: () => {
+          assistant.streaming = false
+          // 流结束后刷新：会话标题（首条消息自动命名）/ 列表顺序 + 上下文占用
+          refreshSessions()
+          composerEl.value?.refreshContext()
+        },
+        stopped: () => {
+          assistant.streaming = false
+          assistant.stopped = true
+          refreshSessions()
+          composerEl.value?.refreshContext()
+        },
+        error: (d) => {
+          assistant.streaming = false
+          // 用户主动停止导致的断流不应展示为错误
+          if (!turnStopped.value) {
+            assistant.content += `\n\n> 出错了：${d.message}`
+          }
+          composerEl.value?.refreshContext()
+        },
       },
-      reasoning_step: (d) => {
-        if (!assistant.reasoning) assistant.reasoning = { summary: '', text: '' }
-        assistant.reasoning.text += d.detail + '\n'
-      },
-      reasoning_end: () => {},
-      tool: (d) => {
-        // 同一工具会先收到 running 再收到 done，按 id 合并更新
-        const list = assistant.tools || []
-        const i = list.findIndex((t) => t.id === d.id)
-        if (i >= 0) list.splice(i, 1, { ...list[i], ...d })
-        else list.push(d)
-        assistant.tools = [...list]
-      },
-      message_delta: (d) => {
-        assistant.content += d.text
-      },
-      stats: (d) => {
-        assistant.stats = d
-      },
-      done: () => {
-        assistant.streaming = false
-        // 流结束后刷新：会话标题（首条消息自动命名）/ 列表顺序 + 上下文占用
-        refreshSessions()
-        composerEl.value?.refreshContext()
-      },
-      stopped: () => {
-        assistant.streaming = false
-        assistant.stopped = true
-        refreshSessions()
-        composerEl.value?.refreshContext()
-      },
-      error: (d) => {
-        assistant.streaming = false
-        // 用户主动停止导致的断流不应展示为错误
-        if (!turnStopped.value) {
-          assistant.content += `\n\n> 出错了：${d.message}`
-        }
-        composerEl.value?.refreshContext()
-      },
-    }, { signal: ac.signal })
+      { signal: ac.signal }
+    )
     // 后端取消时可能直接结束连接（无 stopped/done 事件），此处兜底复位
     assistant.streaming = false
   } catch (e) {
@@ -456,14 +631,23 @@ function onPopState() {
   if (hit) openSession(hit)
 }
 
-onMounted(() => {
+onMounted(async () => {
   init()
   window.addEventListener('popstate', onPopState)
+  bindListEvents()
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('popstate', onPopState)
   stopBgPoll()
+  stopResume()
+  const el = listEl.value
+  if (el) {
+    el.removeEventListener('wheel', onListWheel)
+    el.removeEventListener('touchstart', onListTouchStart)
+    el.removeEventListener('pointerdown', onListPointerDown)
+  }
+  listElReady = null
 })
 </script>
 
@@ -516,12 +700,7 @@ onBeforeUnmount(() => {
         </div>
         <!-- 用户向上浏览时提供“回到底部”按钮 -->
         <transition name="jump-fade">
-          <button
-            v-if="showJump"
-            class="jump-bottom"
-            title="回到底部"
-            @click="jumpToBottom"
-          >
+          <button v-if="showJump" class="jump-bottom" title="回到底部" @click="jumpToBottom">
             <AppIcon name="chevron-down" :size="18" />
           </button>
         </transition>
