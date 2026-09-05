@@ -1,5 +1,14 @@
 <script setup>
-import { ref, reactive, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
+import {
+  ref,
+  reactive,
+  computed,
+  watch,
+  nextTick,
+  defineAsyncComponent,
+  onMounted,
+  onBeforeUnmount,
+} from 'vue'
 import Sidebar from './components/Sidebar.vue'
 import ChatHeader from './components/ChatHeader.vue'
 import MessageItem from './components/MessageItem.vue'
@@ -9,6 +18,9 @@ import FeedbackHost from './components/FeedbackHost.vue'
 import AppIcon from './components/AppIcon.vue'
 import { api, streamChat, resumeChat } from './api/index.js'
 import { showMessage } from './utils/message.js'
+
+// 文件编辑器（含 monaco）体积较大：按需懒加载，仅在 /editor 新标签页中加载
+const FileEditor = defineAsyncComponent(() => import('./components/FileEditor.vue'))
 
 const listEl = ref(null)
 const composerEl = ref(null)
@@ -108,6 +120,18 @@ const folderPath = computed(() => currentWorkspace.value?.path || pendingPath.va
 const needsFolder = computed(() => !folderPath.value)
 // 仅“已选未绑定”时可更换文件夹；绑定后工作区随会话固定、不可再改
 const folderChangeable = computed(() => !currentWorkspace.value && !!pendingPath.value)
+
+// ---------- 文件编辑器页路由：/editor（新标签页打开，?root= 带入工作区目录） ----------
+const isEditorRoute = computed(() => window.location.pathname.startsWith('/editor'))
+const editorRoot = computed(() => new URLSearchParams(window.location.search).get('root') || '')
+
+/** 右上角「文件编辑器」入口：优先携带当前会话工作区目录，未绑定则打开后自选文件夹。 */
+function openEditor() {
+  const root = folderPath.value
+  const base = location.origin + (import.meta.env.BASE_URL || '/')
+  const url = `${base}editor${root ? `?root=${encodeURIComponent(root)}` : ''}`
+  window.open(url, '_blank')
+}
 
 const headerTitle = computed(() => {
   if (currentSession.value) return currentSession.value.title || '新会话'
@@ -641,8 +665,9 @@ function onStop() {
   }
 }
 
-// 浏览器前进 / 后退时同步路由
+// 浏览器前进 / 后退时同步路由（仅对话页；编辑器新标签页内无导航需求）
 function onPopState() {
+  if (isEditorRoute.value) return
   const uuid = uuidFromUrl()
   if (!uuid) {
     resetToEmpty()
@@ -653,8 +678,12 @@ function onPopState() {
 }
 
 onMounted(async () => {
-  init()
   window.addEventListener('popstate', onPopState)
+  if (isEditorRoute.value) {
+    // 编辑器新标签页：跳过对话初始化
+    return
+  }
+  init()
   bindListEvents()
 })
 
@@ -673,7 +702,9 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="app">
+  <!-- 文件编辑器页：独立新标签页路由 /editor，左右风格沿用全局深浅主题 -->
+  <FileEditor v-if="isEditorRoute" :initial-root="editorRoot" />
+  <div v-else class="app">
     <Sidebar
       :active-session-id="sessionId"
       :sessions="sessions"
@@ -685,7 +716,7 @@ onBeforeUnmount(() => {
       @delete-many="onDeleteSessions"
     />
     <main class="main">
-      <ChatHeader :title="headerTitle" />
+      <ChatHeader :title="headerTitle" @open-editor="openEditor" />
       <div class="chat-scroll">
         <div ref="listEl" class="message-list" @scroll.passive="onListScroll">
           <div class="message-column">
@@ -746,8 +777,9 @@ onBeforeUnmount(() => {
       />
     </main>
     <DirectoryPicker v-model="pickerOpen" @select="onFolderPick" />
-    <FeedbackHost />
   </div>
+  <!-- 全局反馈层（确认弹窗 + 轻提示）：对话页与编辑器页共用 -->
+  <FeedbackHost />
 </template>
 
 <style scoped>

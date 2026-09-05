@@ -13,6 +13,9 @@ const pillGroupEl = ref(null)
 const openMenu = ref(null)
 const theme = ref(getTheme())
 
+// 触发的事件：open-editor（右上角打开文件编辑器新标签页）
+const emit = defineEmits(['open-editor'])
+
 // 下拉菜单可选项的 key 顺序（每个 pill 拥有独立下拉框）
 const menuKeys = ['model', 'preset', 'permission', 'thinking']
 
@@ -84,6 +87,9 @@ function onKeydown(e) {
       </div>
 
       <div class="header-actions">
+        <button class="icon-btn" title="文件编辑器（新标签页）" @click="emit('open-editor')">
+          <AppIcon name="file-code" />
+        </button>
         <button
           class="icon-btn"
           :title="theme === 'dark' ? '切换到浅色主题' : '切换到深色主题'"

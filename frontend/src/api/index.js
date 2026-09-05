@@ -52,6 +52,19 @@ export const api = {
   // 配置
   getConfig: () => request('/config'),
   updateConfig: (patch) => request('/config', { method: 'PATCH', body: JSON.stringify(patch) }),
+
+  // 文件编辑器（root 为工作区根目录绝对路径，所有操作限定在 root 内）
+  // 列出 dir（缺省为 root）下的直接子项
+  getFileList: (root, dir = '') =>
+    request(
+      `/files/list?root=${encodeURIComponent(root)}${dir ? `&dir=${encodeURIComponent(dir)}` : ''}`
+    ),
+  // 读取文本文件内容
+  readFile: (root, path) =>
+    request(`/files/content?root=${encodeURIComponent(root)}&path=${encodeURIComponent(path)}`),
+  // 保存文本文件（UTF-8 覆盖写入）
+  saveFile: (root, path, content) =>
+    request('/files/content', { method: 'PUT', body: JSON.stringify({ root, path, content }) }),
 }
 
 /** 消费 SSE 响应体，按帧解析后分发到 handlers（形如 { [eventName]: (data) => void }）。 */

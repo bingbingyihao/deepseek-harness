@@ -1,0 +1,926 @@
+<script setup>
+// VSCode 风格文件编辑器页（路由 /editor?root=<绝对路径>）：
+// 左侧目录树（懒加载）→ 点击文件打开标签 → Monaco 编辑 → Ctrl+S / 按钮保存
+// 主题跟随全局深浅色（CSS 变量 + monaco dsw-* 主题）
+import { ref, reactive, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
+import AppIcon from './AppIcon.vue'
+import FileTreeNode from './FileTreeNode.vue'
+import DirectoryPicker from './DirectoryPicker.vue'
+import { api } from '../api/index.js'
+import { monaco, editorThemeFor } from '../utils/monaco.js'
+import { getTheme, setTheme } from '../utils/theme.js'
+import { showMessage } from '../utils/message.js'
+import { confirmDialog } from '../utils/modal.js'
+
+const props = defineProps({
+  // 新标签页打开时从 URL query 带入的工作区根目录（绝对路径）；为空则先让用户选文件夹
+  initialRoot: { type: String, default: '' },
+})
+
+// ---------- 目录树状态 ----------
+const root = ref('')
+const rootNode = ref(null)
+const rootLoading = ref(false)
+const rootError = ref('')
+const pickerOpen = ref(false)
+const showHidden = ref(false) // 是否显示隐藏/构建产物目录
+
+// 与 AI 工具一致：默认折叠这些高频大目录，避免误展开造成卡顿
+const NOISE_DIRS = new Set([
+  '.git',
+  '.idea',
+  '.svn',
+  'node_modules',
+  'target',
+  'dist',
+  'build',
+  '.venv',
+  'venv',
+  '__pycache__',
+])
+
+function baseName(path) {
+  const parts = String(path).split(/[\\/]/).filter(Boolean)
+  return parts.length ? parts[parts.length - 1] : path
+}
+
+function toNode(e) {
+  return reactive({
+    name: e.name,
+    path: e.path,
+    dir: e.dir,
+    size: e.size || 0,
+    expanded: false,
+    loading: false,
+    error: '',
+    children: null,
+  })
+}
+
+function filterEntry(e) {
+  if (!e.dir) return true
+  if (NOISE_DIRS.has(e.name)) return showHidden.value
+  if (e.name.startsWith('.')) return showHidden.value
+  return true
+}
+
+/** 加载某个目录节点的直接子节点（FileTreeNode 懒加载调用）。 */
+async function loadDir(node) {
+  const { entries } = await api.getFileList(root.value, node.path)
+  node.children = entries.filter(filterEntry).map(toNode)
+}
+
+function syncUrl(path) {
+  const url = new URL(location.href)
+  if (path) url.searchParams.set('root', path)
+  else url.searchParams.delete('root')
+  history.replaceState(null, '', url.toString())
+}
+
+async function loadRoot(path) {
+  rootLoading.value = true
+  rootError.value = ''
+  try {
+    const { entries } = await api.getFileList(path, '')
+    disposeAllModels()
+    tabs.value = []
+    activePath.value = ''
+    root.value = path
+    const node = toNode({ name: baseName(path), path, dir: true })
+    node.children = entries.filter(filterEntry).map(toNode)
+    node.expanded = true
+    rootNode.value = node
+    syncUrl(path)
+  } catch (e) {
+    rootError.value = e?.message || '无法打开该目录'
+    rootNode.value = null
+    root.value = ''
+  } finally {
+    rootLoading.value = false
+  }
+}
+
+function refreshRoot() {
+  if (root.value) loadRoot(root.value)
+}
+
+function collapseAll() {
+  const walk = (node) => {
+    if (!node.children) return
+    for (const c of node.children) {
+      c.expanded = false
+      walk(c)
+    }
+  }
+  if (rootNode.value) walk(rootNode.value)
+}
+
+function pickRoot(path) {
+  pickerOpen.value = false
+  loadRoot(path)
+}
+
+// ---------- 打开文件与标签 ----------
+const tabs = ref([]) // { path, name, language, content, dirty }
+const activePath = ref('')
+const activeTab = computed(() => tabs.value.find((t) => t.path === activePath.value) || null)
+
+async function openFile(node) {
+  if (!root.value) return
+  const exist = tabs.value.find((t) => t.path === node.path)
+  if (exist) {
+    activePath.value = node.path
+    return
+  }
+  try {
+    const data = await api.readFile(root.value, node.path)
+    tabs.value.push(
+      reactive({
+        path: node.path,
+        name: data.name || baseName(node.path),
+        language: languageFor(node.path),
+        content: data.content || '',
+        dirty: false,
+      })
+    )
+    activePath.value = node.path
+  } catch (e) {
+    showMessage(e?.message || '读取文件失败', 'error')
+  }
+}
+
+function tabUri(tab) {
+  return monaco.Uri.file(tab.path).toString()
+}
+
+function findTabByModel(model) {
+  const uri = model.uri.toString()
+  return tabs.value.find((t) => tabUri(t) === uri) || null
+}
+
+async function closeTab(tab) {
+  if (tab.dirty) {
+    const ok = await confirmDialog({
+      title: '关闭文件',
+      message: `「${tab.name}」有未保存的修改，关闭将丢失这些修改。`,
+      danger: true,
+      confirmText: '放弃修改并关闭',
+    })
+    if (!ok) return
+  }
+  disposeModel(tab.path)
+  const idx = tabs.value.indexOf(tab)
+  if (idx >= 0) tabs.value.splice(idx, 1)
+  if (activePath.value === tab.path) {
+    activePath.value = tabs.value[Math.min(Math.max(idx, 0), tabs.value.length - 1)]?.path || ''
+  }
+}
+
+function reloadActive() {
+  const tab = activeTab.value
+  if (!tab) return
+  if (tab.dirty) {
+    confirmDialog({
+      title: '重新加载',
+      message: `「${tab.name}」有未保存的修改，重新加载将丢失这些修改。`,
+      danger: true,
+      confirmText: '放弃修改并重新加载',
+    }).then((ok) => {
+      if (ok) doReload(tab)
+    })
+    return
+  }
+  doReload(tab)
+}
+
+async function doReload(tab) {
+  try {
+    const data = await api.readFile(root.value, tab.path)
+    disposeModel(tab.path)
+    tab.content = data.content || ''
+    tab.dirty = false
+    if (activePath.value === tab.path) setEditorModel(tab)
+    showMessage(`已重新加载 ${tab.name}`)
+  } catch (e) {
+    showMessage(e?.message || '重新加载失败', 'error')
+  }
+}
+
+// ---------- 保存 ----------
+async function saveActive() {
+  const tab = activeTab.value
+  if (!tab || !editor) return
+  try {
+    const model = editor.getModel()
+    await api.saveFile(root.value, tab.path, model ? model.getValue() : tab.content)
+    tab.dirty = false
+    flashStatus(`已保存 ${tab.name}`)
+  } catch (e) {
+    showMessage(e?.message || '保存失败', 'error')
+  }
+}
+
+const statusText = ref('')
+let statusTimer = null
+function flashStatus(text) {
+  statusText.value = text
+  clearTimeout(statusTimer)
+  statusTimer = setTimeout(() => (statusText.value = ''), 2000)
+}
+
+// ---------- Monaco ----------
+let editor = null
+const models = new Map()
+const editorEl = ref(null)
+const cursor = reactive({ line: 1, col: 1 })
+
+function disposeModel(path) {
+  const m = models.get(path)
+  if (m) {
+    m.dispose()
+    models.delete(path)
+  }
+}
+
+function disposeAllModels() {
+  for (const m of models.values()) m.dispose()
+  models.clear()
+}
+
+function ensureModel(tab) {
+  let m = models.get(tab.path)
+  if (!m) {
+    m = monaco.editor.createModel(tab.content || '', tab.language, monaco.Uri.file(tab.path))
+    models.set(tab.path, m)
+  }
+  return m
+}
+
+function setEditorModel(tab) {
+  const m = ensureModel(tab)
+  editor.setModel(m)
+}
+
+const activeLanguage = computed(() =>
+  activeTab.value ? activeTab.value.language || 'plaintext' : ''
+)
+
+function themeId() {
+  return editorThemeFor(theme.value)
+}
+
+const theme = ref(getTheme())
+
+function applyThemeToEditor() {
+  monaco.editor.setTheme(themeId())
+}
+
+function toggleTheme() {
+  theme.value = theme.value === 'dark' ? 'light' : 'dark'
+  setTheme(theme.value)
+  applyThemeToEditor()
+}
+
+function ensureEditor() {
+  editor = monaco.editor.create(editorEl.value, {
+    theme: themeId(),
+    automaticLayout: true,
+    fontSize: 13,
+    fontFamily: "'SF Mono', 'JetBrains Mono', 'Cascadia Code', Consolas, 'Courier New', monospace",
+    minimap: { enabled: true },
+    scrollBeyondLastLine: false,
+    renderLineHighlight: 'all',
+    smoothScrolling: true,
+    cursorBlinking: 'smooth',
+    padding: { top: 8 },
+    bracketPairColorization: { enabled: true },
+    guides: { bracketPairs: true, indentation: true },
+    stickyScroll: { enabled: false },
+    roundedSelection: false,
+    renderWhitespace: 'none',
+    tabSize: 4,
+  })
+
+  // 内容变化 → 对应标签标记未保存（创建模型 / 切换模型不触发本事件，不会误标）
+  editor.onDidChangeModelContent(() => {
+    const tab = findTabByModel(editor.getModel())
+    if (tab) tab.dirty = true
+  })
+  editor.onDidChangeCursorPosition((e) => {
+    cursor.line = e.position.lineNumber
+    cursor.col = e.position.column
+  })
+  editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => saveActive())
+  editor.addCommand(monaco.KeyMod.Shift | monaco.KeyMod.Alt | monaco.KeyCode.KeyF, () =>
+    formatActive()
+  )
+}
+
+function formatActive() {
+  if (!editor) return
+  editor
+    .getAction('editor.action.formatDocument')
+    .run()
+    .catch(() => showMessage('当前语言暂不支持自动格式化', 'error'))
+}
+
+function onWindowKeydown(e) {
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 's') {
+    e.preventDefault()
+    saveActive()
+  }
+}
+
+function onBeforeUnload(e) {
+  if (tabs.value.some((t) => t.dirty)) {
+    e.preventDefault()
+    e.returnValue = ''
+  }
+}
+
+// ---------- 语言识别（文件名 → monaco language id） ----------
+const EXT_LANG = {
+  js: 'javascript',
+  mjs: 'javascript',
+  cjs: 'javascript',
+  jsx: 'javascript',
+  ts: 'typescript',
+  mts: 'typescript',
+  cts: 'typescript',
+  tsx: 'typescript',
+  vue: 'html',
+  svelte: 'html',
+  html: 'html',
+  htm: 'html',
+  css: 'css',
+  scss: 'scss',
+  less: 'less',
+  json: 'json',
+  jsonc: 'json',
+  java: 'java',
+  py: 'python',
+  md: 'markdown',
+  markdown: 'markdown',
+  xml: 'xml',
+  svg: 'xml',
+  yaml: 'yaml',
+  yml: 'yaml',
+  sh: 'shell',
+  bash: 'shell',
+  zsh: 'shell',
+  sql: 'sql',
+  go: 'go',
+  c: 'c',
+  h: 'c',
+  cpp: 'cpp',
+  cc: 'cpp',
+  cxx: 'cpp',
+  hpp: 'cpp',
+  cs: 'csharp',
+  php: 'php',
+  rb: 'ruby',
+  rs: 'rust',
+  kt: 'kotlin',
+  kts: 'kotlin',
+  swift: 'swift',
+  ini: 'ini',
+  properties: 'ini',
+  conf: 'ini',
+  toml: 'ini',
+}
+
+function languageFor(filePath) {
+  const name = String(filePath).split(/[\\/]/).pop() || ''
+  if (name.toLowerCase() === 'dockerfile') return 'dockerfile'
+  const ext = name.includes('.') ? name.slice(name.lastIndexOf('.') + 1).toLowerCase() : ''
+  return EXT_LANG[ext] || 'plaintext'
+}
+
+// 监听激活文件切换：换模型并让编辑器重新布局
+watch(activePath, async (p) => {
+  if (p) {
+    const tab = tabs.value.find((t) => t.path === p)
+    if (tab) {
+      setEditorModel(tab)
+      await nextTick()
+      editor?.layout()
+    }
+  } else if (editor) {
+    editor.setModel(null)
+  }
+})
+
+// ---------- 生命周期 ----------
+onMounted(async () => {
+  theme.value = getTheme()
+  ensureEditor()
+  window.addEventListener('keydown', onWindowKeydown)
+  window.addEventListener('beforeunload', onBeforeUnload)
+  if (props.initialRoot) {
+    await loadRoot(props.initialRoot)
+  }
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onWindowKeydown)
+  window.removeEventListener('beforeunload', onBeforeUnload)
+  clearTimeout(statusTimer)
+  disposeAllModels()
+  editor?.dispose()
+})
+</script>
+
+<template>
+  <div class="fe">
+    <!-- 活动栏 -->
+    <div class="fe-activity">
+      <button class="fe-activity-btn" title="回到对话" @click="goChat">
+        <AppIcon name="whale" :size="20" />
+      </button>
+      <div class="fe-activity-spacer"></div>
+      <button class="fe-activity-btn active" title="资源管理器">
+        <AppIcon name="file-code" :size="18" />
+      </button>
+      <div class="fe-activity-spacer"></div>
+      <button class="fe-activity-btn" title="切换主题" @click="toggleTheme">
+        <AppIcon :name="theme === 'dark' ? 'moon' : 'sun'" :size="17" />
+      </button>
+    </div>
+
+    <!-- 侧栏：目录树 -->
+    <aside class="fe-side">
+      <div class="fe-side-head">
+        <span class="fe-side-title" :title="root">
+          <AppIcon v-if="root" name="folder-open" :size="13" class="fe-side-title-icon" />
+          {{ root ? baseName(root) : '文件编辑器' }}
+        </span>
+        <div class="fe-side-actions">
+          <button class="fe-side-btn" title="重新加载目录" @click="refreshRoot">
+            <AppIcon name="refresh" :size="14" />
+          </button>
+          <button
+            class="fe-side-btn"
+            :title="showHidden ? '隐藏构建产物/隐藏目录' : '显示构建产物/隐藏目录'"
+            @click="showHidden = !showHidden"
+          >
+            <AppIcon :name="showHidden ? 'eye' : 'eye-off'" :size="14" />
+          </button>
+          <button class="fe-side-btn" title="全部折叠" @click="collapseAll">
+            <AppIcon name="chevrons-up" :size="14" />
+          </button>
+          <button class="fe-side-btn" title="选择文件夹…" @click="pickerOpen = true">
+            <AppIcon name="folder" :size="14" />
+          </button>
+        </div>
+      </div>
+
+      <div class="fe-tree">
+        <div v-if="rootLoading" class="fe-tree-tip">加载中…</div>
+        <div v-else-if="rootError" class="fe-tree-tip fe-tree-error">
+          {{ rootError }}
+          <button class="fe-tree-retry" @click="pickerOpen = true">重新选择文件夹</button>
+        </div>
+        <template v-else-if="rootNode && rootNode.children">
+          <FileTreeNode
+            v-for="c in rootNode.children"
+            :key="c.path"
+            :node="c"
+            :depth="0"
+            :active-path="activePath"
+            :load-dir="loadDir"
+            @open-file="openFile"
+          />
+          <div v-if="rootNode.children.length === 0" class="fe-tree-tip">（空目录）</div>
+        </template>
+        <div v-else class="fe-tree-tip">未选择文件夹，点击右上角文件夹图标开始。</div>
+      </div>
+    </aside>
+
+    <!-- 主区：标签页 + 编辑器 + 状态栏 -->
+    <div class="fe-main">
+      <div v-if="tabs.length" class="fe-tabs">
+        <div
+          v-for="t in tabs"
+          :key="t.path"
+          class="fe-tab"
+          :class="{ active: t.path === activePath, dirty: t.dirty }"
+          :title="t.path"
+          @click="activePath = t.path"
+          @auxclick.middle.prevent="closeTab(t)"
+        >
+          <span v-if="t.dirty" class="fe-tab-dot"></span>
+          <span v-else class="fe-tab-name">{{ t.name }}</span>
+          <button class="fe-tab-close" title="关闭" @click.stop="closeTab(t)">
+            <AppIcon name="x" :size="12" />
+          </button>
+        </div>
+        <div class="fe-tabs-right">
+          <button
+            class="fe-tab-action"
+            title="保存（Ctrl+S）"
+            :disabled="!activeTab || !activeTab.dirty"
+            @click="saveActive"
+          >
+            <AppIcon name="save" :size="14" />
+            保存
+          </button>
+          <button class="fe-tab-action" title="格式化文档（Alt+Shift+F）" @click="formatActive">
+            格式化
+          </button>
+          <button class="fe-tab-action" title="重新加载当前文件" @click="reloadActive">
+            <AppIcon name="refresh" :size="14" />
+          </button>
+        </div>
+      </div>
+
+      <div class="fe-editor-wrap">
+        <div ref="editorEl" class="fe-editor"></div>
+        <div v-if="!activeTab" class="fe-empty">
+          <div class="fe-empty-icon">
+            <AppIcon name="file-code" :size="30" />
+          </div>
+          <p v-if="!root" class="fe-empty-title">选择文件夹后开始编辑</p>
+          <p v-else class="fe-empty-title">在左侧目录中选择文件</p>
+          <p class="fe-empty-desc">
+            {{
+              root
+                ? '点击文件名即可打开（支持 Ctrl+S 保存、多标签页切换）。'
+                : '点击下方按钮选择工作区目录，随后左侧会展示目录树。'
+            }}
+          </p>
+          <button v-if="!root" class="fe-empty-btn" @click="pickerOpen = true">选择文件夹…</button>
+        </div>
+      </div>
+
+      <div class="fe-status">
+        <span class="fe-status-left">{{
+          statusText || (root ? baseName(root) : '未打开文件夹')
+        }}</span>
+        <span class="fe-status-right">
+          <span>UTF-8</span>
+          <span v-if="activeLanguage">{{ activeLanguage.toUpperCase() }}</span>
+          <span v-if="activeTab">Ln {{ cursor.line }}, Col {{ cursor.col }}</span>
+        </span>
+      </div>
+    </div>
+
+    <DirectoryPicker v-model="pickerOpen" @select="pickRoot" />
+  </div>
+</template>
+
+<style scoped>
+.fe {
+  display: flex;
+  height: 100vh;
+  overflow: hidden;
+  background: var(--dsw-bg-base);
+  color: var(--dsw-text-1);
+  font-size: 13px;
+}
+
+/* ===== 活动栏 ===== */
+.fe-activity {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  width: 42px;
+  padding: 8px 0;
+  background: var(--dsw-bg-sidebar);
+  border-right: 1px solid var(--dsw-border);
+  flex-shrink: 0;
+}
+
+.fe-activity-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--dsw-radius-sm);
+  color: var(--dsw-text-3);
+  border-left: 2px solid transparent;
+  transition:
+    color 0.13s,
+    background 0.13s;
+}
+
+.fe-activity-btn:hover {
+  color: var(--dsw-text-1);
+  background: var(--dsw-bg-hover);
+}
+
+.fe-activity-btn.active {
+  color: var(--dsw-accent-hover);
+  border-left-color: var(--dsw-accent);
+}
+
+.fe-activity-spacer {
+  flex: 1;
+  min-height: 4px;
+}
+
+/* ===== 侧栏 ===== */
+.fe-side {
+  display: flex;
+  flex-direction: column;
+  width: 240px;
+  min-width: 180px;
+  background: var(--dsw-bg-surface-2);
+  border-right: 1px solid var(--dsw-border);
+  flex-shrink: 0;
+}
+
+.fe-side-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 8px 7px 12px;
+  border-bottom: 1px solid var(--dsw-border);
+}
+
+.fe-side-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--dsw-text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fe-side-title-icon {
+  color: var(--dsw-amber);
+  flex-shrink: 0;
+}
+
+.fe-side-actions {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  flex-shrink: 0;
+}
+
+.fe-side-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 4px;
+  color: var(--dsw-text-3);
+  transition:
+    color 0.13s,
+    background 0.13s;
+}
+
+.fe-side-btn:hover {
+  color: var(--dsw-text-1);
+  background: var(--dsw-bg-hover);
+}
+
+.fe-tree {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 4px 0 8px;
+}
+
+.fe-tree-tip {
+  padding: 14px 16px;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--dsw-text-3);
+}
+
+.fe-tree-tip.fe-tree-error {
+  color: var(--dsw-red);
+}
+
+.fe-tree-retry {
+  display: block;
+  margin-top: 6px;
+  padding: 4px 10px;
+  border-radius: var(--dsw-radius-sm);
+  border: 1px solid var(--dsw-border-strong);
+  font-size: 12px;
+  color: var(--dsw-text-2);
+  transition: all 0.13s;
+}
+
+.fe-tree-retry:hover {
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-1);
+}
+
+/* ===== 主区 ===== */
+.fe-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--dsw-bg-base);
+}
+
+.fe-tabs {
+  display: flex;
+  align-items: stretch;
+  height: 34px;
+  background: var(--dsw-bg-sidebar);
+  border-bottom: 1px solid var(--dsw-border);
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.fe-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.fe-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 8px 0 12px;
+  font-size: 12px;
+  color: var(--dsw-text-3);
+  border-top: 1px solid transparent;
+  border-right: 1px solid var(--dsw-border);
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+  transition: background 0.12s;
+}
+
+.fe-tab:hover {
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-1);
+}
+
+.fe-tab.active {
+  color: var(--dsw-text-1);
+  background: var(--dsw-bg-surface-2);
+  border-top-color: var(--dsw-accent);
+}
+
+.fe-tab-name {
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fe-tab-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--dsw-text-2);
+  flex-shrink: 0;
+}
+
+.fe-tab-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  color: var(--dsw-text-3);
+  flex-shrink: 0;
+  transition: all 0.12s;
+}
+
+.fe-tab-close:hover {
+  background: var(--dsw-red-soft);
+  color: var(--dsw-red);
+}
+
+.fe-tabs-right {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+  padding: 0 8px;
+  flex-shrink: 0;
+}
+
+.fe-tab-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 4px;
+  font-size: 12px;
+  color: var(--dsw-text-3);
+  transition: all 0.13s;
+}
+
+.fe-tab-action:hover:not(:disabled) {
+  color: var(--dsw-text-1);
+  background: var(--dsw-bg-hover);
+}
+
+.fe-tab-action:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.fe-editor-wrap {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+}
+
+.fe-editor {
+  position: absolute;
+  inset: 0;
+}
+
+.fe-empty {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background: var(--dsw-bg-base);
+  text-align: center;
+}
+
+.fe-empty-icon {
+  width: 64px;
+  height: 64px;
+  border-radius: 18px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--dsw-accent-softer);
+  color: var(--dsw-accent-hover);
+  margin-bottom: 6px;
+}
+
+.fe-empty-title {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.fe-empty-desc {
+  max-width: 380px;
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: var(--dsw-text-3);
+  padding: 0 20px;
+}
+
+.fe-empty-btn {
+  margin-top: 10px;
+  padding: 8px 20px;
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-accent);
+  color: #fff;
+  font-size: 13.5px;
+  transition: all 0.15s;
+}
+
+.fe-empty-btn:hover {
+  background: var(--dsw-accent-hover);
+}
+
+/* ===== 状态栏 ===== */
+.fe-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  height: 22px;
+  padding: 0 12px;
+  font-size: 11.5px;
+  color: var(--dsw-text-3);
+  background: var(--dsw-bg-sidebar);
+  border-top: 1px solid var(--dsw-border);
+  user-select: none;
+}
+
+.fe-status-left {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fe-status-right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+}
+</style>
