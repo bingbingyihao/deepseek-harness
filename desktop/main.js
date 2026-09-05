@@ -25,6 +25,10 @@ let settingsWindow = null
 let errorWindow = null
 let settingsDecision = null // 设置窗口决策的 resolve 回调
 
+// 前端本地服务端口：固定端口使前端页面源（origin）跨启动保持一致，
+// localStorage（如主题偏好）等按源隔离的数据才不会因每次随机端口而丢失。
+const WEB_PORT = 48037
+
 // ---------------- 路径（开发时用仓库内 resources/，打包后用安装目录 resources） ----------------
 function resourcesDir() {
   return app.isPackaged ? process.resourcesPath : path.join(__dirname, 'resources')
@@ -109,6 +113,7 @@ async function startRuntime() {
     webDir: webDir(),
     backendHost: '127.0.0.1',
     backendPort,
+    webPort: WEB_PORT,
   })
   console.log(`[desktop] web http://127.0.0.1:${webPort}/(redirect to -> ${backendPort})`)
   openMainWindow(webPort)
@@ -204,16 +209,37 @@ function closeWindow(win) {
   if (win && !win.isDestroyed()) win.close()
 }
 
+// 应用自身页面（本地回环 http/https）视为“内部地址”，在应用内打开；
+// 其余 http(s) 才是真正的外链，交给系统浏览器。
+function isLocalAppUrl(url) {
+  try {
+    const { protocol, hostname } = new URL(url)
+    if (protocol !== 'http:' && protocol !== 'https:') return false
+    return hostname === '127.0.0.1' || hostname === 'localhost'
+  } catch {
+    return false
+  }
+}
+
 function openExternalLinksInBrowser(win) {
   win.webContents.setWindowOpenHandler(({ url }) => {
+    // 同源 window.open（如“文件编辑器”新标签页）允许在 Electron 内开新窗口
+    if (isLocalAppUrl(url)) {
+      const { width, height } = win.getBounds()
+      return { action: 'allow', overrideBrowserWindowOptions: { width, height } }
+    }
     if (/^https?:/i.test(url)) shell.openExternal(url)
     return { action: 'deny' }
   })
   win.webContents.on('will-navigate', (e, url) => {
-    if (/^https?:/i.test(url)) {
+    if (/^https?:/i.test(url) && !isLocalAppUrl(url)) {
       e.preventDefault()
       shell.openExternal(url)
     }
+  })
+  // 被允许的新窗口同样套用上述外链策略
+  win.webContents.on('did-create-window', (child) => {
+    openExternalLinksInBrowser(child)
   })
 }
 

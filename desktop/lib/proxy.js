@@ -30,9 +30,11 @@ const HOP_BY_HOP = ['connection', 'keep-alive', 'transfer-encoding', 'te', 'trai
  * 本地同源服务：
  *  - 静态文件由 webDir 提供（前端构建产物）
  *  - /api/* 反向代理到后端（流式透传，兼容 SSE）
- * 监听 127.0.0.1 随机空闲端口。
+ * 监听 127.0.0.1。传入 webPort 时优先使用该固定端口（保证前端页面源跨启动稳定，
+ * 否则每次随机端口会让 localStorage 等按源隔离的数据全部失效）；固定端口被占用时
+ * 依次尝试 webPort+1..+9（确定性回退，源依然稳定）。未传 webPort 则随机选空闲端口。
  */
-function startProxyServer({ webDir, backendHost = '127.0.0.1', backendPort }) {
+function startProxyServer({ webDir, backendHost = '127.0.0.1', backendPort, webPort }) {
   return new Promise((resolve, reject) => {
     const server = http.createServer((req, res) => {
       let pathname = '/'
@@ -47,8 +49,32 @@ function startProxyServer({ webDir, backendHost = '127.0.0.1', backendPort }) {
         serveStatic(req, res, pathname)
       }
     })
-    server.on('error', reject)
-    server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port }))
+    const candidates = webPort ? Array.from({ length: 10 }, (_, i) => webPort + i) : [0]
+    let settled = false
+    function fail(err) {
+      if (!settled) {
+        settled = true
+        reject(err)
+      }
+    }
+    function tryListen(i) {
+      if (i >= candidates.length) return fail(new Error('无可用前端端口'))
+      const port = candidates[i]
+      const onError = (err) => {
+        server.off('listening', onListening)
+        if (err.code === 'EADDRINUSE' && port !== 0) return tryListen(i + 1)
+        fail(err)
+      }
+      const onListening = () => {
+        server.off('error', onError)
+        settled = true
+        resolve({ server, port: server.address().port })
+      }
+      server.once('error', onError)
+      server.once('listening', onListening)
+      server.listen(port, '127.0.0.1')
+    }
+    tryListen(0)
   })
 
   function proxyApi(req, res) {
