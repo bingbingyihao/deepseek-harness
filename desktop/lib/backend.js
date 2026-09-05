@@ -1,6 +1,6 @@
 'use strict'
 
-const { spawn, exec } = require('child_process')
+const { spawn, execSync } = require('child_process')
 const fs = require('fs')
 const http = require('http')
 const path = require('path')
@@ -52,9 +52,21 @@ function stopBackend(child) {
   } catch {
     /* ignore */
   }
-  child.kill()
   if (process.platform === 'win32' && child.pid) {
-    exec(`taskkill /pid ${child.pid} /T /F`, { windowsHide: true }, () => {})
+    // 必须先整树 taskkill 再处理根进程：根进程活着时 taskkill /T 才能枚举到整棵子树，
+    // 若先 kill 掉根进程，其后启动的后台子进程（dev server / mvn / java 等）会变孤儿残留。
+    // 用 execSync 同步等待完成，避免 Electron 退出时清理还没执行完。
+    try {
+      execSync(`taskkill /pid ${child.pid} /T /F`, { windowsHide: true, stdio: 'ignore' })
+      return
+    } catch {
+      // 进程可能已自行退出，taskkill 找不到 → 无需再处理
+    }
+  }
+  try {
+    child.kill()
+  } catch {
+    /* ignore */
   }
 }
 

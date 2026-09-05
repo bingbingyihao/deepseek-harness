@@ -47,6 +47,10 @@ if (!app.requestSingleInstanceLock()) {
       mainWindow.focus()
     }
   })
+  // 所有窗口关闭（含编辑器新标签页等子窗口只关剩主窗口的场景）即退出应用，确保触发下面的清理
+  app.on('window-all-closed', () => {
+    app.quit()
+  })
   app.on('before-quit', () => {
     stopBackend(backendProcess)
     backendProcess = null
