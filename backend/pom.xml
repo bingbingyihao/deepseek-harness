@@ -66,6 +66,19 @@
     </dependencies>
 
     <build>
+        <resources>
+            <resource>
+                <directory>src/main/resources</directory>
+            </resource>
+            <!-- 桌面模式下后端通过 spring.sql.init 自动建库建表，需把 schema.sql 放到 classpath 根 -->
+            <resource>
+                <directory>doc</directory>
+                <targetPath>.</targetPath>
+                <includes>
+                    <include>schema.sql</include>
+                </includes>
+            </resource>
+        </resources>
         <plugins>
             <plugin>
                 <groupId>org.springframework.boot</groupId>

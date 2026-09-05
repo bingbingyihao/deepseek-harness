@@ -1,0 +1,31 @@
+appId: com.deepseek.harness
+productName: DeepSeek Harness
+directories:
+  output: dist
+# 使用本地已解压的 Electron（npm install 后存在于 node_modules/electron/dist），避免联网下载
+electronDist: node_modules/electron/dist
+files:
+  - main.js
+  - lib/**/*
+  - boot/**/*
+  - package.json
+extraResources:
+  - from: resources/web
+    to: web
+  - from: resources/server
+    to: server
+asar: true
+win:
+  executableName: deepseek-harness
+  target:
+    - target: nsis
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  shortcutName: DeepSeek Harness
+  artifactName: ${productName}-${version}-setup.${ext}
+npmRebuild: false

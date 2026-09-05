@@ -19,6 +19,15 @@ logs/
 *.log
 
 # ============================================================
+# Desktop packaging (Electron, lives in desktop/)
+# ============================================================
+desktop/node_modules/
+desktop/resources/
+desktop/dist/
+desktop/.test-data/
+desktop/.builder-cache/
+
+# ============================================================
 # Environment files
 # ============================================================
 .env

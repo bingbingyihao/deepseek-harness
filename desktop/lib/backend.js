@@ -1,0 +1,86 @@
+'use strict'
+
+const { spawn, exec } = require('child_process')
+const fs = require('fs')
+const http = require('http')
+const path = require('path')
+
+/** 本机 java 可执行文件：优先 JAVA_HOME，否则依赖 PATH。 */
+function javaExecutable() {
+  if (process.env.JAVA_HOME) return path.join(process.env.JAVA_HOME, 'bin', 'java.exe')
+  return 'java'
+}
+
+/**
+ * 以“桌面模式参数”拉起 Spring Boot 后端：
+ *  - 动态端口
+ *  - 数据源指向本机 MySQL，createDatabaseIfNotExist=true（库不存在自动创建）
+ *  - spring.sql.init 自动执行 classpath:schema.sql（幂等，建表）
+ *  - apiKey 非空时通过环境变量 DEEPSEEK_API_KEY 注入（与现有读取机制一致）
+ */
+function spawnBackend(jar, settings, backendPort, logFile) {
+  fs.mkdirSync(path.dirname(logFile), { recursive: true })
+  const logStream = fs.createWriteStream(logFile, { flags: 'a' })
+  const url =
+    `jdbc:mysql://${settings.mysqlHost}:${settings.mysqlPort}/deepseek_harness` +
+    '?createDatabaseIfNotExist=true&useUnicode=true&characterEncoding=utf8&useSSL=false' +
+    '&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai'
+  const args = [
+    '-jar',
+    jar,
+    `--server.port=${backendPort}`,
+    `--spring.datasource.url=${url}`,
+    `--spring.datasource.username=${settings.mysqlUser}`,
+    `--spring.datasource.password=${settings.mysqlPassword}`,
+    '--spring.sql.init.mode=always',
+    '--spring.sql.init.schema-locations=classpath:schema.sql',
+  ]
+  const env = { ...process.env }
+  if (settings.apiKey) env.DEEPSEEK_API_KEY = settings.apiKey
+  const child = spawn(javaExecutable(), args, { env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+  child.stdout.pipe(logStream)
+  child.stderr.pipe(logStream)
+  child._logStream = logStream
+  return child
+}
+
+/** 终止后端进程（Windows 下连带结束其子进程树）。 */
+function stopBackend(child) {
+  if (!child || child.killed) return
+  try {
+    if (child._logStream) child._logStream.end()
+  } catch {
+    /* ignore */
+  }
+  child.kill()
+  if (process.platform === 'win32' && child.pid) {
+    exec(`taskkill /pid ${child.pid} /T /F`, { windowsHide: true }, () => {})
+  }
+}
+
+function ping(port) {
+  return new Promise((resolve) => {
+    const req = http.get({ host: '127.0.0.1', port, path: '/api/v1/config', timeout: 1500 }, (res) => {
+      res.resume()
+      resolve(res.statusCode >= 200 && res.statusCode < 500)
+    })
+    req.on('timeout', () => {
+      req.destroy()
+      resolve(false)
+    })
+    req.on('error', () => resolve(false))
+  })
+}
+
+/** 轮询后端健康（GET /api/v1/config 有响应即认为就绪），超时或进程退出视为失败。 */
+async function waitBackendReady({ port, child, timeoutMs = 120000 }) {
+  const startedAt = Date.now()
+  while (Date.now() - startedAt < timeoutMs) {
+    if (child.exitCode !== null) return false
+    if (await ping(port)) return true
+    await new Promise((r) => setTimeout(r, 1000))
+  }
+  return false
+}
+
+module.exports = { spawnBackend, stopBackend, waitBackendReady, javaExecutable }

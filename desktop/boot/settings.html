@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>首次启动配置</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 24px 28px;
+      font: 14px/1.6 "Segoe UI", "Microsoft YaHei", sans-serif;
+      color: #222; background: #f6f7f9;
+    }
+    h1 { font-size: 18px; margin: 0 0 6px; }
+    h2 { font-size: 13px; margin: 18px 0 8px; color: #555; }
+    .tip { color: #777; font-size: 12px; margin: 4px 0 0; }
+    label { display: block; margin: 8px 0; }
+    label span { display: inline-block; width: 90px; color: #444; }
+    input {
+      width: 240px; padding: 6px 8px; border: 1px solid #c9ccd1;
+      border-radius: 4px; font: inherit;
+    }
+    .actions { margin-top: 22px; text-align: right; }
+    button {
+      padding: 8px 18px; border-radius: 4px; border: 1px solid #c9ccd1;
+      background: #fff; font: inherit; cursor: pointer; margin-left: 10px;
+    }
+    button.primary { background: #4f6ef7; border-color: #4f6ef7; color: #fff; }
+  </style>
+</head>
+<body>
+  <h1>DeepSeek Harness 首次配置</h1>
+  <p class="tip">以下信息仅保存在本机，用于启动内置服务；不影响本项目其它使用方式。可直接「跳过」用默认值（root / 123456）启动。</p>
+
+  <h2>MySQL 连接</h2>
+  <label><span>主机</span><input id="host" /></label>
+  <label><span>端口</span><input id="port" type="number" /></label>
+  <label><span>用户名</span><input id="user" /></label>
+  <label><span>密码</span><input id="password" type="password" /></label>
+  <p class="tip">应用会自动建库建表（deepseek_harness），无需手动执行脚本。</p>
+
+  <h2>DeepSeek API Key</h2>
+  <label><span>API Key</span><input id="apiKey" placeholder="sk-..." /></label>
+  <p class="tip">留空则沿用本机已配置的 DEEPSEEK_API_KEY 环境变量（如有）。可前往 platform.deepseek.com 获取。</p>
+
+  <div class="actions">
+    <button id="skip">跳过，使用默认配置</button>
+    <button id="quit">退出</button>
+    <button id="save" class="primary">保存并启动</button>
+  </div>
+
+  <script>
+    const $ = (id) => document.getElementById(id)
+    ;(async () => {
+      const s = await window.harness.getSettings()
+      $('host').value = s.mysqlHost
+      $('port').value = s.mysqlPort
+      $('user').value = s.mysqlUser
+      $('password').value = s.mysqlPassword || ''
+      $('apiKey').value = s.apiKey || ''
+      $('save').onclick = () =>
+        window.harness.saveSettings({
+          mysqlHost: $('host').value.trim(),
+          mysqlPort: parseInt($('port').value, 10),
+          mysqlUser: $('user').value.trim(),
+          mysqlPassword: $('password').value,
+          apiKey: $('apiKey').value.trim(),
+        })
+      $('skip').onclick = () => window.harness.skipSettings()
+      $('quit').onclick = () => window.harness.quit()
+    })()
+  </script>
+</body>
+</html>

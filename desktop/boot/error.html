@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>DeepSeek Harness</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 28px 32px;
+      font: 14px/1.7 "Segoe UI", "Microsoft YaHei", sans-serif;
+      color: #222; background: #f6f7f9;
+    }
+    h1 { font-size: 18px; margin: 0 0 12px; }
+    .box {
+      background: #fff; border: 1px solid #e3e5e8; border-radius: 6px;
+      padding: 16px 18px; margin-bottom: 16px;
+    }
+    a { color: #4f6ef7; text-decoration: none; }
+    pre {
+      background: #f2f3f5; border-radius: 4px; padding: 10px; font-size: 12px;
+      white-space: pre-wrap; word-break: break-all; max-height: 160px; overflow: auto;
+    }
+    .actions { text-align: right; }
+    button {
+      padding: 8px 18px; border-radius: 4px; border: 1px solid #c9ccd1;
+      background: #fff; font: inherit; cursor: pointer; margin-left: 10px;
+    }
+    button.primary { background: #4f6ef7; border-color: #4f6ef7; color: #fff; }
+  </style>
+</head>
+<body>
+  <h1>无法启动</h1>
+  <div class="box">
+    <p id="message"></p>
+    <p id="links" style="display:none"></p>
+    <pre id="detail" style="display:none"></pre>
+  </div>
+  <div class="actions">
+    <button id="quit">退出</button>
+    <button id="retry" class="primary">重试</button>
+  </div>
+
+  <script>
+    const q = new URLSearchParams(location.search)
+    const type = q.get('type') || 'other'
+    const detail = q.get('detail') || ''
+    const msg = document.getElementById('message')
+    const links = document.getElementById('links')
+    const pre = document.getElementById('detail')
+
+    const COPY = {
+      'java-missing': {
+        title: '缺少 Java 运行时',
+        text: '未检测到 Java（java 命令不可用）。本应用需要 JDK 17 或更高版本，请安装后重试。',
+        links: [
+          ['Oracle JDK', 'https://www.oracle.com/java/technologies/downloads/'],
+          ['Microsoft OpenJDK', 'https://learn.microsoft.com/java/openjdk/download'],
+        ],
+      },
+      'java-version': {
+        title: 'Java 版本过低',
+        text: '检测到的 Java 版本过旧。本应用需要 JDK 17 或更高版本，请升级后重试。',
+        links: [
+          ['Oracle JDK', 'https://www.oracle.com/java/technologies/downloads/'],
+          ['Microsoft OpenJDK', 'https://learn.microsoft.com/java/openjdk/download'],
+        ],
+      },
+      mysql: {
+        title: '无法连接 MySQL',
+        text: '未能连接到本机 MySQL 服务。请确认 MySQL 已安装并已启动，或通过「文件 → 重新配置」修改连接信息。',
+        links: [['MySQL 下载', 'https://dev.mysql.com/downloads/installer/']],
+      },
+      backend: {
+        title: '后端服务启动失败',
+        text: '内置后端未能正常启动，通常是数据库账号/密码错误或建库建表失败。可通过「文件 → 重新配置」修改连接信息。以下为日志末尾：',
+        links: [],
+      },
+      resource: {
+        title: '缺少运行资源',
+        text: '未找到前端页面或后端 jar。请先在 desktop 目录执行：npm install 与 npm run prepare。',
+        links: [],
+      },
+    }
+
+    const c = COPY[type] || { title: '出错了', text: detail || '发生未知错误，请重试。', links: [] }
+    document.title = 'DeepSeek Harness'
+    const h1 = document.querySelector('h1')
+    h1.textContent = '无法启动：' + c.title
+    msg.textContent = c.text
+    if (c.links.length) {
+      links.style.display = 'block'
+      c.links.forEach(([name, url]) => {
+        const a = document.createElement('a')
+        a.href = url
+        a.target = '_blank'
+        a.rel = 'noopener'
+        a.textContent = '前往官网下载 ' + name
+        a.style.display = 'inline-block'
+        a.style.marginRight = '16px'
+        links.appendChild(a)
+      })
+    }
+    if (detail) {
+      pre.style.display = 'block'
+      pre.textContent = detail
+    }
+    if (type === 'backend' || type === 'mysql') {
+      document.getElementById('configure').style.display = 'inline-block'
+    }
+    document.getElementById('retry').onclick = () => window.harness.retry()
+    document.getElementById('configure').onclick = () => window.harness.configure()
+    document.getElementById('quit').onclick = () => window.harness.quit()
+  </script>
+</body>
+</html>
