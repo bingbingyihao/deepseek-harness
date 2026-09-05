@@ -34,19 +34,35 @@ public class MessageService {
     private final ObjectMapper objectMapper;
 
     /**
-     * 会话消息列表（按发送顺序），仅返回前端可展示的消息：
-     * user 消息 + 最终 assistant 消息（不含 tool_calls 的中间轮次）。
+     * 会话消息列表（按发送顺序）。过程式展示下除 user / 最终 assistant 外，
+     * 还会返回「携带工具调用的 assistant 过程行」（其中的播报文字/思考/工具卡按轮次落库）。
+     * 仅 tool 结果行与「纯工具调用且无任何可见内容」的中间行不返回。
      */
     public List<MessageVO> listBySession(Long sessionId) {
         return messageMapper
                 .selectList(new LambdaQueryWrapper<ChatMessage>()
                         .eq(ChatMessage::getSessionId, sessionId)
-                        .and(w -> w.eq(ChatMessage::getRole, "user")
-                                .or(q -> q.eq(ChatMessage::getRole, "assistant").isNull(ChatMessage::getToolCalls)))
+                        .and(w -> w.eq(ChatMessage::getRole, "user").or(q -> q.eq(ChatMessage::getRole, "assistant")))
                         .orderByAsc(ChatMessage::getId))
                 .stream()
+                .filter(this::isDisplayable)
                 .map(this::toVO)
                 .toList();
+    }
+
+    /**
+     * 该行是否应展示给用户：user 与最终 assistant（无 tool_calls）始终展示；
+     * 含 tool_calls 的过程行仅在带有正文播报 / 思考 / 工具卡时才展示，
+     * 纯中间调用（空内容、无思考、无工具卡）不占位。
+     */
+    private boolean isDisplayable(ChatMessage message) {
+        if (!"assistant".equals(message.getRole())) {
+            return true;
+        }
+        if (isBlank(message.getToolCalls())) {
+            return true;
+        }
+        return !isBlank(message.getContent()) || !isBlank(message.getReasoning()) || !isBlank(message.getTools());
     }
 
     /**
@@ -80,6 +96,14 @@ public class MessageService {
         message.setCreatedAt(LocalDateTime.now());
         messageMapper.insert(message);
         return message;
+    }
+
+    /** 回填某条 assistant 消息的工具卡 JSON（过程行：工具执行完毕后再更新）。 */
+    public void updateTools(Long id, String tools) {
+        ChatMessage message = new ChatMessage();
+        message.setId(id);
+        message.setTools(tools);
+        messageMapper.updateById(message);
     }
 
     /**

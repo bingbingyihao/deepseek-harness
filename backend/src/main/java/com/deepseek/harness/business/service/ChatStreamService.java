@@ -276,7 +276,7 @@ public class ChatStreamService {
         List<Map<String, Object>> messages = messageService.buildLlmMessages(sessionId);
         List<Map<String, Object>> toolDefs = toolRegistry.definitions(capabilitiesFor(permission()));
 
-        // 跨轮次的展示状态
+        // 跨轮次的展示状态（steps 为「当前轮」已产生的思考行，按轮收束后清空）
         StringBuilder reasoningBuf = new StringBuilder();
         StringBuilder streamedText = new StringBuilder();
         List<Map<String, Object>> steps = new ArrayList<>();
@@ -284,16 +284,16 @@ public class ChatStreamService {
         AtomicBoolean reasoningEnded = new AtomicBoolean(false);
         AtomicBoolean messageStarted = new AtomicBoolean(false);
         AtomicLong firstTokenAt = new AtomicLong(-1);
-        List<Map<String, Object>> displayTools = new ArrayList<>();
-        // 每个工具卡完成时已产生的思考步数：用于把思考按“工具穿插”切成时间线块
-        List<Integer> toolStepMarks = new ArrayList<>();
         long toolTotalMs = 0;
         long aggPrompt = 0;
         long aggCompletion = 0;
         long aggCacheHit = 0;
         long aggCacheMiss = 0;
         int rounds = 0;
+        int reasonedSteps = 0; // 累计思考行数（跨过程行，用于会话统计）
+        boolean anyToolDone = false; // 本轮是否至少执行过一次工具
         String finalContent = "";
+        String finalReasoningJson = null; // 最终轮思考（紧贴最终正文展示）
         boolean cancelled = false;
 
         try {
@@ -303,6 +303,8 @@ public class ChatStreamService {
                     throw new DeepSeekClient.CancelledException();
                 }
                 rounds++;
+                // 轮次边界标记：前端据此把实时增量按“模型轮”分组，直播与落库后的过程式展示一致
+                send(run, "round_start", Map.of("index", rounds));
                 ToolRound round = callModel(
                         run,
                         messages,
@@ -319,26 +321,35 @@ public class ChatStreamService {
                 aggCacheHit += longOf(round.usage(), "prompt_cache_hit_tokens");
                 aggCacheMiss += longOf(round.usage(), "prompt_cache_miss_tokens");
 
+                // 收束本轮思考（把未成行的剩余思考补成一步）并切出「本轮思考」片段，
+                // 供按轮次落库：思考紧贴本轮播报与工具，正文与过程真正穿插
+                flushLeftoverReasoning(run, steps, reasoningBuf);
+                List<Map<String, Object>> roundSteps = new ArrayList<>(steps);
+                steps.clear();
+                reasonedSteps += roundSteps.size();
+                String roundReasoningJson = reasoningJson(roundSteps);
+
                 if (round.calls().isEmpty()) {
-                    // 模型直接给出正文：最终轮
+                    // 模型直接给出正文：最终轮（思考片段随最终正文一并保存）
                     finalContent = round.content();
+                    finalReasoningJson = roundReasoningJson;
                     break;
                 }
 
-                // 记录含工具调用的 assistant 轮次（供历史重建）
+                // 记录含工具调用的 assistant 过程行：播报文字/本轮思考已随行保存（供前端过程式展示）
                 String callJson = writeJson(round.callDefs());
-                messageService.save(
+                ChatMessage processRow = messageService.save(
                         sessionId,
                         "assistant",
                         round.content() == null ? "" : round.content(),
                         deepSeekProperties.getModel(),
-                        null,
+                        roundReasoningJson,
                         null,
                         null,
                         null,
                         callJson,
                         null);
-                // assistant 轮次加入本轮消息
+                // assistant 过程行加入本轮模型历史
                 messages.add(Map.of(
                         "role",
                         "assistant",
@@ -347,7 +358,8 @@ public class ChatStreamService {
                         "tool_calls",
                         round.callDefs()));
 
-                // 逐个执行工具并回传结果
+                // 逐个执行工具并回传结果；工具卡逐个回填到该过程行，中断时已执行部分也不丢失
+                List<Map<String, Object>> roundCards = new ArrayList<>();
                 for (int i = 0; i < round.calls().size(); i++) {
                     if (run.token.isCancelled()) {
                         throw new DeepSeekClient.CancelledException();
@@ -361,6 +373,7 @@ public class ChatStreamService {
                     ToolResult result = executeTool(call, toolContext);
                     long toolMs = System.currentTimeMillis() - toolStart;
                     toolTotalMs += toolMs;
+                    anyToolDone = true;
 
                     String detail = result.content() == null ? "" : result.content();
                     String duration = String.format("%.1fs", toolMs / 1000.0);
@@ -373,8 +386,8 @@ public class ChatStreamService {
                     card.put("status", "done");
                     card.put("duration", duration);
                     card.put("detail", detail);
-                    displayTools.add(card);
-                    toolStepMarks.add(steps.size());
+                    roundCards.add(card);
+                    messageService.updateTools(processRow.getId(), fitDbText(writeJson(roundCards)));
 
                     // 落库 tool 结果消息
                     messageService.save(sessionId, "tool", detail, null, null, null, null, null, null, call.id());
@@ -383,7 +396,7 @@ public class ChatStreamService {
                 }
             }
 
-            if (rounds >= MAX_TOOL_ROUNDS && displayTools.isEmpty()) {
+            if (rounds >= MAX_TOOL_ROUNDS && !anyToolDone) {
                 // 极端情况：多轮全是工具调用仍未收敛
                 finalContent = "";
             }
@@ -406,7 +419,7 @@ public class ChatStreamService {
         String content;
         if (cancelled) {
             content = streamedText.toString();
-            if (content.isBlank() && steps.isEmpty() && displayTools.isEmpty()) {
+            if (content.isBlank() && reasonedSteps == 0 && !anyToolDone) {
                 // 尚未产生任何可保存内容（例如刚发出即被中断）
                 completeEmitter(run);
                 return;
@@ -415,7 +428,7 @@ public class ChatStreamService {
                 content = "（生成已中断）";
             }
         } else {
-            content = finalContent.isBlank() && !displayTools.isEmpty()
+            content = finalContent.isBlank() && anyToolDone
                     ? "（本轮通过工具完成操作）"
                     : finalContent.isBlank() ? "（模型未返回内容）" : finalContent;
         }
@@ -427,13 +440,10 @@ public class ChatStreamService {
                 aggCacheMiss,
                 start,
                 firstTokenAt.get(),
-                steps.size(),
+                reasonedSteps,
                 rounds,
                 toolTotalMs,
                 totalMs);
-        String reasoningJson =
-                steps.isEmpty() ? null : fitDbText(writeJson(buildReasoningJson(steps, toolStepMarks, totalMs)));
-        String toolsJson = displayTools.isEmpty() ? null : fitDbText(writeJson(displayTools));
 
         try {
             ChatMessage assistantMsg = messageService.save(
@@ -441,8 +451,8 @@ public class ChatStreamService {
                     "assistant",
                     content,
                     deepSeekProperties.getModel(),
-                    reasoningJson,
-                    toolsJson,
+                    finalReasoningJson,
+                    null,
                     writeJson(statsMap),
                     null,
                     null,
@@ -529,6 +539,22 @@ public class ChatStreamService {
             reasoningEnded.set(true);
             send(run, "reasoning_end", Map.of());
         }
+    }
+
+    /** 轮次边界收束：把缓冲区未成行的思考补成一步（与 reasoningEnd 的区别：不发送 reasoning_end）。 */
+    private void flushLeftoverReasoning(Run run, List<Map<String, Object>> steps, StringBuilder reasoningBuf) {
+        flushReasoning(run, steps, reasoningBuf);
+    }
+
+    /** 单轮思考 JSON（仅 summary+steps，前端将其与同轮正文/工具一并展示）。 */
+    private String reasoningJson(List<Map<String, Object>> steps) {
+        if (steps == null || steps.isEmpty()) {
+            return null;
+        }
+        Map<String, Object> reasoning = new LinkedHashMap<>();
+        reasoning.put("summary", "思考 " + steps.size() + " 步");
+        reasoning.put("steps", steps);
+        return fitDbText(writeJson(reasoning));
     }
 
     private ToolResult executeTool(DeepSeekClient.ToolCallRef call, ToolContext ctx) {
@@ -727,40 +753,6 @@ public class ChatStreamService {
 
     private String formatSec(long ms) {
         return String.format("%.1fs", ms / 1000.0);
-    }
-
-    /**
-     * 组装 reasoning JSON：除 summary/steps 外，附上「时间线块」顺序标记，
-     * 供前端把思考片段与工具卡按发生顺序穿插渲染（而非全部思考堆在顶部）。
-     *
-     * <p>块结构：think = steps[from, to) 的连续思考文本；tool = tools[i] 工具卡；
-     * 按实际发生顺序排列，正文始终位于最后（单独存于 content 字段）。
-     */
-    private Map<String, Object> buildReasoningJson(
-            List<Map<String, Object>> steps, List<Integer> toolStepMarks, long totalMs) {
-        Map<String, Object> reasoning = new LinkedHashMap<>();
-        reasoning.put("summary", "思考 " + steps.size() + " 步 · " + formatSec(totalMs));
-        reasoning.put("steps", steps);
-        List<Map<String, Object>> blocks = new ArrayList<>();
-        int from = 0;
-        int toolIndex = 0;
-        for (int mark : toolStepMarks) {
-            if (mark > from) {
-                blocks.add(Map.of("type", "think", "from", from, "to", mark));
-            }
-            blocks.add(Map.of("type", "tool", "i", toolIndex));
-            if (mark > from) {
-                from = mark;
-            }
-            toolIndex++;
-        }
-        if (steps.size() > from) {
-            blocks.add(Map.of("type", "think", "from", from, "to", steps.size()));
-        }
-        if (!blocks.isEmpty()) {
-            reasoning.put("blocks", blocks);
-        }
-        return reasoning;
     }
 
     /**

@@ -27,10 +27,12 @@ renderer.code = function (token) {
 
 // 转义 Markdown 中的原始 HTML，防止 XSS（渲染结果会通过 v-html 注入）
 renderer.html = function (rawHtml) {
-  return rawHtml.replace(/[&<>"']/g, (c) => {
-    const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }
-    return entities[c]
-  })
+  if (rawHtml.replace instanceof Function) {
+    return rawHtml.replace(/[&<>"']/g, (c) => {
+      const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }
+      return entities[c]
+    })
+  }
 }
 
 marked.use({

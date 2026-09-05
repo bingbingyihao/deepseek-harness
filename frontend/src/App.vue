@@ -225,24 +225,38 @@ function listSignature(list) {
   return list.map((m) => `${String(m.id)}:${(m.content || '').length}`).join('|')
 }
 
-// ---------- 时间线分块：按事件到达顺序构建“思考片段 / 工具卡”，供穿插渲染 ----------
-function ensureTimeline(m) {
-  if (!Array.isArray(m.timeline)) m.timeline = []
-}
-
-function appendThinkLine(m, line) {
-  if (!line) return
-  ensureTimeline(m)
-  const last = m.timeline[m.timeline.length - 1]
-  if (!last || last.kind !== 'think') m.timeline.push({ kind: 'think', lines: [] })
-  m.timeline[m.timeline.length - 1].lines.push(line)
-}
-
-function ensureToolSeg(m, id) {
-  ensureTimeline(m)
-  if (!m.timeline.some((s) => s.kind === 'tool' && String(s.id) === String(id))) {
-    m.timeline.push({ kind: 'tool', id })
+// ---------- 直播过程行：按 SSE round_start 把每轮模型增量归组成一行（思考/播报/工具） ----------
+// 使直播与落库后的“过程式消息”结构一致：每行 = 本轮思考 → 播报正文 → 本轮工具卡
+function ensureStreamRow(m) {
+  if (!Array.isArray(m.rows)) m.rows = []
+  let row = m.rows[m.rows.length - 1]
+  if (!row || row.closed) {
+    row = reactive({ closed: false, think: [], text: '', tools: [] })
+    m.rows.push(row)
   }
+  return row
+}
+
+// 每轮模型调用开始前：收束上一轮的行，新一轮事件进新行
+function beginStreamRound(m) {
+  if (Array.isArray(m.rows) && m.rows.length) m.rows[m.rows.length - 1].closed = true
+  ensureStreamRow(m)
+}
+
+function pushThinkLine(m, line) {
+  if (!line) return
+  ensureStreamRow(m).think.push(line)
+}
+
+function pushStreamText(m, text) {
+  ensureStreamRow(m).text += text
+}
+
+function pushStreamTool(m, tool) {
+  const row = ensureStreamRow(m)
+  const i = row.tools.findIndex((t) => String(t.id) === String(tool.id))
+  if (i >= 0) row.tools.splice(i, 1, { ...row.tools[i], ...tool })
+  else row.tools.push(tool)
 }
 
 async function syncIfChanged(sid, preSig) {
@@ -289,26 +303,25 @@ async function startResume(sid) {
   resumeAbort = ac
 
   const handlers = {
+    round_start: () => {
+      if (!ph) ph = ensureResumePlaceholder()
+      beginStreamRound(ph)
+    },
     reasoning_start: (d) => {
       if (!ph) ph = ensureResumePlaceholder()
       ph.reasoning = { summary: d.summary }
     },
     reasoning_step: (d) => {
       if (!ph) ph = ensureResumePlaceholder()
-      appendThinkLine(ph, d.detail)
+      pushThinkLine(ph, d.detail)
     },
     tool: (d) => {
       if (!ph) ph = ensureResumePlaceholder()
-      const list = ph.tools || []
-      const i = list.findIndex((t) => t.id === d.id)
-      if (i >= 0) list.splice(i, 1, { ...list[i], ...d })
-      else list.push(d)
-      ph.tools = [...list]
-      ensureToolSeg(ph, d.id)
+      pushStreamTool(ph, d)
     },
     message_delta: (d) => {
       if (!ph) ph = ensureResumePlaceholder()
-      ph.content += d.text
+      pushStreamText(ph, d.text)
     },
     stats: (d) => {
       if (ph) ph.stats = d
@@ -347,7 +360,8 @@ async function startResume(sid) {
       return
     }
     if (settled) {
-      // 正常收到 done/stopped：保留本地完整占位即可
+      // 续播收尾：改用服务端落库的过程式消息展示，保证与刷新后一致
+      await syncMessagesToServer(sid)
       refreshSessions()
       return
     }
@@ -392,6 +406,20 @@ async function refreshSessions() {
     sessions.value = items
   } catch (e) {
     console.warn('getSessions failed:', e)
+  }
+}
+
+/** 回复结束后用服务端落库的消息替换本地占位：过程式行（思考/播报/工具逐轮）以真实顺序展示。 */
+async function syncMessagesToServer(sid) {
+  if (!sid || sid !== sessionId.value) return
+  try {
+    const { items } = await api.getMessages(sid)
+    messageList.value = items
+    autoFollow.value = true
+    showJump.value = false
+    scrollToBottom()
+  } catch (e) {
+    console.warn('syncMessagesToServer failed:', e)
   }
 }
 
@@ -578,43 +606,43 @@ async function onSend(text) {
   sending.value = true
   const ac = new AbortController()
   streamAbort = ac
+  let settledBy = '' // 收到 done/stopped 事件时记录，决定结束后是否用服务端消息替换占位
 
   try {
     await streamChat(
       id,
       text,
       {
+        round_start: () => {
+          beginStreamRound(assistant)
+        },
         reasoning_start: (d) => {
           assistant.reasoning = { summary: d.summary }
         },
         reasoning_step: (d) => {
-          // 思考按行进入 timeline，由 MessageItem 按时间线穿插渲染为 markdown
-          appendThinkLine(assistant, d.detail)
+          // 思考行进入“当前轮”过程行，直播即可看到思考与工具/正文穿插
+          pushThinkLine(assistant, d.detail)
         },
         reasoning_end: () => {},
         tool: (d) => {
-          // 同一工具会先收到 running 再收到 done，按 id 合并更新
-          const list = assistant.tools || []
-          const i = list.findIndex((t) => t.id === d.id)
-          if (i >= 0) list.splice(i, 1, { ...list[i], ...d })
-          else list.push(d)
-          assistant.tools = [...list]
-          // 在时间线上为工具卡占位，保持“思考 → 工具 → 再思考”的发生顺序
-          ensureToolSeg(assistant, d.id)
+          // 同一工具会先收到 running 再收到 done，按 id 合并到当前轮
+          pushStreamTool(assistant, d)
         },
         message_delta: (d) => {
-          assistant.content += d.text
+          pushStreamText(assistant, d.text)
         },
         stats: (d) => {
           assistant.stats = d
         },
         done: () => {
+          settledBy = 'done'
           assistant.streaming = false
           // 流结束后刷新：会话标题（首条消息自动命名）/ 列表顺序 + 上下文占用
           refreshSessions()
           composerEl.value?.refreshContext()
         },
         stopped: () => {
+          settledBy = 'stopped'
           assistant.streaming = false
           assistant.stopped = true
           refreshSessions()
@@ -624,7 +652,7 @@ async function onSend(text) {
           assistant.streaming = false
           // 用户主动停止导致的断流不应展示为错误
           if (!turnStopped.value) {
-            assistant.content += `\n\n> 出错了：${d.message}`
+            pushStreamText(assistant, `\n\n> 出错了：${d.message}`)
           }
           composerEl.value?.refreshContext()
         },
@@ -633,6 +661,10 @@ async function onSend(text) {
     )
     // 后端取消时可能直接结束连接（无 stopped/done 事件），此处兜底复位
     assistant.streaming = false
+    if (settledBy) {
+      // 以服务端落库的过程式消息替换本地占位，展示逐轮“思考/播报/工具”的真实顺序
+      await syncMessagesToServer(id)
+    }
   } catch (e) {
     assistant.streaming = false
     if (!turnStopped.value) {
@@ -746,7 +778,12 @@ onBeforeUnmount(() => {
             </div>
 
             <template v-else>
-              <MessageItem v-for="m in messageList" :key="m.id" :message="m" />
+              <MessageItem
+                v-for="(m, i) in messageList"
+                :key="m.id"
+                :message="m"
+                :show-head="i === 0 || messageList[i - 1]?.role !== 'assistant'"
+              />
             </template>
           </div>
         </div>

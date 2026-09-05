@@ -7,6 +7,8 @@ import { renderMarkdown, copyText } from '../utils/markdown.js'
 
 const props = defineProps({
   message: { type: Object, required: true },
+  // 是否为同一条助手回复的后续过程行（连续 assistant 消息）：隐藏重复的消息头
+  showHead: { type: Boolean, default: true },
 })
 
 const copied = ref(false)
@@ -14,6 +16,47 @@ const feedback = ref(null) // 'up' | 'down' | null
 
 const isUser = computed(() => props.message.role === 'user')
 const html = computed(() => renderMarkdown(props.message.content))
+
+// 单轮思考行（新过程行：reasoning 仅存本轮的 summary+steps）
+const reasoningDetailLines = computed(() => {
+  const r = props.message.reasoning
+  const steps = r && Array.isArray(r.steps) ? r.steps : []
+  return steps.map((s) => s.detail).filter(Boolean)
+})
+const toolsList = computed(() => props.message.tools || [])
+// 直播/续播中由 SSE round_start 归组的“过程行”：{ think[], text, tools[] }
+const hasRows = computed(
+  () =>
+    Array.isArray(props.message.rows) &&
+    props.message.rows.some(
+      (r) => (r.think && r.think.length) || r.text || (r.tools && r.tools.length)
+    )
+)
+const lastRowIndex = computed(() =>
+  Array.isArray(props.message.rows) ? props.message.rows.length - 1 : -1
+)
+function mdFor(text) {
+  return renderMarkdown(text || '')
+}
+const hasBlocks = computed(
+  () =>
+    props.message.reasoning &&
+    Array.isArray(props.message.reasoning.blocks) &&
+    props.message.reasoning.blocks.length > 0
+)
+const hasLiveTimeline = computed(
+  () => Array.isArray(props.message.timeline) && props.message.timeline.length > 0
+)
+
+/**
+ * 过程式轮次行：带工具调用的 assistant 过程行（stats 为空），
+ * 渲染顺序为「本轮思考 → 本轮播报正文 → 本轮工具卡」。
+ * 旧版聚合消息（stats 存在且携带全部工具卡）继续走下方的时间线/兜底渲染，保证历史消息不变。
+ */
+const roundRow = computed(
+  () =>
+    !hasLiveTimeline.value && !hasBlocks.value && toolsList.value.length > 0 && !props.message.stats
+)
 
 /**
  * 把一条助手消息渲染为“时间线片段”（思考 / 工具按发生顺序穿插，正文始终在最后）：
@@ -98,7 +141,13 @@ async function onCopyMessage() {
 </script>
 
 <template>
-  <div class="message" :class="isUser ? 'message-user' : 'message-assistant'">
+  <div
+    class="message"
+    :class="[
+      isUser ? 'message-user' : 'message-assistant',
+      { 'message-grouped': !isUser && !showHead },
+    ]"
+  >
     <!-- ===== 用户消息 ===== -->
     <template v-if="isUser">
       <div class="user-bubble">
@@ -113,30 +162,64 @@ async function onCopyMessage() {
 
     <!-- ===== 助手消息 ===== -->
     <template v-else>
-      <!-- 头部：模型标识 -->
-      <div class="assistant-head">
+      <!-- 头部：模型标识（同一回复的连续过程行隐藏重复头部） -->
+      <div v-if="showHead" class="assistant-head">
         <span class="assistant-avatar"><AppIcon name="whale" :size="14" /></span>
         <span class="assistant-model">{{ message.model }}</span>
       </div>
 
-      <!-- 时间线片段：思考 / 工具按发生顺序穿插 -->
-      <div v-if="segments.length" class="assistant-timeline">
-        <template v-for="(seg, i) in segments" :key="i">
+      <!-- ===== 直播/续播：按轮次过程行实时渲染（与落库后的过程式消息一致） ===== -->
+      <template v-if="hasRows">
+        <div v-for="(row, ri) in message.rows" :key="ri" class="live-round">
           <ThinkingChunk
-            v-if="seg.kind === 'think'"
-            :lines="seg.lines"
-            :auto-open="isAppendingThink(i)"
+            v-if="row.think && row.think.length"
+            :lines="row.think"
+            :auto-open="message.streaming && ri === lastRowIndex && !row.text"
           />
-          <ToolCallCard v-else-if="seg.kind === 'tool'" :tool="seg.tool" />
-        </template>
-      </div>
+          <div v-if="row.text" class="assistant-body">
+            <!-- eslint-disable-next-line vue/no-v-html -->
+            <div class="md" @click="onContentClick" v-html="mdFor(row.text)"></div>
+            <span v-if="message.streaming && ri === lastRowIndex" class="stream-cursor">▍</span>
+          </div>
+          <div v-if="row.tools && row.tools.length" class="round-tools">
+            <ToolCallCard v-for="(t, ti) in row.tools" :key="t.id || ti" :tool="t" />
+          </div>
+        </div>
+      </template>
 
-      <!-- 正文 -->
-      <div class="assistant-body">
-        <!-- eslint-disable-next-line vue/no-v-html -->
-        <div class="md" @click="onContentClick" v-html="html"></div>
-        <span v-if="message.streaming" class="stream-cursor">▍</span>
-      </div>
+      <!-- ===== 过程式轮次行：本轮思考 → 播报正文 → 本轮工具卡 ===== -->
+      <template v-else-if="roundRow">
+        <ThinkingChunk v-if="reasoningDetailLines.length" :lines="reasoningDetailLines" />
+        <div v-if="message.content" class="assistant-body">
+          <!-- eslint-disable-next-line vue/no-v-html -->
+          <div class="md" @click="onContentClick" v-html="html"></div>
+          <span v-if="message.streaming" class="stream-cursor">▍</span>
+        </div>
+        <div class="round-tools">
+          <ToolCallCard v-for="(t, ti) in toolsList" :key="t.id || ti" :tool="t" />
+        </div>
+      </template>
+
+      <!-- ===== 旧格式/聚合时间线：思考与工具按时间线穿插，正文整体在最后 ===== -->
+      <template v-else>
+        <div v-if="segments.length" class="assistant-timeline">
+          <template v-for="(seg, i) in segments" :key="i">
+            <ThinkingChunk
+              v-if="seg.kind === 'think'"
+              :lines="seg.lines"
+              :auto-open="isAppendingThink(i)"
+            />
+            <ToolCallCard v-else-if="seg.kind === 'tool'" :tool="seg.tool" />
+          </template>
+        </div>
+
+        <!-- 正文 -->
+        <div class="assistant-body">
+          <!-- eslint-disable-next-line vue/no-v-html -->
+          <div class="md" @click="onContentClick" v-html="html"></div>
+          <span v-if="message.streaming" class="stream-cursor">▍</span>
+        </div>
+      </template>
 
       <!-- 已停止提示 -->
       <div v-if="message.stopped" class="stopped-note">
@@ -164,8 +247,8 @@ async function onCopyMessage() {
         </div>
       </div>
 
-      <!-- 操作行 -->
-      <div class="message-actions">
+      <!-- 操作行（过程轮次行精简，不重复展示） -->
+      <div v-if="!roundRow" class="message-actions">
         <button
           class="msg-action"
           :class="{ active: copied }"
@@ -330,9 +413,31 @@ async function onCopyMessage() {
   margin-bottom: 4px;
 }
 
+/* 过程式轮次行的工具卡容器：紧贴上方播报正文 */
+.round-tools {
+  display: flex;
+  flex-direction: column;
+  margin-top: 6px;
+}
+
+/* 直播中的逐轮过程行：行间用细虚线分隔，体现“一轮接一轮”的节奏 */
+.live-round + .live-round {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--dsw-border);
+}
+
+/* 同一条回复的连续过程行：压缩行距、隐藏消息头后保持连续感 */
+.message-grouped,
+.message-assistant {
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
 /* 正文 */
 .assistant-body {
   padding-right: 4px;
+  margin-top: 12px;
 }
 
 .stream-cursor {
