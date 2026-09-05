@@ -9,9 +9,11 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -153,7 +155,84 @@ public class MessageService {
                 }
             }
         }
-        return messages;
+        return sanitizeToolSequences(sessionId, messages);
+    }
+
+    /**
+     * 净化发给模型的消息序列：跳过「不完整」的工具调用记录。
+     *
+     * <p>会话若在工具调用中途被中断（用户停止 / 进程崩溃），数据库中可能残留
+     * 「带 tool_calls 的 assistant 消息后缺少对应的 role=tool 响应」的孤立记录。
+     * OpenAI 兼容接口要求 assistant(tool_calls) 之后必须紧跟覆盖全部 tool_call_id 的
+     * tool 消息，直接透传会返回 400（insufficient tool messages following tool_calls）。
+     * 此处对该类不完整序列（assistant 及紧随其后的 tool 消息）整体跳过，仅影响本轮
+     * 模型上下文，不删除已展示的历史消息。
+     */
+    private List<Map<String, Object>> sanitizeToolSequences(Long sessionId, List<Map<String, Object>> messages) {
+        if (messages.size() <= 1) {
+            return messages;
+        }
+        List<Map<String, Object>> clean = new ArrayList<>(messages.size());
+        clean.add(messages.get(0)); // system 提示
+        int i = 1;
+        while (i < messages.size()) {
+            Map<String, Object> msg = messages.get(i);
+            if (!isAssistantWithToolCalls(msg)) {
+                if ("tool".equals(roleOf(msg))) {
+                    // 孤立 tool 消息（前序 assistant(tool_calls) 缺失/已被跳过）：无法挂载，丢弃
+                    log.warn("会话 {} 存在孤立的 tool 消息（tool_call_id={}），已从模型上下文中跳过", sessionId, msg.get("tool_call_id"));
+                } else {
+                    clean.add(msg);
+                }
+                i++;
+                continue;
+            }
+            // assistant(tool_calls)：收集其要求回应的 id 与紧随其后的连续 tool 消息
+            Set<String> expected = new HashSet<>();
+            for (Object c : (List<?>) msg.get("tool_calls")) {
+                if (c instanceof Map<?, ?> call && call.get("id") != null) {
+                    expected.add(String.valueOf(call.get("id")));
+                }
+            }
+            Set<String> responded = new HashSet<>();
+            List<Map<String, Object>> toolMsgs = new ArrayList<>();
+            int j = i + 1;
+            while (j < messages.size() && "tool".equals(roleOf(messages.get(j)))) {
+                Map<String, Object> toolMsg = messages.get(j);
+                toolMsgs.add(toolMsg);
+                if (toolMsg.get("tool_call_id") != null) {
+                    responded.add(String.valueOf(toolMsg.get("tool_call_id")));
+                }
+                j++;
+            }
+            if (!expected.isEmpty() && responded.containsAll(expected)) {
+                clean.add(msg);
+                clean.addAll(toolMsgs);
+            } else {
+                log.warn(
+                        "会话 {} 存在不完整的工具调用记录（需响应 {} 个，实际 {} 个），" + "已跳过该 assistant 及 {} 条 tool 消息以兼容上游接口",
+                        sessionId,
+                        expected.size(),
+                        responded.size(),
+                        toolMsgs.size());
+            }
+            i = j;
+        }
+        return clean;
+    }
+
+    /** 判断是否为带 tool_calls 的 assistant 消息。 */
+    private boolean isAssistantWithToolCalls(Map<String, Object> msg) {
+        if (!"assistant".equals(roleOf(msg))) {
+            return false;
+        }
+        Object toolCalls = msg.get("tool_calls");
+        return toolCalls instanceof List<?> calls && !calls.isEmpty();
+    }
+
+    private String roleOf(Map<String, Object> msg) {
+        Object role = msg.get("role");
+        return role == null ? "" : String.valueOf(role);
     }
 
     private MessageVO toVO(ChatMessage message) {

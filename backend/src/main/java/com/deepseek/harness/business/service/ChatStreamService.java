@@ -54,7 +54,7 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 @Slf4j
 public class ChatStreamService {
 
-    private static final int MAX_TOOL_ROUNDS = 6;
+    private static final int MAX_TOOL_ROUNDS = 200;
 
     /**
      * reasoning / tools 存库 JSON 的兜底上限（bytes）。

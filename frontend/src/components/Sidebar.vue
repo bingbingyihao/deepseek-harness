@@ -484,17 +484,6 @@ async function onDeleteSelected() {
   color: var(--dsw-text-1);
 }
 
-.nav-item.active::before {
-  content: '';
-  position: absolute;
-  left: -10px;
-  top: 7px;
-  bottom: 7px;
-  width: 3px;
-  border-radius: 3px;
-  background: var(--dsw-accent);
-}
-
 .nav-item-icon {
   color: var(--dsw-text-3);
   flex-shrink: 0;
