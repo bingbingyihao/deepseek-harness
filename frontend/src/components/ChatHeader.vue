@@ -13,8 +13,8 @@ const pillGroupEl = ref(null)
 const openMenu = ref(null)
 const theme = ref(getTheme())
 
-// 触发的事件：open-editor（右上角打开文件编辑器新标签页）
-const emit = defineEmits(['open-editor'])
+// 触发的事件：open-editor（右上角打开文件编辑器新标签页）、open-settings（打开设置弹窗）
+const emit = defineEmits(['open-editor', 'open-settings'])
 
 // 下拉菜单可选项的 key 顺序（每个 pill 拥有独立下拉框）
 const menuKeys = ['model', 'preset', 'permission', 'thinking']
@@ -98,7 +98,9 @@ function onKeydown(e) {
           <AppIcon :name="theme === 'dark' ? 'moon' : 'sun'" />
         </button>
         <button class="icon-btn" title="会话统计"><AppIcon name="gauge" /></button>
-        <button class="icon-btn" title="设置"><AppIcon name="settings" /></button>
+        <button class="icon-btn" title="设置" @click="emit('open-settings')">
+          <AppIcon name="settings" />
+        </button>
       </div>
     </div>
 

@@ -2,23 +2,29 @@ package com.deepseek.harness.business.service;
 
 import com.deepseek.harness.common.BizException;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import org.springframework.web.multipart.MultipartFile;
 
 /**
  * 文件编辑器专用服务：目录树浏览、读取与保存文本文件。
@@ -138,6 +144,100 @@ public class FileService {
             result.put("size", 0);
         }
         return result;
+    }
+
+    /**
+     * 上传文件到工作区根目录内（支持单文件 / 多文件 / 目录批量）。
+     *
+     * <p>目录上传由前端展开为「多个文件 + 各自相对路径（含目录层级）」。
+     * overwrite=false 时若目标文件/目录已存在则整体拒绝（返回冲突列表，由前端确认后重传）；
+     * overwrite=true 时文件覆盖写入，但「文件与目录同名冲突」始终拒绝。
+     */
+    public Map<String, Object> upload(
+            String root, MultipartFile[] files, List<String> relativePaths, boolean overwrite) {
+        Path base = requireDirectory(root);
+        if (files == null || files.length == 0) {
+            throw new BizException(400, "未选择要上传的文件");
+        }
+
+        List<Map<String, Object>> conflicts = new ArrayList<>();
+        List<Map<String, Object>> saved = new ArrayList<>();
+        Set<Path> targets = new LinkedHashSet<>();
+
+        for (int i = 0; i < files.length; i++) {
+            MultipartFile file = files[i];
+            if (file == null || file.isEmpty()) {
+                continue;
+            }
+            String relative = relativePath(file, relativePaths, i);
+            Path target = resolveUnder(base, relative);
+            if (!targets.add(target)) {
+                continue; // 同一路径重复选择时仅上传一次
+            }
+            if (Files.isDirectory(target)) {
+                conflicts.add(conflictEntry(relative, "同名目录已存在"));
+                continue;
+            }
+            if (Files.exists(target) && !overwrite) {
+                conflicts.add(conflictEntry(relative, "同名文件已存在"));
+            }
+        }
+
+        if (!conflicts.isEmpty()) {
+            String names =
+                    conflicts.stream().map(c -> String.valueOf(c.get("path"))).collect(Collectors.joining("、"));
+            throw new BizException(409, "以下文件/目录已存在，是否覆盖？：" + names);
+        }
+
+        for (int i = 0; i < files.length; i++) {
+            MultipartFile file = files[i];
+            if (file == null || file.isEmpty()) {
+                continue;
+            }
+            String relative = relativePath(file, relativePaths, i);
+            Path target = resolveUnder(base, relative);
+            if (!targets.contains(target)) {
+                continue;
+            }
+            targets.remove(target);
+            try {
+                Files.createDirectories(target.getParent());
+                try (InputStream in = file.getInputStream()) {
+                    Files.copy(in, target, StandardCopyOption.REPLACE_EXISTING);
+                }
+                Map<String, Object> entry = new LinkedHashMap<>();
+                entry.put("path", relative);
+                entry.put("size", Files.size(target));
+                saved.add(entry);
+            } catch (IOException e) {
+                throw new BizException(500, "保存文件失败: " + relative + " - " + e.getMessage());
+            }
+        }
+
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("root", base.toString());
+        result.put("count", saved.size());
+        result.put("saved", saved);
+        return result;
+    }
+
+    /** 附件相对路径：目录上传时前端随附相对路径数组，单文件上传时退化为文件名。 */
+    private String relativePath(MultipartFile file, List<String> relativePaths, int index) {
+        if (relativePaths != null && index < relativePaths.size()) {
+            String relative = relativePaths.get(index);
+            if (relative != null && !relative.isBlank()) {
+                return relative.trim();
+            }
+        }
+        String name = file.getOriginalFilename();
+        return (name == null || name.isBlank()) ? "upload-" + index : name;
+    }
+
+    private Map<String, Object> conflictEntry(String path, String reason) {
+        Map<String, Object> entry = new LinkedHashMap<>();
+        entry.put("path", path);
+        entry.put("reason", reason);
+        return entry;
     }
 
     /** 校验根目录存在且为目录，返回规范化绝对路径。 */

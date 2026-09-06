@@ -81,3 +81,64 @@ CREATE TABLE IF NOT EXISTS app_config (
     thinking   VARCHAR(32)  NOT NULL DEFAULT '深度思考' COMMENT '推理等级',
     PRIMARY KEY (id)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='应用配置表';
+
+-- 模型提供商表（设置-模型：多提供商管理，active 为当前对话实际使用的提供商）
+CREATE TABLE IF NOT EXISTS model_provider (
+    id           BIGINT        NOT NULL AUTO_INCREMENT COMMENT '主键',
+    provider_key VARCHAR(64)   NOT NULL COMMENT '内置预设 key 或 custom',
+    name         VARCHAR(100)  NOT NULL COMMENT '展示名称',
+    base_url     VARCHAR(500)  NOT NULL COMMENT 'OpenAI 兼容接口地址',
+    api_key      VARCHAR(1000) NOT NULL DEFAULT '' COMMENT 'API Key（留空时回退到环境变量 DEEPSEEK_API_KEY）',
+    model        VARCHAR(200)  NOT NULL COMMENT '默认模型名',
+    thinking     TINYINT       NOT NULL DEFAULT 1 COMMENT '是否开启思考参数(thinking)：1 是 / 0 否',
+    enabled      TINYINT       NOT NULL DEFAULT 1 COMMENT '是否启用：1 是 / 0 否',
+    active       TINYINT       NOT NULL DEFAULT 0 COMMENT '是否当前对话生效：1 是 / 0 否（同时仅一个）',
+    created_at   DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    PRIMARY KEY (id),
+    KEY idx_active (active, enabled)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='模型提供商表';
+
+-- MCP Server 表（设置-MCP：stdio / http 两类传输）
+-- args / env / headers 以 JSON 字符串存储
+CREATE TABLE IF NOT EXISTS mcp_server (
+    id         BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
+    name       VARCHAR(100) NOT NULL COMMENT '显示名称',
+    transport  VARCHAR(16)  NOT NULL DEFAULT 'stdio' COMMENT '传输方式：stdio / http',
+    command    VARCHAR(500) NULL COMMENT 'stdio 启动命令（如 npx）',
+    args       TEXT         NULL COMMENT 'stdio 参数 JSON 数组',
+    env        TEXT         NULL COMMENT '附加环境变量 JSON 对象',
+    url        VARCHAR(500) NULL COMMENT 'http 端点地址（Streamable HTTP）',
+    headers    TEXT         NULL COMMENT 'http 请求头 JSON 对象',
+    enabled    TINYINT      NOT NULL DEFAULT 1 COMMENT '是否启用：1 是 / 0 否',
+    created_at DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    PRIMARY KEY (id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='MCP Server 配置表';
+
+-- 技能表（设置-Skill：启用后指令随系统提示注入对话）
+CREATE TABLE IF NOT EXISTS skill (
+    id          BIGINT        NOT NULL AUTO_INCREMENT COMMENT '主键',
+    name        VARCHAR(100)  NOT NULL COMMENT '技能名称',
+    description VARCHAR(1000) NULL COMMENT '简介',
+    instruction TEXT          NULL COMMENT '注入给模型的指令文本',
+    enabled     TINYINT       NOT NULL DEFAULT 0 COMMENT '是否启用（注入对话）：1 是 / 0 否',
+    created_at  DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    PRIMARY KEY (id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='技能表';
+
+-- 对象存储配置表（设置-对象存储：S3 兼容，用于「上传附件」，单行配置）
+CREATE TABLE IF NOT EXISTS object_storage (
+    id          BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
+    endpoint    VARCHAR(500) NULL COMMENT 'S3 兼容 endpoint，如 https://oss-cn-hangzhou.aliyuncs.com',
+    region      VARCHAR(100) NULL COMMENT '区域（可空）',
+    access_key  VARCHAR(500) NULL COMMENT 'AccessKey',
+    secret_key  VARCHAR(500) NULL COMMENT 'SecretKey',
+    bucket      VARCHAR(200) NULL COMMENT 'Bucket',
+    path_style  TINYINT      NOT NULL DEFAULT 1 COMMENT '访问风格：1=路径风格(path-style，MinIO/自建)，0=虚拟主机风格(virtual-hosted，阿里云OSS/腾讯COS/AWS)',
+    path_prefix VARCHAR(200) NOT NULL DEFAULT 'attachments' COMMENT '对象 key 前缀',
+    public_base VARCHAR(500) NULL COMMENT '公开访问前缀（可选）；留空则附件经后端代理下载',
+    enabled     TINYINT      NOT NULL DEFAULT 0 COMMENT '是否启用：1 是 / 0 否',
+    PRIMARY KEY (id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='对象存储配置表';
+
+-- 已有数据库迁移（仅对已按旧结构建表的环境执行）：
+-- ALTER TABLE object_storage ADD COLUMN path_style TINYINT NOT NULL DEFAULT 1 COMMENT '访问风格：1=路径风格(MinIO/自建)，0=虚拟主机风格(阿里云OSS/腾讯COS/AWS)' AFTER bucket;

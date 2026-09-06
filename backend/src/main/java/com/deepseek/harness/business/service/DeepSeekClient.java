@@ -1,6 +1,5 @@
 package com.deepseek.harness.business.service;
 
-import com.deepseek.harness.business.config.DeepSeekProperties;
 import com.deepseek.harness.common.BizException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -36,11 +35,13 @@ import org.springframework.stereotype.Component;
 @Slf4j
 public class DeepSeekClient {
 
-    private final DeepSeekProperties props;
     private final ObjectMapper objectMapper;
 
     private final HttpClient httpClient =
             HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+
+    /** 一次模型调用使用的端点（由当前活跃模型提供商解析得到）。 */
+    public record Endpoint(String baseUrl, String apiKey, String model, boolean thinking, int timeoutSeconds) {}
 
     /** 一次流式增量（正文/思考）。 */
     public record Delta(String reasoning, String content) {}
@@ -81,8 +82,9 @@ public class DeepSeekClient {
     }
 
     /**
-     * 调用 DeepSeek 对话接口（流式）。
+     * 调用 OpenAI 兼容对话接口（流式）。
      *
+     * @param endpoint 模型端点（baseUrl / apiKey / model / thinking / 超时）
      * @param messages 消息列表（含 system 提示，OpenAI 格式；可为 null）
      * @param tools OpenAI tools 定义列表（可为 null / 空表示不提供工具）
      * @param onDelta 每个增量回调（思考 / 正文）
@@ -92,21 +94,22 @@ public class DeepSeekClient {
      *     阻塞读取会抛 {@link CancelledException}
      */
     public void streamChat(
+            Endpoint endpoint,
             List<Map<String, Object>> messages,
             List<Map<String, Object>> tools,
             Consumer<Delta> onDelta,
             Consumer<ToolCallRef> onToolCall,
             Consumer<Map<String, Object>> onUsage,
             CancelToken token) {
-        if (props.getApiKey() == null || props.getApiKey().isBlank()) {
-            throw new BizException(500, "未配置 DeepSeek API Key，请设置环境变量 DEEPSEEK_API_KEY");
+        if (endpoint.apiKey() == null || endpoint.apiKey().isBlank()) {
+            throw new BizException(500, "未配置 API Key：请在右上角「设置-模型」中配置，或设置环境变量 DEEPSEEK_API_KEY");
         }
 
         Map<String, Object> body = new LinkedHashMap<>();
-        body.put("model", props.getModel());
+        body.put("model", endpoint.model());
         body.put("messages", messages);
         body.put("stream", true);
-        if (props.isThinkingEnabled()) {
+        if (endpoint.thinking()) {
             body.put("thinking", Map.of("type", "enabled"));
         }
         if (tools != null && !tools.isEmpty()) {
@@ -119,11 +122,11 @@ public class DeepSeekClient {
         try {
             String json = objectMapper.writeValueAsString(body);
             request = HttpRequest.newBuilder()
-                    .uri(URI.create(props.getBaseUrl() + "/chat/completions"))
-                    .timeout(Duration.ofSeconds(props.getTimeoutSeconds()))
+                    .uri(URI.create(endpoint.baseUrl() + "/chat/completions"))
+                    .timeout(Duration.ofSeconds(endpoint.timeoutSeconds()))
                     .header("Content-Type", "application/json")
                     .header("Accept", "text/event-stream")
-                    .header("Authorization", "Bearer " + props.getApiKey())
+                    .header("Authorization", "Bearer " + endpoint.apiKey())
                     .POST(HttpRequest.BodyPublishers.ofString(json, StandardCharsets.UTF_8))
                     .build();
         } catch (Exception e) {
@@ -134,7 +137,7 @@ public class DeepSeekClient {
         try {
             response = httpClient.send(request, HttpResponse.BodyHandlers.ofInputStream());
         } catch (IOException e) {
-            throw new BizException(502, "连接 DeepSeek API 失败: " + e.getMessage());
+            throw new BizException(502, "连接模型 API 失败（" + endpoint.baseUrl() + "）: " + e.getMessage());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new BizException(502, "请求被中断");
@@ -142,7 +145,7 @@ public class DeepSeekClient {
 
         if (response.statusCode() != 200) {
             String errBody = readErrorBody(response.body());
-            log.error("DeepSeek API 调用失败: status={}, body={}", response.statusCode(), errBody);
+            log.error("模型 API 调用失败: url={}, status={}, body={}", endpoint.baseUrl(), response.statusCode(), errBody);
             throw new BizException(502, "模型调用失败（HTTP " + response.statusCode() + "）");
         }
 

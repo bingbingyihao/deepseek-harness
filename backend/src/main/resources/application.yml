@@ -13,6 +13,11 @@ spring:
     # 时间字段统一输出为字符串（yyyy-MM-dd HH:mm:ss）
     date-format: yyyy-MM-dd HH:mm:ss
     time-zone: Asia/Shanghai
+  servlet:
+    multipart:
+      # 上传文件/目录与附件允许的单个文件与请求体大小
+      max-file-size: 200MB
+      max-request-size: 400MB
 
 mybatis-plus:
   configuration:

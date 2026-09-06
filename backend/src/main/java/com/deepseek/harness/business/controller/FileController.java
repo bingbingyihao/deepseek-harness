@@ -3,16 +3,22 @@ package com.deepseek.harness.business.controller;
 import com.deepseek.harness.business.pojo.dto.SaveFileContentDTO;
 import com.deepseek.harness.business.service.FileService;
 import com.deepseek.harness.common.ApiResult;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.validation.Valid;
+import java.util.List;
 import java.util.Map;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.multipart.MultipartFile;
 
 /**
  * 文件编辑 REST API（编辑器页面的目录树浏览 / 读取 / 保存）。
@@ -27,6 +33,7 @@ import org.springframework.web.bind.annotation.RestController;
 public class FileController {
 
     private final FileService fileService;
+    private final ObjectMapper objectMapper;
 
     /** 列出目录下的直接子项（目录在前，均按名称排序）。dir 缺省为 root 本身。 */
     @GetMapping("/list")
@@ -44,5 +51,29 @@ public class FileController {
     @PutMapping("/content")
     public ApiResult<Map<String, Object>> save(@Valid @RequestBody SaveFileContentDTO dto) {
         return ApiResult.ok(fileService.save(dto.getRoot(), dto.getPath(), dto.getContent()));
+    }
+
+    /**
+     * 上传文件/目录到工作区根目录内。
+     *
+     * <p>multipart 表单：root（工作区根目录绝对路径）、files（可多个文件 part）、
+     * paths（JSON 数组字符串，与 files 顺序一一对应的相对路径）、
+     * overwrite（是否覆盖同名文件，缺省 false）。已存在且未覆盖时返回 409。
+     */
+    @PostMapping(value = "/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    public ApiResult<Map<String, Object>> upload(
+            @RequestParam String root,
+            @RequestParam("files") MultipartFile[] files,
+            @RequestParam(value = "paths", required = false) String pathsJson,
+            @RequestParam(value = "overwrite", defaultValue = "false") boolean overwrite) {
+        List<String> paths = null;
+        if (pathsJson != null && !pathsJson.isBlank()) {
+            try {
+                paths = objectMapper.readValue(pathsJson, new TypeReference<List<String>>() {});
+            } catch (Exception e) {
+                throw new IllegalArgumentException("paths 参数不是合法的 JSON 数组");
+            }
+        }
+        return ApiResult.ok(fileService.upload(root, files, paths, overwrite));
     }
 }

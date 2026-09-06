@@ -1,0 +1,1343 @@
+<script setup>
+import { ref, computed, watch } from 'vue'
+import AppIcon from './AppIcon.vue'
+import { api } from '../api/index.js'
+import { showMessage } from '../utils/message.js'
+import { confirmDialog } from '../utils/modal.js'
+
+const props = defineProps({
+  modelValue: { type: Boolean, default: false },
+})
+const emit = defineEmits(['update:modelValue'])
+
+const tab = ref('model')
+const loaded = ref(false)
+
+// ---------- 模型提供商 ----------
+const providers = ref([])
+const presets = ref([])
+const providerForm = ref(null) // null=未编辑; {} =新增; {row}=编辑
+const providerSaving = ref(false)
+const providerKeys = [
+  'deepseek',
+  'openai',
+  'moonshot',
+  'zhipu',
+  'qwen',
+  'siliconflow',
+  'ollama',
+  'custom',
+]
+
+// ---------- MCP ----------
+const mcpServers = ref([])
+const mcpForm = ref(null)
+const mcpSaving = ref(false)
+
+// ---------- Skill ----------
+const skills = ref([])
+const skillForm = ref(null)
+const skillSaving = ref(false)
+
+// ---------- 对象存储 ----------
+const storage = ref(null)
+const storageSaving = ref(false)
+
+const show = computed({
+  get: () => props.modelValue,
+  set: (v) => emit('update:modelValue', v),
+})
+
+function close() {
+  show.value = false
+}
+
+watch(
+  () => props.modelValue,
+  async (open) => {
+    if (!open) return
+    if (!loaded.value) {
+      loaded.value = true
+      await Promise.all([loadProviders(), loadMcp(), loadSkills(), loadStorage()])
+    }
+  }
+)
+
+async function loadProviders() {
+  try {
+    const [p, ps] = await Promise.all([api.getProviders(), api.getProviderPresets()])
+    providers.value = p
+    presets.value = ps
+  } catch (e) {
+    showMessage('加载模型配置失败: ' + e.message, 'error')
+  }
+}
+
+async function loadMcp() {
+  try {
+    mcpServers.value = await api.getMcpServers()
+  } catch (e) {
+    showMessage('加载 MCP 配置失败: ' + e.message, 'error')
+  }
+}
+
+async function loadSkills() {
+  try {
+    skills.value = await api.getSkills()
+  } catch (e) {
+    showMessage('加载技能配置失败: ' + e.message, 'error')
+  }
+}
+
+async function loadStorage() {
+  try {
+    const s = await api.getObjectStorage()
+    // 明文 Key 不回传：本地仅保留空串用于“留空不变”提示
+    s.accessKey = ''
+    s.secretKey = ''
+    storage.value = s
+  } catch (e) {
+    showMessage('加载对象存储配置失败: ' + e.message, 'error')
+  }
+}
+
+function emptyProviderForm() {
+  return {
+    providerKey: 'deepseek',
+    name: '',
+    baseUrl: '',
+    apiKey: '',
+    model: '',
+    thinking: true,
+    enabled: true,
+  }
+}
+
+function startAddProvider() {
+  providerForm.value = { ...emptyProviderForm() }
+}
+
+function startEditProvider(row) {
+  providerForm.value = {
+    id: row.id,
+    providerKey: row.providerKey,
+    name: row.name,
+    baseUrl: row.baseUrl,
+    apiKey: '',
+    model: row.model,
+    thinking: row.thinking,
+    enabled: row.enabled,
+  }
+}
+
+function cancelProvider() {
+  providerForm.value = null
+}
+
+/** 切换预设：预填 name/baseUrl/model/thinking（用户已填内容不被覆盖）。 */
+function onPresetChange() {
+  const form = providerForm.value
+  const preset = presets.value.find((p) => p.key === form.providerKey)
+  if (!preset) return
+  if (!form.name) form.name = preset.name
+  if (!form.baseUrl) form.baseUrl = preset.baseUrl
+  if (!form.model) form.model = preset.model
+  form.thinking = !!preset.thinking
+}
+
+async function saveProvider() {
+  const form = providerForm.value
+  if (!form.name?.trim() || !form.baseUrl?.trim() || !form.model?.trim()) {
+    showMessage('请填写名称、接口地址与默认模型', 'error')
+    return
+  }
+  providerSaving.value = true
+  try {
+    if (form.id) {
+      await api.updateProvider(form.id, {
+        name: form.name.trim(),
+        baseUrl: form.baseUrl.trim(),
+        model: form.model.trim(),
+        apiKey: form.apiKey || undefined,
+        thinking: form.thinking,
+        enabled: form.enabled,
+      })
+    } else {
+      await api.createProvider({
+        providerKey: form.providerKey,
+        name: form.name.trim(),
+        baseUrl: form.baseUrl.trim(),
+        model: form.model.trim(),
+        apiKey: form.apiKey || '',
+        thinking: form.thinking,
+        enabled: form.enabled,
+      })
+    }
+    showMessage(form.id ? '模型提供商已更新' : '模型提供商已添加')
+    providerForm.value = null
+    await loadProviders()
+  } catch (e) {
+    showMessage(e.message, 'error')
+  } finally {
+    providerSaving.value = false
+  }
+}
+
+async function activateProvider(row) {
+  try {
+    await api.activateProvider(row.id)
+    await loadProviders()
+    showMessage(`已切换为「${row.name}」`)
+  } catch (e) {
+    showMessage(e.message, 'error')
+  }
+}
+
+async function toggleProviderEnabled(row) {
+  try {
+    await api.updateProvider(row.id, { enabled: !row.enabled })
+    await loadProviders()
+  } catch (e) {
+    showMessage(e.message, 'error')
+  }
+}
+
+async function removeProvider(row) {
+  const ok = await confirmDialog({
+    title: '删除模型提供商',
+    message: `删除「${row.name}」？${row.active ? '（当前生效提供商，删除后将自动切换）' : ''}`,
+    danger: true,
+    confirmText: '删除',
+  })
+  if (!ok) return
+  try {
+    await api.deleteProvider(row.id)
+    await loadProviders()
+    showMessage('已删除')
+  } catch (e) {
+    showMessage(e.message, 'error')
+  }
+}
+
+function emptyMcpForm() {
+  return {
+    name: '',
+    transport: 'stdio',
+    command: '',
+    args: '[]',
+    env: '{}',
+    url: '',
+    headers: '{}',
+    enabled: true,
+  }
+}
+
+function startAddMcp() {
+  mcpForm.value = emptyMcpForm()
+}
+
+function startEditMcp(row) {
+  mcpForm.value = {
+    id: row.id,
+    name: row.name,
+    transport: row.transport,
+    command: row.command || '',
+    args: row.args || '[]',
+    env: row.env || '{}',
+    url: row.url || '',
+    headers: row.headers || '{}',
+    enabled: !!row.enabled,
+  }
+}
+
+function cancelMcp() {
+  mcpForm.value = null
+}
+
+async function saveMcp() {
+  const form = mcpForm.value
+  if (!form.name?.trim() || !form.transport) {
+    showMessage('请填写 MCP Server 名称与传输方式', 'error')
+    return
+  }
+  if (form.transport === 'stdio' && !form.command?.trim()) {
+    showMessage('stdio 类型需要填写启动命令（如 npx）', 'error')
+    return
+  }
+  if (form.transport === 'http' && !form.url?.trim()) {
+    showMessage('http 类型需要填写端点 URL', 'error')
+    return
+  }
+  mcpSaving.value = true
+  try {
+    const payload = {
+      name: form.name.trim(),
+      transport: form.transport,
+      command: form.command?.trim() || null,
+      args: form.args || null,
+      env: form.env || null,
+      url: form.url?.trim() || null,
+      headers: form.headers || null,
+      enabled: !!form.enabled,
+    }
+    if (form.id) await api.updateMcpServer(form.id, payload)
+    else await api.createMcpServer(payload)
+    showMessage(form.id ? 'MCP Server 已更新（新会话生效）' : 'MCP Server 已添加（新会话生效）')
+    mcpForm.value = null
+    await loadMcp()
+  } catch (e) {
+    showMessage(e.message, 'error')
+  } finally {
+    mcpSaving.value = false
+  }
+}
+
+async function toggleMcpEnabled(row) {
+  try {
+    await api.updateMcpServer(row.id, { enabled: !row.enabled })
+    await loadMcp()
+  } catch (e) {
+    showMessage(e.message, 'error')
+  }
+}
+
+async function removeMcp(row) {
+  const ok = await confirmDialog({
+    title: '删除 MCP Server',
+    message: `删除「${row.name}」？`,
+    danger: true,
+    confirmText: '删除',
+  })
+  if (!ok) return
+  try {
+    await api.deleteMcpServer(row.id)
+    await loadMcp()
+    showMessage('已删除')
+  } catch (e) {
+    showMessage(e.message, 'error')
+  }
+}
+
+function emptySkillForm() {
+  return { name: '', description: '', instruction: '', enabled: false }
+}
+
+function startAddSkill() {
+  skillForm.value = emptySkillForm()
+}
+
+function startEditSkill(row) {
+  skillForm.value = {
+    id: row.id,
+    name: row.name,
+    description: row.description || '',
+    instruction: row.instruction || '',
+    enabled: !!row.enabled,
+  }
+}
+
+function cancelSkill() {
+  skillForm.value = null
+}
+
+async function saveSkill() {
+  const form = skillForm.value
+  if (!form.name?.trim() || !form.instruction?.trim()) {
+    showMessage('请填写技能名称与指令内容', 'error')
+    return
+  }
+  skillSaving.value = true
+  try {
+    const payload = {
+      name: form.name.trim(),
+      description: form.description?.trim() || null,
+      instruction: form.instruction,
+      enabled: !!form.enabled,
+    }
+    if (form.id) await api.updateSkill(form.id, payload)
+    else await api.createSkill(payload)
+    showMessage(form.id ? '技能已更新' : '技能已添加')
+    skillForm.value = null
+    await loadSkills()
+  } catch (e) {
+    showMessage(e.message, 'error')
+  } finally {
+    skillSaving.value = false
+  }
+}
+
+async function toggleSkillEnabled(row) {
+  try {
+    await api.updateSkill(row.id, { enabled: !row.enabled })
+    await loadSkills()
+  } catch (e) {
+    showMessage(e.message, 'error')
+  }
+}
+
+async function removeSkill(row) {
+  const ok = await confirmDialog({
+    title: '删除技能',
+    message: `删除技能「${row.name}」？`,
+    danger: true,
+    confirmText: '删除',
+  })
+  if (!ok) return
+  try {
+    await api.deleteSkill(row.id)
+    await loadSkills()
+    showMessage('已删除')
+  } catch (e) {
+    showMessage(e.message, 'error')
+  }
+}
+
+// ---------- 对象存储 ----------
+/** 常用对象存储的快捷预设（决定访问风格与示例 endpoint/region）。 */
+const STORAGE_PRESETS = [
+  {
+    kind: 'minio',
+    label: 'MinIO / 自建',
+    pathStyle: true,
+    endpoint: 'http://127.0.0.1:9000',
+    region: '',
+    note: '路径风格访问',
+  },
+  {
+    kind: 'oss',
+    label: '阿里云 OSS',
+    pathStyle: false,
+    endpoint: 'https://oss-cn-hangzhou.aliyuncs.com',
+    region: 'cn-hangzhou',
+    note: '虚拟主机风格访问（OSS 强制）',
+  },
+  {
+    kind: 'cos',
+    label: '腾讯云 COS',
+    pathStyle: false,
+    endpoint: 'https://cos.ap-beijing.myqcloud.com',
+    region: 'ap-beijing',
+    note: '虚拟主机风格访问',
+  },
+  {
+    kind: 'aws',
+    label: 'AWS S3',
+    pathStyle: false,
+    endpoint: 'https://s3.us-east-1.amazonaws.com',
+    region: 'us-east-1',
+    note: '虚拟主机风格访问',
+  },
+]
+
+function applyStoragePreset(p) {
+  const s = storage.value
+  if (!s) return
+  if (!s.endpoint?.trim()) s.endpoint = p.endpoint
+  if (!s.region?.trim()) s.region = p.region
+  s.pathStyle = p.pathStyle
+  showMessage(`已套用 ${p.label} 预设（${p.note}）`)
+}
+
+async function saveStorage() {
+  const s = storage.value
+  if (!s) return
+  if (!s.endpoint?.trim() || !s.bucket?.trim()) {
+    showMessage('请至少填写 endpoint 与 bucket', 'error')
+    return
+  }
+  storageSaving.value = true
+  try {
+    await api.saveObjectStorage({
+      endpoint: s.endpoint.trim(),
+      region: s.region?.trim() || null,
+      accessKey: s.accessKey || undefined,
+      secretKey: s.secretKey || undefined,
+      bucket: s.bucket.trim(),
+      pathStyle: !!s.pathStyle,
+      pathPrefix: s.pathPrefix?.trim() || 'attachments',
+      publicBase: s.publicBase?.trim() || null,
+      enabled: !!s.enabled,
+    })
+    await loadStorage()
+    showMessage('对象存储配置已保存')
+  } catch (e) {
+    showMessage(e.message, 'error')
+  } finally {
+    storageSaving.value = false
+  }
+}
+
+/** MCP stdio 参数展示：JSON 数组 → 命令式字符串。 */
+function parseArgs(args) {
+  if (!args) return ''
+  try {
+    const arr = JSON.parse(args)
+    return Array.isArray(arr)
+      ? arr.map((a) => (String(a).includes(' ') ? `"${a}"` : a)).join(' ')
+      : ''
+  } catch {
+    return args
+  }
+}
+
+const presetName = (key) => presets.value.find((p) => p.key === key)?.name || key
+
+const storageHint = computed(() => {
+  const s = storage.value
+  if (!s) return ''
+  if (s.publicBase?.trim()) {
+    return `已配置公开访问前缀：附件发送给模型时会使用 ${s.publicBase}/… 形式的公网直链`
+  }
+  const direct =
+    s.pathStyle === false && s.endpoint && s.bucket
+      ? `${s.bucket}.` + s.endpoint.replace(/^https?:\/\//i, '')
+      : ''
+  return (
+    (direct
+      ? `未配置公开前缀，将自动使用公网直链 ${direct.replace(/\/$/, '')}/…（要求 Bucket 开启“公开读”）。`
+      : '') +
+    '图片预览与本机访问走后端代理不受影响；若需外部模型长期访问，请填写公开访问前缀或开启 Bucket 公开读。'
+  )
+})
+</script>
+
+<template>
+  <Teleport to="body">
+    <Transition name="modal">
+      <div v-if="show" class="set-mask" @click.self="close">
+        <div class="set-card">
+          <div class="set-head">
+            <h2 class="set-title">设置</h2>
+            <button class="set-close" title="关闭" @click="close">
+              <AppIcon name="x" :size="16" />
+            </button>
+          </div>
+
+          <!-- 页签 -->
+          <div class="set-tabs">
+            <button
+              v-for="t in [
+                { key: 'model', label: '模型' },
+                { key: 'mcp', label: 'MCP' },
+                { key: 'skill', label: 'Skill' },
+                { key: 'storage', label: '对象存储' },
+              ]"
+              :key="t.key"
+              class="set-tab"
+              :class="{ active: tab === t.key }"
+              @click="tab = t.key"
+            >
+              {{ t.label }}
+            </button>
+          </div>
+
+          <div class="set-body">
+            <!-- ================= 模型 ================= -->
+            <div v-if="tab === 'model'" class="set-panel">
+              <template v-if="providerForm">
+                <div class="panel-head">
+                  <h3>{{ providerForm.id ? '编辑提供商' : '添加提供商' }}</h3>
+                  <button class="text-btn" @click="cancelProvider">返回列表</button>
+                </div>
+                <div class="form-grid">
+                  <label class="field">
+                    <span>预设 / 类型</span>
+                    <select v-model="providerForm.providerKey" @change="onPresetChange">
+                      <option v-for="key in providerKeys" :key="key" :value="key">
+                        {{ presetName(key) }}
+                      </option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>名称 <em>*</em></span>
+                    <input v-model="providerForm.name" placeholder="如 DeepSeek" />
+                  </label>
+                  <label class="field span2">
+                    <span>接口地址（baseUrl）<em>*</em></span>
+                    <input v-model="providerForm.baseUrl" placeholder="https://api.deepseek.com" />
+                  </label>
+                  <label class="field span2">
+                    <span>API Key</span>
+                    <input
+                      v-model="providerForm.apiKey"
+                      :placeholder="providerForm.id ? '留空保持不变' : 'sk-…'"
+                      type="password"
+                    />
+                  </label>
+                  <label class="field">
+                    <span>默认模型 <em>*</em></span>
+                    <input v-model="providerForm.model" placeholder="如 deepseek-chat" />
+                  </label>
+                  <label class="field">
+                    <span>启用</span>
+                    <div class="switch-line">
+                      <span
+                        class="switch"
+                        :class="{ on: providerForm.enabled }"
+                        @click="providerForm.enabled = !providerForm.enabled"
+                      ></span>
+                    </div>
+                  </label>
+                  <label class="field">
+                    <span>深度思考（thinking）</span>
+                    <div class="switch-line">
+                      <span
+                        class="switch"
+                        :class="{ on: providerForm.thinking }"
+                        @click="providerForm.thinking = !providerForm.thinking"
+                      ></span>
+                    </div>
+                  </label>
+                </div>
+                <div class="form-actions">
+                  <button class="btn primary" :disabled="providerSaving" @click="saveProvider">
+                    {{ providerSaving ? '保存中…' : '保存' }}
+                  </button>
+                  <button class="btn" @click="cancelProvider">取消</button>
+                </div>
+              </template>
+
+              <template v-else>
+                <div class="panel-head">
+                  <h3>模型提供商（{{ providers.length }}）</h3>
+                  <button class="btn primary sm" @click="startAddProvider">+ 添加</button>
+                </div>
+                <p class="panel-tip">
+                  当前生效的提供商将作为对话实际使用的模型端点；首次使用自动内置
+                  DeepSeek。权限为「禁止/只读」时对话仅使用内置只读工具。
+                </p>
+                <div v-if="!providers.length" class="empty-tip">
+                  还没有配置任何提供商，点击右上角「+ 添加」开始。
+                </div>
+                <div
+                  v-for="p in providers"
+                  :key="p.id"
+                  class="row-card"
+                  :class="{ 'row-active': p.active }"
+                >
+                  <div class="row-main">
+                    <div class="row-title">
+                      <span class="name">{{ p.name }}</span>
+                      <span v-if="p.active" class="tag tag-accent">当前生效</span>
+                      <span v-else-if="!p.enabled" class="tag">已停用</span>
+                      <span v-if="p.apiKeyConfigured" class="tag tag-ok">已配置 Key</span>
+                      <span v-else class="tag">未配置 Key</span>
+                    </div>
+                    <div class="row-sub mono">{{ p.baseUrl }}</div>
+                    <div class="row-sub mono">
+                      模型: {{ p.model }}{{ p.thinking ? ' · 深度思考' : '' }}
+                    </div>
+                  </div>
+                  <div class="row-actions">
+                    <button
+                      v-if="!p.active && p.enabled"
+                      class="text-btn"
+                      @click="activateProvider(p)"
+                    >
+                      设为当前
+                    </button>
+                    <button class="text-btn" @click="toggleProviderEnabled(p)">
+                      {{ p.enabled ? '停用' : '启用' }}
+                    </button>
+                    <button class="text-btn" @click="startEditProvider(p)">编辑</button>
+                    <button class="text-btn danger" @click="removeProvider(p)">删除</button>
+                  </div>
+                </div>
+              </template>
+            </div>
+
+            <!-- ================= MCP ================= -->
+            <div v-if="tab === 'mcp'" class="set-panel">
+              <template v-if="mcpForm">
+                <div class="panel-head">
+                  <h3>{{ mcpForm.id ? '编辑 MCP Server' : '添加 MCP Server' }}</h3>
+                  <button class="text-btn" @click="cancelMcp">返回列表</button>
+                </div>
+                <div class="form-grid">
+                  <label class="field">
+                    <span>名称 <em>*</em></span>
+                    <input v-model="mcpForm.name" placeholder="如 filesystem" />
+                  </label>
+                  <label class="field">
+                    <span>传输方式</span>
+                    <select v-model="mcpForm.transport">
+                      <option value="stdio">stdio（本地进程）</option>
+                      <option value="http">http（Streamable HTTP）</option>
+                    </select>
+                  </label>
+                  <template v-if="mcpForm.transport === 'stdio'">
+                    <label class="field span2">
+                      <span>启动命令 <em>*</em></span>
+                      <input v-model="mcpForm.command" placeholder="如 npx" />
+                    </label>
+                    <label class="field span2">
+                      <span>参数（JSON 数组）</span>
+                      <input
+                        v-model="mcpForm.args"
+                        placeholder='如 ["-y","@modelcontextprotocol/server-filesystem","D:/workspace"]'
+                        class="mono"
+                      />
+                    </label>
+                    <label class="field span2">
+                      <span>环境变量（JSON 对象，可选）</span>
+                      <input
+                        v-model="mcpForm.env"
+                        placeholder='如 {"API_TOKEN":"xxx"}'
+                        class="mono"
+                      />
+                    </label>
+                  </template>
+                  <template v-else>
+                    <label class="field span2">
+                      <span>端点 URL <em>*</em></span>
+                      <input v-model="mcpForm.url" placeholder="https://…/mcp" class="mono" />
+                    </label>
+                    <label class="field span2">
+                      <span>请求头（JSON 对象，可选，如 Authorization）</span>
+                      <input
+                        v-model="mcpForm.headers"
+                        placeholder='如 {"Authorization":"Bearer xxx"}'
+                        class="mono"
+                      />
+                    </label>
+                  </template>
+                  <label class="field">
+                    <span>启用</span>
+                    <div class="switch-line">
+                      <span
+                        class="switch"
+                        :class="{ on: mcpForm.enabled }"
+                        @click="mcpForm.enabled = !mcpForm.enabled"
+                      ></span>
+                    </div>
+                  </label>
+                </div>
+                <div class="form-actions">
+                  <button class="btn primary" :disabled="mcpSaving" @click="saveMcp">
+                    {{ mcpSaving ? '保存中…' : '保存' }}
+                  </button>
+                  <button class="btn" @click="cancelMcp">取消</button>
+                </div>
+              </template>
+
+              <template v-else>
+                <div class="panel-head">
+                  <h3>MCP Server（{{ mcpServers.length }}）</h3>
+                  <button class="btn primary sm" @click="startAddMcp">+ 添加</button>
+                </div>
+                <p class="panel-tip">
+                  配置并启用后，其工具会自动注入对话（需要「自动（Ask）/全部允许」权限）。示例：filesystem
+                  服务可用
+                  <code>npx -y @modelcontextprotocol/server-filesystem &lt;目录&gt;</code>。
+                </p>
+                <div v-if="!mcpServers.length" class="empty-tip">还没有配置 MCP Server。</div>
+                <div v-for="s in mcpServers" :key="s.id" class="row-card">
+                  <div class="row-main">
+                    <div class="row-title">
+                      <span class="name">{{ s.name }}</span>
+                      <span class="tag">{{ s.transport }}</span>
+                      <span v-if="!s.enabled" class="tag">已停用</span>
+                      <span v-else class="tag tag-ok">已启用</span>
+                    </div>
+                    <div v-if="s.transport === 'stdio'" class="row-sub mono">
+                      {{ s.command }} {{ parseArgs(s.args) }}
+                    </div>
+                    <div v-else class="row-sub mono">{{ s.url }}</div>
+                  </div>
+                  <div class="row-actions">
+                    <button class="text-btn" @click="toggleMcpEnabled(s)">
+                      {{ s.enabled ? '停用' : '启用' }}
+                    </button>
+                    <button class="text-btn" @click="startEditMcp(s)">编辑</button>
+                    <button class="text-btn danger" @click="removeMcp(s)">删除</button>
+                  </div>
+                </div>
+              </template>
+            </div>
+
+            <!-- ================= Skill ================= -->
+            <div v-if="tab === 'skill'" class="set-panel">
+              <template v-if="skillForm">
+                <div class="panel-head">
+                  <h3>{{ skillForm.id ? '编辑技能' : '添加技能' }}</h3>
+                  <button class="text-btn" @click="cancelSkill">返回列表</button>
+                </div>
+                <div class="form-grid">
+                  <label class="field span2">
+                    <span>技能名称 <em>*</em></span>
+                    <input v-model="skillForm.name" placeholder="如 代码评审专家" />
+                  </label>
+                  <label class="field span2">
+                    <span>简介</span>
+                    <input v-model="skillForm.description" placeholder="一句话说明该技能适用场景" />
+                  </label>
+                  <label class="field span2">
+                    <span>指令内容（注入系统提示）<em>*</em></span>
+                    <textarea
+                      v-model="skillForm.instruction"
+                      rows="6"
+                      placeholder="描述启用该技能后模型应如何工作、遵循什么规范…"
+                    ></textarea>
+                  </label>
+                  <label class="field">
+                    <span>启用（注入所有对话）</span>
+                    <div class="switch-line">
+                      <span
+                        class="switch"
+                        :class="{ on: skillForm.enabled }"
+                        @click="skillForm.enabled = !skillForm.enabled"
+                      ></span>
+                    </div>
+                  </label>
+                </div>
+                <div class="form-actions">
+                  <button class="btn primary" :disabled="skillSaving" @click="saveSkill">
+                    {{ skillSaving ? '保存中…' : '保存' }}
+                  </button>
+                  <button class="btn" @click="cancelSkill">取消</button>
+                </div>
+              </template>
+
+              <template v-else>
+                <div class="panel-head">
+                  <h3>技能（{{ skills.length }}）</h3>
+                  <button class="btn primary sm" @click="startAddSkill">+ 添加</button>
+                </div>
+                <p class="panel-tip">
+                  技能是自定义指令：启用后其「指令内容」会作为额外系统提示注入到每次对话，让模型按你的要求工作。
+                </p>
+                <div v-if="!skills.length" class="empty-tip">还没有配置技能。</div>
+                <div v-for="s in skills" :key="s.id" class="row-card">
+                  <div class="row-main">
+                    <div class="row-title">
+                      <span class="name">{{ s.name }}</span>
+                      <span v-if="s.enabled" class="tag tag-ok">启用中</span>
+                      <span v-else class="tag">未启用</span>
+                    </div>
+                    <div v-if="s.description" class="row-sub">{{ s.description }}</div>
+                    <div class="row-sub instruction-preview">{{ s.instruction }}</div>
+                  </div>
+                  <div class="row-actions">
+                    <button class="text-btn" @click="toggleSkillEnabled(s)">
+                      {{ s.enabled ? '停用' : '启用' }}
+                    </button>
+                    <button class="text-btn" @click="startEditSkill(s)">编辑</button>
+                    <button class="text-btn danger" @click="removeSkill(s)">删除</button>
+                  </div>
+                </div>
+              </template>
+            </div>
+
+            <!-- ================= 对象存储 ================= -->
+            <div v-if="tab === 'storage'" class="set-panel">
+              <template v-if="storage">
+                <div class="panel-head">
+                  <h3>对象存储（上传附件用，S3 兼容）</h3>
+                </div>
+                <p class="panel-tip">
+                  附件「上传到 OSS 并把文件名与链接交给模型」。支持阿里云 OSS / MinIO / 腾讯 COS 等
+                  S3 兼容服务；使用前请在对应平台开通并创建 Bucket。
+                </p>
+                <div class="preset-row">
+                  <span class="preset-label">存储类型：</span>
+                  <button
+                    v-for="p in STORAGE_PRESETS"
+                    :key="p.kind"
+                    class="preset-btn"
+                    :class="{ on: storage.pathStyle === p.pathStyle }"
+                    @click="applyStoragePreset(p)"
+                  >
+                    {{ p.label }}
+                  </button>
+                </div>
+                <p class="panel-tip tip-inline">
+                  选择存储类型会自动设置「访问风格」：<em
+                    >阿里云 OSS / 腾讯云 COS / AWS S3 强制虚拟主机风格</em
+                  >（URL 为 bucket.域名，否则返回 “Please use virtual hosted style to
+                  access.”）；MinIO / 自建使用路径风格。
+                </p>
+                <div class="form-grid">
+                  <label class="field span2">
+                    <span>Endpoint <em>*</em></span>
+                    <input
+                      v-model="storage.endpoint"
+                      placeholder="如 https://oss-cn-hangzhou.aliyuncs.com"
+                      class="mono"
+                    />
+                  </label>
+                  <label class="field">
+                    <span>Region（可空）</span>
+                    <input
+                      v-model="storage.region"
+                      placeholder="OSS 填 cn-hangzhou，COS 填 ap-xxx，MinIO 可留空"
+                    />
+                  </label>
+                  <label class="field">
+                    <span>Bucket <em>*</em></span>
+                    <input v-model="storage.bucket" placeholder="my-harness" class="mono" />
+                  </label>
+                  <label class="field">
+                    <span>访问风格</span>
+                    <div class="switch-line switch-inline">
+                      <span
+                        class="switch"
+                        :class="{ on: storage.pathStyle }"
+                        @click="storage.pathStyle = !storage.pathStyle"
+                      ></span>
+                      <span class="style-note">{{
+                        storage.pathStyle
+                          ? '路径风格（MinIO / 自建）'
+                          : '虚拟主机风格（OSS / COS / AWS）'
+                      }}</span>
+                    </div>
+                  </label>
+                  <label class="field">
+                    <span>AccessKey</span>
+                    <input
+                      v-model="storage.accessKey"
+                      type="password"
+                      :placeholder="storage.accessKeyConfigured ? '已配置，留空保持不变' : 'AK…'"
+                    />
+                  </label>
+                  <label class="field">
+                    <span>SecretKey</span>
+                    <input
+                      v-model="storage.secretKey"
+                      type="password"
+                      :placeholder="storage.secretKeyConfigured ? '已配置，留空保持不变' : 'SK…'"
+                    />
+                  </label>
+                  <label class="field">
+                    <span>对象 key 前缀</span>
+                    <input v-model="storage.pathPrefix" placeholder="attachments" class="mono" />
+                  </label>
+                  <label class="field span2">
+                    <span>公开访问前缀（可选）</span>
+                    <input
+                      v-model="storage.publicBase"
+                      placeholder="如 https://cdn.example.com（Bucket 须公开读）"
+                      class="mono"
+                    />
+                  </label>
+                  <p class="field span2 tip-text">{{ storageHint }}</p>
+                  <label class="field">
+                    <span>启用附件上传</span>
+                    <div class="switch-line">
+                      <span
+                        class="switch"
+                        :class="{ on: storage.enabled }"
+                        @click="storage.enabled = !storage.enabled"
+                      ></span>
+                    </div>
+                  </label>
+                </div>
+                <div class="form-actions">
+                  <button class="btn primary" :disabled="storageSaving" @click="saveStorage">
+                    {{ storageSaving ? '保存中…' : '保存配置' }}
+                  </button>
+                </div>
+              </template>
+            </div>
+          </div>
+        </div>
+      </div>
+    </Transition>
+  </Teleport>
+</template>
+
+<style scoped>
+.set-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  background: rgba(0, 0, 0, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+
+.set-card {
+  width: min(680px, 100%);
+  max-height: 92vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--dsw-bg-surface);
+  border: 1px solid var(--dsw-border-strong);
+  border-radius: 16px;
+  box-shadow: var(--dsw-shadow-pop);
+  overflow: hidden;
+}
+
+.set-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--dsw-border);
+}
+
+.set-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--dsw-text-1);
+}
+
+.set-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  color: var(--dsw-text-3);
+  transition: all 0.13s;
+}
+.set-close:hover {
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-1);
+}
+
+.set-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 8px 18px 0;
+  border-bottom: 1px solid var(--dsw-border);
+}
+
+.set-tab {
+  padding: 8px 14px 10px;
+  font-size: 13.5px;
+  color: var(--dsw-text-2);
+  border-bottom: 2px solid transparent;
+  transition: all 0.13s;
+}
+.set-tab.active {
+  color: var(--dsw-accent-hover);
+  border-bottom-color: var(--dsw-accent-hover);
+}
+
+.set-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 18px 18px;
+}
+
+.set-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.panel-head h3 {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--dsw-text-1);
+}
+
+.panel-tip {
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--dsw-text-3);
+  background: var(--dsw-bg-input);
+  border: 1px dashed var(--dsw-border);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+.panel-tip code {
+  font-family: var(--dsw-font-mono);
+  color: var(--dsw-accent-hover);
+  font-size: 11px;
+  word-break: break-all;
+}
+
+.empty-tip {
+  padding: 26px 0;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--dsw-text-3);
+}
+
+.row-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--dsw-border);
+  border-radius: 10px;
+  background: var(--dsw-bg-surface-2);
+}
+.row-card.row-active {
+  border-color: var(--dsw-accent-hover);
+  box-shadow: 0 0 0 2px var(--dsw-accent-softer);
+}
+
+.row-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.row-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.row-title .name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--dsw-text-1);
+}
+.row-sub {
+  font-size: 12px;
+  color: var(--dsw-text-3);
+}
+.row-sub.mono {
+  font-family: var(--dsw-font-mono);
+  font-size: 11px;
+  word-break: break-all;
+}
+.instruction-preview {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.row-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.tag {
+  font-size: 10.5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-2);
+}
+.tag-accent {
+  background: var(--dsw-accent-softer);
+  color: var(--dsw-accent-hover);
+}
+.tag-ok {
+  background: rgba(40, 167, 69, 0.12);
+  color: #2ea043;
+}
+
+.text-btn {
+  font-size: 12px;
+  color: var(--dsw-accent-hover);
+  padding: 4px 8px;
+  border-radius: 6px;
+  transition: all 0.13s;
+  white-space: nowrap;
+}
+.text-btn:hover {
+  background: var(--dsw-bg-hover);
+}
+.text-btn.danger {
+  color: var(--dsw-red);
+}
+.text-btn.danger:hover {
+  background: var(--dsw-red-soft);
+}
+
+.btn {
+  padding: 7px 16px;
+  border-radius: 8px;
+  font-size: 13px;
+  border: 1px solid var(--dsw-border-strong);
+  color: var(--dsw-text-2);
+  background: var(--dsw-bg-surface-2);
+  transition: all 0.13s;
+}
+.btn:hover {
+  background: var(--dsw-bg-hover);
+}
+.btn.primary {
+  background: var(--dsw-accent);
+  border-color: transparent;
+  color: #fff;
+}
+.btn.primary:hover {
+  background: var(--dsw-accent-hover);
+}
+.btn.sm {
+  padding: 5px 12px;
+  font-size: 12.5px;
+}
+.btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.form-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  margin-top: 6px;
+}
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--dsw-text-2);
+}
+.field.span2 {
+  grid-column: span 2;
+}
+.field em {
+  color: var(--dsw-red);
+  font-style: normal;
+}
+.field input,
+.field select,
+.field textarea {
+  width: 100%;
+  padding: 7px 10px;
+  font-size: 13px;
+  border-radius: 8px;
+  border: 1px solid var(--dsw-border-strong);
+  background: var(--dsw-bg-input);
+  color: var(--dsw-text-1);
+  outline: none;
+  transition: border-color 0.13s;
+}
+.field input:focus,
+.field select:focus,
+.field textarea:focus {
+  border-color: var(--dsw-border-accent);
+}
+.field textarea {
+  resize: vertical;
+  font-family: inherit;
+  line-height: 1.6;
+}
+.field .mono,
+input.mono {
+  font-family: var(--dsw-font-mono);
+  font-size: 12px;
+}
+
+.tip-text {
+  font-size: 11.5px;
+  color: var(--dsw-text-3);
+}
+
+/* 对象存储：存储类型快捷预设 */
+.preset-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.preset-label {
+  font-size: 12.5px;
+  color: var(--dsw-text-2);
+}
+.preset-btn {
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  border: 1px solid var(--dsw-border-strong);
+  background: var(--dsw-bg-surface-2);
+  color: var(--dsw-text-2);
+  transition: all 0.13s;
+}
+.preset-btn:hover {
+  border-color: var(--dsw-border-accent);
+  color: var(--dsw-text-1);
+}
+.preset-btn.on {
+  background: var(--dsw-accent-softer);
+  border-color: var(--dsw-accent-hover);
+  color: var(--dsw-accent-hover);
+}
+.panel-tip.tip-inline em {
+  color: var(--dsw-accent-hover);
+  font-style: normal;
+}
+.switch-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 4px;
+}
+.style-note {
+  font-size: 11.5px;
+  color: var(--dsw-text-3);
+}
+
+.form-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.switch-line {
+  padding-top: 4px;
+}
+.switch {
+  display: inline-block;
+  width: 34px;
+  height: 19px;
+  border-radius: 999px;
+  background: var(--dsw-bg-surface-2);
+  border: 1px solid var(--dsw-border-strong);
+  position: relative;
+  cursor: pointer;
+  transition: all 0.16s;
+}
+.switch::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: var(--dsw-text-3);
+  transition: all 0.16s;
+}
+.switch.on {
+  background: var(--dsw-accent);
+  border-color: var(--dsw-accent);
+}
+.switch.on::after {
+  left: 17px;
+  background: #fff;
+}
+
+.modal-enter-active,
+.modal-leave-active {
+  transition:
+    opacity 0.18s,
+    transform 0.18s;
+}
+.modal-enter-from,
+.modal-leave-to {
+  opacity: 0;
+}
+.modal-enter-active .set-card,
+.modal-leave-active .set-card {
+  transition: transform 0.18s;
+}
+.modal-enter-from .set-card,
+.modal-leave-to .set-card {
+  transform: translateY(-10px) scale(0.98);
+}
+</style>

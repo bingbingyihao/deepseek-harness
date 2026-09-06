@@ -1,0 +1,157 @@
+package com.deepseek.harness.business.mcp;
+
+import com.deepseek.harness.business.dao.McpServerMapper;
+import com.deepseek.harness.business.pojo.entity.McpServer;
+import com.deepseek.harness.common.BizException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.annotation.PreDestroy;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.stereotype.Component;
+
+/**
+ * MCP 运行时管理器：为每个启用的 MCP Server 建立连接，
+ * 把其工具动态注入对话工具列表（命名 mcp__{serverId}__{toolName}），并在模型调用时执行。
+ */
+@Component
+@RequiredArgsConstructor
+@Slf4j
+public class McpManager {
+
+    private static final String TOOL_PREFIX = "mcp__";
+
+    private final McpServerMapper serverMapper;
+    private final ObjectMapper objectMapper;
+
+    /** serverId → 活跃连接（配置变更后按签名重建）。 */
+    private final Map<Long, McpSession> sessions = new ConcurrentHashMap<>();
+
+    private final Map<Long, String> signatures = new ConcurrentHashMap<>();
+
+    /**
+     * 产出全部启用的 MCP Server 的 OpenAI tools 定义。
+     * 单个 Server 连接/加载失败不影响其它 Server（记录日志并跳过）。
+     */
+    public List<Map<String, Object>> toolDefinitions() {
+        List<Map<String, Object>> defs = new ArrayList<>();
+        for (McpServer server : serverMapper.selectList(null)) {
+            if (server.getEnabled() == null || server.getEnabled() != 1) {
+                continue;
+            }
+            try {
+                McpSession session = session(server);
+                for (McpSession.ToolDef tool : session.listTools()) {
+                    Map<String, Object> fn = new LinkedHashMap<>();
+                    fn.put("name", TOOL_PREFIX + server.getId() + "__" + tool.name());
+                    fn.put(
+                            "description",
+                            (tool.description() == null || tool.description().isBlank() ? "MCP 工具" : tool.description())
+                                    + "（来自 MCP Server：" + session.displayName() + "）");
+                    fn.put("parameters", tool.parameters() == null ? Map.of() : tool.parameters());
+                    Map<String, Object> def = new LinkedHashMap<>();
+                    def.put("type", "function");
+                    def.put("function", fn);
+                    defs.add(def);
+                }
+            } catch (Exception e) {
+                log.warn("MCP Server {} 工具加载失败，已跳过: {}", server.getName(), rootMessage(e));
+            }
+        }
+        return defs;
+    }
+
+    /** 是否为 MCP 动态工具名。 */
+    public boolean isMcpTool(String name) {
+        return name != null && name.startsWith(TOOL_PREFIX);
+    }
+
+    /** 执行 MCP 工具，返回纯文本结果。 */
+    public String callTool(String fullName, JsonNode args) {
+        long serverId = serverIdOf(fullName);
+        String toolName = toolNameOf(fullName);
+        McpServer server = serverMapper.selectById(serverId);
+        if (server == null) {
+            throw new BizException(404, "MCP Server 不存在或已被删除: " + serverId);
+        }
+        if (server.getEnabled() == null || server.getEnabled() != 1) {
+            throw new BizException(400, "MCP Server 已停用: " + server.getName());
+        }
+        McpSession session = session(server);
+        return session.callTool(toolName, args);
+    }
+
+    private McpSession session(McpServer server) {
+        String signature = signatureOf(server);
+        String cached = signatures.get(server.getId());
+        if (sessions.containsKey(server.getId()) && signature.equals(cached)) {
+            return sessions.get(server.getId());
+        }
+        synchronized (this) {
+            String again = signatures.get(server.getId());
+            if (sessions.containsKey(server.getId()) && signature.equals(again)) {
+                return sessions.get(server.getId());
+            }
+            McpSession previous = sessions.remove(server.getId());
+            if (previous != null) {
+                previous.close();
+            }
+            McpSession session = new McpSession(server, objectMapper);
+            sessions.put(server.getId(), session);
+            signatures.put(server.getId(), signature);
+            return session;
+        }
+    }
+
+    private long serverIdOf(String fullName) {
+        String rest = fullName.substring(TOOL_PREFIX.length());
+        int sep = rest.indexOf("__");
+        if (sep <= 0) {
+            throw new BizException(400, "非法 MCP 工具名: " + fullName);
+        }
+        try {
+            return Long.parseLong(rest.substring(0, sep));
+        } catch (NumberFormatException e) {
+            throw new BizException(400, "非法 MCP 工具名: " + fullName);
+        }
+    }
+
+    private String toolNameOf(String fullName) {
+        String rest = fullName.substring(TOOL_PREFIX.length());
+        int sep = rest.indexOf("__");
+        if (sep <= 0) {
+            throw new BizException(400, "非法 MCP 工具名: " + fullName);
+        }
+        return rest.substring(sep + 2);
+    }
+
+    /** 配置签名：任一相关字段变化都会触发连接重建。 */
+    private String signatureOf(McpServer server) {
+        return String.join(
+                "|",
+                String.valueOf(server.getId()),
+                server.getTransport(),
+                server.getCommand(),
+                server.getArgs(),
+                server.getEnv(),
+                server.getUrl(),
+                server.getHeaders());
+    }
+
+    @PreDestroy
+    public void closeAll() {
+        sessions.values().forEach(McpSession::close);
+        sessions.clear();
+        signatures.clear();
+    }
+
+    private String rootMessage(Throwable e) {
+        String message = e.getMessage();
+        return message == null || message.isBlank() ? e.getClass().getSimpleName() : message;
+    }
+}

@@ -1,0 +1,108 @@
+package com.deepseek.harness.business.service;
+
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.deepseek.harness.business.dao.McpServerMapper;
+import com.deepseek.harness.business.pojo.entity.McpServer;
+import com.deepseek.harness.common.BizException;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.util.List;
+import lombok.RequiredArgsConstructor;
+import org.springframework.stereotype.Service;
+
+/** MCP Server 配置服务（设置-MCP）。 */
+@Service
+@RequiredArgsConstructor
+public class McpServerService {
+
+    private final McpServerMapper mapper;
+    private final ObjectMapper objectMapper;
+
+    public List<McpServer> list() {
+        return mapper.selectList(new LambdaQueryWrapper<McpServer>().orderByAsc(McpServer::getId));
+    }
+
+    /** 启用的 MCP Server（运行时按此列表建立连接并注入工具）。 */
+    public List<McpServer> listEnabled() {
+        return mapper.selectList(
+                new LambdaQueryWrapper<McpServer>().eq(McpServer::getEnabled, 1).orderByAsc(McpServer::getId));
+    }
+
+    public McpServer create(McpServer server) {
+        validate(server);
+        if (server.getEnabled() == null) server.setEnabled(1);
+        if (server.getTransport() == null || server.getTransport().isBlank()) {
+            server.setTransport("stdio");
+        }
+        mapper.insert(server);
+        return server;
+    }
+
+    public McpServer update(Long id, McpServer patch) {
+        McpServer server = require(id);
+        if (patch.getName() != null) server.setName(patch.getName());
+        if (patch.getTransport() != null) server.setTransport(patch.getTransport());
+        if (patch.getCommand() != null) server.setCommand(patch.getCommand());
+        if (patch.getArgs() != null) server.setArgs(patch.getArgs());
+        if (patch.getEnv() != null) server.setEnv(patch.getEnv());
+        if (patch.getUrl() != null) server.setUrl(patch.getUrl());
+        if (patch.getHeaders() != null) server.setHeaders(patch.getHeaders());
+        if (patch.getEnabled() != null) server.setEnabled(patch.getEnabled());
+        validate(server);
+        mapper.updateById(server);
+        return server;
+    }
+
+    public void delete(Long id) {
+        require(id);
+        mapper.deleteById(id);
+    }
+
+    public McpServer require(Long id) {
+        if (id == null) {
+            throw new BizException(400, "缺少 MCP Server id");
+        }
+        McpServer server = mapper.selectById(id);
+        if (server == null) {
+            throw new BizException(404, "MCP Server 不存在: " + id);
+        }
+        return server;
+    }
+
+    private void validate(McpServer server) {
+        if (server.getName() == null || server.getName().isBlank()) {
+            throw new BizException(400, "请输入 MCP Server 名称");
+        }
+        String transport = server.getTransport() == null ? "stdio" : server.getTransport();
+        if ("stdio".equals(transport)) {
+            if (server.getCommand() == null || server.getCommand().isBlank()) {
+                throw new BizException(400, "stdio 类型必须填写启动命令（如 npx）");
+            }
+        } else if ("http".equals(transport)) {
+            if (server.getUrl() == null || server.getUrl().isBlank()) {
+                throw new BizException(400, "http 类型必须填写端点地址（URL）");
+            }
+        } else {
+            throw new BizException(400, "transport 仅支持 stdio / http");
+        }
+        parseJsonIfPresent(server.getArgs(), "参数(args)");
+        parseJsonIfPresent(server.getEnv(), "环境变量(env)");
+        parseJsonIfPresent(server.getHeaders(), "请求头(headers)");
+    }
+
+    /** args 需为 JSON 数组、env/headers 需为 JSON 对象；仅在填写时做格式校验。 */
+    private void parseJsonIfPresent(String json, String label) {
+        if (json == null || json.isBlank()) {
+            return;
+        }
+        try {
+            if (objectMapper.readTree(json).isArray()
+                    || objectMapper.readTree(json).isObject()) {
+                return;
+            }
+            throw new BizException(400, label + " 必须为 JSON 数组或对象");
+        } catch (JsonProcessingException e) {
+            throw new BizException(400, label + " 不是合法的 JSON: " + e.getMessage());
+        }
+    }
+}

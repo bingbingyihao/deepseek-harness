@@ -15,6 +15,7 @@ import MessageItem from './components/MessageItem.vue'
 import Composer from './components/Composer.vue'
 import DirectoryPicker from './components/DirectoryPicker.vue'
 import FeedbackHost from './components/FeedbackHost.vue'
+import SettingsDialog from './components/SettingsDialog.vue'
 import AppIcon from './components/AppIcon.vue'
 import { api, streamChat, resumeChat } from './api/index.js'
 import { showMessage } from './utils/message.js'
@@ -38,6 +39,7 @@ const resumeActive = ref(false) // 是否正在通过 resume 续播某个后台�
 let resumeAbort = null
 const pickerOpen = ref(false) // 文件夹选择器（新会话选择工作区用）
 const pendingPath = ref('') // 已选但尚未绑定到会话的文件夹路径
+const settingsOpen = ref(false) // 设置弹窗（右上角设置按钮）
 
 // ---------- 滚动策略：仅“钉在底部”时才自动跟随；用户一旦上滑立即释放，避免和 AI 输出抢滚动条 ----------
 const FOLLOW_PX = 24 // 距底部 ≤ 此值视为钉在底部（新内容自动跟随）
@@ -748,7 +750,11 @@ onBeforeUnmount(() => {
       @delete-many="onDeleteSessions"
     />
     <main class="main">
-      <ChatHeader :title="headerTitle" @open-editor="openEditor" />
+      <ChatHeader
+        :title="headerTitle"
+        @open-editor="openEditor"
+        @open-settings="settingsOpen = true"
+      />
       <div class="chat-scroll">
         <div ref="listEl" class="message-list" @scroll.passive="onListScroll">
           <div class="message-column">
@@ -814,6 +820,7 @@ onBeforeUnmount(() => {
       />
     </main>
     <DirectoryPicker v-model="pickerOpen" @select="onFolderPick" />
+    <SettingsDialog v-model="settingsOpen" />
   </div>
   <!-- 全局反馈层（确认弹窗 + 轻提示）：对话页与编辑器页共用 -->
   <FeedbackHost />

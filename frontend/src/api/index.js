@@ -17,6 +17,18 @@ async function request(path, options = {}) {
   return body.data
 }
 
+/** multipart 上传：浏览器自动设置 Content-Type（含 boundary），失败时抛出带 code 的错误。 */
+async function uploadForm(path, formData) {
+  const res = await fetch(`${BASE}${path}`, { method: 'POST', body: formData })
+  const body = await res.json().catch(() => null)
+  if (!res.ok || !body || body.code !== 0) {
+    const err = new Error(body?.message || `请求失败（${res.status}）`)
+    err.code = body?.code ?? res.status
+    throw err
+  }
+  return body.data
+}
+
 export const api = {
   // 工作区（只读：会话内按文件夹自动生成，这里仅用于查看与目录浏览）
   getWorkspaces: () => request('/workspaces'),
@@ -65,6 +77,53 @@ export const api = {
   // 保存文本文件（UTF-8 覆盖写入）
   saveFile: (root, path, content) =>
     request('/files/content', { method: 'PUT', body: JSON.stringify({ root, path, content }) }),
+
+  // ---- 设置-模型提供商 ----
+  getProviders: () => request('/settings/providers'),
+  getProviderPresets: () => request('/settings/providers/presets'),
+  createProvider: (data) =>
+    request('/settings/providers', { method: 'POST', body: JSON.stringify(data) }),
+  updateProvider: (id, data) =>
+    request(`/settings/providers/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
+  deleteProvider: (id) => request(`/settings/providers/${id}`, { method: 'DELETE' }),
+  activateProvider: (id) => request(`/settings/providers/${id}/activate`, { method: 'POST' }),
+
+  // ---- 设置-MCP Server ----
+  getMcpServers: () => request('/settings/mcp-servers'),
+  createMcpServer: (data) =>
+    request('/settings/mcp-servers', { method: 'POST', body: JSON.stringify(data) }),
+  updateMcpServer: (id, data) =>
+    request(`/settings/mcp-servers/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
+  deleteMcpServer: (id) => request(`/settings/mcp-servers/${id}`, { method: 'DELETE' }),
+
+  // ---- 设置-Skill ----
+  getSkills: () => request('/settings/skills'),
+  createSkill: (data) =>
+    request('/settings/skills', { method: 'POST', body: JSON.stringify(data) }),
+  updateSkill: (id, data) =>
+    request(`/settings/skills/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
+  deleteSkill: (id) => request(`/settings/skills/${id}`, { method: 'DELETE' }),
+
+  // ---- 设置-对象存储 ----
+  getObjectStorage: () => request('/settings/object-storage'),
+  saveObjectStorage: (data) =>
+    request('/settings/object-storage', { method: 'PUT', body: JSON.stringify(data) }),
+
+  // ---- 上传：附件（上传到对象存储 OSS） ----
+  uploadAttachment: (file) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    return uploadForm('/attachments', fd)
+  },
+  // ---- 上传：文件/目录到工作区（root 为工作区根目录绝对路径） ----
+  uploadFilesToWorkspace: ({ root, files, paths = [], overwrite = false }) => {
+    const fd = new FormData()
+    fd.append('root', root)
+    files.forEach((f) => fd.append('files', f, f.name))
+    if (paths.length) fd.append('paths', JSON.stringify(paths))
+    fd.append('overwrite', overwrite ? 'true' : 'false')
+    return uploadForm('/files/upload', fd)
+  },
 }
 
 /** 消费 SSE 响应体，按帧解析后分发到 handlers（形如 { [eventName]: (data) => void }）。 */

@@ -5,9 +5,11 @@ export default {
 </script>
 
 <script setup>
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount, reactive } from 'vue'
 import AppIcon from './AppIcon.vue'
 import { api } from '../api/index.js'
+import { showMessage } from '../utils/message.js'
+import { confirmDialog } from '../utils/modal.js'
 
 const props = defineProps({
   sending: { type: Boolean, default: false },
@@ -25,10 +27,33 @@ const input = ref('')
 const attachments = ref([])
 const context = ref({ used: 0, total: 128 })
 
+// 上传文件/目录到工作区
+const fileMenuOpen = ref(false)
+const fileMenuEl = ref(null)
+const fileInput = ref(null)
+const dirInput = ref(null)
+const fileBusy = ref(false)
+let uidSeed = 0
+function uid() {
+  uidSeed += 1
+  return `u-${Date.now()}-${uidSeed}`
+}
+
 const contextPct = computed(() => {
   if (!context.value.total) return 0
   return Math.min(100, Math.round((context.value.used / context.value.total) * 100))
 })
+
+/** 文本非空，或有至少一个已上传成功的附件时可以发送。 */
+const canSend = computed(
+  () => input.value.trim().length > 0 || attachments.value.some((a) => a.status === 'done')
+)
+
+/** 附件链接可能是相对地址（后端代理下载），统一转成绝对地址后交给模型。 */
+function absUrl(u) {
+  if (/^https?:\/\//i.test(u)) return u
+  return new URL(u, window.location.origin).href
+}
 
 async function loadContext(id) {
   if (!id) return
@@ -54,11 +79,19 @@ function handleKeydown(e) {
 }
 
 function send() {
-  if (props.needsFolder || props.sending) return
+  if (props.needsFolder || props.sending || !canSend.value) return
   const text = input.value.trim()
-  if (!text) return
+  const parts = []
+  if (text) parts.push(text)
+  // 已上传成功的附件：文件名 + 链接统一交给模型自行获取
+  attachments.value.forEach((a) => {
+    if (a.status === 'done') parts.push(`[附件] ${a.name}: ${modelUrl(a)}`)
+  })
+  if (!parts.length) return
   input.value = ''
-  emit('send', text)
+  // 发送后清空本轮附件（上传中/失败的可继续处理）
+  attachments.value = attachments.value.filter((a) => a.status !== 'done')
+  emit('send', parts.join('\n'))
 }
 
 /** 生成中点击按钮 = 停止当前生成；空闲时点击 = 发送。 */
@@ -70,16 +103,121 @@ function onPrimaryAction() {
   send()
 }
 
-function addAttachment(e) {
-  const file = e.target.files?.[0]
-  if (!file) return
-  attachments.value.push({ id: Date.now(), name: file.name, size: file.size })
+// ---------- 上传附件（上传到对象存储 OSS，发送时携带文件名+链接） ----------
+async function addAttachment(e) {
+  const picked = Array.from(e.target.files || [])
   e.target.value = ''
+  for (const file of picked) {
+    const item = reactive({
+      id: uid(),
+      name: file.name,
+      size: file.size,
+      status: 'uploading',
+      url: '',
+      error: '',
+    })
+    attachments.value.push(item)
+    uploadOneAttachment(item, file)
+  }
+}
+
+async function uploadOneAttachment(item, file) {
+  try {
+    const res = await api.uploadAttachment(file)
+    item.status = 'done'
+    item.url = res.url
+    item.publicUrl = res.publicUrl
+    item.contentType = res.contentType
+  } catch (err) {
+    item.status = 'error'
+    item.error = err.message
+  }
 }
 
 function removeAttachment(id) {
   attachments.value = attachments.value.filter((a) => a.id !== id)
 }
+
+function isImageAttachment(a) {
+  return !!a.contentType && a.contentType.startsWith('image/')
+}
+
+/**
+ * 给模型的附件地址：优先使用公网直链（publicUrl，需 bucket 公开读），
+ * 否则退回应用内绝对地址（仅本地可访问，适合本地模型/工具场景）。
+ */
+function modelUrl(a) {
+  if (a.publicUrl && /^https?:\/\//i.test(a.publicUrl)) return a.publicUrl
+  return absUrl(a.url || '')
+}
+
+// ---------- 上传文件/目录到工作区（支持单/多文件、目录，覆盖需确认） ----------
+function toggleFileMenu() {
+  if (fileBusy.value) return
+  fileMenuOpen.value = !fileMenuOpen.value
+}
+
+function pickFiles(dirMode) {
+  fileMenuOpen.value = false
+  if (fileBusy.value) return
+  if (!props.folderPath) {
+    showMessage('请先为会话选择文件夹作为工作区', 'error')
+    emit('pick-folder')
+    return
+  }
+  if (dirMode) dirInput.value?.click()
+  else fileInput.value?.click()
+}
+
+async function onFilesPicked(e) {
+  const dirMode = e.target === dirInput.value
+  const picked = Array.from(e.target.files || [])
+  e.target.value = ''
+  if (!picked.length) return
+  const paths = dirMode
+    ? picked.map((f) => f.webkitRelativePath || f.name)
+    : picked.map((f) => f.name)
+  await doUploadFiles(picked, paths)
+}
+
+async function doUploadFiles(files, paths, overwrite = false) {
+  fileBusy.value = true
+  try {
+    const res = await api.uploadFilesToWorkspace({
+      root: props.folderPath,
+      files,
+      paths,
+      overwrite,
+    })
+    showMessage(`已上传 ${res.count} 个文件到工作区`)
+  } catch (err) {
+    if (err.code === 409 || /已存在/.test(err.message)) {
+      const hint = err.message.replace(/^.*[:：]\s*/, '')
+      const ok = await confirmDialog({
+        title: '同名文件/目录已存在',
+        message: hint
+          ? `已存在的路径：${hint}\n继续将覆盖这些文件，是否覆盖？`
+          : '目标位置已有同名文件/目录，是否覆盖？',
+        danger: true,
+        confirmText: '覆盖',
+      })
+      if (ok) await doUploadFiles(files, paths, true)
+    } else {
+      showMessage(err.message || '上传失败', 'error')
+    }
+  } finally {
+    fileBusy.value = false
+  }
+}
+
+function onDocClick(e) {
+  if (fileMenuEl.value && !fileMenuEl.value.contains(e.target)) {
+    fileMenuOpen.value = false
+  }
+}
+
+onMounted(() => document.addEventListener('click', onDocClick))
+onBeforeUnmount(() => document.removeEventListener('click', onDocClick))
 
 // 供父组件（App）在流式回复结束后刷新上下文占用
 function refreshContext() {
@@ -124,12 +262,35 @@ function formatSize(bytes) {
         </button>
       </div>
 
-      <!-- 附件预览 -->
+      <!-- 附件预览（上传中 / 已完成 / 失败；图片展示缩略图，点击名称可查看） -->
       <div v-if="attachments.length" class="attachments">
-        <div v-for="a in attachments" :key="a.id" class="attachment-chip">
-          <AppIcon name="file-text" :size="14" />
-          <span class="attachment-name">{{ a.name }}</span>
+        <div
+          v-for="a in attachments"
+          :key="a.id"
+          class="attachment-chip"
+          :class="`status-${a.status}`"
+          :title="a.status === 'error' ? a.error : modelUrl(a)"
+        >
+          <img
+            v-if="a.status === 'done' && isImageAttachment(a)"
+            class="attach-thumb"
+            :src="absUrl(a.url)"
+            alt=""
+          />
+          <AppIcon v-else name="file-text" :size="14" />
+          <a
+            v-if="a.status === 'done'"
+            class="attachment-name"
+            :href="absUrl(a.url)"
+            target="_blank"
+            rel="noopener"
+          >
+            {{ a.name }}
+          </a>
+          <span v-else class="attachment-name">{{ a.name }}</span>
           <span class="attachment-size">{{ formatSize(a.size) }}</span>
+          <span v-if="a.status === 'uploading'" class="uploading-dot" title="上传中…"></span>
+          <span v-else-if="a.status === 'error'" class="attachment-error">失败</span>
           <button class="attachment-remove" @click="removeAttachment(a.id)">
             <AppIcon name="x" :size="12" />
           </button>
@@ -147,13 +308,41 @@ function formatSize(bytes) {
 
         <div class="composer-toolbar">
           <div class="composer-tools-left">
-            <label class="composer-icon-btn" title="添加附件">
+            <label
+              class="composer-icon-btn"
+              title="添加附件（上传到对象存储，随消息把文件名+链接发给模型）"
+            >
               <AppIcon name="paperclip" :size="16" />
-              <input type="file" hidden @change="addAttachment" />
+              <input type="file" multiple hidden @change="addAttachment" />
             </label>
-            <button class="composer-icon-btn" title="添加文件">
-              <AppIcon name="file-plus" :size="16" />
-            </button>
+            <div ref="fileMenuEl" class="file-add-wrap">
+              <button
+                class="composer-icon-btn"
+                :class="{ 'btn-busy': fileBusy }"
+                title="上传文件/目录到工作区"
+                @click.stop="toggleFileMenu"
+              >
+                <span v-if="fileBusy" class="mini-spinner"></span>
+                <AppIcon v-else name="file-plus" :size="16" />
+              </button>
+              <transition name="menu">
+                <div v-if="fileMenuOpen" class="file-menu">
+                  <button class="file-menu-item" @click="pickFiles(false)">
+                    上传文件（可多选）…
+                  </button>
+                  <button class="file-menu-item" @click="pickFiles(true)">上传整个目录…</button>
+                </div>
+              </transition>
+              <input ref="fileInput" type="file" multiple hidden @change="onFilesPicked" />
+              <input
+                ref="dirInput"
+                type="file"
+                webkitdirectory
+                multiple
+                hidden
+                @change="onFilesPicked"
+              />
+            </div>
             <button class="composer-icon-btn" title="语音输入">
               <AppIcon name="mic" :size="16" />
             </button>
@@ -173,7 +362,7 @@ function formatSize(bytes) {
 
           <button
             class="send-btn"
-            :class="sending ? 'send-stop-active' : { disabled: !input.trim() }"
+            :class="sending ? 'send-stop-active' : { disabled: !canSend }"
             :title="sending ? '停止生成' : '发送（Enter）'"
             @click="onPrimaryAction"
           >
@@ -346,6 +535,25 @@ function formatSize(bytes) {
   overflow: hidden;
   text-overflow: ellipsis;
   color: var(--dsw-text-1);
+  text-decoration: none;
+  cursor: default;
+}
+a.attachment-name {
+  cursor: pointer;
+}
+a.attachment-name:hover {
+  color: var(--dsw-accent-hover);
+  text-decoration: underline;
+}
+
+/* 图片附件缩略图 */
+.attach-thumb {
+  width: 38px;
+  height: 38px;
+  object-fit: cover;
+  border-radius: 6px;
+  border: 1px solid var(--dsw-border);
+  flex-shrink: 0;
 }
 
 .attachment-size {
@@ -528,5 +736,88 @@ kbd {
   border-bottom-width: 2px;
   background: var(--dsw-bg-surface);
   color: var(--dsw-text-2);
+}
+
+/* 附件状态 */
+.attachment-chip.status-error {
+  border-color: var(--dsw-red);
+}
+.attachment-chip.status-error > svg {
+  color: var(--dsw-red);
+}
+.attachment-error {
+  color: var(--dsw-red);
+  font-size: 10.5px;
+}
+.uploading-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 2px solid var(--dsw-accent-softer);
+  border-top-color: var(--dsw-accent);
+  animation: upload-spin 0.8s linear infinite;
+}
+@keyframes upload-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* 上传文件/目录（工作区） */
+.file-add-wrap {
+  position: relative;
+  display: inline-flex;
+}
+.file-add-wrap .btn-busy {
+  cursor: default;
+  opacity: 0.8;
+}
+.file-menu {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  z-index: 40;
+  min-width: 200px;
+  padding: 5px;
+  background: var(--dsw-bg-surface-2);
+  border: 1px solid var(--dsw-border-strong);
+  border-radius: var(--dsw-radius-md);
+  box-shadow: var(--dsw-shadow-pop);
+}
+.file-menu-item {
+  display: block;
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 6px;
+  font-size: 13px;
+  color: var(--dsw-text-2);
+  text-align: left;
+  white-space: nowrap;
+  transition:
+    background 0.13s,
+    color 0.13s;
+}
+.file-menu-item:hover {
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-1);
+}
+.mini-spinner {
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  border: 2px solid var(--dsw-accent-softer);
+  border-top-color: var(--dsw-accent);
+  animation: upload-spin 0.8s linear infinite;
+}
+.menu-enter-active,
+.menu-leave-active {
+  transition:
+    opacity 0.12s,
+    transform 0.12s;
+}
+.menu-enter-from,
+.menu-leave-to {
+  opacity: 0;
+  transform: translateY(4px);
 }
 </style>

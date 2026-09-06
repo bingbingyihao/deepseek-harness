@@ -1,7 +1,8 @@
 package com.deepseek.harness.business.service;
 
-import com.deepseek.harness.business.config.DeepSeekProperties;
+import com.deepseek.harness.business.mcp.McpManager;
 import com.deepseek.harness.business.pojo.entity.ChatMessage;
+import com.deepseek.harness.business.pojo.entity.Skill;
 import com.deepseek.harness.business.pojo.entity.Workspace;
 import com.deepseek.harness.business.tool.Tool;
 import com.deepseek.harness.business.tool.ToolContext;
@@ -69,9 +70,11 @@ public class ChatStreamService {
     private final MessageService messageService;
     private final WorkspaceService workspaceService;
     private final ConfigService configService;
+    private final ProviderService providerService;
+    private final SkillService skillService;
+    private final McpManager mcpManager;
     private final ToolRegistry toolRegistry;
     private final DeepSeekClient deepSeekClient;
-    private final DeepSeekProperties deepSeekProperties;
     private final ObjectMapper objectMapper;
 
     private final ExecutorService executor = Executors.newCachedThreadPool();
@@ -272,9 +275,19 @@ public class ChatStreamService {
     private void handleInner(Run run) {
         Long sessionId = run.sessionId;
         long start = System.currentTimeMillis();
+        // 本次对话的模型端点（由「设置-模型」中当前生效提供商决定，缺省回退 yml）
+        DeepSeekClient.Endpoint endpoint = providerService.resolveEndpoint();
+        String resolvedModel = endpoint.model();
         ToolContext toolContext = buildToolContext(sessionId);
         List<Map<String, Object>> messages = messageService.buildLlmMessages(sessionId);
-        List<Map<String, Object>> toolDefs = toolRegistry.definitions(capabilitiesFor(permission()));
+        // 把启用的技能指令注入为额外 system 消息
+        injectEnabledSkills(messages);
+        Set<String> capabilities = capabilitiesFor(permission());
+        List<Map<String, Object>> toolDefs = new ArrayList<>(toolRegistry.definitions(capabilities));
+        // MCP Server 工具随对话动态接入（权限允许写操作时暴露）
+        if (capabilities.contains(ToolRegistry.CAP_WRITE)) {
+            toolDefs.addAll(mcpManager.toolDefinitions());
+        }
 
         // 跨轮次的展示状态（steps 为「当前轮」已产生的思考行，按轮收束后清空）
         StringBuilder reasoningBuf = new StringBuilder();
@@ -307,6 +320,7 @@ public class ChatStreamService {
                 send(run, "round_start", Map.of("index", rounds));
                 ToolRound round = callModel(
                         run,
+                        endpoint,
                         messages,
                         toolDefs,
                         reasoningBuf,
@@ -342,7 +356,7 @@ public class ChatStreamService {
                         sessionId,
                         "assistant",
                         round.content() == null ? "" : round.content(),
-                        deepSeekProperties.getModel(),
+                        resolvedModel,
                         roundReasoningJson,
                         null,
                         null,
@@ -450,7 +464,7 @@ public class ChatStreamService {
                     sessionId,
                     "assistant",
                     content,
-                    deepSeekProperties.getModel(),
+                    resolvedModel,
                     finalReasoningJson,
                     null,
                     writeJson(statsMap),
@@ -480,6 +494,7 @@ public class ChatStreamService {
     /** 一次模型调用：返回该轮正文、工具调用列表与 usage。 */
     private ToolRound callModel(
             Run run,
+            DeepSeekClient.Endpoint endpoint,
             List<Map<String, Object>> messages,
             List<Map<String, Object>> toolDefs,
             StringBuilder reasoningBuf,
@@ -494,6 +509,7 @@ public class ChatStreamService {
         List<DeepSeekClient.ToolCallRef> calls = new ArrayList<>();
 
         deepSeekClient.streamChat(
+                endpoint,
                 messages,
                 toolDefs,
                 delta -> {
@@ -558,10 +574,6 @@ public class ChatStreamService {
     }
 
     private ToolResult executeTool(DeepSeekClient.ToolCallRef call, ToolContext ctx) {
-        Tool tool = toolRegistry.get(call.name());
-        if (tool == null) {
-            return ToolResult.error("未知工具: " + call.name());
-        }
         JsonNode args;
         try {
             args = objectMapper.readTree(
@@ -570,16 +582,53 @@ public class ChatStreamService {
         } catch (Exception e) {
             args = objectMapper.createObjectNode();
         }
-        try {
-            return tool.execute(ctx, args);
-        } catch (RuntimeException e) {
-            log.warn("工具 {} 执行失败: {}", call.name(), e.getMessage());
-            return ToolResult.error("工具执行失败: " + e.getMessage());
+        Tool tool = toolRegistry.get(call.name());
+        if (tool != null) {
+            try {
+                return tool.execute(ctx, args);
+            } catch (RuntimeException e) {
+                log.warn("工具 {} 执行失败: {}", call.name(), e.getMessage());
+                return ToolResult.error("工具执行失败: " + e.getMessage());
+            }
         }
+        // MCP Server 动态工具：经 McpManager 调用
+        if (mcpManager.isMcpTool(call.name())) {
+            try {
+                return ToolResult.ok(mcpManager.callTool(call.name(), args));
+            } catch (Exception e) {
+                log.warn("MCP 工具 {} 执行失败: {}", call.name(), e.getMessage());
+                return ToolResult.error("MCP 工具执行失败: " + e.getMessage());
+            }
+        }
+        return ToolResult.error("未知工具: " + call.name());
+    }
+
+    /** 把启用的技能注入为额外 system 消息（紧随默认系统提示之后）。 */
+    private void injectEnabledSkills(List<Map<String, Object>> messages) {
+        List<Skill> skills = skillService.listEnabled();
+        if (skills.isEmpty()) {
+            return;
+        }
+        List<Map<String, Object>> injected = new ArrayList<>(skills.size());
+        for (Skill skill : skills) {
+            StringBuilder text = new StringBuilder();
+            text.append("你已启用技能「").append(skill.getName()).append("」。");
+            if (skill.getDescription() != null && !skill.getDescription().isBlank()) {
+                text.append("简介：").append(skill.getDescription().trim()).append("。");
+            }
+            if (skill.getInstruction() != null && !skill.getInstruction().isBlank()) {
+                text.append("\n技能要求：\n").append(skill.getInstruction().trim());
+            }
+            injected.add(Map.of("role", "system", "content", text.toString()));
+        }
+        messages.addAll(1, injected);
     }
 
     /** 生成工具卡标题（含关键参数）。 */
     private String toolTitle(String name, String arguments) {
+        if (mcpManager.isMcpTool(name)) {
+            return "调用 MCP 工具 " + mcpToolDisplayName(name);
+        }
         String shortArgs = "";
         if (arguments != null) {
             try {
@@ -609,6 +658,13 @@ public class ChatStreamService {
             case "session_info" -> "查询会话信息";
             default -> name;
         };
+    }
+
+    /** MCP 动态工具名的展示（去掉 mcp__{serverId}__ 前缀）。 */
+    private String mcpToolDisplayName(String name) {
+        String rest = name.substring("mcp__".length());
+        int sep = rest.indexOf("__");
+        return sep > 0 ? rest.substring(sep + 2) : name;
     }
 
     private void sendTool(Run run, String id, String name, String title, String status, long ms, String detail) {

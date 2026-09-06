@@ -1,0 +1,390 @@
+package com.deepseek.harness.business.service;
+
+import com.deepseek.harness.business.dao.ObjectStorageMapper;
+import com.deepseek.harness.business.pojo.dto.ObjectStorageSaveDTO;
+import com.deepseek.harness.business.pojo.entity.ObjectStorage;
+import com.deepseek.harness.business.pojo.vo.ObjectStorageVO;
+import com.deepseek.harness.common.BizException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.URI;
+import java.net.URLConnection;
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.stereotype.Service;
+import org.springframework.util.StringUtils;
+import org.springframework.web.multipart.MultipartFile;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.core.ResponseInputStream;
+import software.amazon.awssdk.core.sync.RequestBody;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.S3Configuration;
+import software.amazon.awssdk.services.s3.model.CreateBucketConfiguration;
+import software.amazon.awssdk.services.s3.model.CreateBucketRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectResponse;
+import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
+import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
+import software.amazon.awssdk.services.s3.model.NoSuchBucketException;
+import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
+import software.amazon.awssdk.services.s3.model.PutObjectRequest;
+import software.amazon.awssdk.services.s3.model.S3Exception;
+
+/** 对象存储服务（设置-对象存储：S3 兼容），承担「上传附件」的上传与下载。 */
+@Service
+@RequiredArgsConstructor
+@Slf4j
+public class ObjectStorageService {
+
+    private static final DateTimeFormatter MONTH = DateTimeFormatter.ofPattern("yyyyMM");
+
+    /** 附件对象流读取结果。 */
+    public record ObjectRef(InputStream inputStream, long size, String contentType) {}
+
+    private final ObjectStorageMapper mapper;
+
+    /** 读取单行配置（不存在时自动创建默认行，便于前端直接编辑）。 */
+    public ObjectStorageVO get() {
+        return toVO(getOrCreate());
+    }
+
+    /** 保存单行配置；accessKey/secretKey 留空表示保持原值。 */
+    public ObjectStorageVO save(ObjectStorageSaveDTO dto) {
+        ObjectStorage storage = getOrCreate();
+        if (dto.getEndpoint() != null) storage.setEndpoint(trimToNull(dto.getEndpoint()));
+        if (dto.getRegion() != null) storage.setRegion(trimToNull(dto.getRegion()));
+        if (dto.getAccessKey() != null && StringUtils.hasText(dto.getAccessKey())) {
+            storage.setAccessKey(dto.getAccessKey().trim());
+        }
+        if (dto.getSecretKey() != null && StringUtils.hasText(dto.getSecretKey())) {
+            storage.setSecretKey(dto.getSecretKey().trim());
+        }
+        if (dto.getBucket() != null) storage.setBucket(trimToNull(dto.getBucket()));
+        if (dto.getPathStyle() != null) storage.setPathStyle(dto.getPathStyle() ? 1 : 0);
+        if (dto.getPathPrefix() != null) storage.setPathPrefix(trimToNull(dto.getPathPrefix()));
+        if (dto.getPublicBase() != null) storage.setPublicBase(trimToNull(dto.getPublicBase()));
+        if (dto.getEnabled() != null) storage.setEnabled(dto.getEnabled() ? 1 : 0);
+        validate(storage);
+        if (storage.getId() == null) {
+            mapper.insert(storage);
+        } else {
+            mapper.updateById(storage);
+        }
+        return toVO(storage);
+    }
+
+    /** 上传附件到对象存储，返回供模型使用的文件名与访问地址。 */
+    public Map<String, Object> uploadAttachment(MultipartFile file) {
+        if (file == null || file.isEmpty()) {
+            throw new BizException(400, "请选择要上传的附件");
+        }
+        ObjectStorage storage = requireEnabled();
+        String original = file.getOriginalFilename() == null ? "attachment" : file.getOriginalFilename();
+        String safeName = sanitizeFileName(original);
+        String key = storage.getPathPrefix() + "/" + MONTH.format(LocalDate.now()) + "/" + UUID.randomUUID() + "-"
+                + safeName;
+        String contentType = file.getContentType();
+        if (contentType == null || contentType.isBlank() || "application/octet-stream".equals(contentType)) {
+            contentType = guessContentType(original);
+        }
+        S3Client client = s3Client(storage);
+        try {
+            putWithAutoBucket(storage, client, key, file, contentType);
+        } catch (S3Exception e) {
+            throw new BizException(502, "上传附件到对象存储失败（HTTP " + e.statusCode() + "）: " + awsMessage(e));
+        } catch (IOException e) {
+            throw new BizException(502, "读取上传文件失败: " + e.getMessage());
+        }
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("name", original);
+        result.put("key", key);
+        // url：应用内访问地址（配置了公开前缀时为公开地址，否则为后端代理下载的相对地址）
+        result.put("url", buildUrl(key));
+        // publicUrl：自动推导的公网直链（bucket 需公开读才可被外部模型直接访问）
+        result.put("publicUrl", buildPublicUrl(key));
+        result.put("size", file.getSize());
+        result.put("contentType", contentType);
+        return result;
+    }
+
+    /** 附件公网直链：优先公开前缀；否则按访问风格推导 bucket 直链；无法推导返回 null。 */
+    public String buildPublicUrl(String key) {
+        ObjectStorage storage = getOrCreate();
+        if (StringUtils.hasText(storage.getPublicBase())) {
+            return trimTrailingSlash(storage.getPublicBase()) + "/" + key;
+        }
+        if (!StringUtils.hasText(storage.getEndpoint()) || !StringUtils.hasText(storage.getBucket())) {
+            return null;
+        }
+        try {
+            URI endpoint = URI.create(storage.getEndpoint().trim());
+            String scheme = endpoint.getScheme();
+            String host = endpoint.getHost();
+            if (scheme == null || host == null) {
+                return null;
+            }
+            String authority = host + (endpoint.getPort() > 0 ? ":" + endpoint.getPort() : "");
+            String bucket = storage.getBucket().trim();
+            boolean pathStyle = storage.getPathStyle() == null || storage.getPathStyle() == 1;
+            String head =
+                    pathStyle ? scheme + "://" + authority + "/" + bucket : scheme + "://" + bucket + "." + authority;
+            return head + "/" + key;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** 打开附件对象流（下载/代理访问）。 */
+    public ObjectRef open(String key) {
+        ObjectStorage storage = requireEnabled();
+        String safeKey = normalizeKey(key);
+        S3Client client = s3Client(storage);
+        try {
+            HeadObjectResponse stat = client.headObject(HeadObjectRequest.builder()
+                    .bucket(storage.getBucket().trim())
+                    .key(safeKey)
+                    .build());
+            ResponseInputStream<GetObjectResponse> stream = client.getObject(GetObjectRequest.builder()
+                    .bucket(storage.getBucket().trim())
+                    .key(safeKey)
+                    .build());
+            String contentType = stat.contentType();
+            return new ObjectRef(
+                    stream,
+                    stat.contentLength(),
+                    contentType == null || contentType.isBlank() ? "application/octet-stream" : contentType);
+        } catch (NoSuchKeyException e) {
+            throw new BizException(404, "附件不存在: " + safeKey);
+        } catch (S3Exception e) {
+            throw new BizException(404, "附件读取失败（" + e.statusCode() + "）: " + awsMessage(e));
+        }
+    }
+
+    /** 附件公开访问地址：配置了 publicBase 时用公开前缀，否则走后端代理下载（相对路径）。 */
+    public String buildUrl(String key) {
+        ObjectStorage storage = getOrCreate();
+        if (StringUtils.hasText(storage.getPublicBase())) {
+            return trimTrailingSlash(storage.getPublicBase()) + "/" + key;
+        }
+        return "/api/v1/attachments/" + key;
+    }
+
+    private ObjectStorage requireEnabled() {
+        ObjectStorage storage = getOrCreate();
+        if (storage.getEnabled() == null || storage.getEnabled() != 1) {
+            throw new BizException(400, "对象存储未启用，请先在 设置-对象存储 中完成配置");
+        }
+        if (!StringUtils.hasText(storage.getEndpoint())
+                || !StringUtils.hasText(storage.getBucket())
+                || !StringUtils.hasText(storage.getAccessKey())
+                || !StringUtils.hasText(storage.getSecretKey())) {
+            throw new BizException(400, "对象存储配置不完整（endpoint / bucket / AccessKey / SecretKey），请先在 设置-对象存储 中补全");
+        }
+        return storage;
+    }
+
+    /**
+     * 构建 S3 客户端。
+     *
+     * <p>pathStyle=true 走路径风格（MinIO/自建等，endpoint/bucket/key）；
+     * pathStyle=false 走虚拟主机风格（阿里云 OSS/腾讯 COS/AWS S3 等，bucket.endpoint/key）。
+     */
+    private S3Client s3Client(ObjectStorage storage) {
+        String regionText =
+                StringUtils.hasText(storage.getRegion()) ? storage.getRegion().trim() : "us-east-1";
+        boolean pathStyle = storage.getPathStyle() == null || storage.getPathStyle() == 1;
+        return S3Client.builder()
+                .region(Region.of(regionText))
+                .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create(
+                        storage.getAccessKey().trim(), storage.getSecretKey().trim())))
+                .endpointOverride(URI.create(storage.getEndpoint().trim()))
+                .serviceConfiguration(S3Configuration.builder()
+                        .pathStyleAccessEnabled(pathStyle)
+                        .checksumValidationEnabled(false)
+                        .build())
+                .build();
+    }
+
+    /**
+     * 直接上传；Bucket 不存在（NoSuchBucket）时自动创建并重试一次。
+     *
+     * <p>不再先做 HeadBucket：部分云厂商（如阿里云 OSS）即使 AK/SK 有效，
+     * 也会因 RAM 策略不含 bucket 级查询权限而对 HeadBucket 返回 403，但允许直接 PutObject。
+     */
+    private void putWithAutoBucket(
+            ObjectStorage storage, S3Client client, String key, MultipartFile file, String contentType)
+            throws IOException {
+        String bucket = storage.getBucket().trim();
+        try {
+            client.putObject(
+                    PutObjectRequest.builder()
+                            .bucket(bucket)
+                            .key(key)
+                            .contentType(contentType)
+                            .build(),
+                    RequestBody.fromInputStream(file.getInputStream(), file.getSize()));
+        } catch (NoSuchBucketException e) {
+            log.info("Bucket 不存在，尝试自动创建后重试: {}", bucket);
+            createBucket(storage, client);
+            client.putObject(
+                    PutObjectRequest.builder()
+                            .bucket(bucket)
+                            .key(key)
+                            .contentType(contentType)
+                            .build(),
+                    RequestBody.fromInputStream(file.getInputStream(), file.getSize()));
+        }
+    }
+
+    /** 创建 Bucket（区域非 us-east-1 时附带 LocationConstraint；已存在视为成功）。 */
+    private void createBucket(ObjectStorage storage, S3Client client) {
+        String bucket = storage.getBucket().trim();
+        try {
+            String regionText = StringUtils.hasText(storage.getRegion())
+                    ? storage.getRegion().trim()
+                    : "";
+            CreateBucketRequest.Builder builder = CreateBucketRequest.builder().bucket(bucket);
+            if (!regionText.isEmpty() && !"us-east-1".equals(regionText)) {
+                builder.createBucketConfiguration(CreateBucketConfiguration.builder()
+                        .locationConstraint(regionText)
+                        .build());
+            }
+            client.createBucket(builder.build());
+            log.info("已自动创建对象存储 Bucket: {}", bucket);
+        } catch (S3Exception e) {
+            // 并发/已存在导致的 409（BucketAlreadyExists/BucketAlreadyOwnedByYou）无需处理
+            if (e.statusCode() != 409) {
+                throw new BizException(502, "自动创建 Bucket 失败（HTTP " + e.statusCode() + "）: " + awsMessage(e));
+            }
+        }
+    }
+
+    /** 附件 key 仅允许相对形式，禁止 .. / 以 / 开头等越界写法。 */
+    private String normalizeKey(String key) {
+        if (key == null || key.isBlank()) {
+            throw new BizException(400, "缺少附件 key");
+        }
+        String normalized = key.replace('\\', '/');
+        if (normalized.startsWith("/")
+                || normalized.contains("../")
+                || normalized.contains("..%2F")
+                || normalized.contains("/../")) {
+            throw new BizException(400, "非法的附件 key: " + key);
+        }
+        return normalized;
+    }
+
+    private ObjectStorage getOrCreate() {
+        List<ObjectStorage> rows = mapper.selectList(null);
+        if (!rows.isEmpty()) {
+            return rows.get(0);
+        }
+        ObjectStorage storage = new ObjectStorage();
+        storage.setPathPrefix("attachments");
+        storage.setPathStyle(1);
+        storage.setEnabled(0);
+        mapper.insert(storage);
+        return storage;
+    }
+
+    private void validate(ObjectStorage storage) {
+        if (storage.getEndpoint() != null && StringUtils.hasText(storage.getEndpoint())) {
+            String endpoint = storage.getEndpoint().trim();
+            if (!endpoint.startsWith("http://") && !endpoint.startsWith("https://")) {
+                throw new BizException(
+                        400, "endpoint 需以 http:// 或 https:// 开头（如 https://oss-cn-hangzhou.aliyuncs.com）");
+            }
+        }
+        if (storage.getPublicBase() != null
+                && StringUtils.hasText(storage.getPublicBase())
+                && !storage.getPublicBase().startsWith("http://")
+                && !storage.getPublicBase().startsWith("https://")) {
+            throw new BizException(400, "公开访问前缀需以 http:// 或 https:// 开头");
+        }
+        if (storage.getPathPrefix() == null || !StringUtils.hasText(storage.getPathPrefix())) {
+            storage.setPathPrefix("attachments");
+        }
+        if (storage.getPathStyle() == null) {
+            storage.setPathStyle(1);
+        }
+    }
+
+    /** 文件名清洗：仅保留安全字符，避免特殊字符导致对象名/下载异常。 */
+    private String sanitizeFileName(String name) {
+        String base = name.replace('\\', '/');
+        int idx = base.lastIndexOf('/');
+        if (idx >= 0) {
+            base = base.substring(idx + 1);
+        }
+        String cleaned = base.replaceAll("[\\p{Cntrl}<>:\"/\\\\|?*]", "_").trim();
+        if (cleaned.isEmpty()) {
+            cleaned = "attachment";
+        }
+        return cleaned.length() > 120 ? cleaned.substring(cleaned.length() - 120) : cleaned;
+    }
+
+    private String guessContentType(String name) {
+        String guessed = URLConnection.guessContentTypeFromName(name);
+        return guessed == null ? "application/octet-stream" : guessed;
+    }
+
+    private ObjectStorageVO toVO(ObjectStorage storage) {
+        ObjectStorageVO vo = new ObjectStorageVO();
+        vo.setId(storage.getId());
+        vo.setEndpoint(storage.getEndpoint());
+        vo.setRegion(storage.getRegion());
+        vo.setAccessKeyConfigured(StringUtils.hasText(storage.getAccessKey()));
+        vo.setSecretKeyConfigured(StringUtils.hasText(storage.getSecretKey()));
+        vo.setBucket(storage.getBucket());
+        vo.setPathStyle(storage.getPathStyle() == null || storage.getPathStyle() == 1);
+        vo.setPathPrefix(storage.getPathPrefix());
+        vo.setPublicBase(storage.getPublicBase());
+        vo.setEnabled(storage.getEnabled() != null && storage.getEnabled() == 1);
+        return vo;
+    }
+
+    private String trimToNull(String value) {
+        if (value == null) {
+            return null;
+        }
+        String trimmed = value.trim();
+        return trimmed.isEmpty() ? null : trimmed;
+    }
+
+    private String trimTrailingSlash(String value) {
+        return value.endsWith("/") ? value.substring(0, value.length() - 1) : value;
+    }
+
+    /** 尽量给出可读的 AWS S3 错误（错误码 + 服务端描述，缺省时退回原始信息）。 */
+    private String awsMessage(S3Exception e) {
+        String code = null;
+        String detail = null;
+        if (e.awsErrorDetails() != null) {
+            code = e.awsErrorDetails().errorCode();
+            detail = e.awsErrorDetails().errorMessage();
+        }
+        if (!StringUtils.hasText(detail)) {
+            detail = e.getMessage();
+        }
+        StringBuilder sb = new StringBuilder();
+        if (StringUtils.hasText(code)) {
+            sb.append(code);
+            if (StringUtils.hasText(detail)) {
+                sb.append(": ").append(detail);
+            }
+        } else if (StringUtils.hasText(detail)) {
+            sb.append(detail);
+        } else {
+            return e.getClass().getSimpleName();
+        }
+        return sb.toString();
+    }
+}

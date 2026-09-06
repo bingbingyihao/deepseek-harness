@@ -1,0 +1,530 @@
+package com.deepseek.harness.business.mcp;
+
+import com.deepseek.harness.business.pojo.entity.McpServer;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
+import lombok.extern.slf4j.Slf4j;
+
+/**
+ * 一个 MCP Server 的会话客户端（stdio / Streamable HTTP）。
+ *
+ * <p>支持最小协议子集：initialize 握手 → notifications/initialized →
+ * tools/list / tools/call，按 MCP 规范使用新行分隔的 JSON-RPC 2.0。
+ * 连接按需建立并在服务端关闭时回收；同一会话内请求串行执行。
+ */
+@Slf4j
+public class McpSession implements AutoCloseable {
+
+    /** MCP 工具定义（名称/描述/参数 JSON Schema）。 */
+    public record ToolDef(String name, String description, Map<String, Object> parameters) {}
+
+    /** 尝试的协议版本（服务端不兼容时降级）。 */
+    private static final List<String> PROTOCOL_VERSIONS = List.of("2025-03-26", "2024-11-05");
+
+    private static final int INIT_TIMEOUT_SECONDS = 60;
+    private static final int REQUEST_TIMEOUT_SECONDS = 300;
+
+    private final McpServer config;
+    private final ObjectMapper mapper;
+    private final HttpClient httpClient =
+            HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+
+    private final Object lock = new Object();
+    private final AtomicLong idSeq = new AtomicLong(1);
+    private volatile boolean initialized;
+    private volatile boolean closed;
+
+    // ---- stdio 状态 ----
+    private Process process;
+    private BufferedWriter stdin;
+    private final Map<Long, CompletableFuture<JsonNode>> pending = new ConcurrentHashMap<>();
+
+    // ---- http 状态 ----
+    private volatile String sessionId;
+
+    /** 当前加载的工具缓存（连接建立后按需刷新一次）。 */
+    private List<ToolDef> toolCache;
+
+    public McpSession(McpServer config, ObjectMapper mapper) {
+        this.config = config;
+        this.mapper = mapper;
+    }
+
+    public boolean isStdio() {
+        return "stdio".equalsIgnoreCase(config.getTransport());
+    }
+
+    /** 获取服务器工具列表（连接未建立时自动握手）。 */
+    public List<ToolDef> listTools() {
+        ensureReady();
+        if (toolCache != null) {
+            return toolCache;
+        }
+        synchronized (lock) {
+            if (toolCache != null) {
+                return toolCache;
+            }
+            JsonNode result = sendReceive(buildRequest("tools/list", Map.of()), INIT_TIMEOUT_SECONDS);
+            JsonNode tools = result.path("tools");
+            List<ToolDef> defs = new ArrayList<>();
+            if (tools.isArray()) {
+                for (JsonNode t : tools) {
+                    if (!t.has("name")) {
+                        continue;
+                    }
+                    String name = t.path("name").asText();
+                    String description =
+                            t.hasNonNull("description") ? t.path("description").asText() : "";
+                    Map<String, Object> parameters;
+                    if (t.hasNonNull("inputSchema")) {
+                        parameters = mapper.convertValue(
+                                t.path("inputSchema"), new com.fasterxml.jackson.core.type.TypeReference<>() {});
+                    } else {
+                        parameters = defaultSchema();
+                    }
+                    defs.add(new ToolDef(name, description, parameters));
+                }
+            }
+            toolCache = defs;
+            return defs;
+        }
+    }
+
+    /** 调用 MCP 工具并把 content 汇总为纯文本返回。 */
+    public String callTool(String toolName, JsonNode arguments) {
+        ensureReady();
+        Map<String, Object> params = new LinkedHashMap<>();
+        params.put("name", toolName);
+        params.put("arguments", arguments == null || !arguments.isObject() ? Map.of() : arguments);
+        JsonNode result = sendReceive(buildRequest("tools/call", params), REQUEST_TIMEOUT_SECONDS);
+        boolean isError = result.path("isError").asBoolean(false);
+        String text = renderContent(result.path("content"));
+        return isError ? "MCP 工具返回错误：" + text : text;
+    }
+
+    @Override
+    public void close() {
+        closed = true;
+        if (process != null) {
+            process.destroy();
+            try {
+                if (!process.waitFor(3, TimeUnit.SECONDS)) {
+                    process.destroyForcibly();
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                process.destroyForcibly();
+            }
+            process = null;
+        }
+        McpException cause = new McpException("MCP 会话已关闭");
+        pending.values().forEach(f -> f.completeExceptionally(cause));
+        pending.clear();
+    }
+
+    public String displayName() {
+        return config.getName() == null || config.getName().isBlank() ? ("mcp-" + config.getId()) : config.getName();
+    }
+
+    // ------------------------------------------------------------------
+    // 内部实现
+    // ------------------------------------------------------------------
+
+    private void ensureReady() {
+        if (closed) {
+            throw new McpException("MCP Server 会话已关闭: " + displayName());
+        }
+        if (initialized) {
+            return;
+        }
+        synchronized (lock) {
+            if (closed) {
+                throw new McpException("MCP Server 会话已关闭: " + displayName());
+            }
+            if (!initialized) {
+                initialize();
+            }
+        }
+    }
+
+    private void initialize() {
+        McpException lastError = null;
+        for (String version : PROTOCOL_VERSIONS) {
+            try {
+                Map<String, Object> params = new LinkedHashMap<>();
+                params.put("protocolVersion", version);
+                params.put("capabilities", Map.of());
+                params.put("clientInfo", Map.of("name", "deepseek-harness", "version", "0.1.0"));
+                sendReceive(buildRequest("initialize", params), INIT_TIMEOUT_SECONDS);
+                notifyServer(new ObjectNode(mapper.getNodeFactory())
+                        .put("jsonrpc", "2.0")
+                        .put("method", "notifications/initialized"));
+                initialized = true;
+                log.info("MCP Server 连接成功: {} ({}, 协议 {})", displayName(), config.getTransport(), version);
+                return;
+            } catch (Exception e) {
+                lastError = e instanceof McpException mcp
+                        ? mcp
+                        : new McpException(e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
+                log.warn("MCP Server 握手失败（协议 {}）: {}", version, lastError.getMessage());
+            }
+        }
+        throw new McpException("MCP Server 初始化失败: " + displayName() + " - " + lastError.getMessage());
+    }
+
+    private ObjectNode buildRequest(String method, Map<String, Object> params) {
+        ObjectNode request = mapper.createObjectNode();
+        request.put("jsonrpc", "2.0");
+        request.put("id", idSeq.getAndIncrement());
+        request.put("method", method);
+        if (params != null) {
+            request.set("params", mapper.valueToTree(params));
+        }
+        return request;
+    }
+
+    /** 发送一条无需响应的 notification（如 notifications/initialized）。 */
+    private void notifyServer(ObjectNode notification) {
+        if (isStdio()) {
+            writeStdio(notification);
+        } else {
+            httpSend(notification, INIT_TIMEOUT_SECONDS);
+        }
+    }
+
+    /** 同步请求-响应：返回 JSON-RPC 响应的 result 节点（错误时抛异常）。 */
+    private JsonNode sendReceive(ObjectNode request, int timeoutSeconds) {
+        JsonNode response;
+        if (isStdio()) {
+            response = stdioSend(request, timeoutSeconds);
+        } else {
+            response = httpSend(request, timeoutSeconds);
+        }
+        JsonNode error = response.path("error");
+        if (error.isObject() && !error.isEmpty()) {
+            String message = error.path("message").asText("未知错误");
+            int code = error.path("code").asInt(-1);
+            throw new McpException("MCP 返回错误（code " + code + "）: " + message);
+        }
+        JsonNode result = response.path("result");
+        if (!result.isObject()) {
+            throw new McpException("MCP 响应缺少 result: " + response);
+        }
+        return result;
+    }
+
+    // ---- stdio 传输 ----
+
+    private JsonNode stdioSend(ObjectNode request, int timeoutSeconds) {
+        ensureProcess();
+        long id = request.path("id").asLong(-1);
+        CompletableFuture<JsonNode> future = new CompletableFuture<>();
+        if (id > 0) {
+            pending.put(id, future);
+        }
+        try {
+            writeStdio(request);
+        } catch (Exception e) {
+            pending.remove(id);
+            throw new McpException("向 MCP Server 写入失败: " + displayName() + " - " + e.getMessage());
+        }
+        return await(future, id, timeoutSeconds);
+    }
+
+    private void ensureProcess() {
+        if (process != null && process.isAlive()) {
+            return;
+        }
+        try {
+            List<String> command = buildCommand();
+            ProcessBuilder pb = new ProcessBuilder(command);
+            pb.redirectErrorStream(false);
+            applyEnv(pb);
+            process = pb.start();
+            stdin = new BufferedWriter(new OutputStreamWriter(process.getOutputStream(), StandardCharsets.UTF_8));
+            Thread stdoutReader = new Thread(this::readStdoutLoop, "mcp-stdout-" + config.getId());
+            stdoutReader.setDaemon(true);
+            stdoutReader.start();
+            Thread stderrReader = new Thread(this::readStderrLoop, "mcp-stderr-" + config.getId());
+            stderrReader.setDaemon(true);
+            stderrReader.start();
+        } catch (IOException e) {
+            throw new McpException("启动 MCP 命令失败: " + displayName() + " - " + e.getMessage());
+        }
+    }
+
+    private List<String> buildCommand() {
+        List<String> command = new ArrayList<>();
+        command.add(config.getCommand().trim());
+        if (config.getArgs() != null && !config.getArgs().isBlank()) {
+            try {
+                JsonNode args = mapper.readTree(config.getArgs());
+                if (args.isArray()) {
+                    args.forEach(a -> command.add(a.asText()));
+                }
+            } catch (Exception e) {
+                throw new McpException("MCP 参数不是合法的 JSON 数组: " + config.getName());
+            }
+        }
+        return command;
+    }
+
+    private void applyEnv(ProcessBuilder pb) {
+        if (config.getEnv() != null && !config.getEnv().isBlank()) {
+            try {
+                JsonNode env = mapper.readTree(config.getEnv());
+                if (env.isObject()) {
+                    env.fields().forEachRemaining(e -> {
+                        String value = e.getValue().isValueNode()
+                                ? e.getValue().asText()
+                                : e.getValue().toString();
+                        pb.environment().put(e.getKey(), value);
+                    });
+                }
+            } catch (Exception ex) {
+                log.warn("MCP 环境变量解析失败: {}", ex.getMessage());
+            }
+        }
+    }
+
+    private void writeStdio(JsonNode message) {
+        synchronized (lock) {
+            try {
+                String json = mapper.writeValueAsString(message);
+                stdin.write(json);
+                stdin.write("\n");
+                stdin.flush();
+            } catch (IOException e) {
+                throw new McpException("向 MCP Server 写入失败: " + e.getMessage());
+            }
+        }
+    }
+
+    private void readStdoutLoop() {
+        try (BufferedReader reader =
+                new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+            String line;
+            while (!closed && (line = reader.readLine()) != null) {
+                String trimmed = line.trim();
+                if (trimmed.isEmpty() || !trimmed.startsWith("{")) {
+                    continue;
+                }
+                try {
+                    JsonNode node = mapper.readTree(trimmed);
+                    JsonNode id = node.path("id");
+                    if (id.isNumber() || id.isTextual()) {
+                        long key = id.asLong(-1);
+                        CompletableFuture<JsonNode> future = pending.remove(key);
+                        if (future != null) {
+                            future.complete(node);
+                        }
+                    }
+                } catch (Exception e) {
+                    log.warn("解析 MCP 响应失败: {}", e.getMessage());
+                }
+            }
+        } catch (IOException e) {
+            if (!closed) {
+                log.warn("MCP Server 输出流读取中断: {}", e.getMessage());
+            }
+        }
+    }
+
+    private void readStderrLoop() {
+        try (BufferedReader reader =
+                new BufferedReader(new InputStreamReader(process.getErrorStream(), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                log.debug("MCP {} stderr: {}", displayName(), line);
+            }
+        } catch (IOException ignored) {
+            // 进程退出导致的读取中断属正常
+        }
+    }
+
+    // ---- http 传输 ----
+
+    private JsonNode httpSend(ObjectNode request, int timeoutSeconds) {
+        try {
+            Map<String, String> headers = extraHeaders();
+            HttpRequest.Builder builder = HttpRequest.newBuilder()
+                    .uri(URI.create(config.getUrl().trim()))
+                    .timeout(Duration.ofSeconds(timeoutSeconds))
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "application/json, text/event-stream")
+                    .header("User-Agent", "deepseek-harness/0.1.0")
+                    .POST(HttpRequest.BodyPublishers.ofString(
+                            mapper.writeValueAsString(request), StandardCharsets.UTF_8));
+            headers.forEach(builder::header);
+            if (sessionId != null) {
+                builder.header("Mcp-Session-Id", sessionId);
+            }
+            HttpResponse<String> response = httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+            response.headers().firstValue("Mcp-Session-Id").ifPresent(value -> sessionId = value);
+            if (response.statusCode() != 200) {
+                throw new McpException("MCP HTTP 状态码 " + response.statusCode() + ": " + abbreviate(response.body()));
+            }
+            String body = response.body();
+            String contentType = response.headers().firstValue("Content-Type").orElse("");
+            JsonNode parsed =
+                    contentType.contains("text/event-stream") ? parseSseResponse(body, request) : mapper.readTree(body);
+            return parsed;
+        } catch (IOException e) {
+            throw new McpException("MCP HTTP 请求失败: " + displayName() + " - " + e.getMessage());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new McpException("MCP HTTP 请求被中断");
+        } catch (McpException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new McpException("MCP HTTP 响应解析失败: " + displayName() + " - " + e.getMessage());
+        }
+    }
+
+    /** 解析 Streamable HTTP 的 SSE 响应：取与请求 id 匹配的 JSON-RPC 消息。 */
+    private JsonNode parseSseResponse(String body, ObjectNode request) {
+        JsonNode lastResponse = null;
+        for (String line : body.split("\\r?\\n")) {
+            if (!line.startsWith("data:")) {
+                continue;
+            }
+            String data = line.substring(5).trim();
+            if (data.isEmpty()) {
+                continue;
+            }
+            try {
+                JsonNode node = mapper.readTree(data);
+                JsonNode id = node.path("id");
+                if (request.path("id").asLong(-1) > 0
+                        && id.isNumber()
+                        && id.asLong() == request.path("id").asLong()) {
+                    return node;
+                }
+                if (node.has("result") || node.has("error")) {
+                    lastResponse = node;
+                }
+            } catch (Exception ignored) {
+                // 忽略非 JSON 心跳行
+            }
+        }
+        if (lastResponse != null) {
+            return lastResponse;
+        }
+        throw new McpException("MCP HTTP 未返回 JSON-RPC 响应（body 已记录日志）");
+    }
+
+    private Map<String, String> extraHeaders() {
+        Map<String, String> headers = new LinkedHashMap<>();
+        if (config.getHeaders() != null && !config.getHeaders().isBlank()) {
+            try {
+                JsonNode node = mapper.readTree(config.getHeaders());
+                if (node.isObject()) {
+                    node.fields()
+                            .forEachRemaining(
+                                    e -> headers.put(e.getKey(), e.getValue().asText()));
+                }
+            } catch (Exception ex) {
+                log.warn("MCP 请求头解析失败: {}", ex.getMessage());
+            }
+        }
+        return headers;
+    }
+
+    // ---- 公共辅助 ----
+
+    private JsonNode await(CompletableFuture<JsonNode> future, long id, int timeoutSeconds) {
+        try {
+            return future.get(timeoutSeconds, TimeUnit.SECONDS);
+        } catch (TimeoutException e) {
+            pending.remove(id);
+            throw new McpException("MCP 请求超时（" + timeoutSeconds + "s）: " + displayName());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            pending.remove(id);
+            throw new McpException("MCP 请求被中断");
+        } catch (ExecutionException e) {
+            pending.remove(id);
+            Throwable cause = e.getCause();
+            if (cause instanceof McpException mcp) {
+                throw mcp;
+            }
+            throw new McpException("MCP 请求失败: " + cause.getMessage());
+        }
+    }
+
+    /** 把 MCP content 数组渲染为纯文本（text / resource / image 提示）。 */
+    private String renderContent(JsonNode content) {
+        if (content == null || !content.isArray()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (JsonNode item : content) {
+            String type = item.path("type").asText("text");
+            switch (type) {
+                case "text" -> {
+                    String text = item.path("text").asText("");
+                    if (!text.isEmpty()) {
+                        if (sb.length() > 0) sb.append("\n");
+                        sb.append(text);
+                    }
+                }
+                case "resource" -> {
+                    if (sb.length() > 0) sb.append("\n");
+                    sb.append("[资源] ").append(item.path("resource").path("uri").asText(""));
+                    if (item.path("resource").hasNonNull("text")) {
+                        sb.append("\n")
+                                .append(item.path("resource").path("text").asText(""));
+                    }
+                }
+                case "image" -> {
+                    if (sb.length() > 0) sb.append("\n");
+                    sb.append("[图片内容] data:")
+                            .append(item.path("mimeType").asText("image/png"))
+                            .append(",base64,")
+                            .append(abbreviate(item.path("data").asText("")));
+                }
+                default -> {
+                    if (sb.length() > 0) sb.append("\n");
+                    sb.append("[").append(type).append("] ").append(item.toString());
+                }
+            }
+        }
+        return sb.toString().trim();
+    }
+
+    private Map<String, Object> defaultSchema() {
+        Map<String, Object> schema = new LinkedHashMap<>();
+        schema.put("type", "object");
+        schema.put("properties", Map.of());
+        return schema;
+    }
+
+    private String abbreviate(String value) {
+        if (value == null || value.length() <= 200) {
+            return value == null ? "" : value;
+        }
+        return value.substring(0, 200) + "…(已截断)";
+    }
+}
