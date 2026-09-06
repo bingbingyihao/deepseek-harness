@@ -278,7 +278,7 @@ async function saveMcp() {
       env: form.env || null,
       url: form.url?.trim() || null,
       headers: form.headers || null,
-      enabled: !!form.enabled,
+      enabled: form.enabled ? 1 : 0,
     }
     if (form.id) await api.updateMcpServer(form.id, payload)
     else await api.createMcpServer(payload)
@@ -352,7 +352,7 @@ async function saveSkill() {
       name: form.name.trim(),
       description: form.description?.trim() || null,
       instruction: form.instruction,
-      enabled: !!form.enabled,
+      enabled: form.enabled ? 1 : 0,
     }
     if (form.id) await api.updateSkill(form.id, payload)
     else await api.createSkill(payload)
@@ -672,7 +672,7 @@ const storageHint = computed(() => {
                     </label>
                     <label class="field span2">
                       <span>参数（JSON 数组）</span>
-                      <input
+                      <textarea
                         v-model="mcpForm.args"
                         placeholder='如 ["-y","@modelcontextprotocol/server-filesystem","D:/workspace"]'
                         class="mono"
@@ -680,7 +680,7 @@ const storageHint = computed(() => {
                     </label>
                     <label class="field span2">
                       <span>环境变量（JSON 对象，可选）</span>
-                      <input
+                      <textarea
                         v-model="mcpForm.env"
                         placeholder='如 {"API_TOKEN":"xxx"}'
                         class="mono"
@@ -694,7 +694,7 @@ const storageHint = computed(() => {
                     </label>
                     <label class="field span2">
                       <span>请求头（JSON 对象，可选，如 Authorization）</span>
-                      <input
+                      <textarea
                         v-model="mcpForm.headers"
                         placeholder='如 {"Authorization":"Bearer xxx"}'
                         class="mono"
@@ -775,7 +775,7 @@ const storageHint = computed(() => {
                     <span>指令内容（注入系统提示）<em>*</em></span>
                     <textarea
                       v-model="skillForm.instruction"
-                      rows="6"
+                      rows="12"
                       placeholder="描述启用该技能后模型应如何工作、遵循什么规范…"
                     ></textarea>
                   </label>
@@ -1215,6 +1215,7 @@ const storageHint = computed(() => {
   color: var(--dsw-text-1);
   outline: none;
   transition: border-color 0.13s;
+  appearance: none;
 }
 .field input:focus,
 .field select:focus,
@@ -1222,14 +1223,19 @@ const storageHint = computed(() => {
   border-color: var(--dsw-border-accent);
 }
 .field textarea {
-  resize: vertical;
+  resize: none;
   font-family: inherit;
   line-height: 1.6;
 }
 .field .mono,
-input.mono {
+input.mono,
+textarea.mono {
   font-family: var(--dsw-font-mono);
   font-size: 12px;
+}
+textarea.mono {
+  resize: none;
+  height: 120px;
 }
 
 .tip-text {
