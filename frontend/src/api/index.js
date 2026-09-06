@@ -74,6 +74,9 @@ export const api = {
   // 读取文本文件内容
   readFile: (root, path) =>
     request(`/files/content?root=${encodeURIComponent(root)}&path=${encodeURIComponent(path)}`),
+  // 图片预览地址：只读返回原始图片字节流（<img> 直接引用；不受 api.request 的 JSON 包装约束）
+  filePreviewUrl: (root, path) =>
+    `${BASE}/files/preview?root=${encodeURIComponent(root)}&path=${encodeURIComponent(path)}`,
   // 保存文本文件（UTF-8 覆盖写入）
   saveFile: (root, path, content) =>
     request('/files/content', { method: 'PUT', body: JSON.stringify({ root, path, content }) }),

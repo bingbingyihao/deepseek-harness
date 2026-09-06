@@ -41,6 +41,12 @@ public class FileService {
     /** 允许在线编辑的单个文件大小上限。 */
     private static final long MAX_EDIT_BYTES = 512L * 1024;
 
+    /** 允许图片预览的文件扩展名白名单（小写、不含点）。 */
+    private static final Set<String> IMAGE_EXTS = Set.of("png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "avif");
+
+    /** 图片预览的单个文件大小上限。 */
+    private static final long MAX_PREVIEW_BYTES = 20L * 1024 * 1024;
+
     /** 二进制探测字节数：仅扫描文件头部即可判断是否为二进制。 */
     private static final int BINARY_PROBE_BYTES = 8000;
 
@@ -112,6 +118,32 @@ public class FileService {
         } catch (IOException e) {
             throw new BizException(500, "读取文件失败: " + e.getMessage());
         }
+    }
+
+    /**
+     * 返回可安全预览的图片文件路径（白名单扩展名 + 大小上限），由 Controller 直接输出原始字节流。
+     *
+     * <p>仅用于只读预览：不经过文本解码，也不提供任何写入入口。
+     */
+    public Path resolvePreviewableImage(String root, String path) {
+        Path base = requireDirectory(root);
+        Path file = resolveUnder(base, path);
+        if (!Files.isRegularFile(file)) {
+            throw new BizException(400, "文件不存在或不可访问: " + file);
+        }
+        String ext = extensionOf(file.getFileName().toString());
+        if (!IMAGE_EXTS.contains(ext)) {
+            throw new BizException(400, "仅支持预览图片文件（png/jpg/jpeg/gif/webp/bmp/ico/avif）");
+        }
+        try {
+            long size = Files.size(file);
+            if (size > MAX_PREVIEW_BYTES) {
+                throw new BizException(400, "图片过大（" + size + " 字节），预览仅支持 ≤ 20MB 的文件");
+            }
+        } catch (IOException e) {
+            throw new BizException(500, "读取文件失败: " + e.getMessage());
+        }
+        return file;
     }
 
     /** 保存文本文件（UTF-8 覆盖写入）；父目录不存在时在根目录内自动创建。 */
@@ -282,6 +314,12 @@ public class FileService {
 
     private String blankToRoot(Path base, String dir) {
         return dir == null || dir.isBlank() ? base.toString() : dir;
+    }
+
+    /** 取文件名的小写扩展名（不含点；无扩展名返回空串）。 */
+    private String extensionOf(String name) {
+        int i = name.lastIndexOf('.');
+        return i < 0 ? "" : name.substring(i + 1).toLowerCase(Locale.ROOT);
     }
 
     /** 探测文件头部是否含 NUL 字节（常见二进制特征）。 */

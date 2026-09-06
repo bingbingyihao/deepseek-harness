@@ -6,11 +6,16 @@ import com.deepseek.harness.common.ApiResult;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.validation.Valid;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.core.io.FileSystemResource;
 import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
@@ -45,6 +50,41 @@ public class FileController {
     @GetMapping("/content")
     public ApiResult<Map<String, Object>> content(@RequestParam String root, @RequestParam String path) {
         return ApiResult.ok(fileService.read(root, path));
+    }
+
+    /**
+     * 图片预览：返回图片文件的原始字节流（只读，不可编辑）。
+     *
+     * <p>仅允许图片扩展名白名单（png/jpg/jpeg/gif/webp/bmp/ico/avif）且大小 ≤ 20MB，
+     * 路径约束与其余文件接口一致（必须位于 root 之内）。前端用 <img> 直接引用。
+     */
+    @GetMapping("/preview")
+    public ResponseEntity<FileSystemResource> preview(@RequestParam String root, @RequestParam String path)
+            throws IOException {
+        Path file = fileService.resolvePreviewableImage(root, path);
+        String ext = extOf(file.getFileName().toString());
+        return ResponseEntity.ok()
+                .contentType(mediaTypeFor(ext))
+                .contentLength(Files.size(file))
+                .body(new FileSystemResource(file));
+    }
+
+    private static String extOf(String name) {
+        int i = name.lastIndexOf('.');
+        return i < 0 ? "" : name.substring(i + 1).toLowerCase(java.util.Locale.ROOT);
+    }
+
+    private static MediaType mediaTypeFor(String ext) {
+        return switch (ext) {
+            case "png" -> MediaType.IMAGE_PNG;
+            case "jpg", "jpeg" -> MediaType.IMAGE_JPEG;
+            case "gif" -> MediaType.IMAGE_GIF;
+            case "webp" -> MediaType.parseMediaType("image/webp");
+            case "bmp" -> MediaType.parseMediaType("image/bmp");
+            case "ico" -> MediaType.parseMediaType("image/x-icon");
+            case "avif" -> MediaType.parseMediaType("image/avif");
+            default -> MediaType.APPLICATION_OCTET_STREAM;
+        };
     }
 
     /** 保存文本文件（UTF-8 覆盖写入）。 */

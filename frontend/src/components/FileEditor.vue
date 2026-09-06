@@ -11,6 +11,7 @@ import { monaco, editorThemeFor } from '../utils/monaco.js'
 import { getTheme, setTheme } from '../utils/theme.js'
 import { showMessage } from '../utils/message.js'
 import { confirmDialog } from '../utils/modal.js'
+import { isImagePath } from '../utils/file.js'
 
 const props = defineProps({
   // 新标签页打开时从 URL query 带入的工作区根目录（绝对路径）；为空则先让用户选文件夹
@@ -121,9 +122,20 @@ function pickRoot(path) {
 }
 
 // ---------- 打开文件与标签 ----------
-const tabs = ref([]) // { path, name, language, content, dirty }
+// tab.kind：text=Monaco 文本编辑；image=图片只读预览
+const tabs = ref([]) // { path, name, language, content, dirty, kind? }
 const activePath = ref('')
 const activeTab = computed(() => tabs.value.find((t) => t.path === activePath.value) || null)
+const isImageTab = computed(() => !!activeTab.value && activeTab.value.kind === 'image')
+
+/** 图片标签预览地址：root/path 由后端限在工作区内，version 用于「重新加载」时绕过浏览器缓存。 */
+const imageUrl = computed(() => {
+  const tab = activeTab.value
+  if (!tab || tab.kind !== 'image') return ''
+  let url = api.filePreviewUrl(root.value, tab.path)
+  if (tab.version) url += `&t=${tab.version}`
+  return url
+})
 
 async function openFile(node) {
   if (!root.value) return
@@ -132,10 +144,15 @@ async function openFile(node) {
     activePath.value = node.path
     return
   }
+  if (isImagePath(node.path)) {
+    openImageTab(node)
+    return
+  }
   try {
     const data = await api.readFile(root.value, node.path)
     tabs.value.push(
       reactive({
+        kind: 'text',
         path: node.path,
         name: data.name || baseName(node.path),
         language: languageFor(node.path),
@@ -147,6 +164,48 @@ async function openFile(node) {
   } catch (e) {
     showMessage(e?.message || '读取文件失败', 'error')
   }
+}
+
+/** 打开图片预览标签：不做文本读取，仅记录路径供 <img> 只读展示。 */
+function openImageTab(node) {
+  tabs.value.push(
+    reactive({
+      kind: 'image',
+      path: node.path,
+      name: node.name || baseName(node.path),
+      size: node.size || 0,
+      language: '',
+      content: '',
+      dirty: false,
+      version: 0, // 重新加载时 +1 绕过浏览器缓存
+      imgError: false,
+      imgInfo: null, // { w, h }：图片加载成功后的原始尺寸
+    })
+  )
+  activePath.value = node.path
+}
+
+function onImageLoad(e) {
+  const tab = activeTab.value
+  if (!tab || tab.kind !== 'image') return
+  tab.imgError = false
+  tab.imgInfo = { w: e.target.naturalWidth || 0, h: e.target.naturalHeight || 0 }
+}
+
+function onImageError() {
+  const tab = activeTab.value
+  if (!tab || tab.kind !== 'image') return
+  tab.imgError = true
+  tab.imgInfo = null
+}
+
+function reloadImageTab() {
+  const tab = activeTab.value
+  if (!tab || tab.kind !== 'image') return
+  tab.version++
+  tab.imgError = false
+  tab.imgInfo = null
+  flashStatus(`已刷新 ${tab.name}`)
 }
 
 function tabUri(tab) {
@@ -179,6 +238,10 @@ async function closeTab(tab) {
 function reloadActive() {
   const tab = activeTab.value
   if (!tab) return
+  if (tab.kind === 'image') {
+    reloadImageTab()
+    return
+  }
   if (tab.dirty) {
     confirmDialog({
       title: '重新加载',
@@ -209,7 +272,8 @@ async function doReload(tab) {
 // ---------- 保存 ----------
 async function saveActive() {
   const tab = activeTab.value
-  if (!tab || !editor) return
+  // 图片为只读预览（无文本模型，content 为空），兜底禁止 Ctrl+S 误覆盖原文件
+  if (!tab || tab.kind === 'image' || !editor) return
   try {
     const model = editor.getModel()
     await api.saveFile(root.value, tab.path, model ? model.getValue() : tab.content)
@@ -396,15 +460,13 @@ function languageFor(filePath) {
   return EXT_LANG[ext] || 'plaintext'
 }
 
-// 监听激活文件切换：换模型并让编辑器重新布局
+// 监听激活文件切换：文本标签换模型并让编辑器重新布局；图片标签只读预览，不加载模型
 watch(activePath, async (p) => {
-  if (p) {
-    const tab = tabs.value.find((t) => t.path === p)
-    if (tab) {
-      setEditorModel(tab)
-      await nextTick()
-      editor?.layout()
-    }
+  const tab = p ? tabs.value.find((t) => t.path === p) : null
+  if (tab && tab.kind !== 'image') {
+    setEditorModel(tab)
+    await nextTick()
+    editor?.layout()
   } else if (editor) {
     editor.setModel(null)
   }
@@ -518,16 +580,25 @@ onBeforeUnmount(() => {
           <button
             class="fe-tab-action"
             title="保存（Ctrl+S）"
-            :disabled="!activeTab || !activeTab.dirty"
+            :disabled="!activeTab || isImageTab || !activeTab.dirty"
             @click="saveActive"
           >
             <AppIcon name="save" :size="14" />
             保存
           </button>
-          <button class="fe-tab-action" title="格式化文档（Alt+Shift+F）" @click="formatActive">
+          <button
+            v-if="activeTab && !isImageTab"
+            class="fe-tab-action"
+            title="格式化文档（Alt+Shift+F）"
+            @click="formatActive"
+          >
             格式化
           </button>
-          <button class="fe-tab-action" title="重新加载当前文件" @click="reloadActive">
+          <button
+            class="fe-tab-action"
+            :title="isImageTab ? '重新加载当前图片' : '重新加载当前文件'"
+            @click="reloadActive"
+          >
             <AppIcon name="refresh" :size="14" />
           </button>
         </div>
@@ -535,6 +606,28 @@ onBeforeUnmount(() => {
 
       <div class="fe-editor-wrap">
         <div ref="editorEl" class="fe-editor"></div>
+
+        <!-- 图片只读预览：直接引用后端字节流接口，不进入 Monaco，杜绝误改 -->
+        <div v-if="isImageTab" class="fe-image-view">
+          <img
+            v-show="!activeTab.imgError"
+            class="fe-image-img"
+            :src="imageUrl"
+            alt=""
+            draggable="false"
+            @load="onImageLoad"
+            @error="onImageError"
+          />
+          <div v-if="activeTab.imgError" class="fe-image-error">
+            <div class="fe-image-error-icon">
+              <AppIcon name="file-text" :size="26" />
+            </div>
+            <p class="fe-image-error-title">无法加载图片</p>
+            <p class="fe-image-error-path">{{ activeTab.path }}</p>
+            <button class="fe-image-error-btn" @click="reloadImageTab">重试</button>
+          </div>
+        </div>
+
         <div v-if="!activeTab" class="fe-empty">
           <div class="fe-empty-icon">
             <AppIcon name="file-code" :size="30" />
@@ -544,7 +637,7 @@ onBeforeUnmount(() => {
           <p class="fe-empty-desc">
             {{
               root
-                ? '点击文件名即可打开（支持 Ctrl+S 保存、多标签页切换）。'
+                ? '点击文件名即可打开（支持 Ctrl+S 保存、多标签页切换）；点击图片将以只读方式预览。'
                 : '点击下方按钮选择工作区目录，随后左侧会展示目录树。'
             }}
           </p>
@@ -557,9 +650,18 @@ onBeforeUnmount(() => {
           statusText || (root ? baseName(root) : '未打开文件夹')
         }}</span>
         <span class="fe-status-right">
-          <span>UTF-8</span>
-          <span v-if="activeLanguage">{{ activeLanguage.toUpperCase() }}</span>
-          <span v-if="activeTab">Ln {{ cursor.line }}, Col {{ cursor.col }}</span>
+          <template v-if="isImageTab">
+            <span v-if="activeTab.imgInfo"
+              >{{ activeTab.imgInfo.w }} × {{ activeTab.imgInfo.h }} px</span
+            >
+            <span v-else>图片预览</span>
+            <span>只读</span>
+          </template>
+          <template v-else>
+            <span>UTF-8</span>
+            <span v-if="activeLanguage">{{ activeLanguage.toUpperCase() }}</span>
+            <span v-if="activeTab">Ln {{ cursor.line }}, Col {{ cursor.col }}</span>
+          </template>
         </span>
       </div>
     </div>
@@ -892,6 +994,76 @@ onBeforeUnmount(() => {
 }
 
 .fe-empty-btn:hover {
+  background: var(--dsw-accent-hover);
+}
+
+/* ===== 图片只读预览 ===== */
+.fe-image-view {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  overflow: auto;
+  background: var(--dsw-bg-base);
+}
+
+.fe-image-img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 4px;
+  box-shadow: 0 4px 24px rgba(0, 0, 0, 0.14);
+  user-select: none;
+}
+
+.fe-image-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 24px;
+  text-align: center;
+}
+
+.fe-image-error-icon {
+  width: 56px;
+  height: 56px;
+  border-radius: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-3);
+  margin-bottom: 4px;
+}
+
+.fe-image-error-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--dsw-text-1);
+}
+
+.fe-image-error-path {
+  max-width: 460px;
+  font-size: 12px;
+  color: var(--dsw-text-3);
+  word-break: break-all;
+}
+
+.fe-image-error-btn {
+  margin-top: 6px;
+  padding: 6px 18px;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-accent);
+  color: #fff;
+  font-size: 13px;
+  transition: all 0.15s;
+}
+
+.fe-image-error-btn:hover {
   background: var(--dsw-accent-hover);
 }
 

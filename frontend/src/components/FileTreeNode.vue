@@ -1,6 +1,8 @@
 <script setup>
 // 目录树节点（递归组件）：目录点击懒加载并展开/折叠，文件点击触发 open-file
+import { computed } from 'vue'
 import AppIcon from './AppIcon.vue'
+import { isImagePath } from '../utils/file.js'
 
 defineOptions({ name: 'FileTreeNode' })
 
@@ -13,6 +15,13 @@ const props = defineProps({
 })
 
 const emit = defineEmits(['open-file'])
+
+// 文件图标：图片文件（png/jpg/...）用图片图标，其余文本文件沿用文件图标
+const fileIcon = computed(() => {
+  const n = props.node
+  if (n.dir) return n.expanded ? 'folder-open' : 'folder'
+  return isImagePath(n.name) ? 'image' : 'file-text'
+})
 
 async function toggle() {
   const n = props.node
@@ -54,11 +63,7 @@ function onFileClick() {
           :size="13"
         />
       </span>
-      <AppIcon
-        class="ftn-ico"
-        :name="node.dir ? (node.expanded ? 'folder-open' : 'folder') : 'file-text'"
-        :size="14"
-      />
+      <AppIcon class="ftn-ico" :name="fileIcon" :size="14" />
       <span class="ftn-name">{{ node.name }}</span>
       <AppIcon v-if="node.loading" name="refresh" :size="11" class="ftn-spin" />
     </div>
