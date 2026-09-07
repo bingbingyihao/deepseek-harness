@@ -64,6 +64,9 @@ public class McpSession implements AutoCloseable {
     // ---- http 状态 ----
     private volatile String sessionId;
 
+    /** initialize 协商到的协议版本，握手完成前的请求不携带该头。 */
+    private volatile String protocolVersion;
+
     /** 当前加载的工具缓存（连接建立后按需刷新一次）。 */
     private List<ToolDef> toolCache;
 
@@ -181,6 +184,7 @@ public class McpSession implements AutoCloseable {
                 notifyServer(new ObjectNode(mapper.getNodeFactory())
                         .put("jsonrpc", "2.0")
                         .put("method", "notifications/initialized"));
+                protocolVersion = version;
                 initialized = true;
                 log.info("MCP Server 连接成功: {} ({}, 协议 {})", displayName(), config.getTransport(), version);
                 return;
@@ -189,6 +193,8 @@ public class McpSession implements AutoCloseable {
                         ? mcp
                         : new McpException(e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
                 log.warn("MCP Server 握手失败（协议 {}）: {}", version, lastError.getMessage());
+                // 重试会重新走一遍 initialize 并拿到新的会话，须丢弃上一轮失效的 session id
+                sessionId = null;
             }
         }
         throw new McpException("MCP Server 初始化失败: " + displayName() + " - " + lastError.getMessage());
@@ -210,7 +216,7 @@ public class McpSession implements AutoCloseable {
         if (isStdio()) {
             writeStdio(notification);
         } else {
-            httpSend(notification, INIT_TIMEOUT_SECONDS);
+            httpSend(notification, INIT_TIMEOUT_SECONDS, false);
         }
     }
 
@@ -220,7 +226,10 @@ public class McpSession implements AutoCloseable {
         if (isStdio()) {
             response = stdioSend(request, timeoutSeconds);
         } else {
-            response = httpSend(request, timeoutSeconds);
+            response = httpSend(request, timeoutSeconds, true);
+            if (response == null) {
+                throw new McpException("MCP Server 未返回响应体: " + displayName());
+            }
         }
         JsonNode error = response.path("error");
         if (error.isObject() && !error.isEmpty()) {
@@ -366,7 +375,13 @@ public class McpSession implements AutoCloseable {
 
     // ---- http 传输 ----
 
-    private JsonNode httpSend(ObjectNode request, int timeoutSeconds) {
+    /**
+     * 通过 Streamable HTTP 发送一条 JSON-RPC 消息。
+     *
+     * @param expectResponse {@code false} 表示该消息是 notification，服务端按规范只回 202 且无响应体，
+     *                       此时返回 {@code null}
+     */
+    private JsonNode httpSend(ObjectNode message, int timeoutSeconds, boolean expectResponse) {
         try {
             Map<String, String> headers = extraHeaders();
             HttpRequest.Builder builder = HttpRequest.newBuilder()
@@ -376,20 +391,27 @@ public class McpSession implements AutoCloseable {
                     .header("Accept", "application/json, text/event-stream")
                     .header("User-Agent", "deepseek-harness/0.1.0")
                     .POST(HttpRequest.BodyPublishers.ofString(
-                            mapper.writeValueAsString(request), StandardCharsets.UTF_8));
+                            mapper.writeValueAsString(message), StandardCharsets.UTF_8));
+            if (protocolVersion != null) {
+                builder.header("MCP-Protocol-Version", protocolVersion);
+            }
             headers.forEach(builder::header);
             if (sessionId != null) {
                 builder.header("Mcp-Session-Id", sessionId);
             }
             HttpResponse<String> response = httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofString());
             response.headers().firstValue("Mcp-Session-Id").ifPresent(value -> sessionId = value);
-            if (response.statusCode() != 200) {
-                throw new McpException("MCP HTTP 状态码 " + response.statusCode() + ": " + abbreviate(response.body()));
+            int status = response.statusCode();
+            if (status < 200 || status >= 300) {
+                throw new McpException("MCP HTTP 状态码 " + status + ": " + abbreviate(response.body()));
             }
             String body = response.body();
+            if (!expectResponse || body == null || body.isBlank()) {
+                return null;
+            }
             String contentType = response.headers().firstValue("Content-Type").orElse("");
             JsonNode parsed =
-                    contentType.contains("text/event-stream") ? parseSseResponse(body, request) : mapper.readTree(body);
+                    contentType.contains("text/event-stream") ? parseSseResponse(body, message) : mapper.readTree(body);
             return parsed;
         } catch (IOException e) {
             throw new McpException("MCP HTTP 请求失败: " + displayName() + " - " + e.getMessage());
