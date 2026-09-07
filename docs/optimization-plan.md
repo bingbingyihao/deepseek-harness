@@ -13,18 +13,21 @@
 | 2 | `run_command` / 后台进程子进程继承宿主全部环境变量，模型可 `echo %DEEPSEEK_API_KEY%` 自取密钥；与 McpSession 的 stdio 环境白名单不一致 | 新增 `EnvGuard` 统一环境白名单（复用 McpSession 现有 BASE 变量表），`RunCommandTool` / `BackgroundProcessManager` 启动子进程前清空并仅回填白名单变量；`harness.command-env-allow-keys` 可追加白名单 |
 | 3 | `GET /settings/mcp-servers` 把 `headers`（常含 Authorization）与 `env` 原样返回页面（Provider 已用 apiKeyConfigured 脱敏，MCP 未处理） | 新增 `McpServerVO`（`envConfigured` / `headersConfigured` 标记），Service/Controller 返回脱敏 VO；前端编辑表单改为「已配置，留空保持不变」，保存时留空不回传，避免静默清空密钥 |
 
-## Batch 2：Ask 逐次审批（真实语义落地）
+## Batch 2：Ask 逐次审批（✅ 已完成）
 
 现状：权限「自动（Ask）」落到 default 分支直接放行全部写工具，与标签语义不符。
 
-- 后端
-  - 权限解析改为精确匹配：`Ask` 单独处理，与「全部允许」区分。
-  - 单轮工具执行前（`run_command` / `edit_file` / MCP 工具等写类），先发出 SSE 事件 `tool_ask`（含工具名/参数摘要/round 内序号）并把该轮挂起，等待审批。
-  - 新增决策接口（POST `sessions/{id}/tools/{index}/approve|deny` 或复用 SSE 上行通道）；带超时与「本次会话一律批准/拒绝」选项；超时/断线按拒绝处理。
-  - 每会话一个挂起队列，与 `activeRuns` 生命周期一致；审批结果不回传给模型，被拒工具返回明确文本。
+实现落地：
+
+- 后端（ChatStreamService）
+  - Ask 与「全部允许」区分：仅 Ask 模式下写类工具（内置写工具 + 全部 MCP 工具）执行前需审批，只读工具自动放行。
+  - 每个 Run 维护 `pendingAsks` 挂起队列与「本次任务都允许」标记（trustWrite）；执行线程以 `CompletableFuture` 阻塞等待用户决定（超时 300s 默认拒绝）。
+  - 新增决策接口 `POST /sessions/{id}/messages/tool-decisions`（`{askId, approved, alwaysAllow}`）与 SSE `tool` 状态 `ask` / `denied`。
+  - 用户「停止」时先按拒绝结束全部挂起审批，使等待线程快速醒来随中断收尾；`handle` 兜底清理残留审批。
+  - 拒绝/超时的原因作为 `role=tool` 消息回传模型，模型据此调整；拒绝的工具卡以 `denied` 状态落库展示。
 - 前端
-  - 工具调用卡增加「允许 / 拒绝」按钮与状态（等待审批中）；支持「总是允许本次任务」。
-- 收敛默认值：在审批可用前，若来不及上线可先把默认权限改为「只读」作为过渡（最终以 Ask 为准）。
+  - `ToolCallCard` 新增 `ask`（等待批准 + 允许/拒绝 + 「本次任务都允许」）与 `denied` 状态；App.vue 经 provide/inject 提供 `onToolDecide`，api 新增 `decideTool`。
+- 文档：README 权限表/安全边界同步；顺带修正 MAX_TOOL_ROUNDS=200 与 README「6 轮」的不一致。
 
 ## Batch 3：资源治理
 

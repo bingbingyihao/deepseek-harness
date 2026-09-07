@@ -1,6 +1,7 @@
 package com.deepseek.harness.business.controller;
 
 import com.deepseek.harness.business.pojo.dto.SendMessageDTO;
+import com.deepseek.harness.business.pojo.dto.ToolDecisionDTO;
 import com.deepseek.harness.business.pojo.vo.ItemsVO;
 import com.deepseek.harness.business.pojo.vo.MessageVO;
 import com.deepseek.harness.business.service.ChatStreamService;
@@ -59,6 +60,13 @@ public class MessageController {
     public ApiResult<Void> stop(@PathVariable Long sessionId) {
         boolean stopped = chatStreamService.cancel(sessionId);
         log.info("会话 {} 的中断请求: {}", sessionId, stopped ? "已执行" : "无进行中的任务");
+        return ApiResult.ok();
+    }
+
+    /** Ask 权限：处理工具调用的人工审批（允许/拒绝，可附「本次任务都允许」）。 */
+    @PostMapping("/tool-decisions")
+    public ApiResult<Void> decideTool(@PathVariable Long sessionId, @RequestBody ToolDecisionDTO dto) {
+        chatStreamService.decideTool(sessionId, dto.getAskId(), dto.isApproved(), dto.isAlwaysAllow());
         return ApiResult.ok();
     }
 }

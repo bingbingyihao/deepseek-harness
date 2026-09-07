@@ -20,9 +20,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -57,6 +60,12 @@ public class ChatStreamService {
 
     private static final int MAX_TOOL_ROUNDS = 200;
 
+    /** 权限「自动（Ask）」：写类工具执行前需用户逐次批准。 */
+    private static final String PERM_ASK = "自动（Ask）";
+
+    /** Ask 模式下等待用户批准的最长秒数；超时按拒绝处理（保守默认）。 */
+    private static final int ASK_TIMEOUT_SECONDS = 300;
+
     /**
      * reasoning / tools 存库 JSON 的兜底上限（bytes）。
      *
@@ -89,6 +98,19 @@ public class ChatStreamService {
             List<Map<String, Object>> callDefs,
             Map<String, Object> usage) {}
 
+    /** 一次挂起的 Ask 批准请求：用户决定后由 {@link #decideTool} 完成 future。 */
+    private static final class PendingAsk {
+        final Long id;
+        final CompletableFuture<Boolean> decided = new CompletableFuture<>();
+
+        PendingAsk(Long id) {
+            this.id = id;
+        }
+    }
+
+    /** Ask 等待结果：allowed=false 时 reason 为展示给模型/用户的拒绝原因。 */
+    private record Approval(boolean allowed, String reason) {}
+
     /**
      * 一次对话运行上下文：会话维度广播 + 取消令牌。
      *
@@ -113,8 +135,21 @@ public class ChatStreamService {
         private final List<Client> clients = new ArrayList<>();
         private final List<SseEvent> log = new ArrayList<>();
 
+        /** Ask 审批：askId → 挂起的批准请求；由 run 线程 await，外部线程 decide 完成。 */
+        final Map<Long, PendingAsk> pendingAsks = new ConcurrentHashMap<>();
+
+        final AtomicLong askSeq = new AtomicLong(1);
+        /** 用户选择「本次任务都允许」后置位，后续写类工具不再逐次询问。 */
+        final AtomicBoolean trustWrite = new AtomicBoolean(false);
+
         Run(Long sessionId) {
             this.sessionId = sessionId;
+        }
+
+        /** 用户中断时把尚未决定的批准请求全部按拒绝完成，让 run 线程尽快醒来收尾。 */
+        synchronized void denyAllPendingAsks() {
+            pendingAsks.values().forEach(a -> a.decided.complete(false));
+            pendingAsks.clear();
         }
 
         /** 附加新客户端：先回放已产生的事件，随后的广播自动推送给该客户端。 */
@@ -250,9 +285,35 @@ public class ChatStreamService {
             return false;
         }
         run.token.cancel();
+        // 正在等待用户批准的挂起请求按拒绝结束，让 run 线程尽快醒来并随中断收尾
+        run.denyAllPendingAsks();
         // 立即结束 SSE 连接，让前端尽快复位；部分内容落库由后台线程完成
         completeEmitter(run);
         return true;
+    }
+
+    /**
+     * 处理一次 Ask 工具审批（用户在工具卡上点击「允许/拒绝」）。
+     *
+     * @param alwaysAllow 批准的同时置位「本次任务都允许」，后续写类工具不再逐次询问
+     */
+    public void decideTool(Long sessionId, Long askId, boolean approved, boolean alwaysAllow) {
+        if (askId == null) {
+            throw new BizException(400, "缺少审批请求 id");
+        }
+        Run run = activeRuns.get(sessionId);
+        if (run == null) {
+            throw new BizException(409, "当前会话没有等待审批的生成任务");
+        }
+        PendingAsk ask = run.pendingAsks.get(askId);
+        if (ask == null) {
+            throw new BizException(409, "该工具请求已被处理或已过期");
+        }
+        if (approved && alwaysAllow) {
+            run.trustWrite.set(true);
+        }
+        run.pendingAsks.remove(askId);
+        ask.decided.complete(approved);
     }
 
     /**
@@ -268,6 +329,8 @@ public class ChatStreamService {
         try {
             handleInner(run);
         } finally {
+            // 兜底：任务结束（含异常/中断）时若有挂起审批未决定，一律按拒绝完成并释放
+            run.denyAllPendingAsks();
             activeRuns.remove(run.sessionId);
         }
     }
@@ -379,9 +442,28 @@ public class ChatStreamService {
                         throw new DeepSeekClient.CancelledException();
                     }
                     DeepSeekClient.ToolCallRef call = round.calls().get(i);
-                    long toolStart = System.currentTimeMillis();
                     String title = toolTitle(call.name(), call.arguments());
 
+                    // Ask 模式：写类工具执行前等用户逐次批准；拒绝/超时则跳过执行并回传拒绝原因
+                    Approval approval = askIfNeeded(run, call, title);
+                    if (!approval.allowed()) {
+                        String denied = approval.reason();
+                        sendTool(run, call.id(), call.name(), title, "denied", 0, denied);
+                        Map<String, Object> deniedCard = new LinkedHashMap<>();
+                        deniedCard.put("id", call.id());
+                        deniedCard.put("name", call.name());
+                        deniedCard.put("title", title);
+                        deniedCard.put("status", "denied");
+                        deniedCard.put("detail", denied);
+                        roundCards.add(deniedCard);
+                        messageService.updateTools(processRow.getId(), fitDbText(writeJson(roundCards)));
+                        // 落库 tool 结果消息并回传模型，让模型知道该调用未被批准
+                        messageService.save(sessionId, "tool", denied, null, null, null, null, null, null, call.id());
+                        messages.add(Map.of("role", "tool", "tool_call_id", call.id(), "content", denied));
+                        continue;
+                    }
+
+                    long toolStart = System.currentTimeMillis();
                     sendTool(run, call.id(), call.name(), title, "running", 0, null);
 
                     ToolResult result = executeTool(call, toolContext);
@@ -603,6 +685,55 @@ public class ChatStreamService {
         return ToolResult.error("未知工具: " + call.name());
     }
 
+    /**
+     * Ask 权限下的写类工具审批门控：需要审批时发出 tool_ask 事件并阻塞等待用户决定。
+     *
+     * <p>非 Ask 模式、只读类工具、或用户已选「本次任务都允许」时直接放行；
+     * 拒绝/超时返回 allowed=false（reason 供卡片与模型查看）。用户点击「停止」时，
+     * cancel 会先把挂起请求按拒绝完成，此处检测到 token 已取消即抛出中断异常走收尾。
+     */
+    private Approval askIfNeeded(Run run, DeepSeekClient.ToolCallRef call, String title)
+            throws DeepSeekClient.CancelledException {
+        if (!PERM_ASK.equals(permission()) || run.trustWrite.get() || !isWriteClass(call)) {
+            return new Approval(true, null);
+        }
+        long askId = run.askSeq.getAndIncrement();
+        PendingAsk ask = new PendingAsk(askId);
+        run.pendingAsks.put(askId, ask);
+        sendAsk(run, call.id(), call.name(), title, askId);
+        try {
+            boolean allowed = ask.decided.get(ASK_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            if (!allowed && run.token.isCancelled()) {
+                // 用户中断生成导致挂起审批被拒绝，不再继续执行工具，走中断收尾
+                throw new DeepSeekClient.CancelledException();
+            }
+            if (!allowed) {
+                return new Approval(false, "用户拒绝了该工具调用，未执行。请说明原因或改用其它可行方式。");
+            }
+            return new Approval(true, null);
+        } catch (TimeoutException e) {
+            log.warn("会话 {} 的工具审批等待超时（{}s），按拒绝处理: {}", run.sessionId, ASK_TIMEOUT_SECONDS, title);
+            return new Approval(false, "等待用户批准超时，该工具未执行。");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return new Approval(false, "等待用户批准被中断，该工具未执行。");
+        } catch (java.util.concurrent.ExecutionException e) {
+            log.warn("会话 {} 的工具审批结果异常，按拒绝处理: {}", run.sessionId, e.getMessage());
+            return new Approval(false, "审批处理异常，该工具未执行。");
+        } finally {
+            run.pendingAsks.remove(askId);
+        }
+    }
+
+    /** 该工具是否属于写类（执行前需审批）：内置写工具 + 全部 MCP 动态工具。 */
+    private boolean isWriteClass(DeepSeekClient.ToolCallRef call) {
+        Tool tool = toolRegistry.get(call.name());
+        if (tool != null) {
+            return ToolRegistry.CAP_WRITE.equals(tool.capability());
+        }
+        return mcpManager.isMcpTool(call.name());
+    }
+
     /** 把启用的技能注入为额外 system 消息（紧随默认系统提示之后）。 */
     private void injectEnabledSkills(List<Map<String, Object>> messages) {
         List<Skill> skills = skillService.listEnabled();
@@ -676,7 +807,20 @@ public class ChatStreamService {
         if ("done".equals(status)) {
             data.put("duration", String.format("%.1fs", ms / 1000.0));
             data.put("detail", detail == null ? "" : detail);
+        } else if ("denied".equals(status)) {
+            data.put("detail", detail == null ? "" : detail);
         }
+        send(run, "tool", data);
+    }
+
+    /** Ask 审批事件：同一 tool 卡先出现 "ask" 状态，用户批准/拒绝后由后续事件更新。 */
+    private void sendAsk(Run run, String id, String name, String title, long askId) {
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("id", id == null || id.isBlank() ? UUID.randomUUID().toString() : id);
+        data.put("name", name);
+        data.put("title", title);
+        data.put("status", "ask");
+        data.put("askId", askId);
         send(run, "tool", data);
     }
 
@@ -725,13 +869,13 @@ public class ChatStreamService {
         }
     }
 
-    /** 权限 → 允许的工具类别：禁止=无 / 只读=info+read / 其余=全部。 */
+    /** 权限 → 允许的工具类别：禁止=无 / 只读=info+read / 自动（Ask）/全部允许=全部。
+     * 其中「自动（Ask）」的写类工具在执行前需用户逐次批准（见 askIfNeeded）。 */
     private Set<String> capabilitiesFor(String permission) {
         if (permission == null) return Set.of();
         return switch (permission) {
             case "禁止" -> Set.of();
             case "只读" -> Set.of(ToolRegistry.CAP_INFO, ToolRegistry.CAP_READ);
-                // 自动（Ask）当前自动放行写操作工具；逐次人工审批留待下一步实现
             default -> Set.of(ToolRegistry.CAP_INFO, ToolRegistry.CAP_READ, ToolRegistry.CAP_WRITE);
         };
     }

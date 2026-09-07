@@ -10,7 +10,7 @@
 
 - **工作区管理**：新建会话时通过目录浏览器挑选一个本地文件夹作为工作区；同一路径复用同一工作区。工作区是文件/命令类工具的执行边界。
 - **真实模型对话**：接入 DeepSeek API，SSE 流式输出，reasoning（深度思考）过程逐行下发。
-- **内置工具调用**：模型可调用 `list_files` / `read_file` / `search_files` / `edit_file` / `run_command` / `session_info` 等工具，单轮最多 6 次工具往返（`MAX_TOOL_ROUNDS`）。
+- **内置工具调用**：模型可调用 `list_files` / `read_file` / `search_files` / `edit_file` / `run_command` / `session_info` 等工具，单条消息最多 200 轮工具往返（`MAX_TOOL_ROUNDS`）。
 - **权限分级**：会话权限分为「禁止 / 只读 / 自动（Ask）/ 全部允许」，按 `info / read / write` 三类能力过滤下发给模型的工具定义。
 - **侧边栏按工作区分组**：会话按所属工作区折叠分组，展示工作区路径；支持搜索过滤、单条/批量删除与自定义确认弹窗。
 - **消息体验**：Markdown 渲染 + 代码高亮（marked + highlight.js）、工具调用卡片、会话统计与交付文件展示、深浅主题切换（本地记忆）。
@@ -165,8 +165,8 @@ $env:VITE_ENABLE_MOCK = "true"; npm run dev
 | --- | --- | --- |
 | 禁止 | 无 | 模型只做纯文本回答 |
 | 只读 | `info` + `read` | 可查看目录、读取/搜索文件，不可修改 |
-| 自动（Ask） | `info` + `read` + `write` | 当前自动放行全部工具（逐次人工审批留待后续实现） |
-| 全部允许 | `info` + `read` + `write` | 放行全部工具 |
+| 自动（Ask） | `info` + `read` + `write` | 只读工具自动执行；写类工具（`edit_file`/`run_command`/MCP 工具等）执行前弹出卡片等用户逐次批准，超时默认拒绝 |
+| 全部允许 | `info` + `read` + `write` | 放行全部工具，无需审批 |
 
 内置工具（详见 [backend `tool` 目录](backend/src/main/java/com/deepseek/harness/business/tool)）：
 
@@ -178,7 +178,8 @@ $env:VITE_ENABLE_MOCK = "true"; npm run dev
 
 - 文件/命令类工具**只能在会话绑定的工作区根目录内执行**，相对路径越界会被拒绝（`ToolContext.resolve`）。
 - 会话未绑定工作区目录时，文件操作工具不可用（工具返回明确错误提示）。
-- 模型最多连续发起 6 轮工具调用（`ChatStreamService.MAX_TOOL_ROUNDS`），避免死循环。
+- 模型最多连续发起 200 轮工具调用（`ChatStreamService.MAX_TOOL_ROUNDS`），避免死循环。
+- 「自动（Ask）」权限下写类工具需人工批准：工具卡上点「允许执行/拒绝」，可勾选「本次任务都允许」后跳过后续询问；单个请求等待批准超时（300s）按拒绝处理。
 
 ## 会话数据结构
 

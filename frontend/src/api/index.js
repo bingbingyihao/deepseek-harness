@@ -57,6 +57,12 @@ export const api = {
   getCurrentStatus: (id) => request(`/sessions/${id}/messages/current`),
   // 中断当前正在执行的生成任务（用户点击「停止」）
   stopChat: (id) => request(`/sessions/${id}/messages/stop`, { method: 'POST' }),
+  // Ask 权限：处理工具调用的人工审批（允许/拒绝，可附 alwaysAllow=本次任务都允许）
+  decideTool: (id, askId, approved, alwaysAllow = false) =>
+    request(`/sessions/${id}/messages/tool-decisions`, {
+      method: 'POST',
+      body: JSON.stringify({ askId, approved, alwaysAllow }),
+    }),
 
   // 上下文
   getContext: (id) => request(`/sessions/${id}/context`),

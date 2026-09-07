@@ -8,6 +8,7 @@ import {
   defineAsyncComponent,
   onMounted,
   onBeforeUnmount,
+  provide,
 } from 'vue'
 import Sidebar from './components/Sidebar.vue'
 import ChatHeader from './components/ChatHeader.vue'
@@ -698,6 +699,20 @@ function onStop() {
     }, 3000)
   }
 }
+
+/** Ask 权限：处理工具卡上的一次审批（允许/拒绝，可勾选「本次任务都允许」）。 */
+async function onToolDecide({ askId, approved, alwaysAllow = false }) {
+  const sid = sessionId.value
+  if (!sid || askId == null) return
+  try {
+    await api.decideTool(sid, askId, approved, alwaysAllow)
+  } catch (e) {
+    console.warn('tool decision failed:', e)
+    showMessage(e.message, 'error')
+  }
+}
+// 供 MessageItem -> ToolCallCard 使用
+provide('onToolDecide', onToolDecide)
 
 // 浏览器前进 / 后退时同步路由（仅对话页；编辑器新标签页内无导航需求）
 function onPopState() {
