@@ -8,11 +8,13 @@
 
 -- 工作区表
 -- path 为文件/命令类工具的根目录（绝对路径），为空时工具不可用于文件操作
+-- 遗留列：active 自应用不再维护（已从实体/VO 移除），可安全删除：
+-- ALTER TABLE workspace DROP COLUMN active;
 CREATE TABLE IF NOT EXISTS workspace (
     id         BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
     name       VARCHAR(100) NOT NULL COMMENT '工作区名称',
     path       VARCHAR(500) NULL COMMENT '工作区根目录（绝对路径，工具执行范围）',
-    active     TINYINT      NOT NULL DEFAULT 0 COMMENT '是否当前工作区：1 是 / 0 否',
+    active     TINYINT      NOT NULL DEFAULT 0 COMMENT '遗留字段（应用不再读写，可删除）',
     created_at DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     PRIMARY KEY (id)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='工作区表';
@@ -23,12 +25,14 @@ CREATE TABLE IF NOT EXISTS workspace (
 -- 会话表
 -- title 为空字符串表示未命名：首次对话时由后端自动用用户的第一条消息命名
 -- uuid 由后端代码生成并写入（SessionService.create 中 UUID.randomUUID()），不使用数据库默认值
+-- 遗留列：active 自应用不再维护（已从实体/VO 移除），可安全删除：
+-- ALTER TABLE chat_session DROP COLUMN active;
 CREATE TABLE IF NOT EXISTS chat_session (
     id           BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
     uuid         VARCHAR(36)  NOT NULL COMMENT '会话唯一标识（URL 中使用，由后端生成）',
     workspace_id BIGINT       NULL COMMENT '所属工作区 id（workspace.id）',
     title        VARCHAR(100) NOT NULL DEFAULT '' COMMENT '会话标题（空字符串表示未命名）',
-    active       TINYINT      NOT NULL DEFAULT 0 COMMENT '是否当前会话：1 是 / 0 否',
+    active       TINYINT      NOT NULL DEFAULT 0 COMMENT '遗留字段（应用不再读写，可删除）',
     created_at   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     updated_at   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '更新时间',
     PRIMARY KEY (id),

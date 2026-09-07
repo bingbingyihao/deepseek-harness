@@ -30,6 +30,18 @@ public class MessageService {
     private static final String SYSTEM_PROMPT =
             "你是 DeepSeek Harness 的编程助手，擅长解答编程问题、分析代码与给出可执行方案。" + "回答使用中文，条理清晰，必要时给出代码示例与 markdown 结构。";
 
+    /**
+     * 发送给模型的历史内容 token 估算预算（2 字符 ≈ 1 token）。
+     *
+     * <p>预留 ~38k 给系统提示/技能指令/工具定义与输出；超过预算时按「优先保留最新」丢弃更早的历史。
+     */
+    private static final int MAX_HISTORY_TOKENS = 90_000;
+
+    /** 单条消息发送给模型的正文最大字符数（巨型工具结果/文件内容会被截断，DB 原文保留）。 */
+    private static final int MAX_MSG_CHARS = 50_000;
+
+    private static final String TRUNC_SUFFIX = "\n…（内容过长，已截断）";
+
     private final MessageMapper messageMapper;
     private final ObjectMapper objectMapper;
 
@@ -133,9 +145,11 @@ public class MessageService {
     /**
      * 组装模型调用所需的消息列表（OpenAI 格式）。
      *
-     * <p>包含系统提示与最近的历史消息（已含本次新写入的用户消息）。历史中保留工具调用轮次：
-     * 含 tool_calls 的 assistant 消息原样透传，后续 role=tool 的消息作为工具结果回传，
-     * 保证模型能"看到"上一轮它调用过哪些工具及结果。展示用的最终 assistant 消息只回传正文。
+     * <p>包含系统提示与按 token 估算预算截取的最新历史（已含本次新写入的用户消息）。
+     * 历史中保留工具调用轮次：含 tool_calls 的 assistant 消息原样透传，后续 role=tool 的
+     * 消息作为工具结果回传，保证模型能"看到"上一轮它调用过哪些工具及结果。
+     * 超预算时按「优先保留最新」丢弃更早记录；单条超大消息（工具结果/文件内容）发送前截断，
+     * DB 中的原文不受影响。
      */
     public List<Map<String, Object>> buildLlmMessages(Long sessionId) {
         List<ChatMessage> history = messageMapper.selectList(new LambdaQueryWrapper<ChatMessage>()
@@ -145,23 +159,19 @@ public class MessageService {
         List<Map<String, Object>> messages = new ArrayList<>();
         messages.add(Map.of("role", "system", "content", SYSTEM_PROMPT));
 
-        // 截取尾部最多 100 条；为保证 assistant(tool_calls)+tool 成对完整，
-        // 起始位置前移到一个 user 消息之后
-        int start = Math.max(0, history.size() - 100);
-        while (start > 0 && !"user".equals(history.get(start - 1).getRole())) {
-            start--;
-        }
+        int start = historyStartIndex(history);
         for (int i = start; i < history.size(); i++) {
             ChatMessage m = history.get(i);
             switch (m.getRole() == null ? "" : m.getRole()) {
                 case "user" -> {
-                    if (isBlank(m.getContent())) continue;
-                    messages.add(Map.of("role", "user", "content", m.getContent()));
+                    String content = truncateContent(m.getContent());
+                    if (content.isEmpty()) continue;
+                    messages.add(Map.of("role", "user", "content", content));
                 }
                 case "assistant" -> {
                     Map<String, Object> msg = new LinkedHashMap<>();
                     msg.put("role", "assistant");
-                    msg.put("content", m.getContent() == null ? "" : m.getContent());
+                    msg.put("content", truncateContent(m.getContent()));
                     if (!isBlank(m.getToolCalls())) {
                         msg.put("tool_calls", parse(m.getToolCalls()));
                     }
@@ -173,13 +183,55 @@ public class MessageService {
                         "tool_call_id",
                         m.getToolCallId() == null ? "" : m.getToolCallId(),
                         "content",
-                        m.getContent()));
+                        truncateContent(m.getContent())));
                 default -> {
                     // 未知角色忽略
                 }
             }
         }
         return sanitizeToolSequences(sessionId, messages);
+    }
+
+    /**
+     * 从历史中挑选发给模型的起始位置：优先保留最新消息，累计估算不超过
+     * {@link #MAX_HISTORY_TOKENS}；起始点对齐到 user 消息，避免从工具调用中间截断。
+     */
+    private int historyStartIndex(List<ChatMessage> history) {
+        int n = history.size();
+        if (n == 0) {
+            return 0;
+        }
+        long budgetChars = (long) MAX_HISTORY_TOKENS * 2;
+        long used = 0;
+        int start = n;
+        for (int i = n - 1; i >= 0; i--) {
+            long cost = len(history.get(i).getContent()) + len(history.get(i).getToolCalls());
+            if (used + cost > budgetChars) {
+                break;
+            }
+            used += cost;
+            start = i;
+        }
+        if (start == n) {
+            // 单条消息即超预算：仍保留最后一条（正文发送前会被 MAX_MSG_CHARS 截断）
+            start = n - 1;
+        }
+        // 窗口起点推进到最近的 user 消息，保证从完整一轮开始，工具调用序列成对
+        while (start < n && !"user".equals(history.get(start).getRole())) {
+            start++;
+        }
+        return start;
+    }
+
+    /** 单条正文发送给模型前的长度截断（仅影响请求体，不影响落库原文）。 */
+    private String truncateContent(String content) {
+        if (content == null || content.isEmpty()) {
+            return content == null ? "" : content;
+        }
+        if (content.length() <= MAX_MSG_CHARS) {
+            return content;
+        }
+        return content.substring(0, MAX_MSG_CHARS) + TRUNC_SUFFIX;
     }
 
     /**

@@ -61,7 +61,6 @@ public class SessionService {
         session.setUuid(UUID.randomUUID().toString());
         session.setTitle(title == null ? "" : title.trim());
         session.setWorkspaceId(resolveWorkspaceId(path));
-        session.setActive(false);
         session.setCreatedAt(LocalDateTime.now());
         session.setUpdatedAt(LocalDateTime.now());
         sessionMapper.insert(session);
@@ -169,7 +168,6 @@ public class SessionService {
                 session.getUuid(),
                 session.getTitle(),
                 session.getWorkspaceId(),
-                session.getActive(),
                 relativeTime(session.getUpdatedAt()),
                 session.getUpdatedAt());
     }

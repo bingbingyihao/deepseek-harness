@@ -27,7 +27,6 @@ interface Workspace {
   id: string
   name: string // 自动取路径末尾目录名
   path: string // 根目录（绝对路径），文件/命令类工具的执行范围
-  active: boolean // 预留标记
 }
 
 // 会话
@@ -36,7 +35,6 @@ interface Session {
   uuid: string      // 会话唯一标识，地址栏路由用（/session/:uuid）
   title: string     // 空字符串表示未命名，首次对话后自动用首条消息命名
   workspaceId: string | null // 所属工作区 id；新会话选择文件夹后由服务端绑定
-  active: boolean   // 是否为当前会话
   updatedAt: string // ISO 时间
 }
 

@@ -21,8 +21,6 @@ public class ChatSession {
 
     private String title;
 
-    private Boolean active;
-
     private LocalDateTime createdAt;
 
     private LocalDateTime updatedAt;

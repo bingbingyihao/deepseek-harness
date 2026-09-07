@@ -18,6 +18,8 @@ function javaExecutable() {
  *  - spring.sql.init 自动执行 classpath:schema.sql（幂等，建表）
  *  - apiKey 非空时通过环境变量 DEEPSEEK_API_KEY 注入（与现有读取机制一致）
  *  - localToken 非空时通过 HARNESS_TOKEN 注入：后端据此要求所有 /api 请求携带 X-Harness-Token
+ *  - 数据库账号口令通过 SPRING_DATASOURCE_USERNAME/PASSWORD 环境变量注入，
+ *    不拼进进程命令行，避免任务管理器等进程列表泄露明文口令
  */
 function spawnBackend(jar, settings, backendPort, logFile, localToken) {
   fs.mkdirSync(path.dirname(logFile), { recursive: true })
@@ -32,14 +34,14 @@ function spawnBackend(jar, settings, backendPort, logFile, localToken) {
     `--server.port=${backendPort}`,
     `--server.address=127.0.0.1`,
     `--spring.datasource.url=${url}`,
-    `--spring.datasource.username=${settings.mysqlUser}`,
-    `--spring.datasource.password=${settings.mysqlPassword}`,
     '--spring.sql.init.mode=always',
     '--spring.sql.init.schema-locations=classpath:schema.sql',
   ]
   const env = { ...process.env }
   if (settings.apiKey) env.DEEPSEEK_API_KEY = settings.apiKey
   if (localToken) env.HARNESS_TOKEN = localToken
+  if (settings.mysqlUser) env.SPRING_DATASOURCE_USERNAME = settings.mysqlUser
+  if (settings.mysqlPassword != null) env.SPRING_DATASOURCE_PASSWORD = settings.mysqlPassword
   const child = spawn(javaExecutable(), args, { env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
   child.stdout.pipe(logStream)
   child.stderr.pipe(logStream)

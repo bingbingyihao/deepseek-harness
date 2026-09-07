@@ -14,6 +14,4 @@ public class WorkspaceVO {
 
     /** 工作区根目录（可能为空）。 */
     private String path;
-
-    private Boolean active;
 }

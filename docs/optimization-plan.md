@@ -38,17 +38,22 @@
 | 3 | `Run.log` 无界增长，断线重连回放成本随回合变长线性放大 | 事件日志环形上限 2000 条，超长回合只保留最近事件 |
 | 4 | 用户「停止」无法中断正在执行的前台工具（最长 120s） | `CancelToken` 支持注册/移除取消任务；`ToolContext` 携带 token；`RunCommandTool` 前台命令执行期注册「终止进程树」任务，点停止即刻 kill，命令返回被中断说明 |
 
-## Batch 4：上下文与体验
+## Batch 4：上下文与体验（✅ 已完成）
 
 | # | 问题 | 改动 |
 | --- | --- | --- |
-| 1 | 历史按「最近 100 条」截取而非 token 预算；工具结果全文回传/落库（read_file ≤512KB、MCP 结果无截断），多轮后超模型上下文 | 按 token 估算截取历史；tool 结果长度上限后再回传模型并精简落库 |
-| 2 | `FileService.save` 无字节上限 | 保存内容设上限（对齐 read 侧 512KB 或更高可配） |
-| 3 | 权限/技能/MCP 全局生效，无会话级粒度 | 会话级权限 + MCP/技能按会话挂载（可与 Batch 2 一并设计） |
-| 4 | `MAX_TOOL_ROUNDS=200` 与 README「6 轮」不一致 | 收敛默认并统一文档 |
-| 5 | `workspace.active` / `chat_session.active` 疑似死字段 | 实现或删除 |
-| 6 | 桌面端 MySQL 口令经 `--spring.datasource.password=` 命令行透传 | 改环境变量 `SPRING_DATASOURCE_PASSWORD` 注入 |
-| 7 | MCP 会话、`model_provider.api_key`、`object_storage.secret_key` 明文落库 | 可选对称加密/系统钥匙串（评估后再定） |
+| 1 | 历史按「最近 100 条」截取而非 token 预算；工具结果全文回传（read_file ≤512KB、MCP 结果无截断） | `MessageService.buildLlmMessages` 改为按 token 估算预算（90k，2 字符≈1 token）从后往前保留最新并丢弃更早历史；窗口起点对齐到 user 消息，保证工具调用序列成对；单条消息发送前截断到 50k 字符（DB 原文保留） |
+| 2 | `FileService.save` 无字节上限 | 保存内容上限 1MB，超限返回明确提示（read 侧 512KB 保持一致体验） |
+| 4 | `MAX_TOOL_ROUNDS=200` 与 README「6 轮」不一致 | Batch 2 已一并修正 README |
+| 5 | `workspace.active` / `chat_session.active` 死字段 | 从实体/VO/Service/接口文档移除；DB 列保留并注释为遗留字段，提供可选 DROP 迁移 |
+| 6 | 桌面端 MySQL 口令经 `--spring.datasource.password=` 命令行透传 | 桌面启动改经 `SPRING_DATASOURCE_USERNAME/PASSWORD` 环境变量注入，进程命令行不再暴露明文 |
+
+## Batch 5：延后项（评估后实施）
+
+| # | 问题 | 改动 |
+| --- | --- | --- |
+| 3 | 权限/技能/MCP 全局生效，无会话级粒度 | 会话级权限（chat_session.permission 覆盖全局）+ MCP/技能按会话挂载（新增关联表 + 设置 UI），可与 Ask 审批联动 |
+| 7 | MCP headers、`model_provider.api_key`、`object_storage.secret_key` 明文落库 | 对称加密（AES-GCM，密钥来自本地配置）或系统钥匙串集成，评估成本后再定 |
 
 ---
 

@@ -45,7 +45,6 @@ public class WorkspaceService {
         Workspace workspace = new Workspace();
         workspace.setName(name.trim());
         workspace.setPath(path == null || path.isBlank() ? null : path.trim());
-        workspace.setActive(false);
         workspace.setCreatedAt(LocalDateTime.now());
         workspaceMapper.insert(workspace);
         return toVO(workspace);
@@ -79,7 +78,6 @@ public class WorkspaceService {
         Workspace workspace = new Workspace();
         workspace.setName(baseName(base.getFileName()));
         workspace.setPath(absolute);
-        workspace.setActive(false);
         workspace.setCreatedAt(LocalDateTime.now());
         workspaceMapper.insert(workspace);
         return workspace;
@@ -168,6 +166,6 @@ public class WorkspaceService {
     }
 
     private WorkspaceVO toVO(Workspace w) {
-        return new WorkspaceVO(w.getId(), w.getName(), w.getPath(), w.getActive());
+        return new WorkspaceVO(w.getId(), w.getName(), w.getPath());
     }
 }

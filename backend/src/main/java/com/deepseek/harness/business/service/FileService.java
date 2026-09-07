@@ -41,6 +41,9 @@ public class FileService {
     /** 允许在线编辑的单个文件大小上限。 */
     private static final long MAX_EDIT_BYTES = 512L * 1024;
 
+    /** 允许在线保存的单个文件大小上限（防止大内容一次写满磁盘）。 */
+    private static final long MAX_SAVE_BYTES = 1024L * 1024;
+
     /** 允许图片预览的文件扩展名白名单（小写、不含点）。 */
     private static final Set<String> IMAGE_EXTS = Set.of("png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "avif");
 
@@ -151,6 +154,10 @@ public class FileService {
         if (content == null) {
             throw new BizException(400, "文件内容不能为空");
         }
+        byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
+        if (bytes.length > MAX_SAVE_BYTES) {
+            throw new BizException(400, "保存内容过大（" + bytes.length + " 字节），单次保存仅支持 ≤ " + MAX_SAVE_BYTES + " 字节，请分块写入");
+        }
         Path base = requireDirectory(root);
         Path file = resolveUnder(base, path);
         if (Files.exists(file) && Files.isDirectory(file)) {
@@ -158,11 +165,7 @@ public class FileService {
         }
         try {
             Files.createDirectories(file.getParent());
-            Files.write(
-                    file,
-                    content.getBytes(StandardCharsets.UTF_8),
-                    StandardOpenOption.CREATE,
-                    StandardOpenOption.TRUNCATE_EXISTING);
+            Files.write(file, bytes, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
         } catch (IOException e) {
             throw new BizException(500, "保存文件失败: " + e.getMessage());
         }
