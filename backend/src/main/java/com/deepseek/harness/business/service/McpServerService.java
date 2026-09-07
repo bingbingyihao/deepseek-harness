@@ -2,6 +2,7 @@ package com.deepseek.harness.business.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.deepseek.harness.business.dao.McpServerMapper;
+import com.deepseek.harness.business.mcp.McpManager;
 import com.deepseek.harness.business.pojo.entity.McpServer;
 import com.deepseek.harness.business.pojo.vo.McpServerVO;
 import com.deepseek.harness.common.BizException;
@@ -19,6 +20,7 @@ public class McpServerService {
 
     private final McpServerMapper mapper;
     private final ObjectMapper objectMapper;
+    private final McpManager mcpManager;
 
     public List<McpServerVO> list() {
         return mapper.selectList(new LambdaQueryWrapper<McpServer>().orderByAsc(McpServer::getId)).stream()
@@ -54,12 +56,16 @@ public class McpServerService {
         if (patch.getEnabled() != null) server.setEnabled(patch.getEnabled());
         validate(server);
         mapper.updateById(server);
+        // 配置/启用状态变化后让旧连接（含 stdio 子进程）尽快重建
+        mcpManager.invalidate(id);
         return toVO(server);
     }
 
     public void delete(Long id) {
         require(id);
         mapper.deleteById(id);
+        // 删除后关闭仍驻留的 stdio/http 会话，避免孤儿子进程
+        mcpManager.invalidate(id);
     }
 
     public McpServer require(Long id) {

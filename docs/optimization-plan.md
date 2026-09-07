@@ -29,14 +29,14 @@
   - `ToolCallCard` 新增 `ask`（等待批准 + 允许/拒绝 + 「本次任务都允许」）与 `denied` 状态；App.vue 经 provide/inject 提供 `onToolDecide`，api 新增 `decideTool`。
 - 文档：README 权限表/安全边界同步；顺带修正 MAX_TOOL_ROUNDS=200 与 README「6 轮」的不一致。
 
-## Batch 3：资源治理
+## Batch 3：资源治理（✅ 已完成）
 
 | # | 问题 | 改动 |
 | --- | --- | --- |
-| 1 | MCP Server 删除/停用后，`McpManager` 会话缓存与 stdio 子进程不清理，子进程常驻 | `McpServerService` 增删改后回调 `mcpManager.invalidate(serverId)`；对长期空闲会话增加回收策略 |
-| 2 | `Executors.newCachedThreadPool()` 无界，多会话并发/SSE 断开后台续跑会无限堆线程 | 有界线程池 + 全局并发上限（超限返回 429） |
-| 3 | `Run.log` 无界增长，断线重连回放成本随回合变长线性放大 | 事件日志环形容量上限；`resume` 回放改批量发送 |
-| 4 | 用户「停止」无法中断正在执行的前台工具（最长 120s） | CancelToken 与在途工具关联（run_command 前台直接杀进程树） |
+| 1 | MCP Server 删除/停用后，`McpManager` 会话缓存与 stdio 子进程不清理，子进程常驻 | `McpServerService` 增删改后回调 `mcpManager.invalidate(id)` 关闭旧连接；`McpManager` 记录 lastUsed 并由 `@Scheduled` 每 10 分钟回收空闲超 30 分钟的会话（`harness.mcp-idle-scan-ms` 可调）；启动类启用 `@EnableScheduling` |
+| 2 | `Executors.newCachedThreadPool()` 无界，多会话并发/SSE 断开后台续跑会无限堆线程 | 改固定线程池（16 线程）+ `Semaphore` 全局并发门控，超限新任务返回 429「同时进行的生成任务过多」 |
+| 3 | `Run.log` 无界增长，断线重连回放成本随回合变长线性放大 | 事件日志环形上限 2000 条，超长回合只保留最近事件 |
+| 4 | 用户「停止」无法中断正在执行的前台工具（最长 120s） | `CancelToken` 支持注册/移除取消任务；`ToolContext` 携带 token；`RunCommandTool` 前台命令执行期注册「终止进程树」任务，点停止即刻 kill，命令返回被中断说明 |
 
 ## Batch 4：上下文与体验
 

@@ -24,6 +24,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -66,6 +67,12 @@ public class ChatStreamService {
     /** Ask 模式下等待用户批准的最长秒数；超时按拒绝处理（保守默认）。 */
     private static final int ASK_TIMEOUT_SECONDS = 300;
 
+    /** 全局同时进行的生成任务上限（对应执行线程数）。 */
+    private static final int MAX_CONCURRENT_RUNS = 16;
+
+    /** Run 事件日志环形上限：超过后丢弃最早事件，控制断线重连回放的内存与耗时。 */
+    private static final int MAX_LOG_EVENTS = 2000;
+
     /**
      * reasoning / tools 存库 JSON 的兜底上限（bytes）。
      *
@@ -86,10 +93,14 @@ public class ChatStreamService {
     private final DeepSeekClient deepSeekClient;
     private final ObjectMapper objectMapper;
 
-    private final ExecutorService executor = Executors.newCachedThreadPool();
-
     /** 会话 → 当前活跃运行。保证同一会话并发安全（并发请求直接拒绝）。 */
     private final Map<Long, Run> activeRuns = new ConcurrentHashMap<>();
+
+    /** 生成任务执行线程池：线程数与全局并发上限一致，任务都在 handle() 中兜底释放。 */
+    private final ExecutorService executor = Executors.newFixedThreadPool(MAX_CONCURRENT_RUNS);
+
+    /** 全局并发许可：超过上限的新生成任务直接返回 429（避免无限堆线程）。 */
+    private final Semaphore runSlots = new Semaphore(MAX_CONCURRENT_RUNS);
 
     /** 单轮工具调用的结果。 */
     private record ToolRound(
@@ -173,6 +184,10 @@ public class ChatStreamService {
         /** 记录事件并广播给所有存活客户端（同一会话仅一个执行线程写入）。 */
         synchronized void recordAndSend(String name, Object data) {
             log.add(new SseEvent(name, data));
+            // 环形上限：超长回合只保留最近的事件，避免内存与断线重连回放成本无界增长
+            if (log.size() > ChatStreamService.MAX_LOG_EVENTS) {
+                log.subList(0, log.size() - ChatStreamService.MAX_LOG_EVENTS).clear();
+            }
             int dropped = 0;
             List<Client> alive = new ArrayList<>(clients.size());
             for (Client c : clients) {
@@ -231,12 +246,17 @@ public class ChatStreamService {
             // 上一轮生成尚未结束（例如前端刷新后旧任务仍在后台执行）：拒绝，防止并发生成
             throw new BizException(409, "该会话已有生成任务正在执行，请等待完成后再发送");
         }
+        if (!runSlots.tryAcquire()) {
+            activeRuns.remove(sessionId);
+            throw new BizException(429, "同时进行的生成任务过多，请稍后重试");
+        }
         try {
             // 先落库用户消息
             messageService.save(sessionId, "user", content, null, null, null, null, null, null, null);
             // 未命名会话自动用首条消息命名，并刷新会话活跃时间
             sessionService.onMessage(sessionId, content);
         } catch (Exception e) {
+            runSlots.release();
             activeRuns.remove(sessionId);
             completeEmitter(run);
             throw e;
@@ -332,6 +352,7 @@ public class ChatStreamService {
             // 兜底：任务结束（含异常/中断）时若有挂起审批未决定，一律按拒绝完成并释放
             run.denyAllPendingAsks();
             activeRuns.remove(run.sessionId);
+            runSlots.release();
         }
     }
 
@@ -341,7 +362,7 @@ public class ChatStreamService {
         // 本次对话的模型端点（由「设置-模型」中当前生效提供商决定，缺省回退 yml）
         DeepSeekClient.Endpoint endpoint = providerService.resolveEndpoint();
         String resolvedModel = endpoint.model();
-        ToolContext toolContext = buildToolContext(sessionId);
+        ToolContext toolContext = buildToolContext(run);
         List<Map<String, Object>> messages = messageService.buildLlmMessages(sessionId);
         // 把启用的技能指令注入为额外 system 消息
         injectEnabledSkills(messages);
@@ -840,7 +861,8 @@ public class ChatStreamService {
         return defs;
     }
 
-    private ToolContext buildToolContext(Long sessionId) {
+    private ToolContext buildToolContext(Run run) {
+        Long sessionId = run.sessionId;
         var session = sessionService.require(sessionId);
         Path root = null;
         if (session.getWorkspaceId() != null) {
@@ -858,7 +880,7 @@ public class ChatStreamService {
                 log.warn("解析工作区目录失败: {}", e.getMessage());
             }
         }
-        return new ToolContext(root, sessionId);
+        return new ToolContext(root, sessionId, run.token);
     }
 
     private String permission() {

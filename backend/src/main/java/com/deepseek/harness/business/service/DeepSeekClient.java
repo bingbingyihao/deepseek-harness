@@ -50,19 +50,42 @@ public class DeepSeekClient {
     public record ToolCallRef(String id, String name, String arguments) {}
 
     /**
-     * 取消令牌：cancel() 会关闭正在读取的模型响应流，使阻塞的读取立刻返回并抛 {@link CancelledException}。
+     * 取消令牌：cancel() 会关闭正在读取的模型响应流，使阻塞的读取立刻返回并抛 {@link CancelledException}，
+     * 并顺带执行工具侧注册的取消任务（如终止在途的前台命令进程树）。
      * 用于用户点击「停止」时打断当前模型调用（同一会话的运行由 ChatStreamService 管理）。
      */
     public static class CancelToken {
         private volatile boolean cancelled;
         private volatile InputStream stream;
+        private final List<Runnable> cancelTasks = new java.util.concurrent.CopyOnWriteArrayList<>();
 
         public boolean isCancelled() {
             return cancelled;
         }
 
+        /** 注册取消任务（工具阻塞执行期间挂接；任务须幂等，可重复执行）。 */
+        public void addCancelTask(Runnable task) {
+            if (task != null) {
+                cancelTasks.add(task);
+            }
+        }
+
+        /** 移除已注册的取消任务（工具结束后清理，避免下次误触发）。 */
+        public void removeCancelTask(Runnable task) {
+            if (task != null) {
+                cancelTasks.remove(task);
+            }
+        }
+
         public void cancel() {
             cancelled = true;
+            for (Runnable task : cancelTasks) {
+                try {
+                    task.run();
+                } catch (Throwable ignored) {
+                    // 单个取消任务失败不影响整体中断
+                }
+            }
             InputStream s = stream;
             if (s != null) {
                 try {

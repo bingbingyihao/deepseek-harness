@@ -1,6 +1,7 @@
 package com.deepseek.harness.business.tool;
 
 import com.deepseek.harness.business.config.HarnessProperties;
+import com.deepseek.harness.business.service.DeepSeekClient;
 import com.deepseek.harness.common.EnvGuard;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.io.IOException;
@@ -108,7 +109,8 @@ public class RunCommandTool implements Tool {
         }
     }
 
-    /** 前台执行：等待命令结束（带超时），成功后返回退出码与输出。 */
+    /** 前台执行：等待命令结束（带超时），成功后返回退出码与输出。
+     * 会话取消令牌可用时挂接终止进程树的取消任务，让「停止」能立即打断长命令。 */
     private ToolResult runForeground(String command, ToolContext ctx, int timeout) {
         String[] cmd = BackgroundProcessManager.isWindows()
                 ? new String[] {"cmd", "/c", command}
@@ -119,20 +121,40 @@ public class RunCommandTool implements Tool {
             // 子进程不继承宿主全部环境变量，只保留白名单（防 DEEPSEEK_API_KEY 等密钥被命令读走）
             EnvGuard.whitelist(pb, harnessProperties.getCommandEnvAllowKeys());
             Process process = pb.start();
-            boolean finished = process.waitFor(timeout, TimeUnit.SECONDS);
-            if (!finished) {
-                // 前台超时：连同子进程树一并终止，避免残留进程占用端口/句柄
-                BackgroundProcessManager.killTree(process.pid());
-                process.destroyForcibly();
-                return ToolResult.error("命令执行超时（>" + timeout + "s），已终止：" + command
-                        + "\n提示：若该命令是 dev server 等常驻服务，请改用 background=true 后台运行。");
+
+            DeepSeekClient.CancelToken token = ctx.cancelToken();
+            Runnable killTask = null;
+            if (token != null) {
+                killTask = () -> {
+                    BackgroundProcessManager.killTree(process.pid());
+                    process.destroyForcibly();
+                };
+                token.addCancelTask(killTask);
             }
-            String output = ConsoleCharsets.decode(readAllBytes(process.getInputStream()));
-            int exit = process.exitValue();
-            if (output.length() > MAX_OUTPUT_CHARS) {
-                output = output.substring(0, MAX_OUTPUT_CHARS) + "\n…（输出过长，已截断）";
+            try {
+                boolean finished = process.waitFor(timeout, TimeUnit.SECONDS);
+                if (token != null && token.isCancelled()) {
+                    // 用户点击停止：进程树已被取消任务终止，命令未完整执行
+                    return ToolResult.error("命令已被用户中断，已终止：" + command);
+                }
+                if (!finished) {
+                    // 前台超时：连同子进程树一并终止，避免残留进程占用端口/句柄
+                    BackgroundProcessManager.killTree(process.pid());
+                    process.destroyForcibly();
+                    return ToolResult.error("命令执行超时（>" + timeout + "s），已终止：" + command
+                            + "\n提示：若该命令是 dev server 等常驻服务，请改用 background=true 后台运行。");
+                }
+                String output = ConsoleCharsets.decode(readAllBytes(process.getInputStream()));
+                int exit = process.exitValue();
+                if (output.length() > MAX_OUTPUT_CHARS) {
+                    output = output.substring(0, MAX_OUTPUT_CHARS) + "\n…（输出过长，已截断）";
+                }
+                return ToolResult.ok("退出码: " + exit + "\n\n" + (output.isBlank() ? "（无输出）" : output));
+            } finally {
+                if (token != null && killTask != null) {
+                    token.removeCancelTask(killTask);
+                }
             }
-            return ToolResult.ok("退出码: " + exit + "\n\n" + (output.isBlank() ? "（无输出）" : output));
         } catch (IOException e) {
             return ToolResult.error("启动命令失败: " + e.getMessage());
         } catch (InterruptedException e) {

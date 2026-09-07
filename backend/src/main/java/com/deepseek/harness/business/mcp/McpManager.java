@@ -14,11 +14,15 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 /**
  * MCP 运行时管理器：为每个启用的 MCP Server 建立连接，
  * 把其工具动态注入对话工具列表（命名 mcp__{serverId}__{toolName}），并在模型调用时执行。
+ *
+ * <p>会话生命周期：配置增删改时由 {@link McpServerService} 回调 {@link #invalidate} 关闭旧连接；
+ * 长时不用的会话由 {@link #reapIdleSessions} 定时回收，避免 stdio 子进程常驻。
  */
 @Component
 @RequiredArgsConstructor
@@ -26,6 +30,9 @@ import org.springframework.stereotype.Component;
 public class McpManager {
 
     private static final String TOOL_PREFIX = "mcp__";
+
+    /** 会话空闲超过该时长（毫秒，30 分钟）即被定时任务回收关闭。 */
+    private static final long IDLE_CLOSE_MS = 30L * 60 * 1000;
 
     private final McpServerMapper serverMapper;
     private final ObjectMapper objectMapper;
@@ -35,6 +42,9 @@ public class McpManager {
     private final Map<Long, McpSession> sessions = new ConcurrentHashMap<>();
 
     private final Map<Long, String> signatures = new ConcurrentHashMap<>();
+
+    /** serverId → 最近一次使用时间（毫秒），供空闲回收判断。 */
+    private final Map<Long, Long> lastUsed = new ConcurrentHashMap<>();
 
     /**
      * 产出全部启用的 MCP Server 的 OpenAI tools 定义。
@@ -48,6 +58,7 @@ public class McpManager {
             }
             try {
                 McpSession session = session(server);
+                touch(server.getId());
                 for (McpSession.ToolDef tool : session.listTools()) {
                     Map<String, Object> fn = new LinkedHashMap<>();
                     fn.put("name", TOOL_PREFIX + server.getId() + "__" + tool.name());
@@ -85,7 +96,59 @@ public class McpManager {
             throw new BizException(400, "MCP Server 已停用: " + server.getName());
         }
         McpSession session = session(server);
+        touch(server.getId());
         return session.callTool(toolName, args);
+    }
+
+    /** 记录一次使用，刷新空闲回收的时间戳。 */
+    private void touch(Long serverId) {
+        lastUsed.put(serverId, System.currentTimeMillis());
+    }
+
+    /**
+     * 配置变更（增/改/删/停用）后主动关闭并移除旧连接，
+     * 由 {@link com.deepseek.harness.business.service.McpServerService} 在增删改后调用。
+     */
+    public void invalidate(Long serverId) {
+        if (serverId == null) {
+            return;
+        }
+        McpSession removed;
+        synchronized (this) {
+            removed = sessions.remove(serverId);
+            signatures.remove(serverId);
+        }
+        lastUsed.remove(serverId);
+        if (removed != null) {
+            log.info("MCP Server {} 配置变更，已关闭旧会话", serverId);
+            removed.close();
+        }
+    }
+
+    /**
+     * 定时回收长时间未使用的连接（stdio 子进程随之退出），
+     * 避免删除/停用之外的场景长期驻留进程。每 10 分钟扫描一次。
+     */
+    @Scheduled(
+            fixedDelayString = "${harness.mcp-idle-scan-ms:600000}",
+            initialDelayString = "${harness.mcp-idle-scan-ms:600000}")
+    public void reapIdleSessions() {
+        long cutoff = System.currentTimeMillis() - IDLE_CLOSE_MS;
+        for (Long serverId : new ArrayList<>(lastUsed.keySet())) {
+            synchronized (this) {
+                Long last = lastUsed.get(serverId);
+                if (last == null || last >= cutoff) {
+                    continue;
+                }
+                lastUsed.remove(serverId);
+                McpSession removed = sessions.remove(serverId);
+                signatures.remove(serverId);
+                if (removed != null) {
+                    log.info("MCP Server {} 空闲超过 30 分钟，已回收会话", serverId);
+                    removed.close();
+                }
+            }
+        }
     }
 
     private McpSession session(McpServer server) {
@@ -150,6 +213,7 @@ public class McpManager {
         sessions.values().forEach(McpSession::close);
         sessions.clear();
         signatures.clear();
+        lastUsed.clear();
     }
 
     private String rootMessage(Throwable e) {
