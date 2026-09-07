@@ -6,7 +6,12 @@ import hljsDarkUrl from 'highlight.js/styles/github-dark.css?url'
 const STORAGE_KEY = 'dsw-theme'
 
 export function getTheme() {
-  return localStorage.getItem(STORAGE_KEY) || 'dark'
+  // 隐私模式/禁用站点存储等场景下 localStorage 读取会抛 SecurityError，需兜底
+  try {
+    return localStorage.getItem(STORAGE_KEY) || 'dark'
+  } catch {
+    return 'dark'
+  }
 }
 
 export function applyTheme(theme) {
@@ -26,6 +31,10 @@ export function initTheme() {
 }
 
 export function setTheme(theme) {
-  localStorage.setItem(STORAGE_KEY, theme)
+  try {
+    localStorage.setItem(STORAGE_KEY, theme)
+  } catch {
+    /* 存储不可用时仅当前会话生效 */
+  }
   applyTheme(theme)
 }

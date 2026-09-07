@@ -37,6 +37,7 @@
   </div>
   <div class="actions">
     <button id="quit">退出</button>
+    <button id="configure" class="ghost" style="display:none">重新配置…</button>
     <button id="retry" class="primary">重试</button>
   </div>
 
@@ -104,12 +105,16 @@
       pre.style.display = 'block'
       pre.textContent = detail
     }
-    if (type === 'backend' || type === 'mysql') {
-      document.getElementById('configure').style.display = 'inline-block'
-    }
+    // 事件绑定须在按类型分支处理之前完成，否则一旦分支内抛错后续绑定全部失效
     document.getElementById('retry').onclick = () => window.harness.retry()
-    document.getElementById('configure').onclick = () => window.harness.configure()
     document.getElementById('quit').onclick = () => window.harness.quit()
+    const configureBtn = document.getElementById('configure')
+    if (configureBtn) {
+      configureBtn.onclick = () => window.harness.configure()
+      if (type === 'backend' || type === 'mysql') {
+        configureBtn.style.display = 'inline-block'
+      }
+    }
   </script>
 </body>
 </html>

@@ -33,7 +33,11 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(BizException.class)
     public ResponseEntity<ApiResult<Void>> handleBizException(BizException e) {
-        return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(ApiResult.fail(e.getCode(), e.getMessage()));
+        // 让 HTTP 状态码与业务 code 保持一致（404/409/429 等），便于前端/网关按状态分流
+        int code = e.getCode();
+        HttpStatus status = code >= 100 && code < 600 ? HttpStatus.resolve(code) : null;
+        return ResponseEntity.status(status == null ? HttpStatus.BAD_REQUEST : status)
+                .body(ApiResult.fail(code, e.getMessage()));
     }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)

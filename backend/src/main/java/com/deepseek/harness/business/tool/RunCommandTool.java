@@ -6,6 +6,8 @@ import com.deepseek.harness.common.EnvGuard;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.ArrayDeque;
+import java.util.Arrays;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import org.springframework.stereotype.Component;
@@ -24,6 +26,9 @@ public class RunCommandTool implements Tool {
     private static final int DEFAULT_TIMEOUT_SEC = 30;
     private static final int MAX_TIMEOUT_SEC = 120;
     private static final int MAX_OUTPUT_CHARS = 20_000;
+
+    /** 前台命令输出原始字节保留上限（解码前的滚动缓冲，防命令输出把内存写爆）。 */
+    private static final int MAX_RAW_BYTES = 256 * 1024;
 
     private final BackgroundProcessManager backgroundProcessManager;
     private final HarnessProperties harnessProperties;
@@ -110,7 +115,12 @@ public class RunCommandTool implements Tool {
     }
 
     /** 前台执行：等待命令结束（带超时），成功后返回退出码与输出。
-     * 会话取消令牌可用时挂接终止进程树的取消任务，让「停止」能立即打断长命令。 */
+     * 会话取消令牌可用时挂接终止进程树的取消任务，让「停止」能立即打断长命令。
+     *
+     * <p>输出由独立线程在进程运行期间持续抽干（滚动保留尾部 MAX_RAW_BYTES）：
+     * 命令的输出超过操作系统管道缓冲时，若不及时读走，子进程会阻塞在 write 上无法结束，
+     * 导致大输出命令（npm install / mvn compile / 长 git log 等）被前台超时误杀。
+     */
     private ToolResult runForeground(String command, ToolContext ctx, int timeout) {
         String[] cmd = BackgroundProcessManager.isWindows()
                 ? new String[] {"cmd", "/c", command}
@@ -121,6 +131,24 @@ public class RunCommandTool implements Tool {
             // 子进程不继承宿主全部环境变量，只保留白名单（防 DEEPSEEK_API_KEY 等密钥被命令读走）
             EnvGuard.whitelist(pb, harnessProperties.getCommandEnvAllowKeys());
             Process process = pb.start();
+
+            // 边执行边抽干 stdout：进程运行期间持续读走输出，避免管道写满阻塞子进程
+            TailBuffer tail = new TailBuffer(MAX_RAW_BYTES);
+            Thread drain = new Thread(
+                    () -> {
+                        try (InputStream in = process.getInputStream()) {
+                            byte[] buf = new byte[8192];
+                            int n;
+                            while ((n = in.read(buf)) >= 0) {
+                                tail.write(buf, 0, n);
+                            }
+                        } catch (IOException ignored) {
+                            // 进程被终止/超时强杀导致的流关闭，属正常收尾
+                        }
+                    },
+                    "cmd-drain-" + process.pid());
+            drain.setDaemon(true);
+            drain.start();
 
             DeepSeekClient.CancelToken token = ctx.cancelToken();
             Runnable killTask = null;
@@ -144,10 +172,15 @@ public class RunCommandTool implements Tool {
                     return ToolResult.error("命令执行超时（>" + timeout + "s），已终止：" + command
                             + "\n提示：若该命令是 dev server 等常驻服务，请改用 background=true 后台运行。");
                 }
-                String output = ConsoleCharsets.decode(readAllBytes(process.getInputStream()));
+                try {
+                    drain.join(2000); // 等读取线程把进程退出前的剩余输出刷完
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                String output = ConsoleCharsets.decode(tail.toByteArray());
                 int exit = process.exitValue();
                 if (output.length() > MAX_OUTPUT_CHARS) {
-                    output = output.substring(0, MAX_OUTPUT_CHARS) + "\n…（输出过长，已截断）";
+                    output = "…（输出过长，仅保留末尾）\n" + output.substring(output.length() - MAX_OUTPUT_CHARS);
                 }
                 return ToolResult.ok("退出码: " + exit + "\n\n" + (output.isBlank() ? "（无输出）" : output));
             } finally {
@@ -163,9 +196,49 @@ public class RunCommandTool implements Tool {
         }
     }
 
-    private byte[] readAllBytes(InputStream in) throws IOException {
-        try (in) {
-            return in.readAllBytes();
+    /**
+     * 有界滚动字节缓冲：只保留最近 maxBytes 字节（按整块丢弃最早的块），
+     * 供命令输出采集使用，避免超长输出把内存写爆。
+     */
+    private static final class TailBuffer {
+
+        private final ArrayDeque<byte[]> chunks = new ArrayDeque<>();
+        private final int maxBytes;
+        private int total = 0;
+
+        TailBuffer(int maxBytes) {
+            this.maxBytes = maxBytes;
+        }
+
+        synchronized void write(byte[] data, int off, int len) {
+            if (len <= 0) {
+                return;
+            }
+            if (len >= maxBytes) {
+                // 单次数据即超上限：直接保留其尾部
+                chunks.clear();
+                byte[] tail = Arrays.copyOfRange(data, off + len - maxBytes, off + len);
+                chunks.addLast(tail);
+                total = maxBytes;
+                return;
+            }
+            // 丢弃最老的整块直到放得下（块大小 ≤ 8192，略多丢一点可接受）
+            while (!chunks.isEmpty() && total + len > maxBytes) {
+                total -= chunks.removeFirst().length;
+            }
+            byte[] copy = Arrays.copyOfRange(data, off, off + len);
+            chunks.addLast(copy);
+            total += len;
+        }
+
+        synchronized byte[] toByteArray() {
+            byte[] out = new byte[total];
+            int pos = 0;
+            for (byte[] chunk : chunks) {
+                System.arraycopy(chunk, 0, out, pos, chunk.length);
+                pos += chunk.length;
+            }
+            return out;
         }
     }
 }

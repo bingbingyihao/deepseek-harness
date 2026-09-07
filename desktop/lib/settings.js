@@ -64,12 +64,24 @@ function load() {
   try {
     const raw = fs.readFileSync(file(), 'utf8')
     const data = JSON.parse(raw)
+    if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('settings 结构非法')
     const merged = { ...DEFAULTS, ...data }
     for (const field of SECRET_FIELDS) {
       if (merged[field] != null) merged[field] = reveal(merged[field])
     }
     return merged
-  } catch {
+  } catch (e) {
+    // JSON 损坏/不可读：先把坏文件改名备份（保留密文原样），再回退默认值，
+    // 避免后续基于默认值的 save() 把用户原配置（含加密字段）直接覆盖丢失
+    try {
+      if (fs.existsSync(file())) {
+        const backup = `${file()}.corrupt-${Date.now()}`
+        fs.renameSync(file(), backup)
+        console.warn('[settings] settings.json 损坏，已备份到:', backup, '-', e && e.message)
+      }
+    } catch {
+      /* 备份失败不阻塞启动 */
+    }
     return { ...DEFAULTS }
   }
 }
@@ -80,7 +92,16 @@ function save(patch) {
     if (next[field] != null) next[field] = protect(next[field])
   }
   fs.mkdirSync(path.dirname(file()), { recursive: true })
-  fs.writeFileSync(file(), JSON.stringify(next, null, 2), 'utf8')
+  // 原子写：先写临时文件再 rename，避免中途崩溃留下写一半的损坏文件
+  const tmp = `${file()}.tmp-${process.pid}`
+  fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8')
+  try {
+    fs.renameSync(tmp, file())
+  } catch (e) {
+    // 极少数平台上 rename 跨设备/被占用失败时退回直接写，尽力保存
+    fs.rmSync(tmp, { force: true })
+    fs.writeFileSync(file(), JSON.stringify(next, null, 2), 'utf8')
+  }
   return next
 }
 

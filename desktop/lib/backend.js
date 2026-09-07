@@ -24,6 +24,11 @@ function javaExecutable() {
 function spawnBackend(jar, settings, backendPort, logFile, localToken) {
   fs.mkdirSync(path.dirname(logFile), { recursive: true })
   const logStream = fs.createWriteStream(logFile, { flags: 'a' })
+  // 日志流/子进程的错误必须有人消费：磁盘满、杀软锁定、JAVA_HOME 失效等导致的
+  // error 若无监听会触发 uncaughtException 直接崩掉主进程
+  logStream.on('error', (e) => {
+    console.error('[desktop] 后端日志写入失败:', e && e.message)
+  })
   const url =
     `jdbc:mysql://${settings.mysqlHost}:${settings.mysqlPort}/deepseek_harness` +
     '?createDatabaseIfNotExist=true&useUnicode=true&characterEncoding=utf8&useSSL=false' +
@@ -46,6 +51,9 @@ function spawnBackend(jar, settings, backendPort, logFile, localToken) {
   child.stdout.pipe(logStream)
   child.stderr.pipe(logStream)
   child._logStream = logStream
+  child.on('error', (err) => {
+    console.error('[desktop] 后端进程启动失败:', err && err.message)
+  })
   return child
 }
 
@@ -53,25 +61,28 @@ function spawnBackend(jar, settings, backendPort, logFile, localToken) {
 function stopBackend(child) {
   if (!child || child.killed) return
   try {
-    if (child._logStream) child._logStream.end()
-  } catch {
-    /* ignore */
-  }
-  if (process.platform === 'win32' && child.pid) {
-    // 必须先整树 taskkill 再处理根进程：根进程活着时 taskkill /T 才能枚举到整棵子树，
-    // 若先 kill 掉根进程，其后启动的后台子进程（dev server / mvn / java 等）会变孤儿残留。
-    // 用 execSync 同步等待完成，避免 Electron 退出时清理还没执行完。
-    try {
-      execSync(`taskkill /pid ${child.pid} /T /F`, { windowsHide: true, stdio: 'ignore' })
-      return
-    } catch {
-      // 进程可能已自行退出，taskkill 找不到 → 无需再处理
+    if (process.platform === 'win32' && child.pid) {
+      // 必须先整树 taskkill 再处理根进程：根进程活着时 taskkill /T 才能枚举到整棵子树，
+      // 若先 kill 掉根进程，其后启动的后台子进程（dev server / mvn / java 等）会变孤儿残留。
+      // 用 execSync 同步等待完成，避免 Electron 退出时清理还没执行完。
+      try {
+        execSync(`taskkill /pid ${child.pid} /T /F`, { windowsHide: true, stdio: 'ignore' })
+      } catch {
+        // 进程可能已自行退出，taskkill 找不到 → 无需再处理
+      }
     }
-  }
-  try {
-    child.kill()
-  } catch {
-    /* ignore */
+    try {
+      child.kill()
+    } catch {
+      /* ignore */
+    }
+  } finally {
+    // 先杀进程、最后再收日志流：避免后端还在写时提前 end 导致 EPIPE/error 无监听
+    try {
+      if (child._logStream) child._logStream.end()
+    } catch {
+      /* ignore */
+    }
   }
 }
 

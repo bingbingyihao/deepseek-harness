@@ -65,12 +65,16 @@ function startProxyServer({ webDir, backendHost = '127.0.0.1', backendPort, webP
       headers.host = `${backendHost}:${backendPort}`
       const token = cookieToken(req)
       if (token) headers['x-harness-token'] = token
+      else delete headers['x-harness-token'] // 未携带应用 Cookie 时，不允许客户端自带令牌头自证身份
       const proxyReq = http.request(
         { host: backendHost, port: backendPort, path: req.url, method: req.method, headers },
         (proxyRes) => {
           const resHeaders = { ...proxyRes.headers }
           HOP_BY_HOP.forEach((h) => delete resHeaders[h])
-          if (setCookie) resHeaders['set-cookie'] = setCookie
+          // 令牌 Cookie 仅在响应成功时下发：错误页/探测请求不应把应用令牌交给任意来源
+          if (setCookie && proxyRes.statusCode >= 200 && proxyRes.statusCode < 400) {
+            resHeaders['set-cookie'] = setCookie
+          }
           res.writeHead(proxyRes.statusCode, resHeaders)
           proxyRes.pipe(res)
         }
@@ -99,10 +103,38 @@ function startProxyServer({ webDir, backendHost = '127.0.0.1', backendPort, webP
       return null
     }
 
+    /** 入站 Host 校验：只接受应用自身地址（127.0.0.1/localhost/[::1] + 实际端口），
+     *  拒绝一切以任意 Host 名义发起的访问（DNS Rebinding / 反向代理误配的兜底防线）。 */
+    function hostAllowed(req) {
+      const host = req.headers.host
+      if (!host) return false
+      let h = String(host).trim().toLowerCase()
+      while (h.endsWith('.')) h = h.slice(0, -1)
+      let name = h
+      let port = null
+      if (h.startsWith('[')) {
+        const end = h.indexOf(']')
+        if (end < 0) return false
+        name = h.slice(0, end + 1)
+        if (h.length > end + 1 && h[end + 1] === ':') port = h.slice(end + 2)
+      } else {
+        const colon = h.lastIndexOf(':')
+        if (colon >= 0) {
+          name = h.slice(0, colon)
+          port = h.slice(colon + 1)
+        }
+      }
+      const actualPort = server.address() ? server.address().port : null
+      const localNames = name === '127.0.0.1' || name === 'localhost' || name === '[::1]'
+      return localNames && (port === null || String(port) === String(actualPort))
+    }
+
     function serveStatic(req, res, pathname) {
       let filePath = path.normalize(pathname).replace(/^[/\\]+/, '')
       filePath = path.join(webDir, filePath)
-      if (!filePath.startsWith(webDir)) return notFound(res)
+      // 越界校验须感知路径边界：startsWith 前缀匹配会把「以 webDir 同名开头」的兄弟目录误判为合法
+      const rel = path.relative(webDir, filePath)
+      if (rel.startsWith('..') || path.isAbsolute(rel)) return notFound(res)
       fs.stat(filePath, (err, st) => {
         if (!err && st.isDirectory()) filePath = path.join(filePath, 'index.html')
         fs.stat(filePath, (err2, st2) => {
@@ -119,6 +151,7 @@ function startProxyServer({ webDir, backendHost = '127.0.0.1', backendPort, webP
 
     function sendFile(res, filePath) {
       const type = MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream'
+      const isHtml = type.indexOf('text/html') === 0
       const headers = {
         'Content-Type': type,
         'X-Content-Type-Options': 'nosniff',
@@ -129,7 +162,9 @@ function startProxyServer({ webDir, backendHost = '127.0.0.1', backendPort, webP
           "font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; media-src 'self' blob:; " +
           "frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'",
       }
-      if (setCookie) headers['Set-Cookie'] = setCookie
+      // 令牌 Cookie 只随页面（HTML）首次加载下发；js/css/图片等资源无需 Cookie，
+      // 减小“任意客户端碰巧命中端口即被种 Cookie”的面
+      if (setCookie && isHtml) headers['Set-Cookie'] = setCookie
       res.writeHead(200, headers)
       const stream = fs.createReadStream(filePath)
       stream.on('error', () => {
@@ -146,6 +181,12 @@ function startProxyServer({ webDir, backendHost = '127.0.0.1', backendPort, webP
 
     // ---------------- HTTP 服务 ----------------
     const server = http.createServer((req, res) => {
+      // 入站 Host 必须是应用自身地址（含实际端口），否则直接拒绝
+      if (!hostAllowed(req)) {
+        res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' })
+        res.end('Forbidden')
+        return
+      }
       let pathname = '/'
       try {
         pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname)

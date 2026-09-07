@@ -8,12 +8,14 @@ async function request(path, options = {}) {
     headers: { 'Content-Type': 'application/json' },
     ...options,
   })
-  if (!res.ok) {
-    const err = await res.json().catch(() => null)
-    throw new Error(err?.message || `请求失败（${res.status}）`)
+  // 空 body / 非 JSON 响应视为无数据，不抛出难懂的 JSON 解析错误
+  const body = await res.json().catch(() => null)
+  if (!res.ok || !body || body.code !== 0) {
+    const err = new Error(body?.message || `请求失败（${res.status}）`)
+    err.code = body?.code ?? res.status
+    err.status = res.status
+    throw err
   }
-  const body = await res.json()
-  if (body.code !== 0) throw new Error(body.message || '请求失败')
   return body.data
 }
 
@@ -24,6 +26,7 @@ async function uploadForm(path, formData) {
   if (!res.ok || !body || body.code !== 0) {
     const err = new Error(body?.message || `请求失败（${res.status}）`)
     err.code = body?.code ?? res.status
+    err.status = res.status
     throw err
   }
   return body.data
@@ -151,32 +154,65 @@ async function readEventStream(res, handlers) {
   const reader = res.body.getReader()
   const decoder = new TextDecoder()
   let buffer = ''
+  let handlerError = null
 
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buffer += decoder.decode(value, { stream: true })
-    let sep
-    // 按空行拆分 SSE 帧
-    while ((sep = buffer.indexOf('\n\n')) !== -1) {
-      const frame = buffer.slice(0, sep)
-      buffer = buffer.slice(sep + 2)
-      let event = 'message'
-      const dataLines = []
-      for (const line of frame.split('\n')) {
-        if (line.startsWith('event:')) event = line.slice(6).trim()
-        else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim())
+  const dispatchFrame = (frame) => {
+    if (!frame) return
+    let event = 'message'
+    const dataLines = []
+    for (const line of frame.split('\n')) {
+      if (line.startsWith('event:')) event = line.slice(6).trim()
+      else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim())
+    }
+    if (!dataLines.length) return
+    let data
+    try {
+      data = JSON.parse(dataLines.join('\n'))
+    } catch {
+      return
+    }
+    handlers[event]?.(data)
+  }
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      // 归一化换行：兼容以 \r\n\r\n 分帧的实现，统一转 \n 后按空行切分
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n')
+      let sep
+      while ((sep = buffer.indexOf('\n\n')) !== -1) {
+        const frame = buffer.slice(0, sep)
+        buffer = buffer.slice(sep + 2)
+        try {
+          dispatchFrame(frame)
+        } catch (e) {
+          handlerError = e
+          break
+        }
       }
-      if (!dataLines.length) continue
-      let data
-      try {
-        data = JSON.parse(dataLines.join('\n'))
-      } catch {
-        continue
+      if (handlerError) break
+    }
+    if (!handlerError) {
+      // 流结束后处理残留尾部帧：最后一个事件没有结尾空行时不应被丢弃
+      buffer += decoder.decode()
+      if (buffer.trim()) {
+        try {
+          dispatchFrame(buffer.trim())
+        } catch (e) {
+          handlerError = e
+        }
       }
-      handlers[event]?.(data)
+    }
+  } finally {
+    // 无论正常结束、handler 抛错还是被外部 abort，都释放 reader（防连接泄漏）
+    try {
+      await reader.cancel()
+    } catch {
+      /* 已完成/已取消的流无需处理 */
     }
   }
+  if (handlerError) throw handlerError
 }
 
 // 发送消息并消费 SSE 事件流。handlers 形如 { [eventName]: (data) => void }

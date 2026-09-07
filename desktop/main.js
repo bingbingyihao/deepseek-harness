@@ -25,6 +25,7 @@ let mainWindow = null
 let settingsWindow = null
 let errorWindow = null
 let settingsDecision = null // 设置窗口决策的 resolve 回调
+let bootInFlight = false // 引导流程进行中（防 boot:retry 连点并发拉起两个后端）
 
 // 前端本地服务端口：固定端口使前端页面源（origin）跨启动保持一致，
 // localStorage（如主题偏好）等按源隔离的数据才不会因每次随机端口而丢失。
@@ -66,14 +67,20 @@ async function onReady() {
 
 // ---------------- 引导流程 ----------------
 async function runBootFlow() {
-  if (settingsWindow) return
-  const settings = SettingsStore.load()
-  // 首次运行：先让用户配置 MySQL 连接与 API Key（可跳过，使用默认值）
-  if (!settings.configured) {
-    const choice = await openSettingsWindow()
-    if (!choice) return // 用户直接关闭了配置窗口
+  if (bootInFlight) return
+  bootInFlight = true
+  try {
+    if (settingsWindow) return
+    const settings = SettingsStore.load()
+    // 首次运行：先让用户配置 MySQL 连接与 API Key（可跳过，使用默认值）
+    if (!settings.configured) {
+      const choice = await openSettingsWindow()
+      if (!choice) return // 用户直接关闭了配置窗口
+    }
+    await boot()
+  } finally {
+    bootInFlight = false
   }
-  await boot()
 }
 
 async function boot() {
@@ -116,15 +123,23 @@ async function startRuntime() {
   }
   console.log('[desktop] backend is ready')
 
-  const { port: webPort } = await startProxyServer({
-    webDir: webDir(),
-    backendHost: '127.0.0.1',
-    backendPort,
-    webPort: WEB_PORT,
-    localToken,
-  })
-  console.log(`[desktop] web http://127.0.0.1:${webPort}/(redirect to -> ${backendPort})`)
-  openMainWindow(webPort)
+  try {
+    const { port: webPort } = await startProxyServer({
+      webDir: webDir(),
+      backendHost: '127.0.0.1',
+      backendPort,
+      webPort: WEB_PORT,
+      localToken,
+    })
+    console.log(`[desktop] web http://127.0.0.1:${webPort}/(redirect to -> ${backendPort})`)
+    openMainWindow(webPort)
+  } catch (err) {
+    // 前端端口不可用等：停止后端并进入错误页，而不是 unhandledRejection
+    console.error('[desktop] 启动本地 Web 服务失败:', err)
+    stopBackend(backendProcess)
+    backendProcess = null
+    showError('backend', String((err && err.message) || err))
+  }
 }
 
 async function restartForSettings() {
@@ -149,7 +164,14 @@ function openMainWindow(webPort) {
     minWidth: 960,
     minHeight: 640,
     title: 'DeepSeek Harness',
-    webPreferences: { contextIsolation: true, nodeIntegration: false },
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      webviewTag: false,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+    },
   })
   openExternalLinksInBrowser(mainWindow)
   mainWindow.loadURL(`http://127.0.0.1:${webPort}/`)
@@ -170,6 +192,10 @@ function openSettingsWindow() {
         preload: path.join(__dirname, 'boot', 'preload.js'),
         contextIsolation: true,
         nodeIntegration: false,
+        sandbox: true,
+        webviewTag: false,
+        webSecurity: true,
+        allowRunningInsecureContent: false,
       },
     })
     settingsWindow.setMenuBarVisibility(false)
@@ -193,6 +219,10 @@ function showError(type, detail = '') {
       preload: path.join(__dirname, 'boot', 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
+      webviewTag: false,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
     },
   })
   errorWindow.setMenuBarVisibility(false)
@@ -217,13 +247,19 @@ function closeWindow(win) {
   if (win && !win.isDestroyed()) win.close()
 }
 
-// 应用自身页面（本地回环 http/https）视为“内部地址”，在应用内打开；
-// 其余 http(s) 才是真正的外链，交给系统浏览器。
-function isLocalAppUrl(url) {
+/**
+ * 是否与应用自身页面同源：http://127.0.0.1:{当前端口} 或 http://localhost:{当前端口}。
+ * file:// 的引导/错误窗口视为不同源（其外链一律走系统浏览器）。
+ * 相比只查 hostname 的旧实现，这里同时校验协议与端口，杜绝把本机任意端口服务拉进应用窗口。
+ */
+function isSameAppOrigin(win, url) {
   try {
-    const { protocol, hostname } = new URL(url)
-    if (protocol !== 'http:' && protocol !== 'https:') return false
-    return hostname === '127.0.0.1' || hostname === 'localhost'
+    const current = new URL(win.webContents.getURL())
+    if (current.protocol !== 'http:' && current.protocol !== 'https:') return false
+    const next = new URL(url)
+    if (next.protocol !== current.protocol) return false
+    const localHost = next.hostname === '127.0.0.1' || next.hostname === 'localhost'
+    return localHost && next.port === current.port
   } catch {
     return false
   }
@@ -232,55 +268,117 @@ function isLocalAppUrl(url) {
 function openExternalLinksInBrowser(win) {
   win.webContents.setWindowOpenHandler(({ url }) => {
     // 同源 window.open（如“文件编辑器”新标签页）允许在 Electron 内开新窗口
-    if (isLocalAppUrl(url)) {
+    if (isSameAppOrigin(win, url)) {
       const { width, height } = win.getBounds()
-      return { action: 'allow', overrideBrowserWindowOptions: { width, height } }
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          width,
+          height,
+          webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
+        },
+      }
     }
+    // 其余 http(s) 是真正的外链，交给系统浏览器；非 http(s)（file:/自定义协议等）一律拒绝
     if (/^https?:/i.test(url)) shell.openExternal(url)
     return { action: 'deny' }
   })
+  // 导航策略：默认拒绝 + 白名单放行。除应用自身页面外的任何导航（含 file:/chrome:/自定义
+  // 协议）一律拦截；http(s) 外链转交系统浏览器，避免被诱导跳转触发本机程序处理器。
   win.webContents.on('will-navigate', (e, url) => {
-    if (/^https?:/i.test(url) && !isLocalAppUrl(url)) {
-      e.preventDefault()
-      shell.openExternal(url)
-    }
+    if (isSameAppOrigin(win, url)) return
+    // window.open 允许创建的新窗口在首次加载时当前页仍是 about:blank（尚无端口可比对），
+    // 目标又是本机应用地址时放行——否则编辑器等子窗口的初始导航会被误判为外链丢给浏览器
+    if (isAboutBlankFirstLoad(win, url)) return
+    e.preventDefault()
+    if (/^https?:/i.test(url)) shell.openExternal(url)
   })
-  // 被允许的新窗口同样套用上述外链策略
+  // 被允许的新窗口同样套用上述策略
   win.webContents.on('did-create-window', (child) => {
     openExternalLinksInBrowser(child)
   })
 }
 
+/**
+ * 是否为「window.open 放行创建的新窗口」的首次加载：
+ * 当前页仍是 about:blank，且目标为本机应用地址（127.0.0.1 / localhost 的 http(s)）。
+ * 仅此引导场景放行；引导页（file://）等其它页面一旦导航即离开 about:blank，不再命中。
+ */
+function isAboutBlankFirstLoad(win, url) {
+  try {
+    const current = win.webContents.getURL()
+    if (current && current !== 'about:blank') return false
+    const u = new URL(url)
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false
+    return u.hostname === '127.0.0.1' || u.hostname === 'localhost'
+  } catch {
+    return false
+  }
+}
+
 // ---------------- IPC ----------------
+/** 是否来自引导/错误页窗口（file://…/boot/settings.html 或 error.html）——IPC 允许的唯一来源。 */
+function isBootPageSender(event) {
+  const frameUrl = event.senderFrame ? event.senderFrame.url : ''
+  try {
+    const u = new URL(frameUrl)
+    if (u.protocol !== 'file:') return false
+    const p = u.pathname.replace(/\\/g, '/')
+    return p.endsWith('/boot/settings.html') || p.endsWith('/boot/error.html')
+  } catch {
+    return false
+  }
+}
+
 function registerIpc() {
-  ipcMain.handle('settings:get', () => SettingsStore.load())
-  ipcMain.handle('settings:save', (_e, data) => {
+  const guard = (event) => {
+    if (!isBootPageSender(event)) throw new Error('不允许的来源')
+  }
+  ipcMain.handle('settings:get', (event) => {
+    guard(event)
+    return SettingsStore.load()
+  })
+  ipcMain.handle('settings:save', (event, data) => {
+    guard(event)
     SettingsStore.save(normalizeSettings(data))
     resolveSettingsDecision('saved')
     return { ok: true }
   })
-  ipcMain.handle('settings:skip', () => {
+  ipcMain.handle('settings:skip', (event) => {
+    guard(event)
     SettingsStore.save({ ...SettingsStore.load(), configured: true })
     resolveSettingsDecision('skipped')
     return { ok: true }
   })
-  ipcMain.handle('boot:retry', () => {
+  ipcMain.handle('boot:retry', async (event) => {
+    guard(event)
     closeWindow(errorWindow)
     errorWindow = null
-    runBootFlow()
+    await runBootFlow()
+    return { ok: true }
   })
-  ipcMain.handle('boot:configure', async () => {
+  ipcMain.handle('boot:configure', async (event) => {
+    guard(event)
     closeWindow(errorWindow)
     errorWindow = null
     const choice = await openSettingsWindow()
     if (choice) await boot()
+    return { ok: true }
   })
-  ipcMain.handle('boot:quit', () => app.quit())
+  ipcMain.handle('boot:quit', (event) => {
+    guard(event)
+    app.quit()
+  })
 }
 
 function normalizeSettings(data = {}) {
   const s = { ...SettingsStore.load(), ...data }
-  s.mysqlHost = String(s.mysqlHost || '127.0.0.1').trim()
+  s.mysqlHost = String(s.mysqlHost || '').trim()
+  // mysqlHost 会原样拼进 JDBC URL：只允许主机名字符集（含 IPv6 字面量），
+  // 禁止空白与 ? & ; # 等 URL 元字符，避免意外注入连接参数
+  if (!s.mysqlHost || !/^[0-9A-Za-z.\-_:[\]]+$/.test(s.mysqlHost)) {
+    s.mysqlHost = '127.0.0.1'
+  }
   const port = parseInt(s.mysqlPort, 10)
   s.mysqlPort = Number.isInteger(port) && port > 0 && port <= 65535 ? port : 3306
   s.mysqlUser = String(s.mysqlUser || 'root').trim()
@@ -301,11 +399,14 @@ function buildMenu() {
         { role: 'quit', label: '退出' },
       ],
     },
-    {
+  ]
+  // 开发者工具/重新加载仅开发期提供，避免生产环境被用来绕过 CSP/调试
+  if (!app.isPackaged) {
+    template.push({
       label: '视图',
       submenu: [{ role: 'reload', label: '重新加载' }, { role: 'toggleDevTools', label: '开发者工具' }],
-    },
-  ]
+    })
+  }
   Menu.setApplicationMenu(Menu.buildFromTemplate(template))
 }
 

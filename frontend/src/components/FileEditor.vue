@@ -79,10 +79,12 @@ function syncUrl(path) {
 }
 
 async function loadRoot(path) {
+  const version = ++rootVersion
   rootLoading.value = true
   rootError.value = ''
   try {
     const { entries } = await api.getFileList(path, '')
+    if (version !== rootVersion) return // 读取期间目录又被切换，丢弃过期结果
     disposeAllModels()
     tabs.value = []
     activePath.value = ''
@@ -93,11 +95,12 @@ async function loadRoot(path) {
     rootNode.value = node
     syncUrl(path)
   } catch (e) {
+    if (version !== rootVersion) return
     rootError.value = e?.message || '无法打开该目录'
     rootNode.value = null
     root.value = ''
   } finally {
-    rootLoading.value = false
+    if (version === rootVersion) rootLoading.value = false
   }
 }
 
@@ -128,6 +131,11 @@ const activePath = ref('')
 const activeTab = computed(() => tabs.value.find((t) => t.path === activePath.value) || null)
 const isImageTab = computed(() => !!activeTab.value && activeTab.value.kind === 'image')
 
+// 正在异步读取的文件路径（防止连点同一文件并发 readFile 导致重复标签 / monaco 重复建模型）
+const openingFiles = new Set()
+// 目录切换版本号：切换目录后丢弃此前在途的旧目录读取结果
+let rootVersion = 0
+
 /** 图片标签预览地址：root/path 由后端限在工作区内，version 用于「重新加载」时绕过浏览器缓存。 */
 const imageUrl = computed(() => {
   const tab = activeTab.value
@@ -148,8 +156,12 @@ async function openFile(node) {
     openImageTab(node)
     return
   }
+  if (openingFiles.has(node.path)) return // 同文件读取中（连点），忽略本次
+  openingFiles.add(node.path)
+  const version = rootVersion
   try {
     const data = await api.readFile(root.value, node.path)
+    if (version !== rootVersion) return // 读取期间目录被切换，丢弃旧目录结果
     tabs.value.push(
       reactive({
         kind: 'text',
@@ -163,6 +175,8 @@ async function openFile(node) {
     activePath.value = node.path
   } catch (e) {
     showMessage(e?.message || '读取文件失败', 'error')
+  } finally {
+    openingFiles.delete(node.path)
   }
 }
 
@@ -490,6 +504,24 @@ onBeforeUnmount(() => {
   disposeAllModels()
   editor?.dispose()
 })
+
+/** 活动栏鲸鱼按钮「回到对话」：编辑器页由 App 以新标签页打开，点击即关闭本页；
+ * 直接访问的窗口无法被 window.close() 关闭，兜底跳回对话首页。 */
+async function goChat() {
+  if (tabs.value.some((t) => t.dirty)) {
+    const ok = await confirmDialog({
+      title: '返回对话',
+      message: '存在未保存的文件，返回将丢失这些修改。',
+      danger: true,
+      confirmText: '放弃修改并返回',
+    })
+    if (!ok) return
+  }
+  window.close()
+  setTimeout(() => {
+    if (!window.closed) window.location.href = import.meta.env.BASE_URL || '/'
+  }, 150)
+}
 </script>
 
 <template>

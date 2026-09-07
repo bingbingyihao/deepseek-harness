@@ -39,6 +39,10 @@ let bgPollTimer = null
 let streamAbort = null // 当前流式请求的中断控制器（停止兜底用）
 const resumeActive = ref(false) // 是否正在通过 resume 续播某个后台生成任务
 let resumeAbort = null
+// 发送/流式序号：切会话、停止、清空都会自增；过期请求的收尾不得复位 sending / 清理他人控制器
+let sendSeq = 0
+// 「停止」的兜底定时器句柄：重发/切会话/删除时须先清除，避免误杀新请求
+let stopFallbackTimer = null
 const pickerOpen = ref(false) // 文件夹选择器（新会话选择工作区用）
 const pendingPath = ref('') // 已选但尚未绑定到会话的文件夹路径
 const settingsOpen = ref(false) // 设置弹窗（右上角设置按钮）
@@ -173,6 +177,12 @@ async function loadMessages(id) {
     scrollToBottom()
     // 尝试续播该会话的后台生成任务（页面刷新/断线重连场景）
     startResume(id)
+  } catch (e) {
+    // 加载失败：清空并复位，避免残留上一会话的消息造成跨会话数据可见
+    console.warn('loadMessages failed:', e)
+    messageList.value = []
+    stopBgPoll()
+    stopResume()
   } finally {
     loading.value = false
   }
@@ -223,6 +233,34 @@ function stopResume() {
     resumeAbort = null
   }
   resumeActive.value = false
+}
+
+/** 清除「停止」的兜底定时器（重发 / 切会话 / 删除时必须先取消，否则会误杀新请求）。 */
+function clearStopFallback() {
+  if (stopFallbackTimer) {
+    clearTimeout(stopFallbackTimer)
+    stopFallbackTimer = null
+  }
+}
+
+/**
+ * 断开本地进行中的流式读取并复位发送状态（不通知后端取消）：
+ * 后台生成任务会继续执行并落库，切回该会话时由 resume / 轮询继续展示。
+ * 同时令旧请求的收尾不再影响新请求（seq 失效）。
+ */
+function stopLocalStream() {
+  clearStopFallback()
+  sendSeq += 1
+  if (streamAbort) {
+    streamAbort.abort()
+    streamAbort = null
+  }
+  const cur = messageList.value.find((m) => m.streaming)
+  if (cur) {
+    cur.streaming = false
+    cur.stopped = true
+  }
+  sending.value = false
 }
 
 function listSignature(list) {
@@ -383,6 +421,7 @@ async function startResume(sid) {
 async function openSession(session) {
   stopResume()
   stopBgPoll()
+  stopLocalStream() // 断开当前会话的本地流式读取（后台任务继续，切回时经 resume 续播）
   sessionId.value = session.id
   pendingPath.value = ''
   if (!sessions.value.some((s) => s.id === session.id)) {
@@ -396,6 +435,7 @@ async function openSession(session) {
 function resetToEmpty() {
   stopResume()
   stopBgPoll()
+  stopLocalStream()
   sessionId.value = null
   pendingPath.value = ''
   messageList.value = []
@@ -541,6 +581,7 @@ async function onClearMessages() {
   }
   stopResume()
   stopBgPoll()
+  stopLocalStream() // 后端已中断生成，本地流式读取一并断开（含 seq 失效，防止旧流收尾干扰）
   messageList.value = []
   showMessage('已清空会话记录')
   composerEl.value?.refreshContext()
@@ -595,16 +636,32 @@ async function onSend(text) {
     showMessage('上一条回复仍在生成中，完成后即可继续发送', 'error')
     return
   }
+  // 先同步置位再进入首个 await：避免会话创建/绑定的网络往返窗口内连按两次双发
+  clearStopFallback()
+  turnStopped.value = false
+  const seq = ++sendSeq
+  sending.value = true
   let id
   try {
     id = await ensureSession()
   } catch (e) {
+    if (seq === sendSeq) {
+      sending.value = false
+      streamAbort = null
+    }
     console.warn('ensureSession failed:', e)
     showMessage(e.message, 'error')
     return
   }
+  // 等待会话就绪期间用户可能已点了「停止」或切了会话：不再继续发起本次流
+  if (turnStopped.value || seq !== sendSeq) {
+    if (seq === sendSeq) {
+      sending.value = false
+      streamAbort = null
+    }
+    return
+  }
   const time = hhmm()
-  turnStopped.value = false
 
   // 每次提问默认开启自动跟随滚动
   autoFollow.value = true
@@ -614,12 +671,12 @@ async function onSend(text) {
   stopResume()
 
   // 追加用户消息
-  messageList.value.push({ id: `u-${Date.now()}`, role: 'user', time, content: text })
+  messageList.value.push({ id: `u-${Date.now()}-${seq}`, role: 'user', time, content: text })
   scrollToBottom()
 
   // 创建助手占位消息，随 SSE 事件增量更新
   const assistant = reactive({
-    id: `a-${Date.now()}`,
+    id: `a-${Date.now()}-${seq}`,
     role: 'assistant',
     model: 'deepseek-v4-flash',
     time,
@@ -632,7 +689,6 @@ async function onSend(text) {
     stopped: false,
   })
   messageList.value.push(assistant)
-  sending.value = true
   const ac = new AbortController()
   streamAbort = ac
   let settledBy = '' // 收到 done/stopped 事件时记录，决定结束后是否用服务端消息替换占位
@@ -688,6 +744,7 @@ async function onSend(text) {
       },
       { signal: ac.signal }
     )
+    if (seq !== sendSeq) return // 期间被切会话/停止，占位已随列表清空，无需收尾
     // 后端取消时可能直接结束连接（无 stopped/done 事件），此处兜底复位
     assistant.streaming = false
     if (settledBy) {
@@ -701,8 +758,11 @@ async function onSend(text) {
       composerEl.value?.refreshContext()
     }
   } finally {
-    sending.value = false
-    streamAbort = null
+    clearStopFallback()
+    if (seq === sendSeq) {
+      sending.value = false
+      streamAbort = null
+    }
   }
 }
 
@@ -720,7 +780,9 @@ function onStop() {
       console.warn('stopChat failed:', e)
     })
     // 兜底：后端迟迟未结束（如服务不可达）时，本地断开流式读取
-    setTimeout(() => {
+    clearStopFallback()
+    stopFallbackTimer = setTimeout(() => {
+      stopFallbackTimer = null
       if (sending.value) streamAbort?.abort()
     }, 3000)
   }

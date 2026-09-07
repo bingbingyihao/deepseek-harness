@@ -72,6 +72,8 @@ watch(
 )
 
 function handleKeydown(e) {
+  // 输入法组合态（选词/未提交）中的回车用于确认候选词，不触发发送
+  if (e.isComposing || e.keyCode === 229) return
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault()
     send()
