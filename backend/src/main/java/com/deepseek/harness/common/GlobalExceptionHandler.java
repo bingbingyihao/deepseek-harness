@@ -54,9 +54,9 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(RuntimeException.class)
     public ResponseEntity<ApiResult<Void>> handleRuntimeException(RuntimeException e) {
-        log.error("Runtime exception: {}", e.getMessage(), e);
-        return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                .body(ApiResult.fail(500, e.getMessage() != null ? e.getMessage() : "Internal server error"));
+        // 500 不向客户端回显内部细节（可能含路径/数据源/密钥片段），只记日志
+        log.error("Runtime exception", e);
+        return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(ApiResult.fail(500, "服务器内部错误"));
     }
 
     @ExceptionHandler(Exception.class)

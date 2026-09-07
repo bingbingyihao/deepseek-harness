@@ -1,10 +1,12 @@
 package com.deepseek.harness.business.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.deepseek.harness.business.config.Permissions;
 import com.deepseek.harness.business.dao.ConfigMapper;
 import com.deepseek.harness.business.pojo.dto.UpdateConfigDTO;
 import com.deepseek.harness.business.pojo.entity.AppConfig;
 import com.deepseek.harness.business.pojo.vo.ConfigVO;
+import com.deepseek.harness.common.BizException;
 import java.util.List;
 import java.util.Map;
 import lombok.RequiredArgsConstructor;
@@ -21,7 +23,7 @@ public class ConfigService {
     private static final Map<String, List<String>> OPTIONS = Map.of(
             "models", List.of("deepseek-v4-flash", "deepseek-v4-pro", "deepseek-v4-flash-vision-exp"),
             "presets", List.of("标准", "PTC", "极简", "创造"),
-            "permissions", List.of("自动（Ask）", "只读", "全部允许", "禁止"),
+            "permissions", Permissions.ORDERED_VALUES,
             "thinking", List.of("快速", "标准", "深度思考"));
 
     public ConfigVO get() {
@@ -33,7 +35,13 @@ public class ConfigService {
         AppConfig cfg = current();
         if (dto.getModel() != null) cfg.setModel(dto.getModel());
         if (dto.getPreset() != null) cfg.setPreset(dto.getPreset());
-        if (dto.getPermission() != null) cfg.setPermission(dto.getPermission());
+        if (dto.getPermission() != null) {
+            // 权限是安全关键项：白名单校验，禁止任意字符串写入（否则会被解析为默认放行）
+            if (!Permissions.isValid(dto.getPermission())) {
+                throw new BizException(400, "非法权限值: " + dto.getPermission());
+            }
+            cfg.setPermission(dto.getPermission());
+        }
         if (dto.getThinking() != null) cfg.setThinking(dto.getThinking());
         configMapper.updateById(cfg);
         return get();

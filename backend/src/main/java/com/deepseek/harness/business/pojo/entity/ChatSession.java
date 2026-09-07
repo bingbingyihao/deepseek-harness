@@ -21,6 +21,9 @@ public class ChatSession {
 
     private String title;
 
+    /** 会话级权限覆盖（合法取值见 Permissions）；为空表示跟随全局配置（app_config.permission）。 */
+    private String permission;
+
     private LocalDateTime createdAt;
 
     private LocalDateTime updatedAt;

@@ -1,11 +1,15 @@
 <script setup>
-import { ref, onMounted, onBeforeUnmount } from 'vue'
+import { ref, watch, onMounted, onBeforeUnmount } from 'vue'
 import AppIcon from './AppIcon.vue'
 import { api } from '../api/index.js'
 import { getTheme, setTheme } from '../utils/theme.js'
 
-defineProps({
+const props = defineProps({
   title: { type: String, default: '' },
+  // 当前会话 id（无会话草稿时为 null）：权限修改将落到该会话
+  sessionId: { type: Number, default: null },
+  // 会话级权限覆盖（无覆盖为 null → 跟随全局配置）
+  sessionPermission: { type: String, default: null },
 })
 
 const pills = ref(null)
@@ -13,33 +17,66 @@ const pillGroupEl = ref(null)
 const openMenu = ref(null)
 const theme = ref(getTheme())
 
-// 触发的事件：open-editor（右上角打开文件编辑器新标签页）、open-settings（打开设置弹窗）
-const emit = defineEmits(['open-editor', 'open-settings'])
+// 触发的事件：open-editor（右上角打开文件编辑器新标签页）、open-settings（打开设置弹窗）、
+// clear-messages（清空当前会话记录）
+const emit = defineEmits(['open-editor', 'open-settings', 'clear-messages', 'permission-changed'])
 
 // 下拉菜单可选项的 key 顺序（每个 pill 拥有独立下拉框）
 const menuKeys = ['model', 'preset', 'permission', 'thinking']
 
+// 全局配置中的权限值缓存（无会话级覆盖时生效）
+const globalPermission = ref('')
+
+function permissionLabel() {
+  return props.sessionPermission || globalPermission.value || ''
+}
+
+function syncPermissionPill() {
+  if (!pills.value) return
+  pills.value.permission.label = permissionLabel()
+}
+
 async function loadConfig() {
   const cfg = await api.getConfig()
+  globalPermission.value = cfg.permission || ''
   pills.value = {
     model: { label: cfg.model, icon: 'sparkles', options: cfg.options.models },
     preset: { label: cfg.preset, icon: 'box-package', options: cfg.options.presets },
-    permission: { label: cfg.permission, icon: 'shield', options: cfg.options.permissions },
+    permission: {
+      label: permissionLabel(),
+      icon: 'shield',
+      options: cfg.options.permissions,
+    },
     thinking: { label: cfg.thinking, icon: 'brain', options: cfg.options.thinking },
   }
 }
+
+// 会话切换/覆盖变化后同步权限 pill 的展示
+watch(
+  () => props.sessionPermission,
+  () => syncPermissionPill()
+)
 
 function toggleMenu(key) {
   openMenu.value = openMenu.value === key ? null : key
 }
 
 async function choose(key, value) {
+  const prev = pills.value[key].label
   pills.value[key].label = value
   openMenu.value = null
   try {
-    await api.updateConfig({ [key]: value })
+    if (key === 'permission' && props.sessionId) {
+      // 有活跃会话：权限落到该会话（可覆盖全局）；无会话时仍写入全局默认
+      await api.setSessionPermission(props.sessionId, value)
+      emit('permission-changed')
+    } else {
+      await api.updateConfig({ [key]: value })
+      if (key === 'permission') globalPermission.value = value
+    }
   } catch (e) {
-    // 配置更新失败时静默回滚为失败前的展示值
+    // 配置更新失败时回滚为失败前的展示值
+    pills.value[key].label = prev
     console.warn('updateConfig failed:', e)
   }
 }
@@ -98,6 +135,14 @@ function onKeydown(e) {
           <AppIcon :name="theme === 'dark' ? 'moon' : 'sun'" />
         </button>
         <button class="icon-btn" title="会话统计"><AppIcon name="gauge" /></button>
+        <button
+          v-if="sessionId"
+          class="icon-btn"
+          title="清空会话记录（保留会话与工作区）"
+          @click="emit('clear-messages')"
+        >
+          <AppIcon name="trash" />
+        </button>
         <button class="icon-btn" title="设置" @click="emit('open-settings')">
           <AppIcon name="settings" />
         </button>

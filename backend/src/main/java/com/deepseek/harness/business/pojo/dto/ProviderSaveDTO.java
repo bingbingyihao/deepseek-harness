@@ -21,6 +21,9 @@ public class ProviderSaveDTO {
     /** 默认模型名。 */
     private String model;
 
+    /** 上下文窗口 token 数（null 或 ≤0 表示使用默认 128000）。 */
+    private Long contextWindow;
+
     /** 是否开启 thinking 参数（可为 null，表示使用默认/保持原值）。 */
     private Boolean thinking;
 

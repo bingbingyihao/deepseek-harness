@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS workspace (
 -- 会话表
 -- title 为空字符串表示未命名：首次对话时由后端自动用用户的第一条消息命名
 -- uuid 由后端代码生成并写入（SessionService.create 中 UUID.randomUUID()），不使用数据库默认值
+-- permission 为会话级权限覆盖（空=跟随全局 app_config.permission；合法值：自动（Ask）/只读/全部允许/禁止）
 -- 遗留列：active 自应用不再维护（已从实体/VO 移除），可安全删除：
 -- ALTER TABLE chat_session DROP COLUMN active;
 CREATE TABLE IF NOT EXISTS chat_session (
@@ -32,6 +33,7 @@ CREATE TABLE IF NOT EXISTS chat_session (
     uuid         VARCHAR(36)  NOT NULL COMMENT '会话唯一标识（URL 中使用，由后端生成）',
     workspace_id BIGINT       NULL COMMENT '所属工作区 id（workspace.id）',
     title        VARCHAR(100) NOT NULL DEFAULT '' COMMENT '会话标题（空字符串表示未命名）',
+    permission   VARCHAR(32)  NULL COMMENT '会话级权限覆盖（空=跟随全局配置）',
     active       TINYINT      NOT NULL DEFAULT 0 COMMENT '遗留字段（应用不再读写，可删除）',
     created_at   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     updated_at   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '更新时间',
@@ -46,6 +48,7 @@ CREATE TABLE IF NOT EXISTS chat_session (
 -- UPDATE chat_session SET uuid = UUID() WHERE uuid IS NULL;
 -- ALTER TABLE chat_session MODIFY COLUMN uuid VARCHAR(36) NOT NULL COMMENT '会话唯一标识（URL 中使用）';
 -- ALTER TABLE chat_session ADD UNIQUE KEY uk_uuid (uuid);
+-- ALTER TABLE chat_session ADD COLUMN permission VARCHAR(32) NULL COMMENT '会话级权限覆盖（空=跟随全局配置）' AFTER title;
 -- ------------------------------------------------------------------
 
 -- 消息表：reasoning / tools / stats / deliverables 以 JSON 字符串存储
@@ -87,20 +90,27 @@ CREATE TABLE IF NOT EXISTS app_config (
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='应用配置表';
 
 -- 模型提供商表（设置-模型：多提供商管理，active 为当前对话实际使用的提供商）
+-- context_window 为该模型的上下文窗口 token 数（空=使用默认 128000，用于历史截断与上下文占用展示）
 CREATE TABLE IF NOT EXISTS model_provider (
-    id           BIGINT        NOT NULL AUTO_INCREMENT COMMENT '主键',
-    provider_key VARCHAR(64)   NOT NULL COMMENT '内置预设 key 或 custom',
-    name         VARCHAR(100)  NOT NULL COMMENT '展示名称',
-    base_url     VARCHAR(500)  NOT NULL COMMENT 'OpenAI 兼容接口地址',
-    api_key      VARCHAR(1000) NOT NULL DEFAULT '' COMMENT 'API Key（留空时回退到环境变量 DEEPSEEK_API_KEY）',
-    model        VARCHAR(200)  NOT NULL COMMENT '默认模型名',
-    thinking     TINYINT       NOT NULL DEFAULT 1 COMMENT '是否开启思考参数(thinking)：1 是 / 0 否',
-    enabled      TINYINT       NOT NULL DEFAULT 1 COMMENT '是否启用：1 是 / 0 否',
-    active       TINYINT       NOT NULL DEFAULT 0 COMMENT '是否当前对话生效：1 是 / 0 否（同时仅一个）',
-    created_at   DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    id             BIGINT        NOT NULL AUTO_INCREMENT COMMENT '主键',
+    provider_key   VARCHAR(64)   NOT NULL COMMENT '内置预设 key 或 custom',
+    name           VARCHAR(100)  NOT NULL COMMENT '展示名称',
+    base_url       VARCHAR(500)  NOT NULL COMMENT 'OpenAI 兼容接口地址',
+    api_key        VARCHAR(1000) NOT NULL DEFAULT '' COMMENT 'API Key（留空时回退到环境变量 DEEPSEEK_API_KEY）',
+    model          VARCHAR(200)  NOT NULL COMMENT '默认模型名',
+    context_window BIGINT        NULL COMMENT '上下文窗口 token 数（空=128000）',
+    thinking       TINYINT       NOT NULL DEFAULT 1 COMMENT '是否开启思考参数(thinking)：1 是 / 0 否',
+    enabled        TINYINT       NOT NULL DEFAULT 1 COMMENT '是否启用：1 是 / 0 否',
+    active         TINYINT       NOT NULL DEFAULT 0 COMMENT '是否当前对话生效：1 是 / 0 否（同时仅一个）',
+    created_at     DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     PRIMARY KEY (id),
     KEY idx_active (active, enabled)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='模型提供商表';
+
+-- ------------------------------------------------------------------
+-- 已有数据库迁移（仅对已按旧结构建表的环境执行）：
+-- ALTER TABLE model_provider ADD COLUMN context_window BIGINT NULL COMMENT '上下文窗口 token 数（空=128000）' AFTER model;
+-- ------------------------------------------------------------------
 
 -- MCP Server 表（设置-MCP：stdio / http 两类传输）
 -- args / env / headers 以 JSON 字符串存储

@@ -2,6 +2,7 @@ package com.deepseek.harness.business.tool;
 
 import com.deepseek.harness.business.config.HarnessProperties;
 import com.deepseek.harness.common.EnvGuard;
+import jakarta.annotation.PreDestroy;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -12,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
 /**
@@ -20,7 +22,15 @@ import org.springframework.stereotype.Component;
  * 退出后记录退出码。由 {@code process_status} / {@code process_stop} 工具查询与停止。
  *
  * <p>进程按启动它的工作区根目录隔离：只有同一工作区下的会话才能查看/停止该工作区启动的进程。
+ *
+ * <p>生命周期收敛：
+ * <ul>
+ *   <li>单工作区后台进程数设上限（{@link #MAX_PER_WORKSPACE}），防止失控占用资源；
+ *   <li>已退出进程的登记保留一小段便于查询退出码，随后由清理逻辑移除；
+ *   <li>JVM 退出（{@code @PreDestroy}）时统一终止全部进程树，避免 Server 模式下重启后残留孤儿进程。
+ * </ul>
  */
+@Slf4j
 @Component
 public class BackgroundProcessManager {
 
@@ -28,6 +38,10 @@ public class BackgroundProcessManager {
     private static final int MAX_LOG_BYTES = 64 * 1024;
     /** 单次返回给模型的最多日志字符数。 */
     private static final int MAX_TAIL_CHARS = 12_000;
+    /** 同一工作区允许登记的后台进程上限（含已退出未清理项）。 */
+    private static final int MAX_PER_WORKSPACE = 20;
+    /** 已退出进程登记保留时长（毫秒），超过即从登记表移除（输出缓冲随之释放）。 */
+    private static final long EXITED_KEEP_MS = 10 * 60 * 1000L;
 
     private final Map<Long, Entry> byPid = new ConcurrentHashMap<>();
 
@@ -102,6 +116,11 @@ public class BackgroundProcessManager {
 
     /** 在工作区目录下后台启动命令，立即返回（不阻塞等待命令结束）。 */
     public Entry start(String command, Path root) throws IOException {
+        purgeExitedEntries();
+        if (list(root).size() >= MAX_PER_WORKSPACE) {
+            throw new IOException(
+                    "该工作区后台进程数已达上限（" + MAX_PER_WORKSPACE + "），请先调用 process_status/process_stop 查看并清理后再启动");
+        }
         String[] cmd = shellCommand(command);
         ProcessBuilder pb = new ProcessBuilder(cmd).directory(root.toFile()).redirectErrorStream(true);
         // 子进程不继承宿主全部环境变量，只保留白名单（防 DEEPSEEK_API_KEY 等密钥被命令读走）
@@ -149,6 +168,37 @@ public class BackgroundProcessManager {
         killTree(entry.pid());
         entry.process.destroyForcibly();
         byPid.remove(entry.pid());
+    }
+
+    /**
+     * 应用退出前统一终止全部后台进程（连同子进程树），
+     * 避免 Server 模式（无桌面端 taskkill 兜底）下 JVM 停止后残留孤儿进程。
+     */
+    @PreDestroy
+    public void shutdownAll() {
+        if (byPid.isEmpty()) {
+            return;
+        }
+        log.info("JVM 退出：正在终止 {} 个后台进程", byPid.size());
+        for (Entry entry : new ArrayList<>(byPid.values())) {
+            try {
+                killTree(entry.pid());
+                entry.process.destroyForcibly();
+            } catch (Exception e) {
+                log.warn("终止后台进程 pid={} 失败: {}", entry.pid(), e.getMessage());
+            }
+        }
+        byPid.clear();
+    }
+
+    /** 清理已退出且登记超时的进程，释放其输出缓冲。 */
+    private void purgeExitedEntries() {
+        long cutoff = System.currentTimeMillis() - EXITED_KEEP_MS;
+        for (Entry entry : new ArrayList<>(byPid.values())) {
+            if (!entry.running() && entry.startMillis < cutoff) {
+                byPid.remove(entry.pid());
+            }
+        }
     }
 
     /** 生成单个进程的状态与日志文本（供 process_status 使用）。 */

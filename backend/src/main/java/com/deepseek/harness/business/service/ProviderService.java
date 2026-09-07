@@ -25,6 +25,9 @@ public class ProviderService {
     private final ModelProviderMapper providerMapper;
     private final DeepSeekProperties props;
 
+    /** 未显式配置 contextWindow 时采用的默认上下文窗口（token）。 */
+    private static final long DEFAULT_CONTEXT_WINDOW = 128_000L;
+
     /** 内置预设（新条目需同步前端「从预设添加」的展示）。 */
     private static final List<Map<String, Object>> PRESETS = buildPresets();
 
@@ -101,6 +104,7 @@ public class ProviderService {
         provider.setBaseUrl(baseUrl);
         provider.setApiKey(dto.getApiKey() == null ? "" : dto.getApiKey().trim());
         provider.setModel(model);
+        provider.setContextWindow(normalizeWindow(dto.getContextWindow()));
         provider.setThinking(thinking ? 1 : 0);
         provider.setEnabled(dto.getEnabled() == null || dto.getEnabled() ? 1 : 0);
         provider.setActive(hasActiveProvider() ? 0 : 1);
@@ -124,6 +128,9 @@ public class ProviderService {
         }
         if (dto.getModel() != null) {
             provider.setModel(requireText(dto.getModel(), "默认模型名不能为空").trim());
+        }
+        if (dto.getContextWindow() != null) {
+            provider.setContextWindow(normalizeWindow(dto.getContextWindow()));
         }
         if (dto.getThinking() != null) provider.setThinking(dto.getThinking() ? 1 : 0);
         if (dto.getEnabled() != null) provider.setEnabled(dto.getEnabled() ? 1 : 0);
@@ -253,10 +260,41 @@ public class ProviderService {
         vo.setBaseUrl(p.getBaseUrl());
         vo.setApiKeyConfigured(hasText(p.getApiKey()));
         vo.setModel(p.getModel());
+        vo.setContextWindow(p.getContextWindow());
         vo.setThinking(p.getThinking() != null && p.getThinking() == 1);
         vo.setEnabled(p.getEnabled() == null || p.getEnabled() == 1);
         vo.setActive(p.getActive() != null && p.getActive() == 1);
         return vo;
+    }
+
+    /** contextWindow 仅接受正数；null/≤0 表示使用默认值。 */
+    private Long normalizeWindow(Long value) {
+        return value != null && value > 0 ? value : null;
+    }
+
+    /** 当前生效模型的上下文窗口（token），未配置/无活跃提供商时回退默认值。 */
+    public long activeWindowTokens() {
+        try {
+            ModelProvider provider = active();
+            if (provider != null && provider.getContextWindow() != null && provider.getContextWindow() > 0) {
+                return provider.getContextWindow();
+            }
+        } catch (Exception e) {
+            // 表不可用/查询失败时回退默认值
+        }
+        return DEFAULT_CONTEXT_WINDOW;
+    }
+
+    /**
+     * 发给模型的历史内容 token 预算：按当前模型窗口自适应（窗口的 70% 但至少保留 2k、
+     * 并为系统提示/技能/工具定义与单轮输出预留余量），避免小窗口模型（如 8k 的 Kimi）
+     * 拿到超出其窗口的历史而报错。
+     */
+    public int historyBudgetTokens() {
+        long window = activeWindowTokens();
+        long budget = (long) (window * 0.7);
+        budget = Math.min(budget, window - 20_000);
+        return (int) Math.max(budget, 2_000);
     }
 
     private String blankToDefault(String value, String def) {

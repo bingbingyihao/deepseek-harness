@@ -20,6 +20,7 @@ import SettingsDialog from './components/SettingsDialog.vue'
 import AppIcon from './components/AppIcon.vue'
 import { api, streamChat, resumeChat } from './api/index.js'
 import { showMessage } from './utils/message.js'
+import { confirmDialog } from './utils/modal.js'
 
 // 文件编辑器（含 monaco）体积较大：按需懒加载，仅在 /editor 新标签页中加载
 const FileEditor = defineAsyncComponent(() => import('./components/FileEditor.vue'))
@@ -520,6 +521,31 @@ async function onDeleteSession(id) {
   await refreshWorkspaces() // 工作区随会话清理
 }
 
+/** 清空当前会话的全部消息（保留会话与工作区，进行中的生成会被后端中断）。 */
+async function onClearMessages() {
+  const sid = sessionId.value
+  if (!sid) return
+  const ok = await confirmDialog({
+    title: '清空会话记录',
+    message: '将删除该会话的全部对话记录（会话与工作区保留），且无法恢复。确定清空吗？',
+    danger: true,
+    confirmText: '清空',
+  })
+  if (!ok) return
+  try {
+    await api.clearMessages(sid)
+  } catch (e) {
+    console.warn('clearMessages failed:', e)
+    showMessage(`清空失败：${e.message}`, 'error')
+    return
+  }
+  stopResume()
+  stopBgPoll()
+  messageList.value = []
+  showMessage('已清空会话记录')
+  composerEl.value?.refreshContext()
+}
+
 /** 批量删除会话；若包含当前会话则回到空会话。 */
 async function onDeleteSessions(ids) {
   try {
@@ -767,8 +793,12 @@ onBeforeUnmount(() => {
     <main class="main">
       <ChatHeader
         :title="headerTitle"
+        :session-id="sessionId"
+        :session-permission="currentSession?.permission || null"
         @open-editor="openEditor"
         @open-settings="settingsOpen = true"
+        @clear-messages="onClearMessages"
+        @permission-changed="refreshSessions"
       />
       <div class="chat-scroll">
         <div ref="listEl" class="message-list" @scroll.passive="onListScroll">

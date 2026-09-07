@@ -33,17 +33,16 @@ public class MessageService {
     /**
      * 发送给模型的历史内容 token 估算预算（2 字符 ≈ 1 token）。
      *
-     * <p>预留 ~38k 给系统提示/技能指令/工具定义与输出；超过预算时按「优先保留最新」丢弃更早的历史。
+     * <p>按当前生效模型的上下文窗口自适应（见 ProviderService#historyBudgetTokens），
+     * 预留出系统提示/技能指令/工具定义与输出的空间；超过预算时按「优先保留最新」丢弃更早的历史。
      */
-    private static final int MAX_HISTORY_TOKENS = 90_000;
-
-    /** 单条消息发送给模型的正文最大字符数（巨型工具结果/文件内容会被截断，DB 原文保留）。 */
     private static final int MAX_MSG_CHARS = 50_000;
 
     private static final String TRUNC_SUFFIX = "\n…（内容过长，已截断）";
 
     private final MessageMapper messageMapper;
     private final ObjectMapper objectMapper;
+    private final ProviderService providerService;
 
     /**
      * 会话消息列表（按发送顺序）。过程式展示下除 user / 最终 assistant 外，
@@ -122,7 +121,7 @@ public class MessageService {
      * 上下文占用估算（单位 k tokens）。
      *
      * <p>按会话内全部消息（正文 + 思考过程 + 工具调用）的字符数估算 token 数，
-     * 中英文混排按 2 字符 ≈ 1 token 取整；接入真实模型后可改为按窗口实时统计。
+     * 中英文混排按 2 字符 ≈ 1 token 取整；总量上限取当前生效模型的上下文窗口（未配置则按默认 128k）。
      */
     public ContextVO getContext(Long sessionId) {
         List<ChatMessage> messages = messageMapper.selectList(
@@ -135,7 +134,8 @@ public class MessageService {
         }
         // 2 字符 ≈ 1 token，单位 k
         double used = Math.round(chars / 2.0 / 1000.0 * 10) / 10.0;
-        return new ContextVO(used, 128);
+        int total = (int) Math.max(providerService.activeWindowTokens() / 1000L, 1);
+        return new ContextVO(used, total);
     }
 
     private long len(String s) {
@@ -193,15 +193,16 @@ public class MessageService {
     }
 
     /**
-     * 从历史中挑选发给模型的起始位置：优先保留最新消息，累计估算不超过
-     * {@link #MAX_HISTORY_TOKENS}；起始点对齐到 user 消息，避免从工具调用中间截断。
+     * 从历史中挑选发给模型的起始位置：优先保留最新消息，累计估算不超过当前模型的
+     * 历史预算（见 {@link ProviderService#historyBudgetTokens}）；起始点对齐到 user 消息，
+     * 避免从工具调用中间截断。
      */
     private int historyStartIndex(List<ChatMessage> history) {
         int n = history.size();
         if (n == 0) {
             return 0;
         }
-        long budgetChars = (long) MAX_HISTORY_TOKENS * 2;
+        long budgetChars = (long) providerService.historyBudgetTokens() * 2;
         long used = 0;
         int start = n;
         for (int i = n - 1; i >= 0; i--) {

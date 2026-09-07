@@ -1,5 +1,6 @@
 package com.deepseek.harness.business.service;
 
+import com.deepseek.harness.business.config.Permissions;
 import com.deepseek.harness.business.mcp.McpManager;
 import com.deepseek.harness.business.pojo.entity.ChatMessage;
 import com.deepseek.harness.business.pojo.entity.Skill;
@@ -60,9 +61,6 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 public class ChatStreamService {
 
     private static final int MAX_TOOL_ROUNDS = 200;
-
-    /** 权限「自动（Ask）」：写类工具执行前需用户逐次批准。 */
-    private static final String PERM_ASK = "自动（Ask）";
 
     /** Ask 模式下等待用户批准的最长秒数；超时按拒绝处理（保守默认）。 */
     private static final int ASK_TIMEOUT_SECONDS = 300;
@@ -142,6 +140,9 @@ public class ChatStreamService {
 
         final Long sessionId;
         final DeepSeekClient.CancelToken token = new DeepSeekClient.CancelToken();
+        /** 本次运行生效的权限（会话级覆盖全局，缺省取全局配置；见 effectivePermission）。 */
+        volatile String effectivePermission;
+
         private final AtomicBoolean completed = new AtomicBoolean(false);
         private final List<Client> clients = new ArrayList<>();
         private final List<SseEvent> log = new ArrayList<>();
@@ -366,7 +367,9 @@ public class ChatStreamService {
         List<Map<String, Object>> messages = messageService.buildLlmMessages(sessionId);
         // 把启用的技能指令注入为额外 system 消息
         injectEnabledSkills(messages);
-        Set<String> capabilities = capabilitiesFor(permission());
+        // 本次运行生效的权限在开局即固定：会话级覆盖全局，避免运行中全局被改造成前后不一致
+        run.effectivePermission = effectivePermission(sessionId);
+        Set<String> capabilities = Permissions.capabilitiesFor(run.effectivePermission);
         List<Map<String, Object>> toolDefs = new ArrayList<>(toolRegistry.definitions(capabilities));
         // MCP Server 工具随对话动态接入（权限允许写操作时暴露）
         if (capabilities.contains(ToolRegistry.CAP_WRITE)) {
@@ -715,7 +718,7 @@ public class ChatStreamService {
      */
     private Approval askIfNeeded(Run run, DeepSeekClient.ToolCallRef call, String title)
             throws DeepSeekClient.CancelledException {
-        if (!PERM_ASK.equals(permission()) || run.trustWrite.get() || !isWriteClass(call)) {
+        if (!Permissions.requiresAsk(run.effectivePermission) || run.trustWrite.get() || !isWriteClass(call)) {
             return new Approval(true, null);
         }
         long askId = run.askSeq.getAndIncrement();
@@ -883,23 +886,25 @@ public class ChatStreamService {
         return new ToolContext(root, sessionId, run.token);
     }
 
-    private String permission() {
+    /**
+     * 解析本次运行生效的权限：会话级覆盖（chat_session.permission 非空且合法时）优先，
+     * 否则取全局配置；全局配置非法或读取失败时按最保守的「禁止」处理（fail-closed）。
+     */
+    private String effectivePermission(Long sessionId) {
         try {
-            return configService.get().getPermission();
+            String sessionPermission = sessionService.permissionOf(sessionId);
+            if (sessionPermission != null) {
+                if (Permissions.isValid(sessionPermission)) {
+                    return sessionPermission;
+                }
+                log.warn("会话 {} 的权限值非法({})，已回退到全局配置", sessionId, sessionPermission);
+            }
+            String global = configService.get().getPermission();
+            return Permissions.isValid(global) ? global : Permissions.FORBIDDEN;
         } catch (Exception e) {
-            return "";
+            log.warn("解析会话 {} 生效权限失败，按禁止处理: {}", sessionId, e.getMessage());
+            return Permissions.FORBIDDEN;
         }
-    }
-
-    /** 权限 → 允许的工具类别：禁止=无 / 只读=info+read / 自动（Ask）/全部允许=全部。
-     * 其中「自动（Ask）」的写类工具在执行前需用户逐次批准（见 askIfNeeded）。 */
-    private Set<String> capabilitiesFor(String permission) {
-        if (permission == null) return Set.of();
-        return switch (permission) {
-            case "禁止" -> Set.of();
-            case "只读" -> Set.of(ToolRegistry.CAP_INFO, ToolRegistry.CAP_READ);
-            default -> Set.of(ToolRegistry.CAP_INFO, ToolRegistry.CAP_READ, ToolRegistry.CAP_WRITE);
-        };
     }
 
     /** 累积思考内容，按行切分为 reasoning_step 逐个下发。 */

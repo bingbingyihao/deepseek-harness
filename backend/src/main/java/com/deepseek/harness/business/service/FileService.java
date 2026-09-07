@@ -8,6 +8,7 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
@@ -312,7 +313,28 @@ public class FileService {
         if (!target.startsWith(base)) {
             throw new BizException(400, "路径超出允许范围: " + raw);
         }
+        ensureNoSymlinkEscape(base, target, raw);
         return target;
+    }
+
+    /** 符号链接逃逸防护：目标或其最近存在的祖先若经符号链接解析到 base 真实目录之外则拒绝。 */
+    private void ensureNoSymlinkEscape(Path base, Path target, String raw) {
+        try {
+            Path baseReal = base.toRealPath();
+            Path probe = target;
+            while (probe != null && !Files.exists(probe, LinkOption.NOFOLLOW_LINKS)) {
+                probe = probe.getParent();
+            }
+            if (probe == null) {
+                return;
+            }
+            Path probeReal = probe.toRealPath();
+            if (!probeReal.startsWith(baseReal)) {
+                throw new BizException(400, "路径经符号链接指向允许范围之外: " + raw);
+            }
+        } catch (IOException e) {
+            throw new BizException(400, "路径解析失败（可能存在符号链接循环）: " + raw);
+        }
     }
 
     private String blankToRoot(Path base, String dir) {

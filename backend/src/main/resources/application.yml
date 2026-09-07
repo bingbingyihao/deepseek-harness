@@ -1,5 +1,8 @@
 server:
   port: 8080
+  # 默认只监听回环地址（本机使用）。如需局域网/远程访问，显式改为 0.0.0.0 或指定网卡，
+  # 并务必同时配置强随机 HARNESS_TOKEN（所有 /api 接口依赖它鉴权）。
+  address: ${HARNESS_ADDRESS:127.0.0.1}
 
 spring:
   application:

@@ -1,6 +1,7 @@
 package com.deepseek.harness.business.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.deepseek.harness.business.config.Permissions;
 import com.deepseek.harness.business.dao.MessageMapper;
 import com.deepseek.harness.business.dao.SessionMapper;
 import com.deepseek.harness.business.dao.WorkspaceMapper;
@@ -14,9 +15,11 @@ import java.time.LocalDateTime;
 import java.util.List;
 import java.util.UUID;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
 /** 会话服务。 */
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class SessionService {
@@ -25,6 +28,12 @@ public class SessionService {
     private final MessageMapper messageMapper;
     private final WorkspaceMapper workspaceMapper;
     private final WorkspaceService workspaceService;
+
+    /**
+     * 懒加载引用：SessionService ↔ ChatStreamService 存在构造环，用 ObjectProvider 打破；
+     * 仅在删除/清空需要中断生成时才真正解析。
+     */
+    private final org.springframework.beans.factory.ObjectProvider<ChatStreamService> chatStreamProvider;
 
     /** 会话列表（按更新时间倒序，可选的按工作区过滤）。 */
     public List<SessionVO> list(Long workspaceId) {
@@ -130,6 +139,24 @@ public class SessionService {
         return toVO(session);
     }
 
+    /** 会话级权限覆盖（null=跟随全局）。 */
+    public String permissionOf(Long id) {
+        return require(id).getPermission();
+    }
+
+    /** 设置会话级权限覆盖；传空字符串表示清除覆盖、回退到全局配置。 */
+    public SessionVO setPermission(Long id, String permission) {
+        ChatSession session = require(id);
+        String value = (permission == null ? "" : permission.trim());
+        if (!value.isEmpty() && !Permissions.isValid(value)) {
+            throw new BizException(400, "非法权限值: " + value);
+        }
+        session.setPermission(value.isEmpty() ? null : value);
+        session.setUpdatedAt(LocalDateTime.now());
+        sessionMapper.updateById(session);
+        return toVO(session);
+    }
+
     /**
      * 删除会话及其全部消息。
      *
@@ -138,11 +165,46 @@ public class SessionService {
     public void delete(Long id) {
         ChatSession session = require(id);
         Long workspaceId = session.getWorkspaceId();
+        stopGenerationIfRunning(id);
         sessionMapper.deleteById(id);
         messageMapper.delete(new LambdaQueryWrapper<ChatMessage>().eq(ChatMessage::getSessionId, id));
         if (workspaceId != null) {
             cleanupWorkspaceIfOrphan(workspaceId);
         }
+    }
+
+    /**
+     * 删除/清空前中断正在执行的后台生成，并等待其收尾落库完成，
+     * 避免后台线程在删除之后仍插入该会话的孤儿消息（chat_message 无外键）。
+     */
+    private void stopGenerationIfRunning(Long sessionId) {
+        ChatStreamService chatStreamService = chatStreamProvider.getIfAvailable();
+        if (chatStreamService == null || !chatStreamService.isRunning(sessionId)) {
+            return;
+        }
+        chatStreamService.cancel(sessionId);
+        long deadline = System.currentTimeMillis() + 5000;
+        while (chatStreamService.isRunning(sessionId) && System.currentTimeMillis() < deadline) {
+            try {
+                Thread.sleep(50);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+        if (chatStreamService.isRunning(sessionId)) {
+            log.warn("会话 {} 的后台生成在等待超时后仍未结束，已继续执行删除（可能存在残留消息）", sessionId);
+        }
+    }
+
+    /** 清空会话的全部消息（会话与工作区保留；先中断后台生成）。 */
+    public void clearMessages(Long id) {
+        require(id);
+        stopGenerationIfRunning(id);
+        messageMapper.delete(new LambdaQueryWrapper<ChatMessage>().eq(ChatMessage::getSessionId, id));
+        ChatSession session = require(id);
+        session.setUpdatedAt(LocalDateTime.now());
+        sessionMapper.updateById(session);
     }
 
     /** 工作区没有任何会话时删除该工作区（工作区由会话承载）。 */
@@ -167,6 +229,7 @@ public class SessionService {
                 session.getId(),
                 session.getUuid(),
                 session.getTitle(),
+                session.getPermission(),
                 session.getWorkspaceId(),
                 relativeTime(session.getUpdatedAt()),
                 session.getUpdatedAt());

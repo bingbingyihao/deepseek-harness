@@ -267,13 +267,15 @@ public class ObjectStorageService {
         }
     }
 
-    /** 附件 key 仅允许相对形式，禁止 .. / 以 / 开头等越界写法。 */
-    private String normalizeKey(String key) {
+    /** 附件 key 仅允许相对形式，禁止 .. 段 / 以 / 开头等越界写法。 */
+    static String normalizeKey(String key) {
         if (key == null || key.isBlank()) {
             throw new BizException(400, "缺少附件 key");
         }
         String normalized = key.replace('\\', '/');
+        boolean traversal = java.util.Arrays.stream(normalized.split("/")).anyMatch(s -> "..".equals(s));
         if (normalized.startsWith("/")
+                || traversal
                 || normalized.contains("../")
                 || normalized.contains("..%2F")
                 || normalized.contains("/../")) {

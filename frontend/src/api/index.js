@@ -44,8 +44,17 @@ export const api = {
     request('/sessions', { method: 'POST', body: JSON.stringify({ title, path }) }),
   getSession: (id) => request(`/sessions/${id}`),
   getSessionByUuid: (uuid) => request(`/sessions/by-uuid/${encodeURIComponent(uuid)}`),
+  // 重命名会话
   renameSession: (id, title) =>
     request(`/sessions/${id}`, { method: 'PATCH', body: JSON.stringify({ title }) }),
+  // 设置会话级权限覆盖（permission 为合法值；传空字符串表示清除覆盖、回退到全局配置）
+  setSessionPermission: (id, permission) =>
+    request(`/sessions/${id}/permission`, {
+      method: 'PATCH',
+      body: JSON.stringify({ permission }),
+    }),
+  // 清空会话全部消息（保留会话与工作区）
+  clearMessages: (id) => request(`/sessions/${id}/messages`, { method: 'DELETE' }),
   // 为已存在但尚未绑定工作区的会话绑定文件夹
   bindSessionWorkspace: (id, path) =>
     request(`/sessions/${id}/workspace`, { method: 'POST', body: JSON.stringify({ path }) }),

@@ -19,6 +19,9 @@ public class ProviderVO {
 
     private String model;
 
+    /** 上下文窗口 token 数（null=默认 128000）。 */
+    private Long contextWindow;
+
     private boolean thinking;
 
     private boolean enabled;

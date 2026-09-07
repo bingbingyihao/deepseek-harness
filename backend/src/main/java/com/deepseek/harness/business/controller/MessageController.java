@@ -6,12 +6,14 @@ import com.deepseek.harness.business.pojo.vo.ItemsVO;
 import com.deepseek.harness.business.pojo.vo.MessageVO;
 import com.deepseek.harness.business.service.ChatStreamService;
 import com.deepseek.harness.business.service.MessageService;
+import com.deepseek.harness.business.service.SessionService;
 import com.deepseek.harness.common.ApiResult;
 import jakarta.validation.Valid;
 import java.util.Map;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.MediaType;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -29,6 +31,7 @@ public class MessageController {
 
     private final MessageService messageService;
     private final ChatStreamService chatStreamService;
+    private final SessionService sessionService;
 
     /** 会话消息列表（按发送顺序）。 */
     @GetMapping
@@ -42,6 +45,13 @@ public class MessageController {
         return ApiResult.ok(Map.of("running", chatStreamService.isRunning(sessionId)));
     }
 
+    /** 清空会话的全部消息（保留会话与工作区；进行中的后台生成会被中断）。 */
+    @DeleteMapping
+    public ApiResult<Void> clear(@PathVariable Long sessionId) {
+        sessionService.clearMessages(sessionId);
+        return ApiResult.ok();
+    }
+
     /** 续播：接入当前正在后台生成的回合（回放已产生事件 + 实时增量），无任务则空流结束。 */
     @GetMapping(value = "/resume", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter resume(@PathVariable Long sessionId) {
@@ -51,8 +61,16 @@ public class MessageController {
     /** 发送消息：返回 SSE 事件流（text/event-stream）。 */
     @PostMapping(produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter send(@PathVariable Long sessionId, @Valid @RequestBody SendMessageDTO dto) {
-        log.info("收到会话 {} 的流式对话请求: {}", sessionId, dto.getContent());
-        return chatStreamService.stream(sessionId, dto.getContent());
+        String content = dto.getContent() == null ? "" : dto.getContent();
+        log.info("收到会话 {} 的流式对话请求（前 200 字）: {}", sessionId, abbreviate(content));
+        return chatStreamService.stream(sessionId, content);
+    }
+
+    private static String abbreviate(String text) {
+        if (text == null || text.length() <= 200) {
+            return text == null ? "" : text;
+        }
+        return text.substring(0, 200) + "…";
     }
 
     /** 中断当前正在执行的生成任务（用户点击「停止」）。 */

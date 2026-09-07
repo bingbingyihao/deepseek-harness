@@ -28,6 +28,9 @@ public class ModelProvider {
     /** 默认模型名。 */
     private String model;
 
+    /** 上下文窗口 token 数（null=使用默认 128000，用于历史截断与上下文占用展示）。 */
+    private Long contextWindow;
+
     /** 是否开启 thinking 参数：1 是 / 0 否。 */
     private Integer thinking;
 

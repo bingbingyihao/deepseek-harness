@@ -159,7 +159,8 @@ $env:VITE_ENABLE_MOCK = "true"; npm run dev
 
 ## 权限与工具调用
 
-会话配置中的「权限」决定模型可用工具类别：
+顶部「权限」下拉（默认「自动（Ask）」）决定模型可用的工具类别。**有活跃会话时权限落到该会话**
+（会话级覆盖）；**无会话/空草稿时写入全局默认**，新会话未设置覆盖时沿用全局值。合法取值与含义：
 
 | 权限 | 允许的工具能力 | 含义 |
 | --- | --- | --- |
@@ -167,6 +168,9 @@ $env:VITE_ENABLE_MOCK = "true"; npm run dev
 | 只读 | `info` + `read` | 可查看目录、读取/搜索文件，不可修改 |
 | 自动（Ask） | `info` + `read` + `write` | 只读工具自动执行；写类工具（`edit_file`/`run_command`/MCP 工具等）执行前弹出卡片等用户逐次批准，超时默认拒绝 |
 | 全部允许 | `info` + `read` + `write` | 放行全部工具，无需审批 |
+
+> 安全说明：权限按**白名单**解析，库中/请求中出现未知值一律等价于「禁止」，不会意外放行写工具。
+> 会话级覆盖持久化在 `chat_session.permission`（空 = 跟随全局 `app_config.permission`）。
 
 内置工具（详见 [backend `tool` 目录](backend/src/main/java/com/deepseek/harness/business/tool)）：
 
@@ -224,7 +228,12 @@ npm run format      # Prettier 格式化
 
 ### 生产部署要点
 
-前端 `npm run build` 产物为纯静态资源，需由 Nginx 等 Web 服务器托管，并把 `/api/v1` 反向代理到后端 8080（开发环境已由 Vite proxy 完成，生产环境不依赖 Vite）。
+前端 `npm run build` 产物为纯静态资源，需由 Nginx 等 Web 服务器托管，并把 `/api/v1` 反向代理到后端 8080（开发环境已由 Vite proxy 完成，生产环境不依赖 Vite）。部署时请注意：
+
+- **后端默认仅监听 `127.0.0.1`**；如需被反代/局域网访问，用 `HARNESS_ADDRESS` 显式放开，并**务必设置强随机 `HARNESS_TOKEN`**（所有 `/api` 请求需携带 `X-Harness-Token`，由反代注入）。
+- **更换 MySQL 默认口令**：默认配置为 `root/123456`（开发用），请改为独立账号与强口令并通过 `SPRING_DATASOURCE_USERNAME/PASSWORD` 注入，不要把生产口令写进 `application.yml`。
+- 若反代侧托管静态页，建议补发 `Content-Security-Policy`（参考 `desktop/lib/proxy.js` 中已内置的策略）；图片预览等接口已带 `nosniff` / `X-Frame-Options` 等基础头。
+- 桌面端 `settings.json` 中的 MySQL 口令与 API Key 在可用时使用系统级加密（Windows DPAPI）落盘；数据库内模型/对象存储密钥字段为明文，注意数据库本身的口令与访问控制。
 
 ## 常见问题（FAQ）
 

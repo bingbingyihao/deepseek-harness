@@ -349,7 +349,73 @@ data: {"text":"优化"}
 | `edit_file` | 写操作 | 工作区内文件字符串替换（old_text 需唯一） |
 | `run_command` | 写操作 | 工作区目录内执行 shell 命令（默认 30s 超时） |
 
-权限（`config.permission`）→ 工具类别：`禁止` 不下发任何工具；`只读` 仅下发信息 + 只读类；
-`全部允许` 与 `自动（Ask）` 下发全部（Ask 的逐次人工审批留待后续版本）。
+权限（`session.permission` 覆盖存在时优先，否则取 `config.permission`）→ 工具类别：
+`禁止`/未知值 不下发任何工具；`只读` 仅下发信息 + 只读类；`全部允许` 与 `自动（Ask）`
+下发全部。`自动（Ask）` 下写类工具（`edit_file` / `run_command` / `process_*` / MCP 工具）
+执行前会发出 `tool` 事件（status=`ask`，含 `askId`），由用户调
+`POST /api/v1/sessions/{sessionId}/messages/tool-decisions` 批准/拒绝；等待超时或拒绝时
+工具不执行并以 `denied` 状态回填，模型会收到对应拒绝说明。
 文件/命令类工具的根目录取当前会话所属工作区的 `path`；未绑定路径时文件操作会返回错误。
+
+---
+
+## 扩展接口（版本迭代补充）
+
+> 以下接口为 v0.1 之后迭代新增（会话权限、清空、文件编辑器、设置中心、附件），
+> 仍在 `/api/v1` 下、统一 `{ code, message, data }` 包装，鉴权规则同前（需要
+> `X-Harness-Token` 的环境请携带令牌）。
+
+### 设置会话级权限
+
+`PATCH /api/v1/sessions/{id}/permission`
+
+```json
+{ "permission": "自动（Ask）" }
+```
+
+`permission` 仅允许：`自动（Ask）` / `只读` / `全部允许` / `禁止`；传空字符串表示清除
+覆盖、回退到全局 `config.permission`。响应 `data` 为更新后的会话对象。
+
+### 清空会话消息
+
+`DELETE /api/v1/sessions/{sessionId}/messages`
+
+删除该会话全部消息（保留会话与工作区）；若正在后台生成会先中断并等待收尾。
+
+### 会话上下文占用
+
+`GET /api/v1/sessions/{sessionId}/context`
+
+响应 `data`：`{ used: 12.3, total: 128 }`（单位 k tokens；`total` 取当前生效模型的
+`context_window`，未配置默认 128）。
+
+### 文件编辑器（本地文件夹只读/编辑，受本地访问边界约束）
+
+> 说明：这些接口面向「用户主动打开某文件夹进行编辑」的场景，`root` 必须为本地存在的
+> 目录绝对路径；后端会拒绝 `../` 越界与符号链接逃逸。鉴权/来源由本地访问控制
+> （令牌 + Host/Origin 白名单 + 默认仅回环监听）收敛。
+
+- `GET /api/v1/files/list?root=&dir=` —— 列出目录直接子项
+- `GET /api/v1/files/content?root=&path=` —— 读取文本文件（UTF-8，二进制拒绝）
+- `GET /api/v1/files/preview?root=&path=` —— 图片只读预览（扩展名白名单）
+- `PUT /api/v1/files/content` —— 保存文本 `{ root, path, content }`
+- `POST /api/v1/files/upload` —— multipart 上传：`root`、`files`、`paths`(可选 JSON 数组)、
+  `overwrite`(可选)
+
+### 附件（S3 兼容对象存储）
+
+- `POST /api/v1/attachments` —— multipart 上传附件，返回 `{ name, key, url, publicUrl, size, contentType }`
+- `GET /api/v1/attachments/{*key}` —— 代理下载（`public_base` 未配置时使用）
+
+### 设置中心（模型提供商 / MCP Server / 技能 / 对象存储）
+
+- `GET /api/v1/settings/providers/presets` —— 内置模型预设
+- `GET|POST /api/v1/settings/providers`，`PATCH|DELETE /api/v1/settings/providers/{id}`，
+  `POST /api/v1/settings/providers/{id}/activate`
+  Provider 字段含 `contextWindow`（可选，上下文窗口 token 数，缺省 128000）
+- `GET|POST /api/v1/settings/mcp-servers`，`PATCH|DELETE /api/v1/settings/mcp-servers/{id}`
+  （env/headers 不回传明文，仅标记 `envConfigured` / `headersConfigured`）
+- `GET|POST /api/v1/settings/skills`，`PATCH|DELETE /api/v1/settings/skills/{id}`
+- `GET /api/v1/settings/object-storage`，`PUT /api/v1/settings/object-storage`
+  （accessKey/secretKey 仅标记 `accessKeyConfigured` / `secretKeyConfigured`）
 
