@@ -1,5 +1,7 @@
 package com.deepseek.harness.business.tool;
 
+import com.deepseek.harness.business.config.HarnessProperties;
+import com.deepseek.harness.common.EnvGuard;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -28,6 +30,12 @@ public class BackgroundProcessManager {
     private static final int MAX_TAIL_CHARS = 12_000;
 
     private final Map<Long, Entry> byPid = new ConcurrentHashMap<>();
+
+    private final HarnessProperties harnessProperties;
+
+    public BackgroundProcessManager(HarnessProperties harnessProperties) {
+        this.harnessProperties = harnessProperties;
+    }
 
     /** 一个后台进程的运行信息与滚动输出。 */
     public static final class Entry {
@@ -95,10 +103,10 @@ public class BackgroundProcessManager {
     /** 在工作区目录下后台启动命令，立即返回（不阻塞等待命令结束）。 */
     public Entry start(String command, Path root) throws IOException {
         String[] cmd = shellCommand(command);
-        Process process = new ProcessBuilder(cmd)
-                .directory(root.toFile())
-                .redirectErrorStream(true)
-                .start();
+        ProcessBuilder pb = new ProcessBuilder(cmd).directory(root.toFile()).redirectErrorStream(true);
+        // 子进程不继承宿主全部环境变量，只保留白名单（防 DEEPSEEK_API_KEY 等密钥被命令读走）
+        EnvGuard.whitelist(pb, harnessProperties.getCommandEnvAllowKeys());
+        Process process = pb.start();
         Entry entry =
                 new Entry(process, command, root.toAbsolutePath().normalize().toString());
         byPid.put(entry.pid(), entry);

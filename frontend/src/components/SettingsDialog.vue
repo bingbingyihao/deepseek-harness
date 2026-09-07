@@ -243,10 +243,13 @@ function startEditMcp(row) {
     transport: row.transport,
     command: row.command || '',
     args: row.args || '[]',
-    env: row.env || '{}',
+    // env/headers 服务端已脱敏：已配置时以空串占位，保存留空表示保持不变
+    env: row.env || (row.envConfigured ? '' : '{}'),
     url: row.url || '',
-    headers: row.headers || '{}',
+    headers: row.headers || (row.headersConfigured ? '' : '{}'),
     enabled: !!row.enabled,
+    _envKeep: !!row.envConfigured,
+    _headersKeep: !!row.headersConfigured,
   }
 }
 
@@ -499,6 +502,18 @@ const storageHint = computed(() => {
     '图片预览与本机访问走后端代理不受影响；若需外部模型长期访问，请填写公开访问前缀或开启 Bucket 公开读。'
   )
 })
+
+// MCP env/headers 已配置但被服务端脱敏：编辑时留空表示保持不变
+const envFieldPlaceholder = computed(() =>
+  mcpForm.value?._envKeep
+    ? '已配置（留空保持不变，修改请直接输入完整 JSON）'
+    : '如 {"API_TOKEN":"xxx"}'
+)
+const headersFieldPlaceholder = computed(() =>
+  mcpForm.value?._headersKeep
+    ? '已配置（留空保持不变，修改请直接输入完整 JSON）'
+    : '如 {"Authorization":"Bearer xxx"}'
+)
 </script>
 
 <template>
@@ -682,7 +697,7 @@ const storageHint = computed(() => {
                       <span>环境变量（JSON 对象，可选）</span>
                       <textarea
                         v-model="mcpForm.env"
-                        placeholder='如 {"API_TOKEN":"xxx"}'
+                        :placeholder="envFieldPlaceholder"
                         class="mono"
                       />
                     </label>
@@ -696,7 +711,7 @@ const storageHint = computed(() => {
                       <span>请求头（JSON 对象，可选，如 Authorization）</span>
                       <textarea
                         v-model="mcpForm.headers"
-                        placeholder='如 {"Authorization":"Bearer xxx"}'
+                        :placeholder="headersFieldPlaceholder"
                         class="mono"
                       />
                     </label>

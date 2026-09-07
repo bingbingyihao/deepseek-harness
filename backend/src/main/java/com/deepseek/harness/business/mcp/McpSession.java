@@ -1,6 +1,7 @@
 package com.deepseek.harness.business.mcp;
 
 import com.deepseek.harness.business.pojo.entity.McpServer;
+import com.deepseek.harness.common.EnvGuard;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -48,30 +49,6 @@ public class McpSession implements AutoCloseable {
 
     private static final int INIT_TIMEOUT_SECONDS = 60;
     private static final int REQUEST_TIMEOUT_SECONDS = 300;
-
-    /**
-     * stdio 子进程可继承的基础环境变量白名单：启动子进程时清空宿主环境后仅保留这些变量，
-     * 避免 DEEPSEEK_API_KEY、数据源口令等宿主密钥泄漏给第三方 MCP 进程。
-     */
-    private static final List<String> BASE_ENV_KEYS = List.of(
-            "PATH",
-            "PATHEXT",
-            "COMSPEC",
-            "HOME",
-            "SystemRoot",
-            "SystemDrive",
-            "WINDIR",
-            "TEMP",
-            "TMP",
-            "USERPROFILE",
-            "HOMEDRIVE",
-            "HOMEPATH",
-            "APPDATA",
-            "LOCALAPPDATA",
-            "PROGRAMDATA",
-            "ProgramFiles",
-            "ProgramFiles(x86)",
-            "NUMBER_OF_PROCESSORS");
 
     private final McpServer config;
     private final ObjectMapper mapper;
@@ -371,13 +348,8 @@ public class McpSession implements AutoCloseable {
         // 不继承宿主进程的全部环境变量（其中可能含 DEEPSEEK_API_KEY、数据库口令等密钥），
         // 只保留运行常用工具（npx/node/python 等）所需的基础变量，再叠加用户在配置中显式声明的 env。
         Map<String, String> env = pb.environment();
-        env.keySet().removeIf(key -> !BASE_ENV_KEYS.contains(key));
-        for (String key : BASE_ENV_KEYS) {
-            String value = System.getenv(key);
-            if (value != null) {
-                env.put(key, value);
-            }
-        }
+        env.clear();
+        EnvGuard.putBase(env);
         if (config.getEnv() != null && !config.getEnv().isBlank()) {
             try {
                 JsonNode envNode = mapper.readTree(config.getEnv());

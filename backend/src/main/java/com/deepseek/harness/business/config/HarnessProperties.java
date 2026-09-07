@@ -25,4 +25,7 @@ public class HarnessProperties {
     private List<String> mcpAllowedCommands = List.of(
             "npx", "node", "npm", "python", "python3", "uvx", "uv", "deno", "bun", "java", "git", "sh", "bash",
             "docker");
+
+    /** run_command / 后台进程子进程在基础白名单之外额外继承的宿主环境变量名（默认不追加）。 */
+    private List<String> commandEnvAllowKeys = List.of();
 }

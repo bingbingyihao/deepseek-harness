@@ -4,6 +4,7 @@ import com.deepseek.harness.business.pojo.dto.ObjectStorageSaveDTO;
 import com.deepseek.harness.business.pojo.dto.ProviderSaveDTO;
 import com.deepseek.harness.business.pojo.entity.McpServer;
 import com.deepseek.harness.business.pojo.entity.Skill;
+import com.deepseek.harness.business.pojo.vo.McpServerVO;
 import com.deepseek.harness.business.pojo.vo.ObjectStorageVO;
 import com.deepseek.harness.business.pojo.vo.ProviderVO;
 import com.deepseek.harness.business.service.McpServerService;
@@ -79,17 +80,17 @@ public class SettingsController {
     // ---- MCP Server ----
 
     @GetMapping("/mcp-servers")
-    public ApiResult<List<McpServer>> mcpServers() {
+    public ApiResult<List<McpServerVO>> mcpServers() {
         return ApiResult.ok(mcpServerService.list());
     }
 
     @PostMapping("/mcp-servers")
-    public ApiResult<McpServer> createMcpServer(@RequestBody McpServer server) {
+    public ApiResult<McpServerVO> createMcpServer(@RequestBody McpServer server) {
         return ApiResult.ok(mcpServerService.create(server));
     }
 
     @PatchMapping("/mcp-servers/{id}")
-    public ApiResult<McpServer> updateMcpServer(@PathVariable Long id, @RequestBody McpServer server) {
+    public ApiResult<McpServerVO> updateMcpServer(@PathVariable Long id, @RequestBody McpServer server) {
         return ApiResult.ok(mcpServerService.update(id, server));
     }
 

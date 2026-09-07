@@ -1,5 +1,7 @@
 package com.deepseek.harness.business.tool;
 
+import com.deepseek.harness.business.config.HarnessProperties;
+import com.deepseek.harness.common.EnvGuard;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.io.IOException;
 import java.io.InputStream;
@@ -23,9 +25,11 @@ public class RunCommandTool implements Tool {
     private static final int MAX_OUTPUT_CHARS = 20_000;
 
     private final BackgroundProcessManager backgroundProcessManager;
+    private final HarnessProperties harnessProperties;
 
-    public RunCommandTool(BackgroundProcessManager backgroundProcessManager) {
+    public RunCommandTool(BackgroundProcessManager backgroundProcessManager, HarnessProperties harnessProperties) {
         this.backgroundProcessManager = backgroundProcessManager;
+        this.harnessProperties = harnessProperties;
     }
 
     @Override
@@ -110,10 +114,11 @@ public class RunCommandTool implements Tool {
                 ? new String[] {"cmd", "/c", command}
                 : new String[] {"/bin/sh", "-c", command};
         try {
-            Process process = new ProcessBuilder(cmd)
-                    .directory(ctx.root().toFile())
-                    .redirectErrorStream(true)
-                    .start();
+            ProcessBuilder pb =
+                    new ProcessBuilder(cmd).directory(ctx.root().toFile()).redirectErrorStream(true);
+            // 子进程不继承宿主全部环境变量，只保留白名单（防 DEEPSEEK_API_KEY 等密钥被命令读走）
+            EnvGuard.whitelist(pb, harnessProperties.getCommandEnvAllowKeys());
+            Process process = pb.start();
             boolean finished = process.waitFor(timeout, TimeUnit.SECONDS);
             if (!finished) {
                 // 前台超时：连同子进程树一并终止，避免残留进程占用端口/句柄

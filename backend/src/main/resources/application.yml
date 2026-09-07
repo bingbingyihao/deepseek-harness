@@ -64,6 +64,11 @@ harness:
     - sh
     - bash
     - docker
+  # run_command / 后台进程子进程额外继承的宿主环境变量白名单（默认只继承基础变量，
+  # 避免 DEEPSEEK_API_KEY / HARNESS_TOKEN 等密钥泄漏给被拉起进程）。如需
+  # 让命令可见 JAVA_HOME、MAVEN_HOME 等构建变量，可在此按需追加。
+  command-env-allow-keys:
+    - JAVA_HOME
 
 logging:
   level:

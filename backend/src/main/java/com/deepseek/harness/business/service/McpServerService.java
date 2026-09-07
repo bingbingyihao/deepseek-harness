@@ -3,12 +3,14 @@ package com.deepseek.harness.business.service;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.deepseek.harness.business.dao.McpServerMapper;
 import com.deepseek.harness.business.pojo.entity.McpServer;
+import com.deepseek.harness.business.pojo.vo.McpServerVO;
 import com.deepseek.harness.common.BizException;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.List;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
+import org.springframework.util.StringUtils;
 
 /** MCP Server 配置服务（设置-MCP）。 */
 @Service
@@ -18,8 +20,10 @@ public class McpServerService {
     private final McpServerMapper mapper;
     private final ObjectMapper objectMapper;
 
-    public List<McpServer> list() {
-        return mapper.selectList(new LambdaQueryWrapper<McpServer>().orderByAsc(McpServer::getId));
+    public List<McpServerVO> list() {
+        return mapper.selectList(new LambdaQueryWrapper<McpServer>().orderByAsc(McpServer::getId)).stream()
+                .map(this::toVO)
+                .toList();
     }
 
     /** 启用的 MCP Server（运行时按此列表建立连接并注入工具）。 */
@@ -28,17 +32,17 @@ public class McpServerService {
                 new LambdaQueryWrapper<McpServer>().eq(McpServer::getEnabled, 1).orderByAsc(McpServer::getId));
     }
 
-    public McpServer create(McpServer server) {
+    public McpServerVO create(McpServer server) {
         validate(server);
         if (server.getEnabled() == null) server.setEnabled(1);
         if (server.getTransport() == null || server.getTransport().isBlank()) {
             server.setTransport("stdio");
         }
         mapper.insert(server);
-        return server;
+        return toVO(server);
     }
 
-    public McpServer update(Long id, McpServer patch) {
+    public McpServerVO update(Long id, McpServer patch) {
         McpServer server = require(id);
         if (patch.getName() != null) server.setName(patch.getName());
         if (patch.getTransport() != null) server.setTransport(patch.getTransport());
@@ -50,7 +54,7 @@ public class McpServerService {
         if (patch.getEnabled() != null) server.setEnabled(patch.getEnabled());
         validate(server);
         mapper.updateById(server);
-        return server;
+        return toVO(server);
     }
 
     public void delete(Long id) {
@@ -67,6 +71,21 @@ public class McpServerService {
             throw new BizException(404, "MCP Server 不存在: " + id);
         }
         return server;
+    }
+
+    /** 实体 → 视图：env / headers 明文不回传，仅标记是否已配置。 */
+    private McpServerVO toVO(McpServer server) {
+        McpServerVO vo = new McpServerVO();
+        vo.setId(server.getId());
+        vo.setName(server.getName());
+        vo.setTransport(server.getTransport());
+        vo.setCommand(server.getCommand());
+        vo.setArgs(server.getArgs());
+        vo.setUrl(server.getUrl());
+        vo.setEnabled(server.getEnabled() != null && server.getEnabled() == 1);
+        vo.setEnvConfigured(StringUtils.hasText(server.getEnv()));
+        vo.setHeadersConfigured(StringUtils.hasText(server.getHeaders()));
+        return vo;
     }
 
     private void validate(McpServer server) {

@@ -26,6 +26,11 @@ import org.springframework.stereotype.Component;
  *   <li>Host 校验：仅当请求来自回环地址时生效（防 DNS Rebinding）——
  *       浏览器把攻击者域名解析到 127.0.0.1 时 Host 为攻击者域名，将因不在 {@code harness.allowed-hosts}
  *       白名单而被拒绝；反向代理等对外部署需显式把域名加入白名单。
+ *   <li>Origin 校验（CSRF 补充防线）：同样仅对回环来源生效。浏览器跨站请求（含
+ *       {@code multipart/form-data} 这类无需 CORS 预检的"简单请求"，如恶意网页向本机上传文件）
+ *       都会携带 Origin，若不在 {@code harness.cors-allowed-origins} 白名单内则直接拒绝；
+ *       未携带 Origin 的本机进程请求（curl / Node 客户端等）不受影响。令牌 + Host + Origin
+ *       三道防线共同收敛回环暴露面。
  * </ul>
  */
 @Component
@@ -58,7 +63,12 @@ public class LocalAccessFilter implements Filter {
             writeJson(resp, HttpServletResponse.SC_FORBIDDEN, "非法的 Host 请求头，已拒绝本次本地访问");
             return;
         }
-        // 2) 可选访问令牌
+        // 2) Origin 白名单（仅回环来源，防跨站表单/上传等无预检请求的 CSRF）
+        if (isLoopback(req.getRemoteAddr()) && !originAllowed(req)) {
+            writeJson(resp, HttpServletResponse.SC_FORBIDDEN, "非法的 Origin 来源，已拒绝本次跨站请求");
+            return;
+        }
+        // 3) 可选访问令牌
         String token = props.getAuthToken();
         if (token != null && !token.isBlank()) {
             String given = req.getHeader(TOKEN_HEADER);
@@ -104,6 +114,22 @@ public class LocalAccessFilter implements Filter {
         }
         for (String allowed : props.getAllowedHosts()) {
             if (allowed != null && allowed.trim().toLowerCase(Locale.ROOT).equals(name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Origin 请求头是否在白名单内（harness.cors-allowed-origins，精确匹配）。
+     * 未携带 Origin（curl / Node 等本机进程）视为通过。 */
+    private boolean originAllowed(HttpServletRequest req) {
+        String origin = req.getHeader("Origin");
+        if (origin == null || origin.isBlank()) {
+            return true;
+        }
+        String normalized = origin.trim().toLowerCase(Locale.ROOT);
+        for (String allowed : props.getCorsAllowedOrigins()) {
+            if (allowed != null && allowed.trim().toLowerCase(Locale.ROOT).equals(normalized)) {
                 return true;
             }
         }
