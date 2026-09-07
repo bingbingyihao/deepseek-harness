@@ -11,7 +11,6 @@ const props = defineProps({
 const emit = defineEmits(['update:modelValue'])
 
 const tab = ref('model')
-const loaded = ref(false)
 
 // ---------- 模型提供商 ----------
 const providers = ref([])
@@ -56,10 +55,8 @@ watch(
   () => props.modelValue,
   async (open) => {
     if (!open) return
-    if (!loaded.value) {
-      loaded.value = true
-      await Promise.all([loadProviders(), loadMcp(), loadSkills(), loadStorage()])
-    }
+    // 每次打开都重新拉取：同步会话头/其它入口对配置的修改，避免长期展示过期数据
+    await Promise.all([loadProviders(), loadMcp(), loadSkills(), loadStorage()])
   }
 )
 
@@ -92,9 +89,11 @@ async function loadSkills() {
 async function loadStorage() {
   try {
     const s = await api.getObjectStorage()
-    // 明文 Key 不回传：本地仅保留空串用于“留空不变”提示
+    // 明文 Key 不回传：本地仅保留空串用于“留空不变”提示；清空标记每次重新加载时复位
     s.accessKey = ''
     s.secretKey = ''
+    s.clearAccessKey = false
+    s.clearSecretKey = false
     storage.value = s
   } catch (e) {
     showMessage('加载对象存储配置失败: ' + e.message, 'error')
@@ -107,6 +106,8 @@ function emptyProviderForm() {
     name: '',
     baseUrl: '',
     apiKey: '',
+    originalHasKey: false, // 编辑态：该提供商原本是否已保存 Key（决定是否提供“清除”入口）
+    clearApiKey: false,
     model: '',
     thinking: true,
     enabled: true,
@@ -124,6 +125,8 @@ function startEditProvider(row) {
     name: row.name,
     baseUrl: row.baseUrl,
     apiKey: '',
+    originalHasKey: !!row.apiKeyConfigured,
+    clearApiKey: false,
     model: row.model,
     thinking: row.thinking,
     enabled: row.enabled,
@@ -154,11 +157,13 @@ async function saveProvider() {
   providerSaving.value = true
   try {
     if (form.id) {
+      // apiKey 语义：输入了新 Key 则覆盖；勾选“清除已配置”则显式清空；否则保持原值
       await api.updateProvider(form.id, {
         name: form.name.trim(),
         baseUrl: form.baseUrl.trim(),
         model: form.model.trim(),
-        apiKey: form.apiKey || undefined,
+        apiKey: form.clearApiKey ? '' : form.apiKey || undefined,
+        clearApiKey: form.clearApiKey || undefined,
         thinking: form.thinking,
         enabled: form.enabled,
       })
@@ -180,6 +185,43 @@ async function saveProvider() {
     showMessage(e.message, 'error')
   } finally {
     providerSaving.value = false
+  }
+}
+
+/** API Key 输入框开始键入新 Key 时，自动取消“清除已配置”勾选，避免两者语义冲突。 */
+function onProviderKeyInput() {
+  const form = providerForm.value
+  if (form && form.clearApiKey && form.apiKey) {
+    form.clearApiKey = false
+  }
+}
+
+/** 勾选“清除已配置的 Key”时清空输入框，让界面与提交语义一致。 */
+function onToggleClearProviderKey() {
+  const form = providerForm.value
+  if (form && form.clearApiKey) {
+    form.apiKey = ''
+  }
+}
+
+/** 对象存储 AK/SK 输入框键入新值时，自动取消对应“清除”标记。 */
+function onStorageKeyInput() {
+  const s = storage.value
+  if (!s) return
+  if (s.clearAccessKey && s.accessKey) s.clearAccessKey = false
+  if (s.clearSecretKey && s.secretKey) s.clearSecretKey = false
+}
+
+/** 点击“清除已配置 AK/SK”：标记清空并清空输入框，保存时随 clearAccessKey/clearSecretKey 提交。 */
+function onClearStorageKey(kind) {
+  const s = storage.value
+  if (!s) return
+  if (kind === 'accessKey') {
+    s.clearAccessKey = true
+    s.accessKey = ''
+  } else {
+    s.clearSecretKey = true
+    s.secretKey = ''
   }
 }
 
@@ -453,8 +495,11 @@ async function saveStorage() {
     await api.saveObjectStorage({
       endpoint: s.endpoint.trim(),
       region: s.region?.trim() || null,
-      accessKey: s.accessKey || undefined,
-      secretKey: s.secretKey || undefined,
+      // AK/SK 语义：填写了新值则覆盖；点了“清除”则显式清空；否则保持原值
+      accessKey: s.clearAccessKey ? '' : s.accessKey || undefined,
+      secretKey: s.clearSecretKey ? '' : s.secretKey || undefined,
+      clearAccessKey: s.clearAccessKey || undefined,
+      clearSecretKey: s.clearSecretKey || undefined,
       bucket: s.bucket.trim(),
       pathStyle: !!s.pathStyle,
       pathPrefix: s.pathPrefix?.trim() || 'attachments',
@@ -571,14 +616,31 @@ const headersFieldPlaceholder = computed(() =>
                     <span>接口地址（baseUrl）<em>*</em></span>
                     <input v-model="providerForm.baseUrl" placeholder="https://api.deepseek.com" />
                   </label>
-                  <label class="field span2">
-                    <span>API Key</span>
+                  <div class="field span2">
+                    <span class="field-label-row">
+                      <span>API Key</span>
+                      <label v-if="providerForm.originalHasKey" class="key-clear">
+                        <input
+                          v-model="providerForm.clearApiKey"
+                          type="checkbox"
+                          @change="onToggleClearProviderKey"
+                        />
+                        清除已配置的 Key
+                      </label>
+                    </span>
                     <input
                       v-model="providerForm.apiKey"
-                      :placeholder="providerForm.id ? '留空保持不变' : 'sk-…'"
+                      :placeholder="
+                        providerForm.clearApiKey
+                          ? '保存后将清空已保存的 Key'
+                          : providerForm.originalHasKey
+                            ? '留空保持不变'
+                            : 'sk-…'
+                      "
                       type="password"
+                      @input="onProviderKeyInput"
                     />
-                  </label>
+                  </div>
                   <label class="field">
                     <span>默认模型 <em>*</em></span>
                     <input v-model="providerForm.model" placeholder="如 deepseek-chat" />
@@ -906,22 +968,62 @@ const headersFieldPlaceholder = computed(() =>
                       }}</span>
                     </div>
                   </label>
-                  <label class="field">
-                    <span>AccessKey</span>
+                  <div class="field">
+                    <span class="field-label-row">
+                      <span>AccessKey</span>
+                      <button
+                        v-if="storage.accessKeyConfigured && !storage.clearAccessKey"
+                        type="button"
+                        class="text-btn"
+                        @click="onClearStorageKey('accessKey')"
+                      >
+                        清除已配置
+                      </button>
+                      <em v-else-if="storage.clearAccessKey" class="key-clear-hint"
+                        >保存后将清空</em
+                      >
+                    </span>
                     <input
                       v-model="storage.accessKey"
                       type="password"
-                      :placeholder="storage.accessKeyConfigured ? '已配置，留空保持不变' : 'AK…'"
+                      :placeholder="
+                        storage.clearAccessKey
+                          ? '保存后将清空该 Key'
+                          : storage.accessKeyConfigured
+                            ? '已配置，留空保持不变'
+                            : 'AK…'
+                      "
+                      @input="onStorageKeyInput"
                     />
-                  </label>
-                  <label class="field">
-                    <span>SecretKey</span>
+                  </div>
+                  <div class="field">
+                    <span class="field-label-row">
+                      <span>SecretKey</span>
+                      <button
+                        v-if="storage.secretKeyConfigured && !storage.clearSecretKey"
+                        type="button"
+                        class="text-btn"
+                        @click="onClearStorageKey('secretKey')"
+                      >
+                        清除已配置
+                      </button>
+                      <em v-else-if="storage.clearSecretKey" class="key-clear-hint"
+                        >保存后将清空</em
+                      >
+                    </span>
                     <input
                       v-model="storage.secretKey"
                       type="password"
-                      :placeholder="storage.secretKeyConfigured ? '已配置，留空保持不变' : 'SK…'"
+                      :placeholder="
+                        storage.clearSecretKey
+                          ? '保存后将清空该 Key'
+                          : storage.secretKeyConfigured
+                            ? '已配置，留空保持不变'
+                            : 'SK…'
+                      "
+                      @input="onStorageKeyInput"
                     />
-                  </label>
+                  </div>
                   <label class="field">
                     <span>对象 key 前缀</span>
                     <input v-model="storage.pathPrefix" placeholder="attachments" class="mono" />
@@ -1251,6 +1353,51 @@ textarea.mono {
 textarea.mono {
   resize: none;
   height: 120px;
+}
+
+/* 字段标题行（右侧放“清除已配置”类小操作） */
+.field-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+}
+.key-clear {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--dsw-text-3);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+.key-clear input {
+  margin: 0;
+  width: auto;
+  height: auto;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  appearance: auto;
+  accent-color: var(--dsw-accent);
+  flex-shrink: 0;
+}
+.field .key-clear .text-btn {
+  font-size: 11.5px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--dsw-accent-hover);
+  text-decoration: underline;
+}
+.field .key-clear-hint {
+  font-size: 11.5px;
+  color: var(--dsw-text-3);
+  font-style: normal;
 }
 
 .tip-text {

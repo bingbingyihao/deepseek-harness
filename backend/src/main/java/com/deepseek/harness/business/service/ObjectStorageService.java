@@ -56,17 +56,13 @@ public class ObjectStorageService {
         return toVO(getOrCreate());
     }
 
-    /** 保存单行配置；accessKey/secretKey 留空表示保持原值。 */
+    /** 保存单行配置；accessKey/secretKey 非空表示重填，clearAccessKey/clearSecretKey=true 表示清空。 */
     public ObjectStorageVO save(ObjectStorageSaveDTO dto) {
         ObjectStorage storage = getOrCreate();
         if (dto.getEndpoint() != null) storage.setEndpoint(trimToNull(dto.getEndpoint()));
         if (dto.getRegion() != null) storage.setRegion(trimToNull(dto.getRegion()));
-        if (dto.getAccessKey() != null && StringUtils.hasText(dto.getAccessKey())) {
-            storage.setAccessKey(dto.getAccessKey().trim());
-        }
-        if (dto.getSecretKey() != null && StringUtils.hasText(dto.getSecretKey())) {
-            storage.setSecretKey(dto.getSecretKey().trim());
-        }
+        storage.setAccessKey(resolveSecret(dto.getAccessKey(), dto.getClearAccessKey(), storage.getAccessKey()));
+        storage.setSecretKey(resolveSecret(dto.getSecretKey(), dto.getClearSecretKey(), storage.getSecretKey()));
         if (dto.getBucket() != null) storage.setBucket(trimToNull(dto.getBucket()));
         if (dto.getPathStyle() != null) storage.setPathStyle(dto.getPathStyle() ? 1 : 0);
         if (dto.getPathPrefix() != null) storage.setPathPrefix(trimToNull(dto.getPathPrefix()));
@@ -79,6 +75,17 @@ public class ObjectStorageService {
             mapper.updateById(storage);
         }
         return toVO(storage);
+    }
+
+    /**
+     * 密钥类字段的更新语义：显式清空标记优先；否则仅当提交非空值时覆盖；
+     * 其余情况（缺省/空串且未标记清空）保持原值。
+     */
+    private String resolveSecret(String submitted, Boolean clear, String current) {
+        if (Boolean.TRUE.equals(clear)) {
+            return "";
+        }
+        return StringUtils.hasText(submitted) ? submitted.trim() : current;
     }
 
     /** 上传附件到对象存储，返回供模型使用的文件名与访问地址。 */

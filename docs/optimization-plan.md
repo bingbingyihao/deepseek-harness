@@ -18,6 +18,7 @@
 | 1.4 | `frontend/src/App.vue` | ① 发送竞态：`sending` 在 `await ensureSession()` 之后才置位，首会话窗口内可双发；② 停止兜底 3s 定时器不清理，可能误杀下一轮请求；③ 切会话/清空/删除未断开旧流，旧流回写孤儿对象且 `sending` 卡死 | 引入 `sendSeq` 序号 + 停止兜底定时器句柄 + `stopLocalStream()`（切会话/清空/删除时统一调用），`onSend` 同步置位 | ✅ |
 | 1.5 | `frontend/src/App.vue` `loadMessages` | 加载失败时无 catch：消息列表残留上一会话内容（跨会话数据可见），且产生 unhandled rejection | catch 内清空列表并复位轮询/续播状态 | ✅ |
 | 1.6 | `frontend/src/utils/modal.js` | `confirmDialog` 只存一个 resolve，连点（如双击删除）时旧 Promise 永不 settle、调用方挂死 | 弹窗已打开时新请求直接返回 false（单飞） | ✅ |
+| 1.7 | `desktop/main.js` | 上一轮导航策略引入回归：`window.open` 新建的编辑器子窗口初始为 about:blank，首次加载被 `will-navigate` 误判为外链丢给系统浏览器、Electron 窗口空白 | `will-navigate` 增加"约空白首载放行"：仅当新窗口仍在 about:blank 且目标为本机应用地址时允许 | ✅ |
 
 ## 阶段 2：后端命令执行可靠性
 
@@ -42,12 +43,14 @@
 | # | 位置 | 建议 | 状态 |
 |---|------|------|------|
 | 4.1 | `frontend/src/utils/theme.js` | `localStorage` 读取加 try/catch，避免隐私模式/禁用存储时启动崩溃 | ✅ |
-| 4.2 | `frontend/src/utils/markdown.js` | `//host` 协议相对链接并入 external 分支（`target=_blank` + `rel=noopener`）；渲染的 `<img>` 加 `referrerpolicy="no-referrer"`；DOMPurify 显式 `FORBID_ATTR:['style']` | ⏳ |
-| 4.3 | `frontend/index.html` | 补 CSP（script-src 'self' / object-src 'none' 等），theme-init 外链脚本考虑内联或加哈希 | ⏳ |
-| 4.4 | `backend` / schema | 密钥明文落库（provider api_key / S3 key / MCP env-headers）：建议列加密或至少文档告警；“清空已配置 Key”语义缺失（后端留空=不变，前端无法清空） | ⏳ |
-| 4.5 | 全局 | 工具执行审计日志缺失；`chat_message` 无限增长；SSE 续播无客户端空闲看门狗；流式渲染 O(n²) | ⏳（单项评估后实施） |
-| 4.6 | `frontend` | SettingsDialog `loaded` 永久缓存不刷新；Sidebar “localhost 已连接”为静态文案 | ⏳ |
-| 4.7 | 隐私 | 工作区绝对路径写入 URL/history（App openEditor / FileEditor syncUrl），建议改会话内短标识或 sessionStorage 中转 | ⏳ |
+| 4.2 | `frontend/src/utils/markdown.js` | `//host` 协议相对链接并入 external 分支（`target=_blank` + `rel=noopener`）；渲染的 `<img>` 加 `referrerpolicy="no-referrer"`；DOMPurify 显式 `FORBID_ATTR:['style']` | ✅ |
+| 4.3 | `frontend/index.html` | 补 CSP meta（script-src 'self' / object-src 'none' / frame-ancestors 'none' 等，兼容 dev HMR 的 ws） | ✅ |
+| 4.4 | 前端 + `ProviderService` / `ObjectStorageService` / DTO | “清空已配置 Key”语义：新增 `clearApiKey/clearAccessKey/clearSecretKey` 标记，前端编辑态提供显式“清除”入口（留空不变 vs 清空不再混淆） | ✅ |
+| 4.4b | `backend` / schema | 密钥明文落库（provider api_key / S3 key / MCP env-headers）：单机本地场景可接受，待评估列加密或密钥托管 | ⏳（待专项） |
+| 4.5 | 全局 | 工具执行审计日志（会话/工具/参数摘要/耗时/结果） | ✅ |
+| 4.5b | 全局 | `chat_message` 无限增长（长会话膨胀）、SSE 续播无客户端空闲看门狗、流式渲染 O(n²) | ⏳（单项评估后实施） |
+| 4.6 | `frontend` | SettingsDialog 每次打开重新拉取（不再永久缓存）；Sidebar 底部连接状态定时轻量探测（断连变红并提示“未连接”） | ✅ |
+| 4.7 | 隐私 | 工作区绝对路径写入 URL/history（App openEditor / FileEditor syncUrl）：跨标签页传参依赖 URL，单机场景建议后续改 sessionStorage 中转，暂缓 | ⏳（待专项） |
 
 ## 建议的测试清单（每阶段完成后人工验证）
 
@@ -56,7 +59,12 @@
 - **1.3**：中文输入法打候选词按回车，不应发送消息；Shift+Enter 仍换行。
 - **1.4**：新会话选好文件夹后快速连按两次发送，只应发出一条；生成中点停止再立刻发送新消息，不被旧停止定时器中断；生成中切到别的会话再切回，后台应续播。
 - **1.6**：Sidebar 快速双击“删除”只会弹一次确认。
+- **1.7 / 3.2**：桌面端点右上角“文件编辑器”→ Electron 内新窗口正常显示 /editor，不再跳系统浏览器；点开 http(s) 外链仍走系统浏览器。
 - **2.1**：`run_command` 跑一条输出很大但能正常结束的命令（如递归打印 5 万行）应正常返回并截断，而不是“超时被杀”。
 - **2.2**：后端返回 404/409 时 HTTP 状态码与 body.code 一致。
 - **2.3**：SSE 回复正常增量显示；断线重连续播正常结束（done 不被丢）。
 - **3.x**：桌面端正常启动聊天/编辑器/设置无回归；本地页面仍能正常请求；`/%2e%2e/…` 类畸形路径不越权；错误页（backend 类型）三个按钮都可点。
+- **4.2**：AI 输出里 `//host` 开头的链接应作为外链新标签打开；带 style 属性的注入被清洗。
+- **4.3**：开发模式 HMR/页面渲染正常，Console 无 “Refused to connect/execute” 类 CSP 报错。
+- **4.4**：编辑一个已保存 Key 的提供商/对象存储 → 出现“清除已配置”，勾选并保存后，重开显示“未配置 Key / AK”。
+- **4.6**：设置弹窗每次打开都刷新；停掉后端进程后，Sidebar 底部约 12s 内变红并显示“未连接”。

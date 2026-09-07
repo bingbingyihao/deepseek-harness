@@ -123,7 +123,10 @@ public class ProviderService {
             String url = requireText(dto.getBaseUrl(), "接口地址不能为空").trim();
             provider.setBaseUrl(url);
         }
-        if (dto.getApiKey() != null && !dto.getApiKey().isBlank()) {
+        if (Boolean.TRUE.equals(dto.getClearApiKey())) {
+            // 显式清空已保存的 Key（与“留空不变”区分）
+            provider.setApiKey("");
+        } else if (dto.getApiKey() != null && StringUtils.hasText(dto.getApiKey())) {
             provider.setApiKey(dto.getApiKey().trim());
         }
         if (dto.getModel() != null) {

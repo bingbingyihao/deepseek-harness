@@ -5,8 +5,9 @@ export default {
 </script>
 
 <script setup>
-import { ref, reactive, computed } from 'vue'
+import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 import AppIcon from './AppIcon.vue'
+import { api } from '../api/index.js'
 import { confirmDialog } from '../utils/modal.js'
 import { showMessage } from '../utils/message.js'
 
@@ -30,6 +31,31 @@ const selectionMode = ref(false)
 const selectedIds = ref([])
 // 各工作区分组折叠状态（key = 工作区 id 或 'orphan'）
 const collapsedKeys = reactive(new Set())
+
+// ---------- 底部“后端连接状态”：定时轻量探测，避免断连时仍显示“已连接” ----------
+const online = ref(true)
+let healthTimer = null
+async function checkHealth() {
+  try {
+    await api.getConfig()
+    online.value = true
+  } catch {
+    online.value = false
+  }
+}
+onMounted(() => {
+  checkHealth()
+  healthTimer = setInterval(() => {
+    if (document.hidden) return // 页面不可见时不探测
+    checkHealth()
+  }, 12000)
+})
+onBeforeUnmount(() => {
+  if (healthTimer) {
+    clearInterval(healthTimer)
+    healthTimer = null
+  }
+})
 
 /** 按工作区分组的会话：工作区为只读分组头，会话挂在各自工作区下。 */
 const groups = computed(() => {
@@ -227,8 +253,8 @@ async function onDeleteSelected() {
 
     <!-- 底部：连接状态 -->
     <div class="sidebar-footer">
-      <span class="status-dot"></span>
-      <span class="status-text">localhost · 已连接</span>
+      <span class="status-dot" :class="{ off: !online }"></span>
+      <span class="status-text">localhost{{ online ? ' · 已连接' : ' · 未连接' }}</span>
     </div>
   </aside>
 </template>
@@ -640,5 +666,10 @@ async function onDeleteSelected() {
   border-radius: 50%;
   background: var(--dsw-green);
   box-shadow: 0 0 0 3px var(--dsw-green-soft);
+}
+
+.status-dot.off {
+  background: var(--dsw-red);
+  box-shadow: 0 0 0 3px var(--dsw-red-soft);
 }
 </style>

@@ -472,6 +472,7 @@ public class ChatStreamService {
                     Approval approval = askIfNeeded(run, call, title);
                     if (!approval.allowed()) {
                         String denied = approval.reason();
+                        log.warn("会话 {} 工具被拒绝执行: {} ({}): {}", sessionId, call.name(), title, denied);
                         sendTool(run, call.id(), call.name(), title, "denied", 0, denied);
                         Map<String, Object> deniedCard = new LinkedHashMap<>();
                         deniedCard.put("id", call.id());
@@ -494,6 +495,14 @@ public class ChatStreamService {
                     long toolMs = System.currentTimeMillis() - toolStart;
                     toolTotalMs += toolMs;
                     anyToolDone = true;
+                    // 审计日志：记录会话内的每次工具执行（含参数摘要与耗时），便于事后追溯
+                    log.info(
+                            "会话 {} 工具执行: {} {} -> {}ms，结果{}",
+                            sessionId,
+                            call.name(),
+                            abbreviate(call.arguments()),
+                            toolMs,
+                            result.ok() ? "成功" : "失败");
 
                     String detail = result.content() == null ? "" : result.content();
                     String duration = String.format("%.1fs", toolMs / 1000.0);
@@ -1037,6 +1046,14 @@ public class ChatStreamService {
 
     private String errorMessage(Exception e) {
         return e instanceof BizException biz ? biz.getMessage() : (e.getMessage() != null ? e.getMessage() : "模型调用失败");
+    }
+
+    /** 日志用参数摘要：过长时截断，避免大段文件路径/命令刷屏。 */
+    private String abbreviate(String value) {
+        if (value == null) {
+            return "";
+        }
+        return value.length() <= 200 ? value : value.substring(0, 200) + "…(截断)";
     }
 
     /**

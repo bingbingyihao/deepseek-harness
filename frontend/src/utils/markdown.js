@@ -43,16 +43,20 @@ marked.use({
 
 export function renderMarkdown(text) {
   const html = marked.parse(text || '')
-  // 第一道防线：DOMPurify 白名单清洗（剥离 script / on* 事件 / javascript: 链接等）
-  const clean = DOMPurify.sanitize(html)
+  // 第一道防线：DOMPurify 白名单清洗（剥离 script / on* 事件 / javascript: 链接等）。
+  // 显式禁止 style 属性，防止 AI 内容注入 position:fixed 遮罩、样式钓鱼等 CSS 干扰
+  const clean = DOMPurify.sanitize(html, { FORBID_ATTR: ['style'] })
   // 第二道防线：DOM 级链接协议白名单 + 外链打开方式，防止 DOMPurify 升级后行为变化造成回归
   if (typeof document === 'undefined') return clean
   const host = document.createElement('div')
   host.innerHTML = clean
   host.querySelectorAll('a[href]').forEach((a) => {
     const href = (a.getAttribute('href') || '').trim()
-    const external = /^(https?:|mailto:)/i.test(href)
-    const relative = /^[#./]/.test(href) || href.startsWith('/')
+    // //host 协议相对链接属于外部跳转，须与 http(s)/mailto 同等对待（新标签 + noopener），
+    // 不能落进 relative 分支在当前标签打开后跳到外部站
+    const protocolRelative = href.startsWith('//')
+    const external = protocolRelative || /^(https?:|mailto:)/i.test(href)
+    const relative = !external && (/^[#./]/.test(href) || href.startsWith('/'))
     if (!external && !relative) {
       // 协议不明（javascript: / data: / vbscript: 等）的链接退化为纯文本，禁止点击
       a.removeAttribute('href')
@@ -65,6 +69,9 @@ export function renderMarkdown(text) {
     const src = (img.getAttribute('src') || '').trim()
     if (!/^(https?:|data:image\/)/i.test(src)) {
       img.removeAttribute('src')
+    } else {
+      // 外链图片可能用于追踪：不让请求携带来源信息
+      img.setAttribute('referrerpolicy', 'no-referrer')
     }
   })
   return host.innerHTML

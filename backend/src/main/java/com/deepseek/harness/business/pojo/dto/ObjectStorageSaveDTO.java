@@ -2,7 +2,12 @@ package com.deepseek.harness.business.pojo.dto;
 
 import lombok.Data;
 
-/** 对象存储保存请求体（单行；缺省/空字符串字段保持原值，secret 留空不覆盖）。 */
+/**
+ * 对象存储保存请求体（单行）。
+ *
+ * <p>更新语义：缺省字段保持原值；accessKey/secretKey 非空视为「重填」，
+ * clearAccessKey/clearSecretKey=true 视为「清空已保存的 Key」（与“留空不变”区分）。
+ */
 @Data
 public class ObjectStorageSaveDTO {
 
@@ -13,6 +18,12 @@ public class ObjectStorageSaveDTO {
     private String accessKey;
 
     private String secretKey;
+
+    /** 是否清空已保存的 AccessKey（优先于 accessKey 生效）。 */
+    private Boolean clearAccessKey;
+
+    /** 是否清空已保存的 SecretKey（优先于 secretKey 生效）。 */
+    private Boolean clearSecretKey;
 
     private String bucket;
 
