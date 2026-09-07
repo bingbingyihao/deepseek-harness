@@ -33,9 +33,14 @@ const HOP_BY_HOP = ['connection', 'keep-alive', 'transfer-encoding', 'te', 'trai
  * 监听 127.0.0.1。传入 webPort 时优先使用该固定端口（保证前端页面源跨启动稳定，
  * 否则每次随机端口会让 localStorage 等按源隔离的数据全部失效）；固定端口被占用时
  * 依次尝试 webPort+1..+9（确定性回退，源依然稳定）。未传 webPort 则随机选空闲端口。
+ *
+ * 安全：仅允许「来自应用自身页面源」的浏览器请求访问 /api（Origin 白名单），
+ * 并为转发请求注入 localToken（后端要求 X-Harness-Token），其它来源无法触达本地高权限 API。
  */
-function startProxyServer({ webDir, backendHost = '127.0.0.1', backendPort, webPort }) {
+function startProxyServer({ webDir, backendHost = '127.0.0.1', backendPort, webPort, localToken }) {
   return new Promise((resolve, reject) => {
+    // 实际监听端口确定后填充：应用自身页面源 = http://127.0.0.1:端口 / http://localhost:端口
+    let allowedOrigins = new Set()
     const server = http.createServer((req, res) => {
       let pathname = '/'
       try {
@@ -68,7 +73,9 @@ function startProxyServer({ webDir, backendHost = '127.0.0.1', backendPort, webP
       const onListening = () => {
         server.off('error', onError)
         settled = true
-        resolve({ server, port: server.address().port })
+        const actualPort = server.address().port
+        allowedOrigins = new Set([`http://127.0.0.1:${actualPort}`, `http://localhost:${actualPort}`])
+        resolve({ server, port: actualPort })
       }
       server.once('error', onError)
       server.once('listening', onListening)
@@ -78,9 +85,17 @@ function startProxyServer({ webDir, backendHost = '127.0.0.1', backendPort, webP
   })
 
   function proxyApi(req, res) {
+    // 浏览器请求必须来自应用自身页面源；无 Origin 的请求视为本机非浏览器进程（curl/Node 等），放行。
+    const origin = req.headers.origin
+    if (origin && !allowedOrigins.has(origin)) {
+      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' })
+      res.end('Forbidden')
+      return
+    }
     const headers = { ...req.headers }
     HOP_BY_HOP.forEach((h) => delete headers[h])
     headers.host = `${backendHost}:${backendPort}`
+    if (localToken) headers['x-harness-token'] = localToken
     const proxyReq = http.request(
       { host: backendHost, port: backendPort, path: req.url, method: req.method, headers },
       (proxyRes) => {
@@ -121,7 +136,12 @@ function startProxyServer({ webDir, backendHost = '127.0.0.1', backendPort, webP
 
   function sendFile(res, filePath) {
     const type = MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream'
-    res.writeHead(200, { 'Content-Type': type })
+    res.writeHead(200, {
+      'Content-Type': type,
+      'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'DENY',
+      'Referrer-Policy': 'no-referrer',
+    })
     const stream = fs.createReadStream(filePath)
     stream.on('error', () => {
       if (!res.headersSent) res.writeHead(500)

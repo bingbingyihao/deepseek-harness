@@ -18,13 +18,16 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -46,8 +49,33 @@ public class McpSession implements AutoCloseable {
     private static final int INIT_TIMEOUT_SECONDS = 60;
     private static final int REQUEST_TIMEOUT_SECONDS = 300;
 
+    /**
+     * stdio 子进程可继承的基础环境变量白名单：启动子进程时清空宿主环境后仅保留这些变量，
+     * 避免 DEEPSEEK_API_KEY、数据源口令等宿主密钥泄漏给第三方 MCP 进程。
+     */
+    private static final List<String> BASE_ENV_KEYS = List.of(
+            "PATH",
+            "PATHEXT",
+            "COMSPEC",
+            "HOME",
+            "SystemRoot",
+            "SystemDrive",
+            "WINDIR",
+            "TEMP",
+            "TMP",
+            "USERPROFILE",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "PROGRAMDATA",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "NUMBER_OF_PROCESSORS");
+
     private final McpServer config;
     private final ObjectMapper mapper;
+    private final Set<String> allowedCommands;
     private final HttpClient httpClient =
             HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
 
@@ -70,9 +98,15 @@ public class McpSession implements AutoCloseable {
     /** 当前加载的工具缓存（连接建立后按需刷新一次）。 */
     private List<ToolDef> toolCache;
 
-    public McpSession(McpServer config, ObjectMapper mapper) {
+    public McpSession(McpServer config, ObjectMapper mapper, List<String> allowedCommands) {
         this.config = config;
         this.mapper = mapper;
+        this.allowedCommands = allowedCommands == null
+                ? Set.of()
+                : allowedCommands.stream()
+                        .filter(c -> c != null && !c.isBlank())
+                        .map(c -> baseNameOf(c.trim()))
+                        .collect(Collectors.toUnmodifiableSet());
     }
 
     public boolean isStdio() {
@@ -266,6 +300,7 @@ public class McpSession implements AutoCloseable {
         if (process != null && process.isAlive()) {
             return;
         }
+        validateCommand(config.getCommand());
         try {
             List<String> command = buildCommand();
             ProcessBuilder pb = new ProcessBuilder(command);
@@ -300,16 +335,58 @@ public class McpSession implements AutoCloseable {
         return command;
     }
 
+    /**
+     * stdio 启动命令白名单校验：仅允许配置清单内的可执行文件名
+     * （忽略路径前缀、大小写与 .exe/.cmd/.bat 等扩展名），防止任意本地进程被拉起。
+     */
+    private void validateCommand(String command) {
+        if (command == null || command.isBlank()) {
+            return; // 非 stdio 或缺少命令时交由后续启动逻辑报错
+        }
+        String base = baseNameOf(command);
+        if (allowedCommands.contains(base)) {
+            return;
+        }
+        throw new McpException("MCP stdio 启动命令不在允许列表内: "
+                + command.trim() + "（允许: "
+                + String.join(", ", allowedCommands)
+                + "；如需扩展请在 application.yml 的 harness.mcp-allowed-commands 中配置）");
+    }
+
+    /** 取可执行文件名（去掉路径前缀、小写、去掉 .exe/.cmd 等扩展名）。 */
+    private static String baseNameOf(String command) {
+        String name = command.trim().replace('\\', '/');
+        int slash = name.lastIndexOf('/');
+        if (slash >= 0) {
+            name = name.substring(slash + 1);
+        }
+        int dot = name.lastIndexOf('.');
+        if (dot > 0) {
+            name = name.substring(0, dot);
+        }
+        return name.toLowerCase(Locale.ROOT);
+    }
+
     private void applyEnv(ProcessBuilder pb) {
+        // 不继承宿主进程的全部环境变量（其中可能含 DEEPSEEK_API_KEY、数据库口令等密钥），
+        // 只保留运行常用工具（npx/node/python 等）所需的基础变量，再叠加用户在配置中显式声明的 env。
+        Map<String, String> env = pb.environment();
+        env.keySet().removeIf(key -> !BASE_ENV_KEYS.contains(key));
+        for (String key : BASE_ENV_KEYS) {
+            String value = System.getenv(key);
+            if (value != null) {
+                env.put(key, value);
+            }
+        }
         if (config.getEnv() != null && !config.getEnv().isBlank()) {
             try {
-                JsonNode env = mapper.readTree(config.getEnv());
-                if (env.isObject()) {
-                    env.fields().forEachRemaining(e -> {
+                JsonNode envNode = mapper.readTree(config.getEnv());
+                if (envNode.isObject()) {
+                    envNode.fields().forEachRemaining(e -> {
                         String value = e.getValue().isValueNode()
                                 ? e.getValue().asText()
                                 : e.getValue().toString();
-                        pb.environment().put(e.getKey(), value);
+                        env.put(e.getKey(), value);
                     });
                 }
             } catch (Exception ex) {

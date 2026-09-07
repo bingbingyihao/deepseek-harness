@@ -13,12 +13,13 @@ function javaExecutable() {
 
 /**
  * 以“桌面模式参数”拉起 Spring Boot 后端：
- *  - 动态端口
+ *  - 动态端口，且强制只监听回环地址（127.0.0.1），不暴露到局域网
  *  - 数据源指向本机 MySQL，createDatabaseIfNotExist=true（库不存在自动创建）
  *  - spring.sql.init 自动执行 classpath:schema.sql（幂等，建表）
  *  - apiKey 非空时通过环境变量 DEEPSEEK_API_KEY 注入（与现有读取机制一致）
+ *  - localToken 非空时通过 HARNESS_TOKEN 注入：后端据此要求所有 /api 请求携带 X-Harness-Token
  */
-function spawnBackend(jar, settings, backendPort, logFile) {
+function spawnBackend(jar, settings, backendPort, logFile, localToken) {
   fs.mkdirSync(path.dirname(logFile), { recursive: true })
   const logStream = fs.createWriteStream(logFile, { flags: 'a' })
   const url =
@@ -29,6 +30,7 @@ function spawnBackend(jar, settings, backendPort, logFile) {
     '-jar',
     jar,
     `--server.port=${backendPort}`,
+    `--server.address=127.0.0.1`,
     `--spring.datasource.url=${url}`,
     `--spring.datasource.username=${settings.mysqlUser}`,
     `--spring.datasource.password=${settings.mysqlPassword}`,
@@ -37,6 +39,7 @@ function spawnBackend(jar, settings, backendPort, logFile) {
   ]
   const env = { ...process.env }
   if (settings.apiKey) env.DEEPSEEK_API_KEY = settings.apiKey
+  if (localToken) env.HARNESS_TOKEN = localToken
   const child = spawn(javaExecutable(), args, { env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
   child.stdout.pipe(logStream)
   child.stderr.pipe(logStream)

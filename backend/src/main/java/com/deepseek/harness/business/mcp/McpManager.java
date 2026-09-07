@@ -1,5 +1,6 @@
 package com.deepseek.harness.business.mcp;
 
+import com.deepseek.harness.business.config.HarnessProperties;
 import com.deepseek.harness.business.dao.McpServerMapper;
 import com.deepseek.harness.business.pojo.entity.McpServer;
 import com.deepseek.harness.common.BizException;
@@ -28,6 +29,7 @@ public class McpManager {
 
     private final McpServerMapper serverMapper;
     private final ObjectMapper objectMapper;
+    private final HarnessProperties harnessProperties;
 
     /** serverId → 活跃连接（配置变更后按签名重建）。 */
     private final Map<Long, McpSession> sessions = new ConcurrentHashMap<>();
@@ -101,7 +103,7 @@ public class McpManager {
             if (previous != null) {
                 previous.close();
             }
-            McpSession session = new McpSession(server, objectMapper);
+            McpSession session = new McpSession(server, objectMapper, harnessProperties.getMcpAllowedCommands());
             sessions.put(server.getId(), session);
             signatures.put(server.getId(), signature);
             return session;

@@ -11,6 +11,10 @@ export default defineConfig({
       '/api/v1': {
         target: 'http://localhost:8080',
         changeOrigin: true,
+        // 后端开启本地访问令牌时（HARNESS_TOKEN），由代理统一注入，前端代码无需感知
+        ...(process.env.HARNESS_TOKEN
+          ? { headers: { 'X-Harness-Token': process.env.HARNESS_TOKEN } }
+          : {}),
       },
     },
   },

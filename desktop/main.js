@@ -1,6 +1,7 @@
 'use strict'
 
 const { app, BrowserWindow, ipcMain, Menu, shell } = require('electron')
+const crypto = require('crypto')
 const fs = require('fs')
 const path = require('path')
 const net = require('net')
@@ -101,7 +102,9 @@ async function boot() {
 async function startRuntime() {
   const settings = SettingsStore.load()
   const backendPort = await getFreePort()
-  backendProcess = spawnBackend(jarPath(), settings, backendPort, logFile())
+  // 每次启动生成随机本地访问令牌：后端要求所有 /api 请求携带（见 lib/backend.js / lib/proxy.js）
+  const localToken = crypto.randomBytes(24).toString('hex')
+  backendProcess = spawnBackend(jarPath(), settings, backendPort, logFile(), localToken)
   console.log(`[desktop] backend is ready, port ${backendPort} (log: ${logFile()})`)
 
   const ready = await waitBackendReady({ port: backendPort, child: backendProcess, timeoutMs: 120000 })
@@ -118,6 +121,7 @@ async function startRuntime() {
     backendHost: '127.0.0.1',
     backendPort,
     webPort: WEB_PORT,
+    localToken,
   })
   console.log(`[desktop] web http://127.0.0.1:${webPort}/(redirect to -> ${backendPort})`)
   openMainWindow(webPort)

@@ -1,5 +1,6 @@
 import { marked } from 'marked'
 import hljs from 'highlight.js'
+import DOMPurify from 'dompurify'
 
 // 渲染器：自定义代码块（带语言标签 + 复制按钮）
 // 注意：marked v14 中 renderer.code 接收的是 Token 对象
@@ -25,14 +26,13 @@ renderer.code = function (token) {
   )
 }
 
-// 转义 Markdown 中的原始 HTML，防止 XSS（渲染结果会通过 v-html 注入）
-renderer.html = function (rawHtml) {
-  if (rawHtml.replace instanceof Function) {
-    return rawHtml.replace(/[&<>"']/g, (c) => {
-      const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }
-      return entities[c]
-    })
-  }
+// 原文 HTML：显式转义为纯文本展示（模型/文件内容属不可信输入，不做原样注入）
+renderer.html = function (token) {
+  const raw = typeof token === 'string' ? token : token.raw || token.text || ''
+  return raw.replace(/[&<>"']/g, (c) => {
+    const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }
+    return entities[c]
+  })
 }
 
 marked.use({
@@ -42,7 +42,32 @@ marked.use({
 })
 
 export function renderMarkdown(text) {
-  return marked.parse(text || '')
+  const html = marked.parse(text || '')
+  // 第一道防线：DOMPurify 白名单清洗（剥离 script / on* 事件 / javascript: 链接等）
+  const clean = DOMPurify.sanitize(html)
+  // 第二道防线：DOM 级链接协议白名单 + 外链打开方式，防止 DOMPurify 升级后行为变化造成回归
+  if (typeof document === 'undefined') return clean
+  const host = document.createElement('div')
+  host.innerHTML = clean
+  host.querySelectorAll('a[href]').forEach((a) => {
+    const href = (a.getAttribute('href') || '').trim()
+    const external = /^(https?:|mailto:)/i.test(href)
+    const relative = /^[#./]/.test(href) || href.startsWith('/')
+    if (!external && !relative) {
+      // 协议不明（javascript: / data: / vbscript: 等）的链接退化为纯文本，禁止点击
+      a.removeAttribute('href')
+    } else if (external) {
+      a.setAttribute('target', '_blank')
+      a.setAttribute('rel', 'noopener noreferrer')
+    }
+  })
+  host.querySelectorAll('img[src]').forEach((img) => {
+    const src = (img.getAttribute('src') || '').trim()
+    if (!/^(https?:|data:image\/)/i.test(src)) {
+      img.removeAttribute('src')
+    }
+  })
+  return host.innerHTML
 }
 
 export async function copyText(text) {

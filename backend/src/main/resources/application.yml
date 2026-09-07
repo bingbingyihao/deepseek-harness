@@ -31,6 +31,40 @@ deepseek:
   timeout-seconds: 300
   thinking-enabled: true
 
+# 本地访问安全收敛（仅回环监听 + 可选令牌 + 白名单 Host/CORS + MCP 命令白名单）
+harness:
+  # 本地访问令牌：配置后所有 /api 请求必须携带 X-Harness-Token 请求头。
+  # 留空 = 不校验令牌（适合纯开发直连）；桌面模式启动时自动生成随机令牌并经 HARNESS_TOKEN 注入。
+  auth-token: ${HARNESS_TOKEN:}
+  # Host 白名单（不含端口）：仅对来自回环地址的请求生效，用于防御 DNS Rebinding。
+  # 若经 Nginx 等反向代理部署，请把对外域名加入该列表。
+  allowed-hosts:
+    - localhost
+    - 127.0.0.1
+    - "::1"
+  # CORS 允许的跨域来源（精确匹配，禁止通配）；同源反代场景下该列表通常不会被用到。
+  cors-allowed-origins:
+    - http://localhost:5173
+    - http://127.0.0.1:5173
+    - http://localhost:48037
+    - http://127.0.0.1:48037
+  # MCP stdio 允许的启动命令（可执行文件名，自动忽略大小写与 .exe/.cmd 等扩展名）
+  mcp-allowed-commands:
+    - npx
+    - node
+    - npm
+    - python
+    - python3
+    - uvx
+    - uv
+    - deno
+    - bun
+    - java
+    - git
+    - sh
+    - bash
+    - docker
+
 logging:
   level:
     com.deepseek.harness: INFO
