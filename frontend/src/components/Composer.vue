@@ -630,8 +630,19 @@ a.attachment-name:hover {
   font-size: 14.5px;
   line-height: 1.6;
   color: var(--dsw-text-1);
-  max-height: 200px;
   min-height: 26px;
+  max-height: 100px;
+  overflow-y: auto;
+}
+
+/* 内容自适应高度（纯 CSS，Electron/Chromium 原生支持，无需 JS 测量）：
+   textarea 高度由内容自然排版决定，中文输入法组合期间不会出现行高闪跳；
+   内容超过 max-height 上限后转为内部滚动。 */
+@supports (field-sizing: content) {
+  .composer-input textarea {
+    field-sizing: content;
+    height: auto;
+  }
 }
 
 .composer-input textarea::placeholder {
