@@ -98,7 +98,7 @@ CREATE TABLE IF NOT EXISTS model_provider (
     base_url       VARCHAR(500)  NOT NULL COMMENT 'OpenAI 兼容接口地址',
     api_key        VARCHAR(1000) NOT NULL DEFAULT '' COMMENT 'API Key（留空时回退到环境变量 DEEPSEEK_API_KEY）',
     model          VARCHAR(200)  NOT NULL COMMENT '默认模型名',
-    context_window BIGINT        NULL COMMENT '上下文窗口 token 数（空=128000）',
+    context_window BIGINT        NULL COMMENT '上下文窗口 token 数（空=1000000）',
     thinking       TINYINT       NOT NULL DEFAULT 1 COMMENT '是否开启思考参数(thinking)：1 是 / 0 否',
     enabled        TINYINT       NOT NULL DEFAULT 1 COMMENT '是否启用：1 是 / 0 否',
     active         TINYINT       NOT NULL DEFAULT 0 COMMENT '是否当前对话生效：1 是 / 0 否（同时仅一个）',
@@ -109,7 +109,7 @@ CREATE TABLE IF NOT EXISTS model_provider (
 
 -- ------------------------------------------------------------------
 -- 已有数据库迁移（仅对已按旧结构建表的环境执行）：
--- ALTER TABLE model_provider ADD COLUMN context_window BIGINT NULL COMMENT '上下文窗口 token 数（空=128000）' AFTER model;
+-- ALTER TABLE model_provider ADD COLUMN context_window BIGINT NULL COMMENT '上下文窗口 token 数（空=1000000）' AFTER model;
 -- ------------------------------------------------------------------
 
 -- MCP Server 表（设置-MCP：stdio / http 两类传输）

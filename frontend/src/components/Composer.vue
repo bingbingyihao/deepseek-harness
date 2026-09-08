@@ -21,11 +21,15 @@ const props = defineProps({
   // 是否允许更换文件夹（仅“已选未绑定”状态）
   folderChangeable: { type: Boolean, default: false },
 })
-const emit = defineEmits(['send', 'stop', 'pick-folder'])
+const emit = defineEmits(['send', 'stop', 'pick-folder', 'handoff'])
 
 const input = ref('')
 const attachments = ref([])
-const context = ref({ used: 0, total: 128 })
+const context = ref({ used: 0, total: 1000 })
+
+// 上下文占用达到该比例（%）时提示「导入到新对话继续」，不再自动压缩历史
+const CONTEXT_HANDOFF_PCT = 80
+const handoffDismissedFor = ref(null)
 
 // 上传文件/目录到工作区
 const fileMenuOpen = ref(false)
@@ -43,6 +47,16 @@ const contextPct = computed(() => {
   if (!context.value.total) return 0
   return Math.min(100, Math.round((context.value.used / context.value.total) * 100))
 })
+
+/** 上下文接近上限：提示开新对话续聊，而不是压缩/丢弃历史。 */
+const contextNearFull = computed(() => contextPct.value >= CONTEXT_HANDOFF_PCT)
+const showHandoffTip = computed(
+  () => contextNearFull.value && !!props.sessionId && handoffDismissedFor.value !== props.sessionId
+)
+
+function dismissHandoffTip() {
+  handoffDismissedFor.value = props.sessionId
+}
 
 /** 文本非空，或有至少一个已上传成功的附件时可以发送。 */
 const canSend = computed(
@@ -299,6 +313,28 @@ function formatSize(bytes) {
         </div>
       </div>
 
+      <!-- 上下文接近上限：提示导入到新对话继续（不压缩、不丢弃原会话） -->
+      <transition name="menu">
+        <div v-if="showHandoffTip" class="context-handoff">
+          <AppIcon name="sparkles" :size="14" />
+          <span class="context-handoff-text">
+            上下文已用 {{ contextPct }}%（{{ context.used }}k / {{ context.total }}k）。
+            导入到新对话继续可只带走对话正文，之后每轮的输入 token 会明显更少。
+          </span>
+          <button
+            class="context-handoff-btn"
+            :disabled="sending"
+            :title="sending ? '生成中，请先停止' : '把对话正文导入新会话，原会话保持不变'"
+            @click="emit('handoff')"
+          >
+            导入到新对话继续
+          </button>
+          <button class="context-handoff-close" title="本会话不再提示" @click="dismissHandoffTip">
+            <AppIcon name="x" :size="12" />
+          </button>
+        </div>
+      </transition>
+
       <!-- 输入区 -->
       <div class="composer-input">
         <textarea
@@ -353,7 +389,8 @@ function formatSize(bytes) {
           <!-- 上下文占用条 -->
           <div
             class="context-bar"
-            :title="`上下文占用 ${context.used}k / ${context.total}k tokens`"
+            :class="{ 'context-near-full': contextNearFull }"
+            :title="`上下文占用 ${context.used}k / ${context.total}k tokens（达 ${CONTEXT_HANDOFF_PCT}% 提示导入到新对话继续）`"
           >
             <span class="context-label">上下文</span>
             <div class="context-track">
@@ -668,6 +705,67 @@ a.attachment-name:hover {
   color: var(--dsw-text-3);
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
+}
+
+/* 上下文接近上限：占用条转为警示色 */
+.context-near-full .context-fill {
+  background: linear-gradient(90deg, var(--dsw-amber), var(--dsw-red));
+}
+
+.context-near-full .context-pct {
+  color: var(--dsw-amber);
+}
+
+/* 「导入到新对话继续」提示条 */
+.context-handoff {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 14px 6px;
+  padding: 7px 8px 7px 10px;
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-amber-soft);
+  color: var(--dsw-amber);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.context-handoff-text {
+  flex: 1;
+  min-width: 0;
+  color: var(--dsw-text-2);
+}
+
+.context-handoff-btn {
+  flex-shrink: 0;
+  padding: 4px 10px;
+  border: 1px solid var(--dsw-border-accent);
+  border-radius: var(--dsw-radius-pill);
+  background: var(--dsw-accent-soft);
+  color: var(--dsw-accent-hover);
+  font-size: 12px;
+  white-space: nowrap;
+  transition: all 0.15s;
+}
+
+.context-handoff-btn:hover:not(:disabled) {
+  background: var(--dsw-accent);
+  color: #fff;
+}
+
+.context-handoff-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.context-handoff-close {
+  flex-shrink: 0;
+  display: inline-flex;
+  color: var(--dsw-text-3);
+}
+
+.context-handoff-close:hover {
+  color: var(--dsw-text-1);
 }
 
 /* 发送按钮 */

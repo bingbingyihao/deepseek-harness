@@ -78,6 +78,8 @@ export const api = {
 
   // 上下文
   getContext: (id) => request(`/sessions/${id}/context`),
+  // 导入到新对话继续：把该会话的对话正文复制到新会话（原会话不变），返回新会话
+  handoffSession: (id) => request(`/sessions/${id}/handoff`, { method: 'POST' }),
 
   // 配置
   getConfig: () => request('/config'),

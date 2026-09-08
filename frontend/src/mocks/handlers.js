@@ -71,6 +71,13 @@ export const handlers = [
     return session ? ok(session) : fail('会话不存在')
   }),
 
+  // 导入到新对话继续：只复制对话正文到新会话，原会话不变
+  http.post(`${BASE}/sessions/:id/handoff`, async ({ params }) => {
+    await delay(300)
+    const session = db.handoffSession(params.id)
+    return session ? ok(session) : fail('会话不存在')
+  }),
+
   http.patch(`${BASE}/sessions/:id`, async ({ params, request }) => {
     await delay(150)
     const body = await request.json().catch(() => ({}))

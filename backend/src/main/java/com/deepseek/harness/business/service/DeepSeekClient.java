@@ -132,6 +132,9 @@ public class DeepSeekClient {
         body.put("model", endpoint.model());
         body.put("messages", messages);
         body.put("stream", true);
+        // 流式下显式要求末块携带 usage：DeepSeek 默认会给，OpenAI 兼容厂商普遍不给，
+        // 缺失会导致「缓存命中 / tokens」等统计无数据
+        body.put("stream_options", Map.of("include_usage", true));
         if (endpoint.thinking()) {
             body.put("thinking", Map.of("type", "enabled"));
         }

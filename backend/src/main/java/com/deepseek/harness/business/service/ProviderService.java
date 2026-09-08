@@ -26,7 +26,7 @@ public class ProviderService {
     private final DeepSeekProperties props;
 
     /** 未显式配置 contextWindow 时采用的默认上下文窗口（token）。 */
-    private static final long DEFAULT_CONTEXT_WINDOW = 128_000L;
+    private static final long DEFAULT_CONTEXT_WINDOW = 1_000_000L;
 
     /** 内置预设（新条目需同步前端「从预设添加」的展示）。 */
     private static final List<Map<String, Object>> PRESETS = buildPresets();

@@ -240,14 +240,14 @@ export const messagesBySession = {
           status: 'done',
           duration: '0.1s',
           detail:
-            '会话 s1 上下文统计：已用 18.5k / 128k tokens（约 14%），其中系统提示 2.1k、历史消息 16.4k。',
+            '会话 s1 上下文统计：已用 18.5k / 1000k tokens（约 2%），其中系统提示 2.1k、历史消息 16.4k。',
         },
       ],
-      content: `当前会话的上下文占用大概在 **14%** 左右，还有很充足的空间：
+      content: `当前会话的上下文占用大概在 **2%** 左右，还有很充足的空间：
 
-- 已用 **18.5k** tokens / 上限 **128k**（deepseek-v4.1 的上下文窗口）
+- 已用 **18.5k** tokens / 上限 **1000k**（deepseek-v4.1 的上下文窗口）
 - 其中系统提示约 2.1k，历史对话约 16.4k
-- 剩余可用 **109k**，再聊几轮大改动也完全够
+- 剩余可用 **981.5k**，再聊很久的多轮改动也完全够
 
 上下文占用条就在输入框下方，随着对话增长会实时更新，超过 80% 的时候我会提醒你开新会话或者精简历史。`,
       stats: {
@@ -281,7 +281,7 @@ export const getContext = (sessionId) => {
     if (m.tools) chars += JSON.stringify(m.tools).length
   }
   const used = Math.round((chars / 2 / 1000) * 10) / 10
-  return { used, total: 128 }
+  return { used, total: 1000 }
 }
 
 // ---------- 配置 ----------
@@ -373,6 +373,34 @@ export const bindSessionWorkspace = (id, path) => {
   s.workspaceId = workspace ? workspace.id : null
   s.updatedAt = iso(0)
   return s
+}
+
+/**
+ * 导入到新对话继续（与后端 SessionService.handoff 一致）：
+ * 原会话完整保留，新会话只带对话正文 —— 用户提问 + 不含工具调用的 assistant 回复。
+ */
+export const handoffSession = (id) => {
+  const s = getSession(id)
+  if (!s) return null
+  const session = {
+    id: nextId('s'),
+    uuid: uuidv4(),
+    title: s.title && !s.title.endsWith('（续）') ? `${s.title}（续）` : s.title || '',
+    time: '刚刚',
+    active: false,
+    workspaceId: s.workspaceId ?? null,
+    permission: s.permission ?? null,
+    updatedAt: iso(0),
+  }
+  sessions.unshift(session)
+  messagesBySession[session.id] = (messagesBySession[s.id] || [])
+    .filter(
+      (m) =>
+        (m.role === 'user' || (m.role === 'assistant' && !m.toolCalls)) &&
+        (m.content || '').trim() !== ''
+    )
+    .map((m) => ({ id: nextId('m'), role: m.role, time: hhmm(0), content: m.content.trim() }))
+  return session
 }
 
 // 未命名会话自动用用户首条消息的首行命名（与后端 SessionService.onMessage 一致）

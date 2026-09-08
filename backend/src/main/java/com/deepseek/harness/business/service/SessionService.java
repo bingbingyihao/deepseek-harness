@@ -124,6 +124,66 @@ public class SessionService {
         sessionMapper.updateById(session);
     }
 
+    /**
+     * 「导入到新对话继续」：把当前会话的对话正文导入一个全新会话。
+     *
+     * <p>原会话完整保留、不做任何压缩改写；新会话只携带正文——用户提问与不含工具调用的
+     * assistant 最终回复。思考过程、工具卡、含 tool_calls 的过程行与 role=tool 的工具结果
+     * 一律不带，因此新对话的上下文只有纯文本，可显著省掉后续每轮的输入 token。
+     * 新会话沿用原会话的工作区与会话级权限覆盖。
+     */
+    public SessionVO handoff(Long id) {
+        ChatSession source = require(id);
+        List<ChatMessage> history = messageMapper.selectList(new LambdaQueryWrapper<ChatMessage>()
+                .eq(ChatMessage::getSessionId, id)
+                .orderByAsc(ChatMessage::getId));
+
+        ChatSession target = new ChatSession();
+        target.setUuid(UUID.randomUUID().toString());
+        target.setTitle(handoffTitle(source.getTitle()));
+        target.setWorkspaceId(source.getWorkspaceId());
+        target.setPermission(source.getPermission());
+        LocalDateTime now = LocalDateTime.now();
+        target.setCreatedAt(now);
+        target.setUpdatedAt(now);
+        sessionMapper.insert(target);
+
+        int copied = 0;
+        for (ChatMessage row : history) {
+            String role = row.getRole() == null ? "" : row.getRole();
+            boolean finalAnswer = "assistant".equals(role) && isBlank(row.getToolCalls());
+            if (!"user".equals(role) && !finalAnswer) {
+                continue;
+            }
+            String content = row.getContent() == null ? "" : row.getContent().trim();
+            if (content.isEmpty()) {
+                continue;
+            }
+            ChatMessage copy = new ChatMessage();
+            copy.setSessionId(target.getId());
+            copy.setRole(role);
+            copy.setContent(content);
+            copy.setModel(row.getModel());
+            copy.setCreatedAt(LocalDateTime.now());
+            messageMapper.insert(copy);
+            copied++;
+        }
+        log.info("会话 {} 导入到新会话 {}：复制正文消息 {} 条", id, target.getId(), copied);
+        return toVO(target);
+    }
+
+    /** 导入会话的标题：原标题 + 「（续）」，未命名会话保持未命名（首条消息再自动命名）。 */
+    private String handoffTitle(String title) {
+        if (title == null || title.isBlank() || "新会话".equals(title)) {
+            return "";
+        }
+        return title.endsWith("（续）") ? title : title + "（续）";
+    }
+
+    private boolean isBlank(String value) {
+        return value == null || value.isBlank();
+    }
+
     /** 取首行并截断到 20 字作为会话标题。 */
     private String summarize(String text) {
         if (text == null || text.isBlank()) return "";

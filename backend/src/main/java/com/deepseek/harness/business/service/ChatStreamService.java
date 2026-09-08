@@ -389,6 +389,7 @@ public class ChatStreamService {
         long aggCompletion = 0;
         long aggCacheHit = 0;
         long aggCacheMiss = 0;
+        boolean cacheKnown = false; // 模型是否上报过缓存字段（未上报时不可显示 0%）
         int rounds = 0;
         int reasonedSteps = 0; // 累计思考行数（跨过程行，用于会话统计）
         boolean anyToolDone = false; // 本轮是否至少执行过一次工具
@@ -417,10 +418,15 @@ public class ChatStreamService {
                         reasoningEnded,
                         messageStarted,
                         firstTokenAt);
-                aggPrompt += longOf(round.usage(), "prompt_tokens");
+                long roundPrompt = longOf(round.usage(), "prompt_tokens");
+                aggPrompt += roundPrompt;
                 aggCompletion += longOf(round.usage(), "completion_tokens");
-                aggCacheHit += longOf(round.usage(), "prompt_cache_hit_tokens");
-                aggCacheMiss += longOf(round.usage(), "prompt_cache_miss_tokens");
+                long[] roundCache = cacheTokensOf(round.usage(), roundPrompt);
+                if (roundCache != null) {
+                    aggCacheHit += roundCache[0];
+                    aggCacheMiss += roundCache[1];
+                    cacheKnown = true;
+                }
 
                 // 收束本轮思考（把未成行的剩余思考补成一步）并切出「本轮思考」片段，
                 // 供按轮次落库：思考紧贴本轮播报与工具，正文与过程真正穿插
@@ -567,6 +573,7 @@ public class ChatStreamService {
                 aggCompletion,
                 aggCacheHit,
                 aggCacheMiss,
+                cacheKnown,
                 start,
                 firstTokenAt.get(),
                 reasonedSteps,
@@ -951,6 +958,7 @@ public class ChatStreamService {
             long outputTokens,
             long cacheHit,
             long cacheMiss,
+            boolean cacheKnown,
             long start,
             long firstTokenAt,
             int steps,
@@ -959,8 +967,8 @@ public class ChatStreamService {
             long totalMs) {
         double totalSec = Math.max(totalMs, 1) / 1000.0;
         long firstTokenMs = firstTokenAt > 0 ? firstTokenAt - start : totalMs;
-        String cacheHitPct =
-                cacheHit + cacheMiss > 0 ? Math.round(cacheHit * 100.0 / (cacheHit + cacheMiss)) + "%" : "0%";
+        // 模型未上报任何缓存字段时口径未知，显示占位符而非误导性的 0%
+        String cacheHitPct = !cacheKnown ? "—" : Math.round(cacheHit * 100.0 / Math.max(cacheHit + cacheMiss, 1)) + "%";
 
         Map<String, Object> stats = new LinkedHashMap<>();
         stats.put("turns", rounds);
@@ -981,6 +989,51 @@ public class ChatStreamService {
         }
         Object value = usage.get(key);
         return value instanceof Number num ? num.longValue() : 0;
+    }
+
+    /**
+     * 从单轮 usage 中解析缓存命中 / 未命中的 prompt token 数。
+     *
+     * <p>各家 OpenAI 兼容接口口径不一：DeepSeek 直接给 {@code prompt_cache_hit_tokens} 与
+     * {@code prompt_cache_miss_tokens}；OpenAI / 火山 / 硅基流动等只给
+     * {@code prompt_tokens_details.cached_tokens}，此时用 {@code prompt_tokens - cached} 推导未命中量。
+     * 一个字段都没有（厂商不上报或本轮无 usage）时返回 {@code null}，表示口径未知，
+     * 不能按 0 计入统计。
+     *
+     * @return {@code [命中 tokens, 未命中 tokens]}，未知时为 null
+     */
+    private long[] cacheTokensOf(Map<String, Object> usage, long promptTokens) {
+        if (usage == null) {
+            return null;
+        }
+        Long hit = nullableLongOf(usage, "prompt_cache_hit_tokens");
+        if (hit == null) {
+            hit = nullableLongOf(usage, "cache_read_input_tokens");
+        }
+        if (hit == null) {
+            Object details = usage.get("prompt_tokens_details");
+            if (details instanceof Map<?, ?> map) {
+                hit = nullableLongOf(castMap(map), "cached_tokens");
+            }
+        }
+        if (hit == null) {
+            return null;
+        }
+        Long miss = nullableLongOf(usage, "prompt_cache_miss_tokens");
+        if (miss == null) {
+            miss = Math.max(promptTokens - hit, 0);
+        }
+        return new long[] {hit, miss};
+    }
+
+    private Long nullableLongOf(Map<String, Object> map, String key) {
+        Object value = map.get(key);
+        return value instanceof Number num ? num.longValue() : null;
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> castMap(Map<?, ?> map) {
+        return (Map<String, Object>) map;
     }
 
     private String formatK(long tokens) {

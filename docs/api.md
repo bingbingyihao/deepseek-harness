@@ -71,7 +71,7 @@ interface MessageStats {
   toolTime: string
   firstToken: string
   tokPerSec: string
-  cacheHit: string
+  cacheHit: string     // 缓存命中率；模型未上报缓存字段时为 '—'（口径未知，不代表 0%）
   inputTokens: string
   outputTokens: string
 }
@@ -412,7 +412,7 @@ data: {"text":"优化"}
 - `GET /api/v1/settings/providers/presets` —— 内置模型预设
 - `GET|POST /api/v1/settings/providers`，`PATCH|DELETE /api/v1/settings/providers/{id}`，
   `POST /api/v1/settings/providers/{id}/activate`
-  Provider 字段含 `contextWindow`（可选，上下文窗口 token 数，缺省 128000）
+  Provider 字段含 `contextWindow`（可选，上下文窗口 token 数，缺省 1000000）
 - `GET|POST /api/v1/settings/mcp-servers`，`PATCH|DELETE /api/v1/settings/mcp-servers/{id}`
   （env/headers 不回传明文，仅标记 `envConfigured` / `headersConfigured`）
 - `GET|POST /api/v1/settings/skills`，`PATCH|DELETE /api/v1/settings/skills/{id}`

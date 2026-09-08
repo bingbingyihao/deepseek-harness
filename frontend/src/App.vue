@@ -587,6 +587,29 @@ async function onClearMessages() {
   composerEl.value?.refreshContext()
 }
 
+/**
+ * 导入到新对话继续：上下文接近上限时开一个新会话接着聊。
+ *
+ * 后端只把「对话正文」（用户提问 + 最终回复）复制过去，思考过程与工具调用结果不带，
+ * 原会话完整保留；新会话的每一轮输入因此显著变小。
+ */
+async function onHandoff() {
+  const sid = sessionId.value
+  if (!sid || sending.value) return
+  const source = sessions.value.find((s) => s.id === sid)
+  let session
+  try {
+    session = await api.handoffSession(sid)
+  } catch (e) {
+    console.warn('handoffSession failed:', e)
+    showMessage(`导入到新对话失败：${e.message}`, 'error')
+    return
+  }
+  await openSession(session)
+  await Promise.all([refreshSessions(), refreshWorkspaces()])
+  showMessage(`已把「${source?.title || '新会话'}」的对话正文导入新会话，可继续聊`)
+}
+
 /** 批量删除会话；若包含当前会话则回到空会话。 */
 async function onDeleteSessions(ids) {
   try {
@@ -924,6 +947,7 @@ onBeforeUnmount(() => {
         @send="onSend"
         @stop="onStop"
         @pick-folder="onOpenPicker"
+        @handoff="onHandoff"
       />
     </main>
     <DirectoryPicker v-model="pickerOpen" @select="onFolderPick" />

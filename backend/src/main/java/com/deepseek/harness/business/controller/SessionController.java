@@ -60,6 +60,16 @@ public class SessionController {
         return ApiResult.ok(sessionService.bindWorkspace(id, dto.getPath()));
     }
 
+    /**
+     * 导入到新对话继续：把该会话的对话正文复制到新建会话并返回新会话（原会话不变）。
+     *
+     * <p>用于上下文接近上限时「开新对话接着聊」，替代压缩/截断历史。
+     */
+    @PostMapping("/{id}/handoff")
+    public ApiResult<SessionVO> handoff(@PathVariable Long id) {
+        return ApiResult.ok(sessionService.handoff(id));
+    }
+
     /** 重命名会话。 */
     @PatchMapping("/{id}")
     public ApiResult<SessionVO> rename(@PathVariable Long id, @Valid @RequestBody RenameSessionDTO dto) {

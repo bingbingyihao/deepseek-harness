@@ -121,7 +121,7 @@ public class MessageService {
      * 上下文占用估算（单位 k tokens）。
      *
      * <p>按会话内全部消息（正文 + 思考过程 + 工具调用）的字符数估算 token 数，
-     * 中英文混排按 2 字符 ≈ 1 token 取整；总量上限取当前生效模型的上下文窗口（未配置则按默认 128k）。
+     * 中英文混排按 2 字符 ≈ 1 token 取整；总量上限取当前生效模型的上下文窗口（未配置则按默认 1000k）。
      */
     public ContextVO getContext(Long sessionId) {
         List<ChatMessage> messages = messageMapper.selectList(
