@@ -37,6 +37,12 @@ public class DeepSeekClient {
 
     private final ObjectMapper objectMapper;
 
+    static {
+        // 缩短 HttpClient 空闲连接在池中的保活时间：模型网关/代理对空闲连接的回收往往更早，
+        // 过长保活会让池中缓存对端已静默关闭（RST/丢弃）的死连接，下次复用即触发 Connection reset
+        System.setProperty("jdk.httpclient.keepalive.timeout", "15");
+    }
+
     private final HttpClient httpClient =
             HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
 
@@ -159,14 +165,27 @@ public class DeepSeekClient {
             throw new BizException(500, "构建模型请求失败: " + e.getMessage());
         }
 
-        HttpResponse<InputStream> response;
-        try {
-            response = httpClient.send(request, HttpResponse.BodyHandlers.ofInputStream());
-        } catch (IOException e) {
-            throw new BizException(502, "连接模型 API 失败（" + endpoint.baseUrl() + "）: " + e.getMessage());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new BizException(502, "请求被中断");
+        // 仅对 send（连接建立/请求写出）阶段的 IOException 做一次安全重试：此时请求尚未发出/未收到响应，
+        // 模型未开始生成（不产生 token、不执行工具），重放不会重复计费或重复副作用。
+        // 典型场景：连接池缓存的空闲连接被网关/代理静默关闭（RST），复用即触发 Connection reset，重试即恢复。
+        HttpResponse<InputStream> response = null;
+        IOException lastIo = null;
+        for (int attempt = 1; attempt <= 2 && response == null; attempt++) {
+            try {
+                response = httpClient.send(request, HttpResponse.BodyHandlers.ofInputStream());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new BizException(502, "请求被中断");
+            } catch (IOException e) {
+                lastIo = e;
+                if (attempt == 1) {
+                    log.warn("连接模型 API 失败（{}），将重试一次: {}", endpoint.baseUrl(), e.getMessage());
+                }
+            }
+        }
+        if (response == null) {
+            throw new BizException(
+                    502, "连接模型 API 失败（" + endpoint.baseUrl() + "）: " + (lastIo == null ? "未知错误" : lastIo.getMessage()));
         }
 
         if (response.statusCode() != 200) {
