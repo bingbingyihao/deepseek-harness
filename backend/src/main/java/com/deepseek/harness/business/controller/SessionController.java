@@ -3,6 +3,7 @@ package com.deepseek.harness.business.controller;
 import com.deepseek.harness.business.pojo.dto.BindWorkspaceDTO;
 import com.deepseek.harness.business.pojo.dto.CreateSessionDTO;
 import com.deepseek.harness.business.pojo.dto.RenameSessionDTO;
+import com.deepseek.harness.business.pojo.dto.SessionPermissionDTO;
 import com.deepseek.harness.business.pojo.vo.ItemsVO;
 import com.deepseek.harness.business.pojo.vo.SessionVO;
 import com.deepseek.harness.business.service.SessionService;
@@ -63,6 +64,12 @@ public class SessionController {
     @PatchMapping("/{id}")
     public ApiResult<SessionVO> rename(@PathVariable Long id, @Valid @RequestBody RenameSessionDTO dto) {
         return ApiResult.ok(sessionService.rename(id, dto.getTitle()));
+    }
+
+    /** 设置会话级权限覆盖（permission 为空字符串表示清除覆盖、回退到全局配置）。 */
+    @PatchMapping("/{id}/permission")
+    public ApiResult<SessionVO> setPermission(@PathVariable Long id, @RequestBody SessionPermissionDTO dto) {
+        return ApiResult.ok(sessionService.setPermission(id, dto.getPermission()));
     }
 
     /** 删除会话及其全部消息。 */
