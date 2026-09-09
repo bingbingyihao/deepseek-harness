@@ -1,7 +1,7 @@
 <script setup>
 import { ref, computed, watch, nextTick } from 'vue'
 import AppIcon from './AppIcon.vue'
-import { renderMarkdown } from '../utils/markdown.js'
+import { renderMarkdown, copyText } from '../utils/markdown.js'
 
 const props = defineProps({
   // 本段思考的原始文本行（按行累积，渲染时以 markdown 展示）
@@ -40,6 +40,22 @@ function scrollBody() {
   })
 }
 
+// 代码块复制（事件委托）：与消息正文一致，渲染出的 data-copy 按钮在此响应
+async function onContentClick(e) {
+  const btn = e.target.closest('[data-copy]')
+  if (!btn) return
+  const codeEl = btn.closest('pre')?.querySelector('code')
+  if (!codeEl) return
+  const ok = await copyText(codeEl.textContent)
+  if (ok) {
+    const original = btn.textContent
+    btn.textContent = '已复制'
+    setTimeout(() => {
+      btn.textContent = original
+    }, 1200)
+  }
+}
+
 function toggle() {
   expanded.value = !expanded.value
   if (expanded.value) scrollBody()
@@ -56,7 +72,7 @@ function toggle() {
     </button>
     <div v-if="expanded" ref="bodyEl" class="think-body">
       <!-- eslint-disable-next-line vue/no-v-html -->
-      <div class="md think-md" v-html="html"></div>
+      <div class="md think-md" @click="onContentClick" v-html="html"></div>
     </div>
   </div>
 </template>

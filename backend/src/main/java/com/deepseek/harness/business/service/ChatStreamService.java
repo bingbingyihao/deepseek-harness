@@ -959,7 +959,9 @@ public class ChatStreamService {
         reasoningBuf.append(text);
         int idx;
         while ((idx = reasoningBuf.indexOf("\n")) >= 0) {
-            String line = reasoningBuf.substring(0, idx).trim();
+            // 仅去行尾空白（含 CR），必须保留前导缩进：思考文本可能含 markdown 代码块，
+            // 整行 trim 会把 YAML/JSON/配置等代码的层级缩进全部抹掉
+            String line = reasoningBuf.substring(0, idx).replaceFirst("\\s+$", "");
             reasoningBuf.delete(0, idx + 1);
             if (!line.isEmpty()) {
                 emitStep(run, steps, line);
@@ -969,7 +971,8 @@ public class ChatStreamService {
 
     /** 思考结束时把缓冲区内未成行的剩余内容作为最后一步补发。 */
     private void flushReasoning(Run run, List<Map<String, Object>> steps, StringBuilder reasoningBuf) {
-        String line = reasoningBuf.toString().trim();
+        // 剩余内容同样只去行尾空白，保留前导缩进
+        String line = reasoningBuf.toString().replaceFirst("\\s+$", "");
         reasoningBuf.setLength(0);
         if (!line.isEmpty()) {
             emitStep(run, steps, line);
