@@ -1,6 +1,7 @@
 <script setup>
 import { ref, computed, inject } from 'vue'
 import AppIcon from './AppIcon.vue'
+import { renderMarkdown, copyText } from '../utils/markdown.js'
 
 const props = defineProps({
   tool: { type: Object, required: true },
@@ -8,10 +9,68 @@ const props = defineProps({
 
 // App.vue provide 的审批回调（仅在 Ask 权限的进行中回合存在）
 const onDecide = inject('onToolDecide', null)
+// App.vue provide 的「AI 解释命令」回调（查看完整命令弹窗使用）
+const onExplain = inject('onExplainCommand', null)
 
 const expanded = ref(false)
 const alwaysAllow = ref(false) // 「本次任务都允许」勾选状态（仅 ask 卡片可见）
 const deciding = ref(false)
+
+// ---------- run_command：完整命令弹窗（查看完整命令 + AI 解释该命令） ----------
+const cmdOpen = ref(false)
+const cmdCopied = ref(false)
+const explaining = ref(false)
+const explanation = ref('')
+const explainError = ref('')
+const explainCopied = ref(false)
+// 是否为 run_command 且携带完整命令（历史旧数据可能没有 command 字段，则不展示入口）
+const isCommand = computed(() => props.tool.name === 'run_command' && !!props.tool.command)
+const explanationHtml = computed(() => (explanation.value ? renderMarkdown(explanation.value) : ''))
+
+function openCommand() {
+  cmdOpen.value = true
+  cmdCopied.value = false
+  explaining.value = false
+  explanation.value = ''
+  explainError.value = ''
+  explainCopied.value = false
+}
+
+function closeCommand() {
+  cmdOpen.value = false
+}
+
+async function onCopyCommand() {
+  const ok = await copyText(props.tool.command || '')
+  if (ok) {
+    cmdCopied.value = true
+    setTimeout(() => (cmdCopied.value = false), 1200)
+  }
+}
+
+/** 请求 AI 解释该命令：经 App.vue 基于当前会话调用后端模型，返回解释文本。 */
+async function onExplainCmd() {
+  if (explaining.value || !onExplain) return
+  explaining.value = true
+  explainError.value = ''
+  explanation.value = ''
+  try {
+    const text = await onExplain(props.tool.command)
+    explanation.value = text || ''
+  } catch (e) {
+    explainError.value = e?.message || 'AI 解释失败，请稍后重试'
+  } finally {
+    explaining.value = false
+  }
+}
+
+async function onCopyExplanation() {
+  const ok = await copyText(explanation.value)
+  if (ok) {
+    explainCopied.value = true
+    setTimeout(() => (explainCopied.value = false), 1200)
+  }
+}
 
 const toolMeta = {
   read_file: { icon: 'file-search', color: 'var(--dsw-purple)' },
@@ -62,6 +121,14 @@ function decide(approved) {
       <AppIcon :name="expanded ? 'chevron-up' : 'chevron-down'" :size="14" class="tool-chevron" />
     </button>
 
+    <!-- run_command：完整命令入口（Ask / 允许模式均可见，可在批准前先查看） -->
+    <div v-if="isCommand" class="tool-cmd-bar">
+      <button class="tool-cmd-btn" title="查看该命令的完整文本" @click="openCommand">
+        <AppIcon name="eye" :size="13" />
+        查看完整命令
+      </button>
+    </div>
+
     <!-- Ask 权限：等待人工批准的操作区 -->
     <div
       v-if="tool.status === 'ask' && onDecide && tool.askId != null"
@@ -84,6 +151,65 @@ function decide(approved) {
       <pre class="tool-detail-pre">{{ tool.detail }}</pre>
     </div>
   </div>
+  <!-- 完整命令弹窗：查看完整命令 + AI 解释该命令 -->
+  <Teleport to="body">
+    <Transition name="cmd-fade">
+      <div v-if="cmdOpen" class="cmd-mask" @click.self="closeCommand">
+        <div class="cmd-card">
+          <div class="cmd-head">
+            <span class="cmd-title">
+              <AppIcon name="terminal" :size="15" />
+              完整命令
+            </span>
+            <button class="cmd-close" title="关闭" @click="closeCommand">
+              <AppIcon name="x" :size="15" />
+            </button>
+          </div>
+
+          <div class="cmd-scroll">
+            <pre class="cmd-pre">{{ tool.command }}</pre>
+          </div>
+
+          <div class="cmd-foot">
+            <button class="cmd-btn ghost" @click="onCopyCommand">
+              <AppIcon :name="cmdCopied ? 'check' : 'copy'" :size="13" />
+              {{ cmdCopied ? '已复制' : '复制命令' }}
+            </button>
+            <button class="cmd-btn primary" :disabled="explaining" @click="onExplainCmd">
+              <AppIcon name="sparkles" :size="13" />
+              {{ explaining ? 'AI 解释中…' : 'AI 解释该命令' }}
+            </button>
+          </div>
+
+          <!-- AI 解释区 -->
+          <div v-if="explaining || explanation || explainError" class="cmd-explain">
+            <div v-if="explaining" class="cmd-explain-loading">
+              <span class="spinner"></span>
+              AI 正在分析这条命令…
+            </div>
+            <div v-else-if="explainError" class="cmd-explain-error">
+              <AppIcon name="x" :size="13" />
+              {{ explainError }}
+            </div>
+            <template v-else>
+              <div class="cmd-explain-head">
+                <span class="cmd-explain-label">
+                  <AppIcon name="sparkles" :size="12" />
+                  AI 解释
+                </span>
+                <button class="cmd-btn tiny ghost" @click="onCopyExplanation">
+                  <AppIcon :name="explainCopied ? 'check' : 'copy'" :size="12" />
+                  {{ explainCopied ? '已复制' : '复制' }}
+                </button>
+              </div>
+              <!-- eslint-disable-next-line vue/no-v-html -->
+              <div class="md cmd-explain-md" v-html="explanationHtml"></div>
+            </template>
+          </div>
+        </div>
+      </div>
+    </Transition>
+  </Teleport>
 </template>
 
 <style scoped>
@@ -255,5 +381,229 @@ function decide(approved) {
 .btn-mini.danger {
   color: var(--dsw-red);
   border-color: rgba(242, 97, 97, 0.5);
+}
+/* ===== run_command：查看完整命令入口 ===== */
+.tool-cmd-bar {
+  display: flex;
+  align-items: center;
+  padding: 5px 12px 8px;
+  border-top: 1px dashed var(--dsw-border);
+}
+
+.tool-cmd-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--dsw-accent-hover);
+  padding: 3px 8px;
+  border-radius: var(--dsw-radius-sm);
+  transition: background 0.13s;
+}
+
+.tool-cmd-btn:hover {
+  background: var(--dsw-accent-soft);
+}
+
+/* ===== 完整命令弹窗 ===== */
+.cmd-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 300;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.5);
+  backdrop-filter: blur(3px);
+}
+
+.cmd-card {
+  width: 640px;
+  max-width: 100%;
+  max-height: calc(100vh - 48px);
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-bg-surface-2);
+  border: 1px solid var(--dsw-border-strong);
+  box-shadow: var(--dsw-shadow-pop);
+  overflow: hidden;
+}
+
+.cmd-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--dsw-border);
+  flex-shrink: 0;
+}
+
+.cmd-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--dsw-text-1);
+}
+
+.cmd-title svg {
+  color: var(--dsw-green);
+}
+
+.cmd-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: var(--dsw-radius-sm);
+  color: var(--dsw-text-3);
+  transition:
+    background 0.15s,
+    color 0.15s;
+}
+
+.cmd-close:hover {
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-1);
+}
+
+.cmd-scroll {
+  padding: 12px 16px;
+  background: var(--dsw-bg-code);
+  border-bottom: 1px solid var(--dsw-border);
+  max-height: 220px;
+  overflow: auto;
+  flex-shrink: 0;
+}
+
+.cmd-pre {
+  margin: 0;
+  font-family: var(--dsw-font-mono);
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--dsw-text-1);
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.cmd-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 16px;
+  flex-shrink: 0;
+}
+
+.cmd-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid transparent;
+  border-radius: var(--dsw-radius-sm);
+  font-size: 12.5px;
+  padding: 6px 14px;
+  color: var(--dsw-text-2);
+  transition: all 0.15s;
+}
+
+.cmd-btn.primary {
+  color: #fff;
+  background: var(--dsw-accent);
+}
+
+.cmd-btn.primary:hover {
+  background: var(--dsw-accent-hover);
+}
+
+.cmd-btn.ghost {
+  background: transparent;
+  border-color: var(--dsw-border-strong);
+}
+
+.cmd-btn.ghost:hover {
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-1);
+}
+
+.cmd-btn.tiny {
+  padding: 3px 9px;
+  font-size: 12px;
+}
+
+.cmd-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+/* AI 解释区 */
+.cmd-explain {
+  border-top: 1px solid var(--dsw-border);
+  background: var(--dsw-overlay);
+  padding: 12px 16px 14px;
+  overflow: auto;
+  flex: 1;
+}
+
+.cmd-explain-loading {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--dsw-text-2);
+}
+
+.cmd-explain-error {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--dsw-red);
+}
+
+.cmd-explain-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.cmd-explain-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--dsw-accent-hover);
+}
+
+.cmd-explain-md {
+  font-size: 13.5px;
+}
+
+/* 弹窗过渡 */
+.cmd-fade-enter-active,
+.cmd-fade-leave-active {
+  transition: opacity 0.15s;
+}
+
+.cmd-fade-enter-active .cmd-card,
+.cmd-fade-leave-active .cmd-card {
+  transition: transform 0.15s;
+}
+
+.cmd-fade-enter-from,
+.cmd-fade-leave-to {
+  opacity: 0;
+}
+
+.cmd-fade-enter-from .cmd-card,
+.cmd-fade-leave-to .cmd-card {
+  transform: scale(0.96);
 }
 </style>

@@ -61,6 +61,8 @@ interface ToolCall {
   status: 'running' | 'done'
   duration: string    // 展示用耗时（done 时有）
   detail: string      // 执行结果详情（Markdown/代码，done 时有）
+  command?: string    // run_command：完整命令文本（Ask 批准前即存在，供「查看完整命令」弹窗展示）
+  askId?: number      // status=ask 时：审批请求 id（调 tool-decisions 时回传）
 }
 
 // 会话统计
@@ -284,6 +286,16 @@ data: {"text":"优化"}
 `POST /api/v1/sessions/:id/messages/stop`
 
 中断当前正在执行的生成任务：底层模型 HTTP 流会被关闭，SSE 连接随即结束；已生成的部分内容（正文/思考/工具卡片）由后台线程完成落库。无进行中的任务时返回成功（幂等）。响应 `data`：`null`。
+
+---
+
+### AI 解释命令
+
+`POST /api/v1/sessions/:id/messages/explain-command`
+
+请求体：`{ "command": "npm run build" }`。让当前生效模型解释该命令的作用 / 关键部分 / 风险 / 场景，
+用于工具卡「查看完整命令」弹窗中的「AI 解释该命令」按钮。响应 `data`：解释文本（Markdown）。
+只做解释、不执行命令、不落库、不加入会话上下文。
 
 ---
 

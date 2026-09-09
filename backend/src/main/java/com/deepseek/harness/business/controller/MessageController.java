@@ -1,10 +1,12 @@
 package com.deepseek.harness.business.controller;
 
+import com.deepseek.harness.business.pojo.dto.ExplainCommandDTO;
 import com.deepseek.harness.business.pojo.dto.SendMessageDTO;
 import com.deepseek.harness.business.pojo.dto.ToolDecisionDTO;
 import com.deepseek.harness.business.pojo.vo.ItemsVO;
 import com.deepseek.harness.business.pojo.vo.MessageVO;
 import com.deepseek.harness.business.service.ChatStreamService;
+import com.deepseek.harness.business.service.CommandExplainService;
 import com.deepseek.harness.business.service.MessageService;
 import com.deepseek.harness.business.service.SessionService;
 import com.deepseek.harness.common.ApiResult;
@@ -31,6 +33,7 @@ public class MessageController {
 
     private final MessageService messageService;
     private final ChatStreamService chatStreamService;
+    private final CommandExplainService commandExplainService;
     private final SessionService sessionService;
 
     /** 会话消息列表（按发送顺序）。 */
@@ -64,6 +67,14 @@ public class MessageController {
         String content = dto.getContent() == null ? "" : dto.getContent();
         log.info("收到会话 {} 的流式对话请求（前 200 字）: {}", sessionId, abbreviate(content));
         return chatStreamService.stream(sessionId, content);
+    }
+
+    /** 「AI 解释命令」：让模型解释一条 Shell 命令（工具卡「查看完整命令」弹窗使用）。 */
+    @PostMapping("/explain-command")
+    public ApiResult<String> explainCommand(@PathVariable Long sessionId, @Valid @RequestBody ExplainCommandDTO dto) {
+        sessionService.require(sessionId);
+        String explanation = commandExplainService.explain(dto.getCommand());
+        return ApiResult.ok(explanation);
     }
 
     private static String abbreviate(String text) {

@@ -822,8 +822,16 @@ async function onToolDecide({ askId, approved, alwaysAllow = false }) {
     showMessage(e.message, 'error')
   }
 }
+/** 工具卡「AI 解释命令」：基于当前会话让模型解释一条命令，返回解释文本。 */
+async function onExplainCommand(command) {
+  const sid = sessionId.value
+  if (!sid) throw new Error('当前没有可用会话')
+  return await api.explainCommand(sid, command)
+}
 // 供 MessageItem -> ToolCallCard 使用
 provide('onToolDecide', onToolDecide)
+// 供 ToolCallCard 的「AI 解释命令」使用
+provide('onExplainCommand', onExplainCommand)
 
 // 浏览器前进 / 后退时同步路由（仅对话页；编辑器新标签页内无导航需求）
 function onPopState() {

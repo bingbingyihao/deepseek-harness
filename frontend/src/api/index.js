@@ -76,6 +76,13 @@ export const api = {
       body: JSON.stringify({ askId, approved, alwaysAllow }),
     }),
 
+  // 「AI 解释命令」：让模型解释一条 Shell 命令（工具卡「查看完整命令」弹窗使用）
+  explainCommand: (id, command) =>
+    request(`/sessions/${id}/messages/explain-command`, {
+      method: 'POST',
+      body: JSON.stringify({ command }),
+    }),
+
   // 上下文
   getContext: (id) => request(`/sessions/${id}/context`),
   // 导入到新对话继续：把该会话的对话正文复制到新会话（原会话不变），返回新会话

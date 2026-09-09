@@ -473,19 +473,24 @@ public class ChatStreamService {
                     }
                     DeepSeekClient.ToolCallRef call = round.calls().get(i);
                     String title = toolTitle(call.name(), call.arguments());
+                    // run_command 的完整命令文本：随工具卡事件与落库下发，供前端「查看完整命令」弹窗展示
+                    String command = commandOf(call.name(), call.arguments());
 
                     // Ask 模式：写类工具执行前等用户逐次批准；拒绝/超时则跳过执行并回传拒绝原因
-                    Approval approval = askIfNeeded(run, call, title);
+                    Approval approval = askIfNeeded(run, call, title, command);
                     if (!approval.allowed()) {
                         String denied = approval.reason();
                         log.warn("会话 {} 工具被拒绝执行: {} ({}): {}", sessionId, call.name(), title, denied);
-                        sendTool(run, call.id(), call.name(), title, "denied", 0, denied);
+                        sendTool(run, call.id(), call.name(), title, "denied", 0, denied, command);
                         Map<String, Object> deniedCard = new LinkedHashMap<>();
                         deniedCard.put("id", call.id());
                         deniedCard.put("name", call.name());
                         deniedCard.put("title", title);
                         deniedCard.put("status", "denied");
                         deniedCard.put("detail", denied);
+                        if (command != null) {
+                            deniedCard.put("command", command);
+                        }
                         roundCards.add(deniedCard);
                         messageService.updateTools(processRow.getId(), fitDbText(writeJson(roundCards)));
                         // 落库 tool 结果消息并回传模型，让模型知道该调用未被批准
@@ -495,7 +500,7 @@ public class ChatStreamService {
                     }
 
                     long toolStart = System.currentTimeMillis();
-                    sendTool(run, call.id(), call.name(), title, "running", 0, null);
+                    sendTool(run, call.id(), call.name(), title, "running", 0, null, command);
 
                     ToolResult result = executeTool(call, toolContext);
                     long toolMs = System.currentTimeMillis() - toolStart;
@@ -512,7 +517,7 @@ public class ChatStreamService {
 
                     String detail = result.content() == null ? "" : result.content();
                     String duration = String.format("%.1fs", toolMs / 1000.0);
-                    sendTool(run, call.id(), call.name(), title, "done", toolMs, detail);
+                    sendTool(run, call.id(), call.name(), title, "done", toolMs, detail, command);
 
                     Map<String, Object> card = new LinkedHashMap<>();
                     card.put("id", call.id());
@@ -521,6 +526,9 @@ public class ChatStreamService {
                     card.put("status", "done");
                     card.put("duration", duration);
                     card.put("detail", detail);
+                    if (command != null) {
+                        card.put("command", command);
+                    }
                     roundCards.add(card);
                     messageService.updateTools(processRow.getId(), fitDbText(writeJson(roundCards)));
 
@@ -732,7 +740,7 @@ public class ChatStreamService {
      * 拒绝/超时返回 allowed=false（reason 供卡片与模型查看）。用户点击「停止」时，
      * cancel 会先把挂起请求按拒绝完成，此处检测到 token 已取消即抛出中断异常走收尾。
      */
-    private Approval askIfNeeded(Run run, DeepSeekClient.ToolCallRef call, String title)
+    private Approval askIfNeeded(Run run, DeepSeekClient.ToolCallRef call, String title, String command)
             throws DeepSeekClient.CancelledException {
         if (!Permissions.requiresAsk(run.effectivePermission) || run.trustWrite.get() || !isWriteClass(call)) {
             return new Approval(true, null);
@@ -740,7 +748,7 @@ public class ChatStreamService {
         long askId = run.askSeq.getAndIncrement();
         PendingAsk ask = new PendingAsk(askId);
         run.pendingAsks.put(askId, ask);
-        sendAsk(run, call.id(), call.name(), title, askId);
+        sendAsk(run, call.id(), call.name(), title, askId, command);
         try {
             boolean allowed = ask.decided.get(ASK_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             if (!allowed && run.token.isCancelled()) {
@@ -831,6 +839,20 @@ public class ChatStreamService {
         };
     }
 
+    /** 解析 run_command 的完整命令文本（非 run_command / 解析失败时返回 null）。 */
+    private String commandOf(String name, String arguments) {
+        if (!"run_command".equals(name) || arguments == null || arguments.isBlank()) {
+            return null;
+        }
+        try {
+            JsonNode node = objectMapper.readTree(arguments);
+            JsonNode command = node.get("command");
+            return command == null || command.isNull() ? null : command.asText();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     /** MCP 动态工具名的展示（去掉 mcp__{serverId}__ 前缀）。 */
     private String mcpToolDisplayName(String name) {
         String rest = name.substring("mcp__".length());
@@ -838,12 +860,17 @@ public class ChatStreamService {
         return sep > 0 ? rest.substring(sep + 2) : name;
     }
 
-    private void sendTool(Run run, String id, String name, String title, String status, long ms, String detail) {
+    private void sendTool(
+            Run run, String id, String name, String title, String status, long ms, String detail, String command) {
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("id", id == null || id.isBlank() ? UUID.randomUUID().toString() : id);
         data.put("name", name);
         data.put("title", title);
         data.put("status", status);
+        // run_command 的完整命令（供前端「查看完整命令」展示，其它工具不携带）
+        if (command != null && !command.isBlank()) {
+            data.put("command", command);
+        }
         if ("done".equals(status)) {
             data.put("duration", String.format("%.1fs", ms / 1000.0));
             data.put("detail", detail == null ? "" : detail);
@@ -854,13 +881,17 @@ public class ChatStreamService {
     }
 
     /** Ask 审批事件：同一 tool 卡先出现 "ask" 状态，用户批准/拒绝后由后续事件更新。 */
-    private void sendAsk(Run run, String id, String name, String title, long askId) {
+    private void sendAsk(Run run, String id, String name, String title, long askId, String command) {
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("id", id == null || id.isBlank() ? UUID.randomUUID().toString() : id);
         data.put("name", name);
         data.put("title", title);
         data.put("status", "ask");
         data.put("askId", askId);
+        // run_command 的完整命令：让用户在批准执行前就能看到完整命令
+        if (command != null && !command.isBlank()) {
+            data.put("command", command);
+        }
         send(run, "tool", data);
     }
 
