@@ -36,6 +36,8 @@ const sending = ref(false)
 const turnStopped = ref(false) // 本轮回合是否被用户手动停止
 const bgRunning = ref(false) // 当前会话是否仍有后台生成任务（刷新/断线重连场景）
 let bgPollTimer = null
+// 正在执行「停止后同步轮询」的会话 id：期间普通 startBgPoll 不应再叠加，避免轮询被互相覆盖
+let stopSyncSid = null
 let streamAbort = null // 当前流式请求的中断控制器（停止兜底用）
 const resumeActive = ref(false) // 是否正在通过 resume 续播某个后台生成任务
 let resumeAbort = null
@@ -116,6 +118,9 @@ watch(
 )
 
 const currentSession = computed(() => sessions.value.find((s) => s.id === sessionId.value) || null)
+// 当前会话是否处于「生成/输出中」：本端流式发送(sending)、resume 续播或后台轮询到任务时，
+// 输入框主按钮应切换为「停止」，让用户切会话回来也能随时中断后台生成
+const outputting = computed(() => sending.value || resumeActive.value || bgRunning.value)
 // 生效的工作区：仅当会话绑定了带根目录路径的工作区（无路径的旧工作区视为未绑定）
 const currentWorkspace = computed(() => {
   const wsId = currentSession.value?.workspaceId
@@ -190,6 +195,7 @@ async function loadMessages(id) {
 
 // ---------- 后台生成任务追踪：断线/刷新后的降级兜底（resume 续播不可用时轮询） ----------
 function stopBgPoll() {
+  stopSyncSid = null // 停止任意轮询即视为「停止后同步」结束
   if (bgPollTimer) {
     clearInterval(bgPollTimer)
     bgPollTimer = null
@@ -198,6 +204,8 @@ function stopBgPoll() {
 }
 
 function startBgPoll(sid) {
+  // 已有更积极的停止后同步轮询（startBgPollThenSync）在跑时，不再叠加普通轮询
+  if (stopSyncSid === sid) return
   stopBgPoll()
   if (sid !== sessionId.value) return
   const tick = async () => {
@@ -223,6 +231,36 @@ function startBgPoll(sid) {
     stopBgPoll()
   }
   bgPollTimer = setInterval(tick, 2500)
+  tick()
+}
+
+/**
+ * 停止后台生成后等待任务真正结束（较常规轮询更积极）：running 一结束就拉取最新消息，
+ * 用后端已落库的内容替换界面上的 resume 占位/部分内容，避免中断后本地占位残留。
+ */
+function startBgPollThenSync(sid) {
+  stopBgPoll()
+  if (!sid || sid !== sessionId.value) return
+  stopSyncSid = sid
+  const tick = async () => {
+    if (!bgPollTimer || resumeActive.value) return
+    if (sid !== sessionId.value || sending.value) return
+    let running = false
+    try {
+      running = !!(await api.getCurrentStatus(sid))?.running
+    } catch (e) {
+      running = false
+    }
+    if (running) {
+      bgRunning.value = true
+      return
+    }
+    // 任务已结束：拉取最新消息（含中断时已落库的内容）并刷新会话列表
+    stopBgPoll()
+    await loadMessages(sid)
+    refreshSessions()
+  }
+  bgPollTimer = setInterval(tick, 800)
   tick()
 }
 
@@ -556,6 +594,7 @@ async function onDeleteSession(id) {
     return
   }
   showMessage(`已删除会话「${session?.title || '新会话'}」`)
+  composerEl.value?.discardDraft(id)
   if (id === sessionId.value) resetToEmpty()
   await refreshSessions()
   await refreshWorkspaces() // 工作区随会话清理
@@ -619,6 +658,7 @@ async function onDeleteSessions(ids) {
     showMessage(`删除失败：${e.message}`, 'error')
     return
   }
+  ids.forEach((id) => composerEl.value?.discardDraft(id))
   showMessage(`已删除 ${ids.length} 个会话`)
   if (ids.includes(sessionId.value)) resetToEmpty()
   await refreshSessions()
@@ -789,26 +829,44 @@ async function onSend(text) {
   }
 }
 
-/** 用户点击「停止」：通知后端中断生成，本地立即结束占位消息。 */
+/** 用户点击「停止」：通知后端中断生成，本地立即结束占位消息。
+ *  覆盖三种“输出中”形态：本端流式发送(sending)、resume 续播(resumeActive)、后台轮询(bgRunning)。 */
 function onStop() {
-  if (!sending.value) return
+  const sid = sessionId.value
+  if (!sending.value && !resumeActive.value && !bgRunning.value) return
   turnStopped.value = true
+  // 本地占位消息立即呈现“已停止”，不等后端
   const cur = messageList.value.find((m) => m.streaming)
   if (cur) {
     cur.streaming = false
     cur.stopped = true
   }
-  if (sessionId.value) {
-    api.stopChat(sessionId.value).catch((e) => {
-      console.warn('stopChat failed:', e)
-    })
-    // 兜底：后端迟迟未结束（如服务不可达）时，本地断开流式读取
-    clearStopFallback()
-    stopFallbackTimer = setTimeout(() => {
-      stopFallbackTimer = null
-      if (sending.value) streamAbort?.abort()
-    }, 3000)
+  clearStopFallback()
+  if (!sid) {
+    // 极窄兜底：无会话却仍在本端发送中（理论不出现），直接断开本地流
+    streamAbort?.abort()
+    sending.value = false
+    return
   }
+  // 通知后端中断（后台 run 线程收尾时会落库已产生的部分内容）
+  api.stopChat(sid).catch((e) => {
+    console.warn('stopChat failed:', e)
+  })
+  if (resumeActive.value) {
+    // 续播中：立即断开本地续播连接，随后轮询等待任务结束并自动拉取最新消息对齐
+    stopResume()
+    startBgPollThenSync(sid)
+    return
+  }
+  if (bgRunning.value) {
+    // 后台轮询态：现有轮询会等到任务结束后自动 loadMessages 收尾，无需额外处理
+    return
+  }
+  // 本端流式发送中：兜底，后端迟迟未结束（如服务不可达）时本地断开流式读取
+  stopFallbackTimer = setTimeout(() => {
+    stopFallbackTimer = null
+    if (sending.value) streamAbort?.abort()
+  }, 3000)
 }
 
 /** Ask 权限：处理工具卡上的一次审批（允许/拒绝，可勾选「本次任务都允许」）。 */
@@ -947,7 +1005,7 @@ onBeforeUnmount(() => {
       </div>
       <Composer
         ref="composerEl"
-        :sending="sending"
+        :sending="outputting"
         :session-id="sessionId"
         :needs-folder="needsFolder"
         :folder-path="folderPath"

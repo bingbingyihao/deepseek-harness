@@ -8,12 +8,7 @@ import com.deepseek.harness.business.pojo.vo.MessageVO;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
-import java.util.ArrayList;
-import java.util.HashSet;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.Set;
+import java.util.*;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -113,7 +108,7 @@ public class MessageService {
     public void updateTools(Long id, String tools) {
         ChatMessage message = new ChatMessage();
         message.setId(id);
-        message.setTools(tools);
+        message.setTools(Objects.requireNonNullElse(tools, ""));
         messageMapper.updateById(message);
     }
 

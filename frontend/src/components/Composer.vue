@@ -27,6 +27,34 @@ const input = ref('')
 const attachments = ref([])
 const context = ref({ used: 0, total: 1000 })
 
+// ---------- 会话输入草稿：按会话维度持久化到 localStorage，切换/刷新会话时各自恢复 ----------
+const DRAFT_PREFIX = 'dsw-composer-draft:'
+// 空会话（新会话草稿，sessionId 为空）使用的固定槽位
+const DRAFT_EMPTY_KEY = '__empty__'
+function draftKeyOf(sessionId) {
+  const key = sessionId == null || sessionId === '' ? DRAFT_EMPTY_KEY : String(sessionId)
+  return `${DRAFT_PREFIX}${key}`
+}
+function loadDraft(sessionId) {
+  try {
+    return localStorage.getItem(draftKeyOf(sessionId)) || ''
+  } catch {
+    return ''
+  }
+}
+function saveDraft(sessionId, text) {
+  try {
+    const key = draftKeyOf(sessionId)
+    if (text) localStorage.setItem(key, text)
+    else localStorage.removeItem(key)
+  } catch {
+    /* 存储不可用（隐私模式等）时忽略 */
+  }
+}
+
+// 当前输入内容“归属”的会话：实时保存一律写到该槽，避免切会话瞬间把旧文本误存到新会话
+let inputOwnerSid = null
+
 // 上下文占用达到该比例（%）时提示「导入到新对话继续」，不再自动压缩历史
 const CONTEXT_HANDOFF_PCT = 80
 const handoffDismissedFor = ref(null)
@@ -69,6 +97,11 @@ function absUrl(u) {
   return new URL(u, window.location.origin).href
 }
 
+// 输入内容实时保存到“当前归属会话”草稿槽位（发送后 input 被清空，重进该会话时输入框保持为空）
+watch(input, (value) => {
+  if (inputOwnerSid !== undefined) saveDraft(inputOwnerSid, value)
+})
+
 async function loadContext(id) {
   if (!id) return
   try {
@@ -81,7 +114,17 @@ async function loadContext(id) {
 
 watch(
   () => props.sessionId,
-  (id) => loadContext(id),
+  (newId, oldId) => {
+    // 会话切换/新建：先把上一会话的输入草稿落盘，再恢复目标会话草稿，清空不跨会话的附件预览
+    if (newId !== oldId) {
+      saveDraft(oldId, input.value)
+      // 先更新“归属会话”再写入草稿，input 的实时保存 watcher 不会写错槽位
+      inputOwnerSid = newId
+      input.value = loadDraft(newId)
+      attachments.value = []
+    }
+    loadContext(newId)
+  },
   { immediate: true }
 )
 
@@ -240,7 +283,12 @@ function refreshContext() {
   loadContext(props.sessionId)
 }
 
-defineExpose({ refreshContext })
+/** 删除会话后清理其保存在 localStorage 的输入草稿。 */
+function discardDraft(sessionId) {
+  saveDraft(sessionId, '')
+}
+
+defineExpose({ refreshContext, discardDraft })
 
 function formatSize(bytes) {
   if (bytes < 1024) return bytes + ' B'
