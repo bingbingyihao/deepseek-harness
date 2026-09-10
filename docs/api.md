@@ -428,6 +428,9 @@ data: {"text":"优化"}
 - `GET|POST /api/v1/settings/mcp-servers`，`PATCH|DELETE /api/v1/settings/mcp-servers/{id}`
   （env/headers 不回传明文，仅标记 `envConfigured` / `headersConfigured`）
 - `GET|POST /api/v1/settings/skills`，`PATCH|DELETE /api/v1/settings/skills/{id}`
+  注意：mcp-servers 与 skills 的请求体直接绑定实体（`enabled` 为 `Integer` 0/1），
+  仅接受 `0` / `1`；传 `true` / `false` 会被 Jackson 判为类型不匹配（HTTP 400）。
+  providers 与 object-storage 走 `Boolean` 字段的专用 DTO，可直接传布尔值。
 - `GET /api/v1/settings/object-storage`，`PUT /api/v1/settings/object-storage`
   （accessKey/secretKey 仅标记 `accessKeyConfigured` / `secretKeyConfigured`）
 

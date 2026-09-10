@@ -339,7 +339,7 @@ async function saveMcp() {
 
 async function toggleMcpEnabled(row) {
   try {
-    await api.updateMcpServer(row.id, { enabled: !row.enabled })
+    await api.updateMcpServer(row.id, { enabled: row.enabled ? 0 : 1 })
     await loadMcp()
   } catch (e) {
     showMessage(e.message, 'error')
@@ -413,7 +413,8 @@ async function saveSkill() {
 
 async function toggleSkillEnabled(row) {
   try {
-    await api.updateSkill(row.id, { enabled: !row.enabled })
+    // enabled 走 Skill 实体直收（Integer），必须传 0/1：传 boolean 会被 Jackson 拒为 400
+    await api.updateSkill(row.id, { enabled: row.enabled ? 0 : 1 })
     await loadSkills()
   } catch (e) {
     showMessage(e.message, 'error')
