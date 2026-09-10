@@ -20,8 +20,12 @@ const props = defineProps({
   folderPath: { type: String, default: '' },
   // 是否允许更换文件夹（仅“已选未绑定”状态）
   folderChangeable: { type: Boolean, default: false },
+  // 是否正在压缩上下文（App 侧请求中）：压缩按钮显示进度并禁用
+  compressing: { type: Boolean, default: false },
+  // 压缩点之后是否还有新对话内容（没有时可压缩按钮置灰，避免白点一次）
+  compressable: { type: Boolean, default: true },
 })
-const emit = defineEmits(['send', 'stop', 'pick-folder', 'handoff'])
+const emit = defineEmits(['send', 'stop', 'pick-folder', 'handoff', 'compress'])
 
 const input = ref('')
 const attachments = ref([])
@@ -95,6 +99,27 @@ const contextNearFull = computed(() => contextPct.value >= CONTEXT_HANDOFF_PCT)
 const showHandoffTip = computed(
   () => contextNearFull.value && !!props.sessionId && handoffDismissedFor.value !== props.sessionId
 )
+
+// ---------- 手动压缩上下文：不等 80%，只要上下文里还有对话内容就能压缩 ----------
+/** 是否可压缩：有会话、未在生成/压缩中，且当前上下文里有内容。 */
+const canCompress = computed(
+  () =>
+    !!props.sessionId &&
+    !props.sending &&
+    !props.compressing &&
+    props.compressable &&
+    context.value.used > 0
+)
+
+/** 压缩按钮提示：说明当前状态与压缩后的效果。 */
+const compressTitle = computed(() => {
+  if (!props.sessionId) return '新会话还没有可压缩的对话内容'
+  if (props.sending) return '生成中，完成或停止后才能压缩上下文'
+  if (props.compressing) return '正在压缩上下文…'
+  if (!props.compressable) return '上次压缩之后还没有新对话，无需再次压缩'
+  if (context.value.used <= 0) return '当前上下文为空，无需压缩'
+  return `压缩上下文：把已有对话汇总成摘要，之后每轮的输入 token 更少（当前 ${context.value.used}k / ${context.value.total}k）`
+})
 
 function dismissHandoffTip() {
   handoffDismissedFor.value = props.sessionId
@@ -391,11 +416,16 @@ function formatSize(bytes) {
       <!-- 上下文接近上限：提示导入到新对话继续（不压缩、不丢弃原会话） -->
       <transition name="menu">
         <div v-if="showHandoffTip" class="context-handoff">
-          <AppIcon name="sparkles" :size="14" />
-          <span class="context-handoff-text">
-            上下文已用 {{ contextPct }}%（{{ context.used }}k / {{ context.total }}k）。
-            导入到新对话继续可只带走对话正文，之后每轮的输入 token 会明显更少。
-          </span>
+          <AppIcon name="sparkles" :size="15" class="context-handoff-icon" />
+          <div class="context-handoff-main">
+            <p class="context-handoff-title">
+              上下文已用 <b>{{ contextPct }}%</b>（{{ context.used }}k / {{ context.total }}k）
+            </p>
+            <p class="context-handoff-desc">
+              导入到新对话继续可只带走对话正文，之后每轮的输入 token 会明显更少；
+              也可以直接用下方「压缩」把已有对话汇总成摘要。
+            </p>
+          </div>
           <button
             class="context-handoff-btn"
             :disabled="sending"
@@ -405,7 +435,7 @@ function formatSize(bytes) {
             导入到新对话继续
           </button>
           <button class="context-handoff-close" title="本会话不再提示" @click="dismissHandoffTip">
-            <AppIcon name="x" :size="12" />
+            <AppIcon name="x" :size="13" />
           </button>
         </div>
       </transition>
@@ -465,7 +495,7 @@ function formatSize(bytes) {
           <div
             class="context-bar"
             :class="{ 'context-near-full': contextNearFull }"
-            :title="`上下文占用 ${context.used}k / ${context.total}k tokens（达 ${CONTEXT_HANDOFF_PCT}% 提示导入到新对话继续）`"
+            :title="`上下文占用 ${context.used}k / ${context.total}k tokens（达 ${CONTEXT_HANDOFF_PCT}% 会提示导入到新对话继续；也可随时点右侧「压缩」把历史汇总为摘要）`"
           >
             <span class="context-label">上下文</span>
             <div class="context-track">
@@ -473,6 +503,19 @@ function formatSize(bytes) {
             </div>
             <span class="context-pct">{{ contextPct }}%</span>
           </div>
+
+          <!-- 手动压缩上下文：不限占用率，用户可随时把已有对话汇总为摘要、释放上下文 -->
+          <button
+            class="compress-btn"
+            :class="{ busy: compressing }"
+            :title="compressTitle"
+            :disabled="!canCompress"
+            @click="emit('compress')"
+          >
+            <span v-if="compressing" class="mini-spinner"></span>
+            <AppIcon v-else name="box-package" :size="13" />
+            <span class="compress-btn-text">{{ compressing ? '压缩中…' : '压缩' }}</span>
+          </button>
 
           <button
             class="send-btn"
@@ -802,29 +845,56 @@ a.attachment-name:hover {
   color: var(--dsw-amber);
 }
 
-/* 「导入到新对话继续」提示条 */
+/* 「导入到新对话继续」提示条：与上方内容留出间距，标题 + 说明两行排布 */
 .context-handoff {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  margin: 0 14px 6px;
-  padding: 7px 8px 7px 10px;
-  border-radius: var(--dsw-radius-md);
+  align-items: flex-start;
+  gap: 10px;
+  margin: 12px 14px 2px;
+  padding: 10px 12px;
+  border: 1px solid rgba(240, 178, 63, 0.26);
+  border-radius: var(--dsw-radius-lg);
   background: var(--dsw-amber-soft);
   color: var(--dsw-amber);
   font-size: 12px;
-  line-height: 1.5;
+  line-height: 1.55;
 }
 
-.context-handoff-text {
+.context-handoff-icon {
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.context-handoff-main {
   flex: 1;
   min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.context-handoff-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--dsw-amber);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.context-handoff-title b {
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.context-handoff-desc {
   color: var(--dsw-text-2);
 }
 
 .context-handoff-btn {
   flex-shrink: 0;
-  padding: 4px 10px;
+  align-self: center;
+  padding: 5px 12px;
   border: 1px solid var(--dsw-border-accent);
   border-radius: var(--dsw-radius-pill);
   background: var(--dsw-accent-soft);
@@ -846,12 +916,54 @@ a.attachment-name:hover {
 
 .context-handoff-close {
   flex-shrink: 0;
+  align-self: center;
   display: inline-flex;
+  padding: 2px;
   color: var(--dsw-text-3);
 }
 
 .context-handoff-close:hover {
   color: var(--dsw-text-1);
+}
+
+/* 手动压缩上下文按钮（工具条右侧、发送按钮之前） */
+.compress-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--dsw-border);
+  border-radius: var(--dsw-radius-pill);
+  background: var(--dsw-bg-surface);
+  color: var(--dsw-text-2);
+  font-size: 12px;
+  white-space: nowrap;
+  transition:
+    background 0.15s,
+    border-color 0.15s,
+    color 0.15s;
+}
+
+.compress-btn:hover:not(:disabled) {
+  background: var(--dsw-bg-hover);
+  border-color: var(--dsw-border-accent);
+  color: var(--dsw-accent-hover);
+}
+
+.compress-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.compress-btn.busy {
+  color: var(--dsw-accent-hover);
+  border-color: var(--dsw-border-accent);
+}
+
+.compress-btn-text {
+  line-height: 1;
 }
 
 /* 发送按钮 */

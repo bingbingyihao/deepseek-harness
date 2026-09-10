@@ -271,17 +271,67 @@ for (const s of sessions) {
   if (!messagesBySession[s.id]) messagesBySession[s.id] = []
 }
 
-// ---------- 上下文占用（按会话内消息字符数估算，与后端口径一致：2 字符 ≈ 1 token）----------
+// ---------- 上下文占用（按会话内字符数估算，与后端口径一致：2 字符 ≈ 1 token）----------
+/** 最近一次压缩点（role=summary）的下标；从未压缩过时为 -1。 */
+const lastSummaryIndex = (msgs) => {
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    if (msgs[i].role === 'summary') return i
+  }
+  return -1
+}
+
 export const getContext = (sessionId) => {
   const msgs = messagesBySession[sessionId] || []
   let chars = 0
-  for (const m of msgs) {
+  // 只统计当前上下文：最近一次压缩点（含摘要本身）之后的内容（与后端一致）
+  for (let i = Math.max(lastSummaryIndex(msgs), 0); i < msgs.length; i++) {
+    const m = msgs[i]
     chars += (m.content || '').length
     if (m.reasoning) chars += JSON.stringify(m.reasoning).length
     if (m.tools) chars += JSON.stringify(m.tools).length
   }
   const used = Math.round((chars / 2 / 1000) * 10) / 10
   return { used, total: 1000 }
+}
+
+/**
+ * 手动压缩上下文（对应后端 ContextCompressService，mock 下用对话要点拼一份摘要演示形态）：
+ * 摘要作为新的压缩点落库，之后的模型上下文只包含该摘要与压缩点之后的新消息。
+ */
+export const compressSession = (id) => {
+  const session = getSession(id)
+  if (!session) return null
+  const msgs = messagesBySession[id] || []
+  const context = msgs.slice(Math.max(lastSummaryIndex(msgs), 0))
+  const covered = context.filter((m) => m.role !== 'summary').length
+  if (!covered) return { error: '当前会话还没有可压缩的对话内容' }
+  const beforeK = getContext(id).used
+
+  const asked = context
+    .filter((m) => m.role === 'user')
+    .map((m) => `- ${(m.content || '').trim().split('\n')[0].slice(0, 60)}`)
+  const summary = [
+    '### 用户目标与需求',
+    ...(asked.length ? asked : ['- （无）']),
+    '',
+    '### 已完成的进展',
+    `- 共汇总 ${covered} 条消息（mock 摘要，仅用于演示压缩后的上下文形态）`,
+    '',
+    '### 后续待办',
+    '- 继续在下方输入指令；模型只携带本摘要与压缩点之后的新消息',
+  ].join('\n')
+  const afterK = Math.round((summary.length / 2 / 1000) * 10) / 10
+
+  msgs.push({
+    id: nextId('m'),
+    role: 'summary',
+    time: hhmm(0),
+    content: summary,
+    stats: { messages: covered, beforeK, afterK },
+  })
+  session.updatedAt = iso(0)
+  session.time = '刚刚'
+  return getContext(id)
 }
 
 // ---------- 配置 ----------

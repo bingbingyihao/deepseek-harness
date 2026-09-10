@@ -17,6 +17,21 @@ const feedback = ref(null) // 'up' | 'down' | null
 const isUser = computed(() => props.message.role === 'user')
 const html = computed(() => renderMarkdown(props.message.content))
 
+// ---------- 上下文压缩点（role=summary）：展示为「上下文已压缩」卡片 ----------
+const isSummary = computed(() => props.message.role === 'summary')
+const summaryOpen = ref(false) // 默认收起，避免长摘要占满一屏
+/** 卡片右侧元信息：压缩前/后占用 + 汇总条数 + 时间（缺项自动省略）。 */
+const summaryMeta = computed(() => {
+  const stats = props.message.stats || {}
+  const parts = []
+  if (typeof stats.beforeK === 'number' && typeof stats.afterK === 'number') {
+    parts.push(`占用 ${stats.beforeK}k → ${stats.afterK}k`)
+  }
+  if (stats.messages) parts.push(`汇总 ${stats.messages} 条消息`)
+  if (props.message.time) parts.push(props.message.time)
+  return parts.join(' · ')
+})
+
 // 单轮思考行（新过程行：reasoning 仅存本轮的 summary+steps）
 const reasoningDetailLines = computed(() => {
   const r = props.message.reasoning
@@ -145,11 +160,32 @@ async function onCopyMessage() {
     class="message"
     :class="[
       isUser ? 'message-user' : 'message-assistant',
-      { 'message-grouped': !isUser && !showHead },
+      { 'message-grouped': !isUser && !showHead, 'message-summary': isSummary },
     ]"
   >
+    <!-- ===== 上下文压缩摘要（role=summary）：模型上下文的新起点 ===== -->
+    <template v-if="isSummary">
+      <div class="summary-card">
+        <button class="summary-head" @click="summaryOpen = !summaryOpen">
+          <span class="summary-icon"><AppIcon name="box-package" :size="14" /></span>
+          <span class="summary-title">上下文已压缩</span>
+          <span class="summary-meta">{{ summaryMeta }}</span>
+          <span class="summary-toggle" :title="summaryOpen ? '收起摘要' : '查看摘要'">
+            <AppIcon :name="summaryOpen ? 'chevron-up' : 'chevron-down'" :size="14" />
+          </span>
+        </button>
+        <div v-show="summaryOpen" class="summary-body">
+          <p class="summary-hint">
+            更早的对话已汇总为下面的摘要：后续对话只携带这份摘要与新消息（原始记录仍保留在上方，可回看）。
+          </p>
+          <!-- eslint-disable-next-line vue/no-v-html -->
+          <div class="md" @click="onContentClick" v-html="html"></div>
+        </div>
+      </div>
+    </template>
+
     <!-- ===== 用户消息 ===== -->
-    <template v-if="isUser">
+    <template v-else-if="isUser">
       <div class="user-bubble">
         <span class="user-avatar"><AppIcon name="user" :size="15" /></span>
         <div class="user-content">{{ message.content }}</div>
@@ -325,6 +361,76 @@ async function onCopyMessage() {
     opacity: 1;
     transform: none;
   }
+}
+
+/* ===== 上下文压缩摘要卡片（role=summary） ===== */
+.message.message-summary {
+  padding: 14px 0;
+}
+
+.summary-card {
+  border: 1px solid var(--dsw-border);
+  border-left: 3px solid var(--dsw-amber);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-bg-surface);
+  overflow: hidden;
+}
+
+.summary-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 12px;
+  text-align: left;
+  transition: background 0.13s;
+}
+
+.summary-head:hover {
+  background: var(--dsw-bg-hover);
+}
+
+.summary-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--dsw-amber);
+  flex-shrink: 0;
+}
+
+.summary-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--dsw-text-1);
+  flex-shrink: 0;
+}
+
+.summary-meta {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--dsw-text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.summary-toggle {
+  display: inline-flex;
+  color: var(--dsw-text-3);
+  flex-shrink: 0;
+}
+
+.summary-body {
+  padding: 2px 14px 12px;
+  border-top: 1px solid var(--dsw-border);
+}
+
+.summary-hint {
+  margin: 10px 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--dsw-text-3);
 }
 
 /* ===== 用户消息 ===== */

@@ -81,7 +81,7 @@ interface MessageStats {
 // 消息
 interface Message {
   id: string
-  role: 'user' | 'assistant'
+  role: 'user' | 'assistant' | 'summary' // summary=上下文压缩点（承载压缩摘要，见「压缩上下文」）
   time: string       // HH:mm 展示用
   model?: string     // assistant 消息：使用的模型
   content: string
@@ -307,6 +307,28 @@ data: {"text":"优化"}
 
 响应 `data`：`ContextInfo`（如 `{ "used": 18.5, "total": 128 }`，单位 k tokens）
 
+> `used` 只统计「当前上下文」：最近一次压缩点（`role=summary` 的消息）及其之后的内容。
+> 已被压缩掉的原文仍保留在记录里（`GET /messages` 可见），但不再计入占用、也不发给模型。
+
+### 压缩上下文（手动触发）
+
+`POST /api/v1/sessions/:id/context/compress`
+
+把当前上下文里的对话（用户提问、助手回复、工具动作脉络）交给当前生效模型汇总成一条
+**压缩摘要**，并以 `role=summary` 落库为新的「压缩点」：
+
+- 之后发给模型的历史 = 一条系统提示（摘要正文）+ 压缩点之后的新消息，每轮的输入 token 明显更少；
+- 原会话与全部历史消息保持不变，前端把该行展示为「上下文已压缩」卡片（可展开查看摘要）；
+- **不限占用率**：只要上下文里还有对话内容，用户在任意占用率下都能触发（80% 只影响提示条，不限制该接口）；
+- 会话正在生成（`GET /messages/current` 为 `true`）时返回 409；没有可压缩内容时返回 400。
+
+响应 `data`：压缩后的 `ContextInfo`（前端据此立即刷新占用条）。摘要行的 `stats`：
+
+| 字段 | 说明 |
+| --- | --- |
+| `messages` | 本次汇总的历史消息条数 |
+| `beforeK` / `afterK` | 压缩前 / 压缩后的上下文占用（k tokens） |
+
 ---
 
 ## 配置
@@ -400,6 +422,14 @@ data: {"text":"优化"}
 
 响应 `data`：`{ used: 12.3, total: 128 }`（单位 k tokens；`total` 取当前生效模型的
 `context_window`，未配置默认 128）。
+
+### 压缩上下文（手动触发）
+
+`POST /api/v1/sessions/{sessionId}/context/compress`
+
+把当前上下文汇总成一条摘要并落库为新的压缩点（`role=summary`），之后模型只携带该摘要与
+压缩点之后的新消息；**不限占用率**，用户可随时手动触发（详见「上下文」章节）。
+响应 `data`：压缩后的 `ContextInfo`。
 
 ### 文件编辑器（本地文件夹只读/编辑，受本地访问边界约束）
 

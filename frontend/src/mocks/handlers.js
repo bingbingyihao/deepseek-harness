@@ -208,6 +208,15 @@ export const handlers = [
     return ok(db.getContext(params.id))
   }),
 
+  // 手动压缩上下文（不限占用率：未达 80% 也可触发）
+  http.post(`${BASE}/sessions/:id/context/compress`, async ({ params }) => {
+    await delay(600)
+    const res = db.compressSession(params.id)
+    if (!res) return fail('会话不存在')
+    if (res.error) return fail(res.error, 400)
+    return ok(res)
+  }),
+
   // ---------- 配置 ----------
   http.get(`${BASE}/config`, async () => {
     await delay(120)

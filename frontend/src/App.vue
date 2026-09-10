@@ -48,6 +48,7 @@ let stopFallbackTimer = null
 const pickerOpen = ref(false) // 文件夹选择器（新会话选择工作区用）
 const pendingPath = ref('') // 已选但尚未绑定到会话的文件夹路径
 const settingsOpen = ref(false) // 设置弹窗（右上角设置按钮）
+const compressing = ref(false) // 上下文压缩请求中（Composer 的「压缩」按钮显示进度）
 
 // ---------- 滚动策略：仅“钉在底部”时才自动跟随；用户一旦上滑立即释放，避免和 AI 输出抢滚动条 ----------
 const FOLLOW_PX = 24 // 距底部 ≤ 此值视为钉在底部（新内容自动跟随）
@@ -121,6 +122,12 @@ const currentSession = computed(() => sessions.value.find((s) => s.id === sessio
 // 当前会话是否处于「生成/输出中」：本端流式发送(sending)、resume 续播或后台轮询到任务时，
 // 输入框主按钮应切换为「停止」，让用户切会话回来也能随时中断后台生成
 const outputting = computed(() => sending.value || resumeActive.value || bgRunning.value)
+// 压缩点之后是否还有新对话：最后一条是压缩摘要时说明没有新内容（避免白点一次「压缩」）
+const hasCompressibleContext = computed(() => {
+  const list = messageList.value
+  if (!list.length) return true // 消息未加载完：交由后端判断
+  return list[list.length - 1].role !== 'summary'
+})
 // 生效的工作区：仅当会话绑定了带根目录路径的工作区（无路径的旧工作区视为未绑定）
 const currentWorkspace = computed(() => {
   const wsId = currentSession.value?.workspaceId
@@ -491,6 +498,26 @@ async function refreshSessions() {
   }
 }
 
+/**
+ * 按后端同样的规则生成标题（首行、最多 20 字）：用于发送瞬间即时更新侧栏标题，
+ * 不必等这一轮回复结束（后端在收到消息时就已完成命名，见 SessionService#onMessage）。
+ */
+function summarizeTitle(text) {
+  const firstLine = String(text || '')
+    .split('\n')[0]
+    .trim()
+  if (!firstLine) return ''
+  return firstLine.length > 20 ? firstLine.slice(0, 20) + '…' : firstLine
+}
+
+/** 未命名会话在用户发出第一条消息时本地即时命名；服务端标题随后拉取回来时与之相同。 */
+function applyLocalTitle(id, text) {
+  const session = sessions.value.find((s) => s.id === id)
+  if (!session || (session.title && session.title !== '新会话')) return
+  const title = summarizeTitle(text)
+  if (title) session.title = title
+}
+
 /** 回复结束后用服务端落库的消息替换本地占位：过程式行（思考/播报/工具逐轮）以真实顺序展示。 */
 async function syncMessagesToServer(sid) {
   if (!sid || sid !== sessionId.value) return
@@ -627,6 +654,29 @@ async function onClearMessages() {
 }
 
 /**
+ * 手动压缩上下文：不限占用率，用户点「压缩」即把当前上下文里的对话汇总成一条摘要。
+ *
+ * 后端会把摘要落库为会话的压缩点（role=summary），之后模型只看到摘要 + 新消息，
+ * 原会话与全部历史记录保持不变（摘要卡片会出现在记录中，可展开查看）。
+ */
+async function onCompress() {
+  const sid = sessionId.value
+  if (!sid || compressing.value || outputting.value) return
+  compressing.value = true
+  try {
+    const res = await api.compressContext(sid)
+    await loadMessages(sid) // 重新拉取：压缩摘要以卡片形式出现在记录中
+    composerEl.value?.refreshContext()
+    showMessage(`上下文已压缩：当前占用 ${res?.used ?? 0}k / ${res?.total ?? 0}k tokens`)
+  } catch (e) {
+    console.warn('compressContext failed:', e)
+    showMessage(`压缩失败：${e.message}`, 'error')
+  } finally {
+    compressing.value = false
+  }
+}
+
+/**
  * 导入到新对话继续：上下文接近上限时开一个新会话接着聊。
  *
  * 后端只把「对话正文」（用户提问 + 最终回复）复制过去，思考过程与工具调用结果不带，
@@ -737,6 +787,10 @@ async function onSend(text) {
   messageList.value.push({ id: `u-${Date.now()}-${seq}`, role: 'user', time, content: text })
   scrollToBottom()
 
+  // 侧栏标题即时更新：未命名会话先按首条消息在本地命名（与后端同一规则），
+  // 首个 SSE 事件到达后再拉一次服务端标题与活跃时间，不必等这一轮回复结束
+  applyLocalTitle(id, text)
+
   // 创建助手占位消息，随 SSE 事件增量更新
   const assistant = reactive({
     id: `a-${Date.now()}-${seq}`,
@@ -755,6 +809,13 @@ async function onSend(text) {
   const ac = new AbortController()
   streamAbort = ac
   let settledBy = '' // 收到 done/stopped 事件时记录，决定结束后是否用服务端消息替换占位
+  let sideSynced = false // 首个事件到达时同步一次侧栏（标题/排序），而不是等回复结束
+  /** 首个 SSE 事件到达即拉取会话列表：此时用户消息已落库、标题已由后端命名。 */
+  const syncSidebarEarly = () => {
+    if (sideSynced) return
+    sideSynced = true
+    refreshSessions()
+  }
 
   try {
     await streamChat(
@@ -762,6 +823,7 @@ async function onSend(text) {
       text,
       {
         round_start: () => {
+          syncSidebarEarly()
           beginStreamRound(assistant)
         },
         reasoning_start: (d) => {
@@ -820,6 +882,8 @@ async function onSend(text) {
       assistant.content += `\n\n> 发送失败：${e.message}`
       composerEl.value?.refreshContext()
     }
+    // 发送失败（如会话已存在生成任务）：拉回服务端状态，避免本地即时标题残留
+    refreshSessions()
   } finally {
     clearStopFallback()
     if (seq === sendSeq) {
@@ -1006,6 +1070,8 @@ onBeforeUnmount(() => {
       <Composer
         ref="composerEl"
         :sending="outputting"
+        :compressing="compressing"
+        :compressable="hasCompressibleContext"
         :session-id="sessionId"
         :needs-folder="needsFolder"
         :folder-path="folderPath"
@@ -1014,6 +1080,7 @@ onBeforeUnmount(() => {
         @stop="onStop"
         @pick-folder="onOpenPicker"
         @handoff="onHandoff"
+        @compress="onCompress"
       />
     </main>
     <DirectoryPicker v-model="pickerOpen" @select="onFolderPick" />

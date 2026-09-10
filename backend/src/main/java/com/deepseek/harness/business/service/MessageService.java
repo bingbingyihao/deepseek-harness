@@ -35,6 +35,17 @@ public class MessageService {
 
     private static final String TRUNC_SUFFIX = "\n…（内容过长，已截断）";
 
+    /**
+     * 上下文压缩点：role=summary 的消息既标记压缩位置，也承载压缩摘要正文。
+     *
+     * <p>该消息之后（含自身）的消息才是模型当前上下文；更早的原文仍保留在记录中供用户回看，
+     * 但不再发给模型（见 {@link #buildLlmMessages}）。
+     */
+    public static final String ROLE_SUMMARY = "summary";
+
+    /** 压缩摘要注入模型上下文时的引导语。 */
+    private static final String SUMMARY_PREFIX = "以下是此前对话的压缩摘要（更早的原文已不在上下文中，若摘要信息不足请向用户确认）：\n";
+
     private final MessageMapper messageMapper;
     private final ObjectMapper objectMapper;
     private final ProviderService providerService;
@@ -42,13 +53,18 @@ public class MessageService {
     /**
      * 会话消息列表（按发送顺序）。过程式展示下除 user / 最终 assistant 外，
      * 还会返回「携带工具调用的 assistant 过程行」（其中的播报文字/思考/工具卡按轮次落库）。
-     * 仅 tool 结果行与「纯工具调用且无任何可见内容」的中间行不返回。
+     * 仅 tool 结果行与「纯工具调用且无任何可见内容」的中间行不返回；压缩点（role=summary）一并返回，
+     * 供前端以「上下文已压缩」卡片展示摘要。
      */
     public List<MessageVO> listBySession(Long sessionId) {
         return messageMapper
                 .selectList(new LambdaQueryWrapper<ChatMessage>()
                         .eq(ChatMessage::getSessionId, sessionId)
-                        .and(w -> w.eq(ChatMessage::getRole, "user").or(q -> q.eq(ChatMessage::getRole, "assistant")))
+                        .and(w -> w.eq(ChatMessage::getRole, "user")
+                                .or()
+                                .eq(ChatMessage::getRole, "assistant")
+                                .or()
+                                .eq(ChatMessage::getRole, ROLE_SUMMARY))
                         .orderByAsc(ChatMessage::getId))
                 .stream()
                 .filter(this::isDisplayable)
@@ -115,14 +131,18 @@ public class MessageService {
     /**
      * 上下文占用估算（单位 k tokens）。
      *
-     * <p>按会话内全部消息（正文 + 思考过程 + 工具调用）的字符数估算 token 数，
+     * <p>按当前上下文内的消息（正文 + 思考过程 + 工具调用；已压缩的更早原文不再计入）的字符数估算 token 数，
      * 中英文混排按 2 字符 ≈ 1 token 取整；总量上限取当前生效模型的上下文窗口（未配置则按默认 1000k）。
      */
     public ContextVO getContext(Long sessionId) {
-        List<ChatMessage> messages = messageMapper.selectList(
-                new LambdaQueryWrapper<ChatMessage>().eq(ChatMessage::getSessionId, sessionId));
+        List<ChatMessage> messages = messageMapper.selectList(new LambdaQueryWrapper<ChatMessage>()
+                .eq(ChatMessage::getSessionId, sessionId)
+                .orderByAsc(ChatMessage::getId));
         long chars = 0;
-        for (ChatMessage m : messages) {
+        // 只统计「当前上下文」内的消息：最近一次压缩点（含摘要本身）之后的内容，
+        // 已压缩的更早原文不再进入模型上下文，因此不计入占用
+        for (int i = contextStartIndex(messages); i < messages.size(); i++) {
+            ChatMessage m = messages.get(i);
             chars += len(m.getContent());
             chars += len(m.getReasoning());
             chars += len(m.getTools());
@@ -154,7 +174,16 @@ public class MessageService {
         List<Map<String, Object>> messages = new ArrayList<>();
         messages.add(Map.of("role", "system", "content", SYSTEM_PROMPT));
 
-        int start = historyStartIndex(history);
+        // 最近一次压缩点之后才是模型可见的历史；压缩摘要以 system 提示注入，原文不再发送
+        int summaryIdx = lastSummaryIndex(history);
+        if (summaryIdx >= 0) {
+            messages.add(Map.of(
+                    "role",
+                    "system",
+                    "content",
+                    SUMMARY_PREFIX + history.get(summaryIdx).getContent()));
+        }
+        int start = historyStartIndex(history, summaryIdx + 1);
         for (int i = start; i < history.size(); i++) {
             ChatMessage m = history.get(i);
             switch (m.getRole() == null ? "" : m.getRole()) {
@@ -192,15 +221,17 @@ public class MessageService {
      * 历史预算（见 {@link ProviderService#historyBudgetTokens}）；起始点对齐到 user 消息，
      * 避免从工具调用中间截断。
      */
-    private int historyStartIndex(List<ChatMessage> history) {
+    private int historyStartIndex(List<ChatMessage> history, int from) {
         int n = history.size();
         if (n == 0) {
             return 0;
         }
+        // 压缩点之后的（索引 ≥ from 的）消息才是候选历史
+        int min = Math.max(0, Math.min(from, n));
         long budgetChars = (long) providerService.historyBudgetTokens() * 2;
         long used = 0;
         int start = n;
-        for (int i = n - 1; i >= 0; i--) {
+        for (int i = n - 1; i >= min; i--) {
             long cost = len(history.get(i).getContent()) + len(history.get(i).getToolCalls());
             if (used + cost > budgetChars) {
                 break;
@@ -210,13 +241,40 @@ public class MessageService {
         }
         if (start == n) {
             // 单条消息即超预算：仍保留最后一条（正文发送前会被 MAX_MSG_CHARS 截断）
-            start = n - 1;
+            start = Math.max(min, n - 1);
         }
         // 窗口起点推进到最近的 user 消息，保证从完整一轮开始，工具调用序列成对
         while (start < n && !"user".equals(history.get(start).getRole())) {
             start++;
         }
         return start;
+    }
+
+    /** 最近一次压缩点（role=summary）在历史中的下标；从未压缩过时为 -1。history 须按 id 升序。 */
+    public static int lastSummaryIndex(List<ChatMessage> history) {
+        for (int i = history.size() - 1; i >= 0; i--) {
+            if (ROLE_SUMMARY.equals(history.get(i).getRole())) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /** 当前模型上下文在历史中的起点：最近一次压缩点（含摘要本身）；从未压缩过时为 0。 */
+    static int contextStartIndex(List<ChatMessage> history) {
+        return Math.max(lastSummaryIndex(history), 0);
+    }
+
+    /**
+     * 当前模型上下文实际包含的消息（最近一次压缩点起的全部消息，按 id 升序）。
+     *
+     * <p>供上下文压缩服务读取「需要被汇总的内容」：压缩点之前的原文已由摘要代表。
+     */
+    public List<ChatMessage> contextMessages(Long sessionId) {
+        List<ChatMessage> history = messageMapper.selectList(new LambdaQueryWrapper<ChatMessage>()
+                .eq(ChatMessage::getSessionId, sessionId)
+                .orderByAsc(ChatMessage::getId));
+        return new ArrayList<>(history.subList(contextStartIndex(history), history.size()));
     }
 
     /** 单条正文发送给模型前的长度截断（仅影响请求体，不影响落库原文）。 */

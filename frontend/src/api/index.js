@@ -87,6 +87,8 @@ export const api = {
   getContext: (id) => request(`/sessions/${id}/context`),
   // 导入到新对话继续：把该会话的对话正文复制到新会话（原会话不变），返回新会话
   handoffSession: (id) => request(`/sessions/${id}/handoff`, { method: 'POST' }),
+  // 手动压缩上下文：把已有对话汇总成摘要，作为后续对话的上下文起点（不限 80%，可随时触发）
+  compressContext: (id) => request(`/sessions/${id}/context/compress`, { method: 'POST' }),
 
   // 配置
   getConfig: () => request('/config'),
