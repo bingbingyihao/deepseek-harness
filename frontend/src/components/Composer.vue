@@ -25,7 +25,21 @@ const emit = defineEmits(['send', 'stop', 'pick-folder', 'handoff'])
 
 const input = ref('')
 const attachments = ref([])
-const context = ref({ used: 0, total: 1000 })
+// 未绑定会话（新会话草稿）或加载失败时的兜底上限（k tokens，与后端默认窗口口径一致）
+const DEFAULT_CONTEXT_TOTAL = 1000
+const context = ref({ used: 0, total: DEFAULT_CONTEXT_TOTAL })
+// 上下文占用的归属会话与请求序号：切会话/新建会话时立即归零，且拒绝旧请求回写覆盖
+let contextOwner = null
+let contextSeq = 0
+
+/** 清空上下文占用展示（新会话草稿没有任何历史消息）：上限沿用已知模型窗口。 */
+function resetContext() {
+  contextOwner = null
+  context.value = {
+    used: 0,
+    total: context.value.total > 0 ? context.value.total : DEFAULT_CONTEXT_TOTAL,
+  }
+}
 
 // ---------- 会话输入草稿：按会话维度持久化到 localStorage，切换/刷新会话时各自恢复 ----------
 const DRAFT_PREFIX = 'dsw-composer-draft:'
@@ -103,11 +117,24 @@ watch(input, (value) => {
 })
 
 async function loadContext(id) {
-  if (!id) return
+  const seq = ++contextSeq
+  if (!id) {
+    // 无会话（新会话草稿：刚点「新建会话」或刚为其选好工作空间）：不存在任何历史消息，占用须清零
+    resetContext()
+    return
+  }
+  // 切到另一个会话：先归零再拉取，避免闪现上一会话的占用；请求失败时也不会残留脏值
+  if (contextOwner !== id) resetContext()
+  contextOwner = id
   try {
-    context.value = await api.getContext(id)
+    const data = await api.getContext(id)
+    if (seq !== contextSeq || contextOwner !== id) return // 已有更新的请求：丢弃过期响应，避免写串
+    context.value = {
+      used: Number(data?.used) || 0,
+      total: Number(data?.total) > 0 ? Number(data.total) : DEFAULT_CONTEXT_TOTAL,
+    }
   } catch (e) {
-    // 上下文加载失败时保留默认值
+    // 拉取失败：保持已归零的占位，不把其它会话的占用残留到当前输入框
     console.warn('getContext failed:', e)
   }
 }
