@@ -135,6 +135,16 @@ public class MessageService {
      * 中英文混排按 2 字符 ≈ 1 token 取整；总量上限取当前生效模型的上下文窗口（未配置则按默认 1000k）。
      */
     public ContextVO getContext(Long sessionId) {
+        return getContext(sessionId, 0L);
+    }
+
+    /**
+     * 上下文占用估算（单位 k tokens），并可为「正在生成、尚未落库」的内容补上增量。
+     *
+     * @param extraChars 尚未落库的实时内容字符数（见 {@code ChatStreamService#liveContextChars}）；
+     *                   补上后，对话过程中的占用占比也能随生成实时增长
+     */
+    public ContextVO getContext(Long sessionId, long extraChars) {
         List<ChatMessage> messages = messageMapper.selectList(new LambdaQueryWrapper<ChatMessage>()
                 .eq(ChatMessage::getSessionId, sessionId)
                 .orderByAsc(ChatMessage::getId));
@@ -147,6 +157,8 @@ public class MessageService {
             chars += len(m.getReasoning());
             chars += len(m.getTools());
         }
+        // 正在生成、尚未落库的内容（思考/正文增量）也计入：对话过程中占比能实时增长
+        chars += Math.max(0, extraChars);
         // 2 字符 ≈ 1 token，单位 k
         double used = Math.round(chars / 2.0 / 1000.0 * 10) / 10.0;
         int total = (int) Math.max(providerService.activeWindowTokens() / 1000L, 1);

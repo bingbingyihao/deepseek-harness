@@ -154,6 +154,31 @@ public class ChatStreamService {
         /** 用户选择「本次任务都允许」后置位，后续写类工具不再逐次询问。 */
         final AtomicBoolean trustWrite = new AtomicBoolean(false);
 
+        /**
+         * 「正在流式产出、尚未落库」的内容字符数（思考 + 正文增量）。
+         *
+         * <p>上下文占用只统计已落库消息，生成中的正文/思考要等落库才会计入；该字段让前端在对话
+         * 过程中也能看到占比实时增长（见 {@link ChatStreamService#liveContextChars}）。
+         * 每轮内容落库后立即清零，保证与库内统计不重复计入。
+         */
+        private final AtomicLong liveChars = new AtomicLong();
+
+        /** 累加当前轮已产出但尚未落库的内容字符数（run 线程写，其它线程读）。 */
+        void addLiveChars(long chars) {
+            if (chars > 0) {
+                liveChars.addAndGet(chars);
+            }
+        }
+
+        /** 本轮内容已落库：清零实时增量，避免与库内统计重复。 */
+        void resetLiveChars() {
+            liveChars.set(0);
+        }
+
+        long liveChars() {
+            return liveChars.get();
+        }
+
         Run(Long sessionId) {
             this.sessionId = sessionId;
         }
@@ -338,7 +363,17 @@ public class ChatStreamService {
     }
 
     /**
-     * 会话当前是否有正在执行的生成任务。
+     * 会话当前「正在生成、尚未落库」的内容字符数；无进行中的生成任务时为 0。
+     *
+     * <p>上下文占用（{@link MessageService#getContext}）只统计已落库消息，流式生成中的正文/思考
+     * 要等落库才计入。把该增量补上后，前端在对话过程中轮询占用即可看到占比实时增长。
+     */
+    public long liveContextChars(Long sessionId) {
+        Run run = activeRuns.get(sessionId);
+        return run == null ? 0L : run.liveChars();
+    }
+
+    /** 会话当前是否有正在执行的生成任务。
      *
      * <p>页面刷新/重连后前端据此判断是否应展示「后台仍在生成」提示并轮询最新消息。
      */
@@ -456,6 +491,8 @@ public class ChatStreamService {
                         null,
                         callJson,
                         null);
+                // 本轮的播报正文/思考已随该行落库并计入上下文占用：清零实时增量，避免重复计入
+                run.resetLiveChars();
                 // assistant 过程行加入本轮模型历史
                 messages.add(Map.of(
                         "role",
@@ -602,6 +639,9 @@ public class ChatStreamService {
                     null,
                     null);
 
+            // 最终回复（含已中断时的部分内容）已落库：清零实时增量
+            run.resetLiveChars();
+
             if (!cancelled) {
                 // 收尾：若无正文消息事件（纯思考无正文），补发空正文
                 if (reasoningStarted.get() && !messageStarted.get()) {
@@ -649,6 +689,8 @@ public class ChatStreamService {
                             send(run, "reasoning_start", Map.of("summary", "深度思考中…"));
                         }
                         appendReasoning(run, steps, reasoningBuf, delta.reasoning());
+                        // 思考增量计入「尚未落库」的实时占用（落库后清零）
+                        run.addLiveChars(delta.reasoning().length());
                     }
                     if (delta.content() != null) {
                         if (reasoningStarted.get() && !reasoningEnded.get()) {
@@ -664,6 +706,8 @@ public class ChatStreamService {
                         }
                         contentBuf.append(delta.content());
                         streamedText.append(delta.content());
+                        // 正文增量计入「尚未落库」的实时占用（落库后清零）
+                        run.addLiveChars(delta.content().length());
                         send(run, "message_delta", Map.of("text", delta.content()));
                     }
                 },

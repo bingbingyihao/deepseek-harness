@@ -50,6 +50,42 @@ const pendingPath = ref('') // 已选但尚未绑定到会话的文件夹路径
 const settingsOpen = ref(false) // 设置弹窗（右上角设置按钮）
 const compressing = ref(false) // 上下文压缩请求中（Composer 的「压缩」按钮显示进度）
 
+// ---------- 上下文占用实时刷新：生成过程中按节流刷新，让占比随输出实时增长 ----------
+const CONTEXT_REFRESH_MS = 1000 // 两次刷新之间的最小间隔，避免每个 token 都打后端
+let contextRefreshTimer = null
+let lastContextRefresh = 0
+
+/** 立即刷新上下文占用（Composer 内部会丢弃过期响应，切换会话不会写串）。 */
+function refreshContextNow() {
+  lastContextRefresh = Date.now()
+  composerEl.value?.refreshContext()
+}
+
+/**
+ * 生成/续播过程中的上下文占用刷新：距上次刷新已超过间隔则立即刷新，
+ * 否则安排一次尾随刷新——保证最后一段增量也能落到界面上，同时不打爆后端。
+ */
+function scheduleContextRefresh() {
+  if (contextRefreshTimer) return
+  const wait = CONTEXT_REFRESH_MS - (Date.now() - lastContextRefresh)
+  if (wait <= 0) {
+    refreshContextNow()
+    return
+  }
+  contextRefreshTimer = setTimeout(() => {
+    contextRefreshTimer = null
+    refreshContextNow()
+  }, wait)
+}
+
+/** 丢弃待执行的尾随刷新（切会话/卸载时调用，避免为旧会话多打一次请求）。 */
+function clearContextRefresh() {
+  if (contextRefreshTimer) {
+    clearTimeout(contextRefreshTimer)
+    contextRefreshTimer = null
+  }
+}
+
 // ---------- 滚动策略：仅“钉在底部”时才自动跟随；用户一旦上滑立即释放，避免和 AI 输出抢滚动条 ----------
 const FOLLOW_PX = 24 // 距底部 ≤ 此值视为钉在底部（新内容自动跟随）
 const JUMP_PX = 160 // 超出此距离才显示“回到底部”按钮
@@ -187,6 +223,8 @@ async function loadMessages(id) {
     showJump.value = false
     lastUserScroll = 0
     scrollToBottom()
+    // 消息就绪（含后台任务结束后的重新拉取）：同步一次上下文占用
+    refreshContextNow()
     // 尝试续播该会话的后台生成任务（页面刷新/断线重连场景）
     startResume(id)
   } catch (e) {
@@ -393,6 +431,7 @@ async function startResume(sid) {
     round_start: () => {
       if (!ph) ph = ensureResumePlaceholder()
       beginStreamRound(ph)
+      scheduleContextRefresh()
     },
     reasoning_start: (d) => {
       if (!ph) ph = ensureResumePlaceholder()
@@ -401,14 +440,17 @@ async function startResume(sid) {
     reasoning_step: (d) => {
       if (!ph) ph = ensureResumePlaceholder()
       pushThinkLine(ph, d.detail)
+      scheduleContextRefresh()
     },
     tool: (d) => {
       if (!ph) ph = ensureResumePlaceholder()
       pushStreamTool(ph, d)
+      scheduleContextRefresh()
     },
     message_delta: (d) => {
       if (!ph) ph = ensureResumePlaceholder()
       pushStreamText(ph, d.text)
+      scheduleContextRefresh()
     },
     stats: (d) => {
       if (ph) ph.stats = d
@@ -449,6 +491,7 @@ async function startResume(sid) {
     if (settled) {
       // 续播收尾：改用服务端落库的过程式消息展示，保证与刷新后一致
       await syncMessagesToServer(sid)
+      refreshContextNow() // 续播收尾：占用以后端落库的最终内容为准
       refreshSessions()
       return
     }
@@ -467,6 +510,7 @@ async function openSession(session) {
   stopResume()
   stopBgPoll()
   stopLocalStream() // 断开当前会话的本地流式读取（后台任务继续，切回时经 resume 续播）
+  clearContextRefresh() // 切换会话：丢弃旧会话待执行的占用刷新
   sessionId.value = session.id
   pendingPath.value = ''
   if (!sessions.value.some((s) => s.id === session.id)) {
@@ -482,6 +526,7 @@ function resetToEmpty() {
   stopBgPoll()
   stopLocalStream()
   sessionId.value = null
+  clearContextRefresh() // 回到空会话草稿：不再刷新上一个会话的占用
   pendingPath.value = ''
   messageList.value = []
   autoFollow.value = true
@@ -650,7 +695,7 @@ async function onClearMessages() {
   stopLocalStream() // 后端已中断生成，本地流式读取一并断开（含 seq 失效，防止旧流收尾干扰）
   messageList.value = []
   showMessage('已清空会话记录')
-  composerEl.value?.refreshContext()
+  refreshContextNow()
 }
 
 /**
@@ -666,7 +711,7 @@ async function onCompress() {
   try {
     const res = await api.compressContext(sid)
     await loadMessages(sid) // 重新拉取：压缩摘要以卡片形式出现在记录中
-    composerEl.value?.refreshContext()
+    refreshContextNow()
     showMessage(`上下文已压缩：当前占用 ${res?.used ?? 0}k / ${res?.total ?? 0}k tokens`)
   } catch (e) {
     console.warn('compressContext failed:', e)
@@ -824,6 +869,7 @@ async function onSend(text) {
       {
         round_start: () => {
           syncSidebarEarly()
+          scheduleContextRefresh()
           beginStreamRound(assistant)
         },
         reasoning_start: (d) => {
@@ -832,14 +878,17 @@ async function onSend(text) {
         reasoning_step: (d) => {
           // 思考行进入“当前轮”过程行，直播即可看到思考与工具/正文穿插
           pushThinkLine(assistant, d.detail)
+          scheduleContextRefresh()
         },
         reasoning_end: () => {},
         tool: (d) => {
           // 同一工具会先收到 running 再收到 done，按 id 合并到当前轮
           pushStreamTool(assistant, d)
+          scheduleContextRefresh()
         },
         message_delta: (d) => {
           pushStreamText(assistant, d.text)
+          scheduleContextRefresh()
         },
         stats: (d) => {
           assistant.stats = d
@@ -849,14 +898,14 @@ async function onSend(text) {
           assistant.streaming = false
           // 流结束后刷新：会话标题（首条消息自动命名）/ 列表顺序 + 上下文占用
           refreshSessions()
-          composerEl.value?.refreshContext()
+          refreshContextNow()
         },
         stopped: () => {
           settledBy = 'stopped'
           assistant.streaming = false
           assistant.stopped = true
           refreshSessions()
-          composerEl.value?.refreshContext()
+          refreshContextNow()
         },
         error: (d) => {
           assistant.streaming = false
@@ -864,7 +913,7 @@ async function onSend(text) {
           if (!turnStopped.value) {
             pushStreamText(assistant, `\n\n> 出错了：${d.message}`)
           }
-          composerEl.value?.refreshContext()
+          refreshContextNow()
         },
       },
       { signal: ac.signal }
@@ -880,7 +929,7 @@ async function onSend(text) {
     assistant.streaming = false
     if (!turnStopped.value) {
       assistant.content += `\n\n> 发送失败：${e.message}`
-      composerEl.value?.refreshContext()
+      refreshContextNow()
     }
     // 发送失败（如会话已存在生成任务）：拉回服务端状态，避免本地即时标题残留
     refreshSessions()
@@ -899,6 +948,10 @@ function onStop() {
   const sid = sessionId.value
   if (!sending.value && !resumeActive.value && !bgRunning.value) return
   turnStopped.value = true
+  // 后端收尾落库（正文/思考/工具卡）有延迟：稍后再刷两次占用，让停止后的占比对齐最终落库内容
+  clearContextRefresh()
+  setTimeout(refreshContextNow, 800)
+  setTimeout(refreshContextNow, 2000)
   // 本地占位消息立即呈现“已停止”，不等后端
   const cur = messageList.value.find((m) => m.streaming)
   if (cur) {
@@ -979,6 +1032,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('popstate', onPopState)
+  clearContextRefresh()
   stopBgPoll()
   stopResume()
   const el = listEl.value

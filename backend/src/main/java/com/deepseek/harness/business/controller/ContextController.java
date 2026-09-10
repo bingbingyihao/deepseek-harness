@@ -1,6 +1,7 @@
 package com.deepseek.harness.business.controller;
 
 import com.deepseek.harness.business.pojo.vo.ContextVO;
+import com.deepseek.harness.business.service.ChatStreamService;
 import com.deepseek.harness.business.service.ContextCompressService;
 import com.deepseek.harness.business.service.MessageService;
 import com.deepseek.harness.common.ApiResult;
@@ -23,6 +24,8 @@ public class ContextController {
 
     private final ContextCompressService contextCompressService;
 
+    private final ChatStreamService chatStreamService;
+
     /**
      * 手动压缩上下文：把会话已有的对话汇总成一条摘要，作为后续对话的上下文起点。
      *
@@ -36,6 +39,7 @@ public class ContextController {
     /** 获取会话上下文占用（单位 k tokens）。 */
     @GetMapping
     public ApiResult<ContextVO> get(@PathVariable Long sessionId) {
-        return ApiResult.ok(messageService.getContext(sessionId));
+        // 补上「正在生成、尚未落库」的实时增量：对话过程中前端轮询该接口即可看到占比持续增长
+        return ApiResult.ok(messageService.getContext(sessionId, chatStreamService.liveContextChars(sessionId)));
     }
 }
