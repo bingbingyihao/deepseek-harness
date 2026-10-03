@@ -53,6 +53,23 @@ const REPLY_TEMPLATES = [
         duration: '1.4s',
         detail: '验证当前环境状态，输出正常。',
       },
+      {
+        name: 'todo_write',
+        title: '更新任务清单',
+        status: 'done',
+        duration: '0.1s',
+        detail:
+          '任务清单已更新（1/3 已完成）：\n[x] 定位问题相关文件\n[~] 修改配置并验证\n[ ] 补充单元测试',
+      },
+      {
+        name: 'edit_lines',
+        title: '按行编辑 src/config/app.js',
+        status: 'done',
+        duration: '0.2s',
+        detail: '已替换第 12-14 行（3 行 → 5 行）：src/config/app.js（现有 26 行，行尾符保持 LF）',
+        preview:
+          'src/config/app.js（mode=replace，行号 12-14）\n--- src/config/app.js（当前 25 行）\n+++ src/config/app.js（变更后 26 行）\n  const app = createApp(App)\n- app.use(router)\n- app.use(store)\n- app.mount("#app")\n+ app.use(router)\n+ app.use(store)\n+ app.use(analytics)\n+ app.use(permission)\n+ app.mount("#app")',
+      },
     ],
     content: (q) => `收到你的问题：**${q.trim().slice(0, 40)}**
 

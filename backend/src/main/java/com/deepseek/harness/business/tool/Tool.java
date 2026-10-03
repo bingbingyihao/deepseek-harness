@@ -29,6 +29,18 @@ public interface Tool {
     /** 执行工具，返回给模型的文本结果。 */
     ToolResult execute(ToolContext ctx, JsonNode args);
 
+    /**
+     * 写类工具的「审批预览」：Ask 权限下工具执行前展示给用户，让用户看清将要写入/变更的内容。
+     *
+     * <p>缺省无预览（返回 null）。仅对会改动工作区内容的工具实现，且必须是<b>只读计算</b>：
+     * 不得产生任何副作用；抛异常时由调用方捕获并降级为无预览。
+     *
+     * @return 供用户预览的文本（通常是 unified diff 或变更摘要），无预览时为 null
+     */
+    default String preview(ToolContext ctx, JsonNode args) {
+        return null;
+    }
+
     /** 读取必填字符串参数，缺失时抛 IllegalStateException。 */
     default String requireText(JsonNode args, String field) {
         JsonNode node = args == null ? null : args.get(field);

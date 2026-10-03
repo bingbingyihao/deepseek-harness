@@ -76,9 +76,23 @@ const toolMeta = {
   read_file: { icon: 'file-search', color: 'var(--dsw-purple)' },
   list_files: { icon: 'folder', color: 'var(--dsw-amber)' },
   search_files: { icon: 'file-search', color: 'var(--dsw-purple)' },
+  glob_files: { icon: 'file-search', color: 'var(--dsw-purple)' },
+  file_info: { icon: 'file-search', color: 'var(--dsw-amber)' },
   edit_file: { icon: 'file-modified', color: 'var(--dsw-accent)' },
+  write_file: { icon: 'file-modified', color: 'var(--dsw-green)' },
+  edit_lines: { icon: 'file-modified', color: 'var(--dsw-accent)' },
+  apply_patch: { icon: 'file-modified', color: 'var(--dsw-accent)' },
+  move_path: { icon: 'file-modified', color: 'var(--dsw-amber)' },
+  delete_path: { icon: 'x', color: 'var(--dsw-red)' },
+  create_directory: { icon: 'folder', color: 'var(--dsw-green)' },
   run_command: { icon: 'terminal', color: 'var(--dsw-green)' },
+  git_status: { icon: 'database', color: 'var(--dsw-purple)' },
+  git_diff: { icon: 'file-modified', color: 'var(--dsw-purple)' },
+  git_log: { icon: 'database', color: 'var(--dsw-purple)' },
+  todo_write: { icon: 'check', color: 'var(--dsw-amber)' },
   session_info: { icon: 'database', color: 'var(--dsw-amber)' },
+  process_status: { icon: 'terminal', color: 'var(--dsw-green)' },
+  process_stop: { icon: 'terminal', color: 'var(--dsw-red)' },
   default: { icon: 'wrench', color: 'var(--dsw-text-2)' },
 }
 
@@ -127,6 +141,15 @@ function decide(approved) {
         <AppIcon name="eye" :size="13" />
         查看完整命令
       </button>
+    </div>
+
+    <!-- 写类工具的改动预览：Ask 阶段即可见，也用于已落库卡片回放 -->
+    <div v-if="tool.preview" class="tool-preview" @click.stop>
+      <div class="tool-preview-head">
+        <AppIcon name="file-modified" :size="12" />
+        改动预览
+      </div>
+      <pre class="tool-preview-pre">{{ tool.preview }}</pre>
     </div>
 
     <!-- Ask 权限：等待人工批准的操作区 -->
@@ -319,6 +342,35 @@ function decide(approved) {
   white-space: pre-wrap;
   word-break: break-all;
   max-height: 320px;
+  overflow-y: auto;
+}
+
+/* 写类工具的改动预览（Ask 批准前 + 历史卡片） */
+.tool-preview {
+  border-top: 1px dashed rgba(240, 178, 63, 0.5);
+  background: var(--dsw-bg-code);
+  padding: 8px 12px 10px;
+}
+
+.tool-preview-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--dsw-amber);
+  margin-bottom: 5px;
+}
+
+.tool-preview-pre {
+  margin: 0;
+  font-family: var(--dsw-font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--dsw-text-2);
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 260px;
   overflow-y: auto;
 }
 

@@ -78,4 +78,32 @@ public class EditFileTool implements Tool {
             return ToolResult.error(e.getMessage());
         }
     }
+
+    /**
+     * 审批预览：在内存中模拟替换并输出简版 diff（只读，不落盘）。
+     *
+     * <p>找不到匹配或匹配不唯一时，直接在预览里说明原因——用户可以在批准前就发现「这次改动会失败」。
+     */
+    @Override
+    public String preview(ToolContext ctx, JsonNode args) {
+        try {
+            String path = requireText(args, "path");
+            String oldText = requireText(args, "old_text");
+            String newText = requireText(args, "new_text");
+            Path file = ctx.resolve(path);
+            String content = ToolFs.readText(file, MAX_BYTES);
+            int index = content.indexOf(oldText);
+            if (index < 0) {
+                return path + "：未找到匹配的 old_text，执行会被拒绝";
+            }
+            if (content.indexOf(oldText, index + oldText.length()) >= 0) {
+                return path + "：old_text 出现多次，执行会被拒绝（请提供更多上下文使其唯一）";
+            }
+            String updated = content.substring(0, index) + newText + content.substring(index + oldText.length());
+            String shortPath = ToolFs.displayPath(ctx.root(), file);
+            return shortPath + "\n" + ToolFs.previewDiff(content, updated, shortPath, 3, 120);
+        } catch (Exception e) {
+            return null;
+        }
+    }
 }

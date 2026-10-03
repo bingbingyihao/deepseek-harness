@@ -141,6 +141,15 @@ const assistantReply = (id, time) => ({
       detail:
         '已修改 /vite.config.js（文件变更），新增 build.rollupOptions.output.manualChunks 配置。',
     },
+    {
+      name: 'write_file',
+      title: '写入 src/utils/chunk.js',
+      status: 'done',
+      duration: '0.2s',
+      detail: '已创建 src/utils/chunk.js（18 行 / 512 字节）',
+      preview:
+        'src/utils/chunk.js（新建文件）\n--- src/utils/chunk.js（当前 0 行）\n+++ src/utils/chunk.js（变更后 18 行）\n+ export function splitVendor(id) {\n+   if (id.includes("node_modules")) return "vendor"\n+   return null\n+ }',
+    },
   ],
   content: `已经帮你分析完了。当前构建链路是 **Vite 5 + 未拆分 vendor**，主要瓶颈有 3 个：
 

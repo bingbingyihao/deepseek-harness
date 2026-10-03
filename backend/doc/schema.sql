@@ -8,48 +8,30 @@
 
 -- 工作区表
 -- path 为文件/命令类工具的根目录（绝对路径），为空时工具不可用于文件操作
--- 遗留列：active 自应用不再维护（已从实体/VO 移除），可安全删除：
--- ALTER TABLE workspace DROP COLUMN active;
 CREATE TABLE IF NOT EXISTS workspace (
     id         BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
     name       VARCHAR(100) NOT NULL COMMENT '工作区名称',
     path       VARCHAR(500) NULL COMMENT '工作区根目录（绝对路径，工具执行范围）',
-    active     TINYINT      NOT NULL DEFAULT 0 COMMENT '遗留字段（应用不再读写，可删除）',
     created_at DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     PRIMARY KEY (id)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='工作区表';
-
--- 已有数据库迁移（仅对已按旧结构建表的环境执行）：
--- ALTER TABLE workspace ADD COLUMN path VARCHAR(500) NULL COMMENT '工作区根目录（绝对路径，工具执行范围）' AFTER name;
 
 -- 会话表
 -- title 为空字符串表示未命名：首次对话时由后端自动用用户的第一条消息命名
 -- uuid 由后端代码生成并写入（SessionService.create 中 UUID.randomUUID()），不使用数据库默认值
 -- permission 为会话级权限覆盖（空=跟随全局 app_config.permission；合法值：自动（Ask）/只读/全部允许/禁止）
--- 遗留列：active 自应用不再维护（已从实体/VO 移除），可安全删除：
--- ALTER TABLE chat_session DROP COLUMN active;
 CREATE TABLE IF NOT EXISTS chat_session (
     id           BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
     uuid         VARCHAR(36)  NOT NULL COMMENT '会话唯一标识（URL 中使用，由后端生成）',
     workspace_id BIGINT       NULL COMMENT '所属工作区 id（workspace.id）',
     title        VARCHAR(100) NOT NULL DEFAULT '' COMMENT '会话标题（空字符串表示未命名）',
     permission   VARCHAR(32)  NULL COMMENT '会话级权限覆盖（空=跟随全局配置）',
-    active       TINYINT      NOT NULL DEFAULT 0 COMMENT '遗留字段（应用不再读写，可删除）',
     created_at   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     updated_at   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '更新时间',
     PRIMARY KEY (id),
     UNIQUE KEY uk_uuid (uuid),
     KEY idx_workspace_id (workspace_id)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='会话表';
-
--- ------------------------------------------------------------------
--- 已有数据库迁移（仅对已按旧结构建表的环境执行）：
--- ALTER TABLE chat_session ADD COLUMN uuid VARCHAR(36) NULL COMMENT '会话唯一标识（URL 中使用）' AFTER id;
--- UPDATE chat_session SET uuid = UUID() WHERE uuid IS NULL;
--- ALTER TABLE chat_session MODIFY COLUMN uuid VARCHAR(36) NOT NULL COMMENT '会话唯一标识（URL 中使用）';
--- ALTER TABLE chat_session ADD UNIQUE KEY uk_uuid (uuid);
--- ALTER TABLE chat_session ADD COLUMN permission VARCHAR(32) NULL COMMENT '会话级权限覆盖（空=跟随全局配置）' AFTER title;
--- ------------------------------------------------------------------
 
 -- 消息表：reasoning / tools / stats / deliverables 以 JSON 字符串存储
 -- role：user=用户 / assistant=助手 / tool=工具执行结果
@@ -71,13 +53,6 @@ CREATE TABLE IF NOT EXISTS chat_message (
     PRIMARY KEY (id),
     KEY idx_session_id (session_id)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='消息表';
-
--- 已有数据库迁移（仅对已按旧结构建表的环境执行）：
--- ALTER TABLE chat_message ADD COLUMN tool_calls TEXT NULL COMMENT 'OpenAI tool_calls JSON' AFTER tools;
--- ALTER TABLE chat_message ADD COLUMN tool_call_id VARCHAR(64) NULL COMMENT 'tool 消息关联的 tool_call id' AFTER tool_calls;
--- 思考/工具详情可能超过 TEXT(64KB) 上限导致插入失败，已加宽为 MEDIUMTEXT：
--- ALTER TABLE chat_message MODIFY COLUMN reasoning MEDIUMTEXT NULL COMMENT '思考过程 JSON：{summary, steps[]}';
--- ALTER TABLE chat_message MODIFY COLUMN tools MEDIUMTEXT NULL COMMENT '工具调用展示 JSON 数组';
 
 -- 应用配置表（当前只保留一行全局配置，首次访问由应用自动创建）
 CREATE TABLE IF NOT EXISTS app_config (
@@ -106,11 +81,6 @@ CREATE TABLE IF NOT EXISTS model_provider (
     PRIMARY KEY (id),
     KEY idx_active (active, enabled)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='模型提供商表';
-
--- ------------------------------------------------------------------
--- 已有数据库迁移（仅对已按旧结构建表的环境执行）：
--- ALTER TABLE model_provider ADD COLUMN context_window BIGINT NULL COMMENT '上下文窗口 token 数（空=1000000）' AFTER model;
--- ------------------------------------------------------------------
 
 -- MCP Server 表（设置-MCP：stdio / http 两类传输）
 -- args / env / headers 以 JSON 字符串存储
@@ -153,6 +123,3 @@ CREATE TABLE IF NOT EXISTS object_storage (
     enabled     TINYINT      NOT NULL DEFAULT 0 COMMENT '是否启用：1 是 / 0 否',
     PRIMARY KEY (id)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='对象存储配置表';
-
--- 已有数据库迁移（仅对已按旧结构建表的环境执行）：
--- ALTER TABLE object_storage ADD COLUMN path_style TINYINT NOT NULL DEFAULT 1 COMMENT '访问风格：1=路径风格(MinIO/自建)，0=虚拟主机风格(阿里云OSS/腾讯COS/AWS)' AFTER bucket;

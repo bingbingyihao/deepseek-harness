@@ -56,12 +56,13 @@ interface TimelineBlock {
 // 工具调用
 interface ToolCall {
   id: string          // 工具调用 id，前端按 id 合并 running → done 状态
-  name: string        // 工具名：session_info / list_files / read_file / search_files / edit_file / run_command ...
+  name: string        // 工具名：session_info / list_files / read_file / search_files / edit_file / write_file ...
   title: string
   status: 'running' | 'done'
   duration: string    // 展示用耗时（done 时有）
   detail: string      // 执行结果详情（Markdown/代码，done 时有）
   command?: string    // run_command：完整命令文本（Ask 批准前即存在，供「查看完整命令」弹窗展示）
+  preview?: string    // 写类工具：改动预览（Ask 批准前即存在，供用户确认将要写入的内容）
   askId?: number      // status=ask 时：审批请求 id（调 tool-decisions 时回传）
 }
 
@@ -380,18 +381,34 @@ data: {"text":"优化"}
 | 工具 | 类别 | 说明 |
 | --- | --- | --- |
 | `session_info` | 信息 | 当前会话标题 / 轮次 / 上下文占用 |
+| `todo_write` | 信息 | 维护当前会话的任务清单（多步任务的计划与进度，不落库） |
 | `list_files` | 只读 | 列出工作区目录（可选递归） |
-| `read_file` | 只读 | 读取工作区内文本文件 |
-| `search_files` | 只读 | 按关键字搜索文件名 / 文本内容 |
-| `edit_file` | 写操作 | 工作区内文件字符串替换（old_text 需唯一） |
+| `read_file` | 只读 | 读取文本文件，默认带行号；`offset`/`limit` 分页 |
+| `search_files` | 只读 | 按关键字/正则搜索，返回 `路径:行号: 内容`，支持 `context`/`include`/`exclude` |
+| `glob_files` | 只读 | 按文件名通配符查找（`**/*.java`），按修改时间倒序 |
+| `file_info` | 只读 | 路径元信息（大小/时间/是否文本/总行数/换行符） |
+| `git_status` | 只读 | 仓库状态（`git status --short --branch`） |
+| `git_diff` | 只读 | 改动内容（可 `staged` / `base` / `path` 限定） |
+| `git_log` | 只读 | 提交历史（`limit` / `path` 限定） |
+| `edit_file` | 写操作 | 字符串替换（`old_text` 需唯一） |
+| `edit_lines` | 写操作 | 按行号编辑（1-based 闭区间；replace / delete / insert_before / insert_after） |
+| `write_file` | 写操作 | 创建或覆盖文件（默认 `overwrite=false`） |
+| `apply_patch` | 写操作 | 一次提交多处编辑，全有或全无 |
+| `move_path` | 写操作 | 移动 / 重命名文件或目录 |
+| `delete_path` | 写操作 | 删除文件或目录（非空目录需 `recursive=true`） |
+| `create_directory` | 写操作 | 创建目录（多级，幂等） |
 | `run_command` | 写操作 | 工作区目录内执行 shell 命令（默认 30s 超时） |
+| `process_status` / `process_stop` | 写操作 | 查看 / 停止后台常驻进程 |
 
 权限（`session.permission` 覆盖存在时优先，否则取 `config.permission`）→ 工具类别：
 `禁止`/未知值 不下发任何工具；`只读` 仅下发信息 + 只读类；`全部允许` 与 `自动（Ask）`
-下发全部。`自动（Ask）` 下写类工具（`edit_file` / `run_command` / `process_*` / MCP 工具）
-执行前会发出 `tool` 事件（status=`ask`，含 `askId`），由用户调
-`POST /api/v1/sessions/{sessionId}/messages/tool-decisions` 批准/拒绝；等待超时或拒绝时
+下发全部。`自动（Ask）` 下写类工具执行前会发出 `tool` 事件（status=`ask`，含 `askId`），
+由用户调 `POST /api/v1/sessions/{sessionId}/messages/tool-decisions` 批准/拒绝；等待超时或拒绝时
 工具不执行并以 `denied` 状态回填，模型会收到对应拒绝说明。
+
+> **审批预览**：写类工具的 `ask` 事件额外携带 `preview` 字段（写什么/改哪几行的简版 diff），
+> 由各工具以只读方式生成（`Tool.preview`），用户可在批准前看清将发生的改动；
+> 生成失败或该工具未实现时该字段缺省，不影响审批流程。
 文件/命令类工具的根目录取当前会话所属工作区的 `path`；未绑定路径时文件操作会返回错误。
 
 ---

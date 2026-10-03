@@ -512,9 +512,11 @@ public class ChatStreamService {
                     String title = toolTitle(call.name(), call.arguments());
                     // run_command 的完整命令文本：随工具卡事件与落库下发，供前端「查看完整命令」弹窗展示
                     String command = commandOf(call.name(), call.arguments());
+                    // 写类工具的改动预览：Ask 模式批准前展示（只读计算，失败降级为无预览）
+                    String preview = previewOf(call.name(), call.arguments(), toolContext);
 
                     // Ask 模式：写类工具执行前等用户逐次批准；拒绝/超时则跳过执行并回传拒绝原因
-                    Approval approval = askIfNeeded(run, call, title, command);
+                    Approval approval = askIfNeeded(run, call, title, command, preview);
                     if (!approval.allowed()) {
                         String denied = approval.reason();
                         log.warn("会话 {} 工具被拒绝执行: {} ({}): {}", sessionId, call.name(), title, denied);
@@ -527,6 +529,9 @@ public class ChatStreamService {
                         deniedCard.put("detail", denied);
                         if (command != null) {
                             deniedCard.put("command", command);
+                        }
+                        if (preview != null) {
+                            deniedCard.put("preview", preview);
                         }
                         roundCards.add(deniedCard);
                         messageService.updateTools(processRow.getId(), fitDbText(writeJson(roundCards)));
@@ -565,6 +570,9 @@ public class ChatStreamService {
                     card.put("detail", detail);
                     if (command != null) {
                         card.put("command", command);
+                    }
+                    if (preview != null) {
+                        card.put("preview", preview);
                     }
                     roundCards.add(card);
                     messageService.updateTools(processRow.getId(), fitDbText(writeJson(roundCards)));
@@ -784,7 +792,7 @@ public class ChatStreamService {
      * 拒绝/超时返回 allowed=false（reason 供卡片与模型查看）。用户点击「停止」时，
      * cancel 会先把挂起请求按拒绝完成，此处检测到 token 已取消即抛出中断异常走收尾。
      */
-    private Approval askIfNeeded(Run run, DeepSeekClient.ToolCallRef call, String title, String command)
+    private Approval askIfNeeded(Run run, DeepSeekClient.ToolCallRef call, String title, String command, String preview)
             throws DeepSeekClient.CancelledException {
         if (!Permissions.requiresAsk(run.effectivePermission) || run.trustWrite.get() || !isWriteClass(call)) {
             return new Approval(true, null);
@@ -792,7 +800,7 @@ public class ChatStreamService {
         long askId = run.askSeq.getAndIncrement();
         PendingAsk ask = new PendingAsk(askId);
         run.pendingAsks.put(askId, ask);
-        sendAsk(run, call.id(), call.name(), title, askId, command);
+        sendAsk(run, call.id(), call.name(), title, askId, command, preview);
         try {
             boolean allowed = ask.decided.get(ASK_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             if (!allowed && run.token.isCancelled()) {
@@ -865,6 +873,11 @@ public class ChatStreamService {
                     shortArgs = "pid " + node.get("pid").asText();
                 } else if (node.has("keyword")) {
                     shortArgs = "「" + node.get("keyword").asText() + "」";
+                } else if (node.has("pattern")) {
+                    shortArgs = "「" + node.get("pattern").asText() + "」";
+                } else if (node.has("from")) {
+                    shortArgs =
+                            node.get("from").asText() + " → " + node.path("to").asText("");
                 }
             } catch (Exception ignored) {
                 // 忽略解析失败
@@ -874,13 +887,61 @@ public class ChatStreamService {
             case "read_file" -> "读取 " + shortArgs;
             case "list_files" -> "列出目录 " + shortArgs;
             case "search_files" -> "搜索 " + shortArgs;
+            case "glob_files" -> "查找文件 " + shortArgs;
+            case "file_info" -> "查看文件信息 " + shortArgs;
             case "edit_file" -> "修改 " + shortArgs;
+            case "write_file" -> "写入 " + shortArgs;
+            case "edit_lines" -> "按行编辑 " + shortArgs;
+            case "apply_patch" -> "批量修改（" + countEdits(arguments) + " 处）";
+            case "move_path" -> "移动 " + shortArgs;
+            case "delete_path" -> "删除 " + shortArgs;
+            case "create_directory" -> "创建目录 " + shortArgs;
             case "run_command" -> "执行 " + shortArgs;
+            case "git_status" -> "查看 git 状态";
+            case "git_diff" -> "查看 git 改动";
+            case "git_log" -> "查看 git 历史";
+            case "todo_write" -> "更新任务清单";
             case "process_status" -> shortArgs.isEmpty() ? "查询后台进程列表" : "查询后台进程 " + shortArgs;
             case "process_stop" -> "停止后台进程 " + shortArgs;
             case "session_info" -> "查询会话信息";
             default -> name;
         };
+    }
+
+    /** apply_patch 的编辑条数（解析失败时返回 0）。 */
+    private int countEdits(String arguments) {
+        if (arguments == null || arguments.isBlank()) {
+            return 0;
+        }
+        try {
+            JsonNode node = objectMapper.readTree(arguments).get("edits");
+            return node != null && node.isArray() ? node.size() : 0;
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    /**
+     * 写类工具的审批预览（Ask 模式展示给用户）：调用工具自身的只读 {@link Tool#preview}。
+     *
+     * <p>任何异常都降级为「无预览」，绝不影响审批流程本身；非内置工具（如 MCP 工具）无预览。
+     */
+    private String previewOf(String name, String arguments, ToolContext ctx) {
+        Tool tool = toolRegistry.get(name);
+        if (tool == null || !ToolRegistry.CAP_WRITE.equals(tool.capability())) {
+            return null;
+        }
+        try {
+            JsonNode args = objectMapper.readTree(arguments == null || arguments.isBlank() ? "{}" : arguments);
+            if (!args.isObject()) {
+                return null;
+            }
+            String preview = tool.preview(ctx, args);
+            return preview == null || preview.isBlank() ? null : preview;
+        } catch (Exception e) {
+            log.debug("生成工具 {} 的审批预览失败（忽略）: {}", name, e.getMessage());
+            return null;
+        }
     }
 
     /** 解析 run_command 的完整命令文本（非 run_command / 解析失败时返回 null）。 */
@@ -912,6 +973,7 @@ public class ChatStreamService {
         data.put("title", title);
         data.put("status", status);
         // run_command 的完整命令（供前端「查看完整命令」展示，其它工具不携带）
+        // 说明：写类工具的 preview 只在 Ask 阶段下发；前端按 id 合并 running→done 时会保留已收到的字段
         if (command != null && !command.isBlank()) {
             data.put("command", command);
         }
@@ -925,7 +987,7 @@ public class ChatStreamService {
     }
 
     /** Ask 审批事件：同一 tool 卡先出现 "ask" 状态，用户批准/拒绝后由后续事件更新。 */
-    private void sendAsk(Run run, String id, String name, String title, long askId, String command) {
+    private void sendAsk(Run run, String id, String name, String title, long askId, String command, String preview) {
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("id", id == null || id.isBlank() ? UUID.randomUUID().toString() : id);
         data.put("name", name);
@@ -935,6 +997,10 @@ public class ChatStreamService {
         // run_command 的完整命令：让用户在批准执行前就能看到完整命令
         if (command != null && !command.isBlank()) {
             data.put("command", command);
+        }
+        // 写类工具的改动预览（diff / 变更摘要）：用户批准前即可看清将写入什么
+        if (preview != null && !preview.isBlank()) {
+            data.put("preview", preview);
         }
         send(run, "tool", data);
     }
