@@ -5,6 +5,7 @@ import com.deepseek.harness.business.mcp.McpManager;
 import com.deepseek.harness.business.pojo.entity.ChatMessage;
 import com.deepseek.harness.business.pojo.entity.Skill;
 import com.deepseek.harness.business.pojo.entity.Workspace;
+import com.deepseek.harness.business.tool.RecognizeImageTool;
 import com.deepseek.harness.business.tool.Tool;
 import com.deepseek.harness.business.tool.ToolContext;
 import com.deepseek.harness.business.tool.ToolRegistry;
@@ -89,6 +90,7 @@ public class ChatStreamService {
     private final McpManager mcpManager;
     private final ToolRegistry toolRegistry;
     private final DeepSeekClient deepSeekClient;
+    private final ImageRecognitionService imageRecognitionService;
     private final ObjectMapper objectMapper;
 
     /** 会话 → 当前活跃运行。保证同一会话并发安全（并发请求直接拒绝）。 */
@@ -406,6 +408,11 @@ public class ChatStreamService {
         run.effectivePermission = effectivePermission(sessionId);
         Set<String> capabilities = Permissions.capabilitiesFor(run.effectivePermission);
         List<Map<String, Object>> toolDefs = new ArrayList<>(toolRegistry.definitions(capabilities));
+        // 图片识别工具（recognize_image）属于只读能力，但只在「设置-图片识别」已启用且配置完整时
+        // 才下发给模型；未配置时模型看不到该工具，避免它反复调用一个必然失败的工具
+        if (!visionAvailable()) {
+            toolDefs.removeIf(def -> RecognizeImageTool.NAME.equals(functionNameOf(def)));
+        }
         // MCP Server 工具随对话动态接入（权限允许写操作时暴露）
         if (capabilities.contains(ToolRegistry.CAP_WRITE)) {
             toolDefs.addAll(mcpManager.toolDefinitions());
@@ -855,6 +862,25 @@ public class ChatStreamService {
         messages.addAll(1, injected);
     }
 
+    /** 图片识别是否可用（未启用/配置不完整/表不可用时返回 false，按不可用处理）。 */
+    private boolean visionAvailable() {
+        try {
+            return imageRecognitionService.isUsable();
+        } catch (Exception e) {
+            log.debug("检查图片识别可用性失败（按不可用处理）: {}", e.getMessage());
+            return false;
+        }
+    }
+
+    /** 取 OpenAI tools 定义中的函数名（结构异常时返回空串）。 */
+    private String functionNameOf(Map<String, Object> def) {
+        Object function = def == null ? null : def.get("function");
+        if (function instanceof Map<?, ?> fn && fn.get("name") != null) {
+            return String.valueOf(fn.get("name"));
+        }
+        return "";
+    }
+
     /** 生成工具卡标题（含关键参数）。 */
     private String toolTitle(String name, String arguments) {
         if (mcpManager.isMcpTool(name)) {
@@ -878,6 +904,13 @@ public class ChatStreamService {
                 } else if (node.has("from")) {
                     shortArgs =
                             node.get("from").asText() + " → " + node.path("to").asText("");
+                } else if (node.has("images")) {
+                    JsonNode images = node.get("images");
+                    if (images.isArray() && !images.isEmpty()) {
+                        shortArgs = images.size() > 1
+                                ? "共 " + images.size() + " 张"
+                                : imageLabel(images.get(0).asText(""));
+                    }
                 }
             } catch (Exception ignored) {
                 // 忽略解析失败
@@ -904,8 +937,26 @@ public class ChatStreamService {
             case "process_status" -> shortArgs.isEmpty() ? "查询后台进程列表" : "查询后台进程 " + shortArgs;
             case "process_stop" -> "停止后台进程 " + shortArgs;
             case "session_info" -> "查询会话信息";
+            case RecognizeImageTool.NAME -> "识别图片 " + shortArgs;
             default -> name;
         };
+    }
+
+    /**
+     * 图片参数的展示标签：data URL 只显示「内联图片」（避免把巨量 base64 塞进工具卡标题），
+     * 其余取路径末段并截断。
+     */
+    private String imageLabel(String image) {
+        if (image == null || image.isBlank()) {
+            return "";
+        }
+        String value = image.trim();
+        if (value.startsWith("data:")) {
+            return "内联图片";
+        }
+        int slash = Math.max(value.lastIndexOf('/'), value.lastIndexOf('\\'));
+        String name = slash >= 0 ? value.substring(slash + 1) : value;
+        return name.length() > 60 ? name.substring(0, 60) + "…" : name;
     }
 
     /** apply_patch 的编辑条数（解析失败时返回 0）。 */

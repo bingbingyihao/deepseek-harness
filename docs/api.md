@@ -484,3 +484,60 @@ data: {"text":"优化"}
 - `GET /api/v1/settings/object-storage`，`PUT /api/v1/settings/object-storage`
   （accessKey/secretKey 仅标记 `accessKeyConfigured` / `secretKeyConfigured`）
 
+### 图片识别（多模态：默认通义千问 VL）
+
+「设置-图片识别」是一套**独立于对话模型**的多模态端点配置（单行配置：`vision_config`），
+因此可以「DeepSeek 对话 + 千问 VL 识图」。启用后对话中会多出一个只读工具
+`recognize_image`，AI 可直接识别图片并继续完成任务；未启用或配置不完整时该工具
+不会下发给模型。
+
+- `GET /api/v1/settings/vision/presets` —— 内置多模态预设（qwen-vl-max / qwen-vl-plus /
+  glm-4v-flash / gpt-4o-mini / Qwen2.5-VL / qwen2.5vl:7b / 自定义）
+- `GET /api/v1/settings/vision` —— 读取配置；`apiKey` 不回传明文，仅标记
+  `apiKeyConfigured`，并用 `apiKeyFromProvider` 表示「Key 将复用当前生效对话提供商」
+- `PUT /api/v1/settings/vision` —— 保存配置
+
+```json
+{
+  "enabled": true,
+  "providerKey": "qwen",
+  "name": "通义千问 VL",
+  "baseUrl": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+  "model": "qwen-vl-max",
+  "apiKey": "sk-xxx",
+  "maxImageMb": 10,
+  "maxImages": 6,
+  "timeoutSeconds": 120,
+  "allowRemote": false,
+  "extraPrompt": "所有输出使用简体中文"
+}
+```
+
+字段语义：`apiKey` 非空表示覆盖（`clearApiKey=true` 表示清空，两者都不给则保持不变）；
+`maxImageMb` 1~50、`maxImages` 1~20、`timeoutSeconds` 10~600，越界返回 400；
+`allowRemote` 控制是否允许识别公网图片 URL（默认关，开启后仍会拦截内网/回环地址）。
+`enabled=true` 时要求 `baseUrl` 与 `model` 均已填写。
+
+- `POST /api/v1/settings/vision/test` —— 测试识别（验证端点/Key/模型是否可用）
+
+```json
+{ "key": "attachments/202601/xxxx.png", "prompt": "提取图中所有文字" }
+```
+
+`key` 为附件上传接口返回的对象 key（不支持本机任意路径，避免把文件系统暴露给该接口）。
+响应 `data`：`{ text, model, imageCount, elapsedMs, usage }`。
+
+`recognize_image` 工具（只读能力，`只读` 及以上权限可用）参数：
+
+```json
+{
+  "images": ["assets/login.png", "attachments/202601/xxx.png", "data:image/png;base64,…"],
+  "prompt": "只提取表格内容并转成 markdown",
+  "kind": "auto"
+}
+```
+
+`images` 每项可为：工作区内图片相对路径（越界会被拒绝）、附件 key、`data:` 内联图片；
+`kind` 缺省 `auto` 自动判定，也可显式指定 `path` / `attachment` / `url` / `data`。
+图片统一转成 base64 data URL 后随请求体发送，受 `maxImageMb` / `maxImages` 限制。
+

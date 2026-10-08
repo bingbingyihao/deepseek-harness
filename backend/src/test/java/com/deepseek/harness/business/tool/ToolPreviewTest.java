@@ -44,6 +44,7 @@ class ToolPreviewTest {
                 new ReadFileTool(),
                 new ListFilesTool(),
                 new SearchFilesTool(),
+                new RecognizeImageTool(null),
                 new GitStatusTool(properties),
                 new GitDiffTool(properties),
                 new GitLogTool(properties),
@@ -95,8 +96,8 @@ class ToolPreviewTest {
                 "file_info",
                 "list_files",
                 "git_status",
-                "git_diff",
-                "git_log")) {
+                "git_log",
+                "recognize_image")) {
             Tool tool = byName(name);
             assertTrue(
                     ToolRegistry.CAP_READ.equals(tool.capability()) || ToolRegistry.CAP_INFO.equals(tool.capability()),

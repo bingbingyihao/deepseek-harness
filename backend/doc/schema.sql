@@ -109,6 +109,25 @@ CREATE TABLE IF NOT EXISTS skill (
     PRIMARY KEY (id)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='技能表';
 
+-- 图片识别配置表（设置-图片识别：多模态识别模型，单行配置）
+-- 默认对接阿里云百炼（DashScope）OpenAI 兼容接口的 qwen-vl 系列多模态模型
+CREATE TABLE IF NOT EXISTS vision_config (
+    id             BIGINT        NOT NULL AUTO_INCREMENT COMMENT '主键',
+    enabled        TINYINT       NOT NULL DEFAULT 0 COMMENT '是否启用图片识别工具：1 是 / 0 否',
+    provider_key   VARCHAR(64)   NOT NULL DEFAULT 'qwen' COMMENT '预设 key（qwen/openai/...）或 custom',
+    name           VARCHAR(100)  NOT NULL DEFAULT '通义千问 VL' COMMENT '展示名称',
+    base_url       VARCHAR(500)  NOT NULL COMMENT 'OpenAI 兼容接口地址',
+    api_key        VARCHAR(1000) NOT NULL DEFAULT '' COMMENT 'API Key（留空时回退到对话提供商/环境变量）',
+    model          VARCHAR(200)  NOT NULL COMMENT '多模态模型名，如 qwen-vl-max',
+    max_image_mb   INT           NOT NULL DEFAULT 10 COMMENT '单张图片大小上限（MB）',
+    max_images     INT           NOT NULL DEFAULT 6 COMMENT '单次识别图片数量上限',
+    timeout_seconds INT          NOT NULL DEFAULT 120 COMMENT '单次识别请求超时（秒）',
+    allow_remote   TINYINT       NOT NULL DEFAULT 0 COMMENT '是否允许识别公网图片 URL：1 是 / 0 否',
+    extra_prompt   VARCHAR(2000) NULL COMMENT '附加识别指令（可选，追加到每次识别提示词后）',
+    created_at     DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    PRIMARY KEY (id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='图片识别配置表';
+
 -- 对象存储配置表（设置-对象存储：S3 兼容，用于「上传附件」，单行配置）
 CREATE TABLE IF NOT EXISTS object_storage (
     id          BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',

@@ -2,16 +2,22 @@ package com.deepseek.harness.business.controller;
 
 import com.deepseek.harness.business.pojo.dto.ObjectStorageSaveDTO;
 import com.deepseek.harness.business.pojo.dto.ProviderSaveDTO;
+import com.deepseek.harness.business.pojo.dto.VisionSaveDTO;
+import com.deepseek.harness.business.pojo.dto.VisionTestDTO;
 import com.deepseek.harness.business.pojo.entity.McpServer;
 import com.deepseek.harness.business.pojo.entity.Skill;
 import com.deepseek.harness.business.pojo.vo.McpServerVO;
 import com.deepseek.harness.business.pojo.vo.ObjectStorageVO;
 import com.deepseek.harness.business.pojo.vo.ProviderVO;
+import com.deepseek.harness.business.pojo.vo.VisionConfigVO;
+import com.deepseek.harness.business.service.ImageRecognitionService;
 import com.deepseek.harness.business.service.McpServerService;
 import com.deepseek.harness.business.service.ObjectStorageService;
 import com.deepseek.harness.business.service.ProviderService;
 import com.deepseek.harness.business.service.SkillService;
+import com.deepseek.harness.business.service.VisionConfigService;
 import com.deepseek.harness.common.ApiResult;
+import jakarta.validation.Valid;
 import java.util.List;
 import java.util.Map;
 import lombok.RequiredArgsConstructor;
@@ -36,11 +42,14 @@ import org.springframework.web.bind.annotation.RestController;
 @RequiredArgsConstructor
 @Slf4j
 public class SettingsController {
-
     private final ProviderService providerService;
     private final McpServerService mcpServerService;
     private final SkillService skillService;
     private final ObjectStorageService objectStorageService;
+    private final VisionConfigService visionConfigService;
+    private final ImageRecognitionService imageRecognitionService;
+
+    // ---- 模型提供商 ----
 
     // ---- 模型提供商 ----
 
@@ -133,5 +142,41 @@ public class SettingsController {
     @PutMapping("/object-storage")
     public ApiResult<ObjectStorageVO> saveObjectStorage(@RequestBody ObjectStorageSaveDTO dto) {
         return ApiResult.ok(objectStorageService.save(dto));
+    }
+
+    // ---- 图片识别（多模态：默认通义千问 VL） ----
+
+    /** 内置图片识别预设列表。 */
+    @GetMapping("/vision/presets")
+    public ApiResult<List<Map<String, Object>>> visionPresets() {
+        return ApiResult.ok(visionConfigService.presets());
+    }
+
+    @GetMapping("/vision")
+    public ApiResult<VisionConfigVO> vision() {
+        return ApiResult.ok(visionConfigService.get());
+    }
+
+    @PutMapping("/vision")
+    public ApiResult<VisionConfigVO> saveVision(@RequestBody VisionSaveDTO dto) {
+        return ApiResult.ok(visionConfigService.save(dto));
+    }
+
+    /**
+     * 测试识别：用当前保存的图片识别配置对「已上传附件」做一次真实调用。
+     *
+     * <p>图片限定为对象存储附件 key，避免把本机任意文件路径暴露给该接口；
+     * 失败时沿用业务异常返回可读原因（如 Key 未配置、模型名错误、图片过大）。
+     */
+    @PostMapping("/vision/test")
+    public ApiResult<Map<String, Object>> testVision(@Valid @RequestBody VisionTestDTO dto) {
+        ImageRecognitionService.Recognition result =
+                imageRecognitionService.recognize(List.of(dto.getKey()), dto.getPrompt(), "attachment", null);
+        return ApiResult.ok(Map.of(
+                "text", result.text(),
+                "model", result.model(),
+                "imageCount", result.imageCount(),
+                "elapsedMs", result.elapsedMs(),
+                "usage", result.usage()));
     }
 }

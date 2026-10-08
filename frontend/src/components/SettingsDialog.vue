@@ -42,6 +42,13 @@ const skillSaving = ref(false)
 const storage = ref(null)
 const storageSaving = ref(false)
 
+// ---------- 图片识别（多模态：默认通义千问 VL） ----------
+const vision = ref(null)
+const visionPresets = ref([])
+const visionSaving = ref(false)
+// 测试识别：附件 key + 提示词 + 结果
+const visionTest = ref({ key: '', prompt: '', busy: false, result: null, error: '' })
+
 const show = computed({
   get: () => props.modelValue,
   set: (v) => emit('update:modelValue', v),
@@ -56,10 +63,9 @@ watch(
   async (open) => {
     if (!open) return
     // 每次打开都重新拉取：同步会话头/其它入口对配置的修改，避免长期展示过期数据
-    await Promise.all([loadProviders(), loadMcp(), loadSkills(), loadStorage()])
+    await Promise.all([loadProviders(), loadMcp(), loadSkills(), loadStorage(), loadVision()])
   }
 )
-
 async function loadProviders() {
   try {
     const [p, ps] = await Promise.all([api.getProviders(), api.getProviderPresets()])
@@ -97,6 +103,134 @@ async function loadStorage() {
     storage.value = s
   } catch (e) {
     showMessage('加载对象存储配置失败: ' + e.message, 'error')
+  }
+}
+
+async function loadVision() {
+  try {
+    const [v, ps] = await Promise.all([api.getVision(), api.getVisionPresets()])
+    // 明文 Key 不回传：本地仅保留空串用于“留空不变”提示；清空标记每次重新加载时复位
+    v.apiKey = ''
+    v.clearApiKey = false
+    vision.value = v
+    visionPresets.value = ps
+    syncVisionPresetKey()
+    visionTest.value = {
+      key: visionTest.value.key || '',
+      prompt: visionTest.value.prompt || '',
+      busy: false,
+      result: null,
+      error: '',
+    }
+  } catch (e) {
+    showMessage('加载图片识别配置失败: ' + e.message, 'error')
+  }
+}
+
+/** 当前预设下拉的选中项：按「名称」匹配（预设名唯一，便于用户辨认）。 */
+const visionPresetKey = ref('')
+
+/** 套用预设：预填名称/接口地址/模型名，并记录预设 key。 */
+function applyVisionPreset(p) {
+  const v = vision.value
+  if (!v) return
+  v.providerKey = p.key
+  v.name = p.name
+  v.baseUrl = p.baseUrl
+  v.model = p.model
+  visionPresetKey.value = p.name
+  showMessage(`已套用「${p.name}」预设${p.note ? '（' + p.note + '）' : ''}`)
+}
+
+/**
+ * 根据已保存配置反查当前预设（名称 + 接口地址一致即视为该预设），
+ * 使下拉框展示与实际配置保持同步；用户手改过时不强改配置，仅把下拉置为「自定义」。
+ */
+function syncVisionPresetKey() {
+  const v = vision.value
+  if (!v) return
+  const match = visionPresets.value.find((p) => p.name === v.name && p.baseUrl === v.baseUrl)
+  visionPresetKey.value = match
+    ? match.name
+    : visionPresets.value.find((p) => p.key === 'custom')?.name || ''
+}
+
+/** 用户主动切换预设下拉时才套用，避免打开面板就把已保存配置覆盖掉。 */
+function onVisionPresetChange() {
+  const preset = visionPresets.value.find((p) => p.name === visionPresetKey.value)
+  if (preset) applyVisionPreset(preset)
+}
+
+/** API Key 输入框键入新 Key 时，自动取消“清除已配置”勾选，避免语义冲突。 */
+function onVisionKeyInput() {
+  const v = vision.value
+  if (v && v.clearApiKey && v.apiKey) v.clearApiKey = false
+}
+
+function onToggleClearVisionKey() {
+  const v = vision.value
+  if (v && v.clearApiKey) v.apiKey = ''
+}
+
+/** 当前生效的识别端点来源提示：Key 是否复用「设置-模型」中当前生效的提供商。 */
+const visionKeyHint = computed(() => {
+  const v = vision.value
+  if (!v) return ''
+  if (v.clearApiKey)
+    return '保存后将清空已保存的 Key，届时会回退到「设置-模型」当前生效提供商的 Key'
+  if (v.apiKeyConfigured) return '已单独配置该识别的 API Key（明文不回显，留空保持不变）'
+  return '未单独配置 Key：将复用「设置-模型」中当前生效提供商的 API Key（也可在此单独填写）'
+})
+
+async function saveVision() {
+  const v = vision.value
+  if (!v) return
+  if (v.enabled && (!v.baseUrl?.trim() || !v.model?.trim())) {
+    showMessage('启用图片识别需要填写接口地址与模型名（如 qwen-vl-max）', 'error')
+    return
+  }
+  visionSaving.value = true
+  try {
+    await api.saveVision({
+      enabled: !!v.enabled,
+      providerKey: v.providerKey || 'custom',
+      name: v.name?.trim() || null,
+      baseUrl: v.baseUrl?.trim() || null,
+      // Key 语义：输入了新值则覆盖；勾选“清除已配置”则显式清空；否则保持原值
+      apiKey: v.clearApiKey ? '' : v.apiKey || undefined,
+      clearApiKey: v.clearApiKey || undefined,
+      model: v.model?.trim() || null,
+      maxImageMb: Number(v.maxImageMb) || undefined,
+      maxImages: Number(v.maxImages) || undefined,
+      timeoutSeconds: Number(v.timeoutSeconds) || undefined,
+      allowRemote: !!v.allowRemote,
+      extraPrompt: v.extraPrompt?.trim() || null,
+    })
+    await loadVision()
+    showMessage('图片识别配置已保存')
+  } catch (e) {
+    showMessage(e.message, 'error')
+  } finally {
+    visionSaving.value = false
+  }
+}
+
+/** 测试识别：用已保存的配置识别一个已上传附件（需先在输入框上传附件拿到 key）。 */
+async function runVisionTest() {
+  const t = visionTest.value
+  if (!t.key?.trim()) {
+    showMessage('请填写要识别的附件 key（上传附件接口返回的 key）', 'error')
+    return
+  }
+  t.busy = true
+  t.result = null
+  t.error = ''
+  try {
+    t.result = await api.testVision(t.key.trim(), t.prompt?.trim() || undefined)
+  } catch (e) {
+    t.error = e.message || '识别失败'
+  } finally {
+    t.busy = false
   }
 }
 
@@ -581,6 +715,7 @@ const headersFieldPlaceholder = computed(() =>
                 { key: 'model', label: '模型' },
                 { key: 'mcp', label: 'MCP' },
                 { key: 'skill', label: 'Skill' },
+                { key: 'vision', label: '图片识别' },
                 { key: 'storage', label: '对象存储' },
               ]"
               :key="t.key"
@@ -1031,6 +1166,7 @@ const headersFieldPlaceholder = computed(() =>
                   </label>
                   <label class="field span2">
                     <span>公开访问前缀（可选）</span>
+                    <span>公开访问前缀（可选）</span>
                     <input
                       v-model="storage.publicBase"
                       placeholder="如 https://cdn.example.com（Bucket 须公开读）"
@@ -1055,6 +1191,166 @@ const headersFieldPlaceholder = computed(() =>
                   </button>
                 </div>
               </template>
+            </div>
+
+            <!-- ================= 图片识别 ================= -->
+            <div v-if="tab === 'vision'" class="set-panel">
+              <template v-if="vision">
+                <div class="panel-head">
+                  <h3>图片识别（多模态模型）</h3>
+                </div>
+                <p class="panel-tip">
+                  配置一个多模态模型（默认通义千问 VL）做「看图」：启用后 AI 会多出一个
+                  <code>recognize_image</code>
+                  工具，可直接识别工作区内的图片、已上传附件与内联图片，
+                  把图中的文字与内容读出来。与「设置-模型」相互独立，因此可以继续用 DeepSeek
+                  对话、用千问 VL 识图。
+                </p>
+                <div class="form-grid">
+                  <label class="field span2">
+                    <span>预设 / 类型</span>
+                    <select v-model="visionPresetKey" @change="onVisionPresetChange">
+                      <option v-for="p in visionPresets" :key="p.name" :value="p.name">
+                        {{ p.name }}
+                      </option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>名称</span>
+                    <input v-model="vision.name" placeholder="如 通义千问 VL" />
+                  </label>
+                  <label class="field span2">
+                    <span>接口地址（baseUrl）<em>*</em></span>
+                    <input
+                      v-model="vision.baseUrl"
+                      placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1"
+                      class="mono"
+                    />
+                  </label>
+                  <label class="field span2">
+                    <span>模型名 <em>*</em></span>
+                    <input v-model="vision.model" placeholder="如 qwen-vl-max" class="mono" />
+                  </label>
+                  <div class="field span2">
+                    <span class="field-label-row">
+                      <span>API Key</span>
+                      <label v-if="vision.apiKeyConfigured" class="key-clear">
+                        <input
+                          v-model="vision.clearApiKey"
+                          type="checkbox"
+                          @change="onToggleClearVisionKey"
+                        />
+                        清除已配置的 Key
+                      </label>
+                    </span>
+                    <input
+                      v-model="vision.apiKey"
+                      type="password"
+                      :placeholder="
+                        vision.clearApiKey
+                          ? '保存后将清空已保存的 Key'
+                          : vision.apiKeyConfigured
+                            ? '留空保持不变'
+                            : 'sk-…（留空则复用「设置-模型」的 Key）'
+                      "
+                      @input="onVisionKeyInput"
+                    />
+                    <p class="tip-text">{{ visionKeyHint }}</p>
+                  </div>
+                  <label class="field">
+                    <span>单张图片上限（MB）</span>
+                    <input v-model.number="vision.maxImageMb" type="number" min="1" max="50" />
+                  </label>
+                  <label class="field">
+                    <span>单次图片数量上限</span>
+                    <input v-model.number="vision.maxImages" type="number" min="1" max="20" />
+                  </label>
+                  <label class="field">
+                    <span>识别超时（秒）</span>
+                    <input
+                      v-model.number="vision.timeoutSeconds"
+                      type="number"
+                      min="10"
+                      max="600"
+                    />
+                  </label>
+                  <label class="field">
+                    <span>允许识别公网图片 URL</span>
+                    <div class="switch-line">
+                      <span
+                        class="switch"
+                        :class="{ on: vision.allowRemote }"
+                        @click="vision.allowRemote = !vision.allowRemote"
+                      ></span>
+                    </div>
+                  </label>
+                  <label class="field span2">
+                    <span>附加识别指令（可选，追加到每次识别提示词后）</span>
+                    <textarea
+                      v-model="vision.extraPrompt"
+                      rows="3"
+                      placeholder="如「所有输出使用简体中文，表格转成 markdown」"
+                    ></textarea>
+                  </label>
+                  <label class="field">
+                    <span>启用图片识别工具</span>
+                    <div class="switch-line">
+                      <span
+                        class="switch"
+                        :class="{ on: vision.enabled }"
+                        @click="vision.enabled = !vision.enabled"
+                      ></span>
+                    </div>
+                  </label>
+                </div>
+
+                <div class="form-actions">
+                  <button class="btn primary" :disabled="visionSaving" @click="saveVision">
+                    {{ visionSaving ? '保存中…' : '保存配置' }}
+                  </button>
+                  <button class="btn" :disabled="visionTest.busy" @click="loadVision">
+                    重新加载
+                  </button>
+                </div>
+
+                <!-- 测试识别：直接验证端点 / Key / 模型是否可用 -->
+                <div class="panel-head vision-test-head">
+                  <h3>测试识别</h3>
+                </div>
+                <p class="panel-tip">
+                  填一个已上传附件的 <code>key</code>（上传附件接口返回的 key，形如
+                  <code>attachments/202601/xxx.png</code
+                  >），用当前保存的配置做一次真实调用，验证配置是否正确。
+                </p>
+                <div class="form-grid">
+                  <label class="field span2">
+                    <span>附件 key <em>*</em></span>
+                    <input
+                      v-model="visionTest.key"
+                      placeholder="attachments/202601/xxxx.png"
+                      class="mono"
+                    />
+                  </label>
+                  <label class="field span2">
+                    <span>提示词（可选，留空用默认提示词）</span>
+                    <input v-model="visionTest.prompt" placeholder="如「提取图中所有文字」" />
+                  </label>
+                </div>
+                <div class="form-actions">
+                  <button class="btn primary" :disabled="visionTest.busy" @click="runVisionTest">
+                    {{ visionTest.busy ? '识别中…' : '开始测试识别' }}
+                  </button>
+                </div>
+                <p v-if="visionTest.error" class="vision-test-error">{{ visionTest.error }}</p>
+                <div v-if="visionTest.result" class="vision-test-result">
+                  <div class="vision-test-meta">
+                    模型 {{ visionTest.result.model }} · {{ visionTest.result.imageCount }} 张 ·
+                    {{ (visionTest.result.elapsedMs / 1000).toFixed(1) }}s
+                  </div>
+                  <pre class="vision-test-text">{{ visionTest.result.text }}</pre>
+                </div>
+              </template>
+              <div v-else class="empty-tip">正在加载图片识别配置…</div>
             </div>
           </div>
         </div>
@@ -1508,5 +1804,51 @@ textarea.mono {
 .modal-enter-from .set-card,
 .modal-leave-to .set-card {
   transform: translateY(-10px) scale(0.98);
+}
+
+/* 图片识别：测试识别结果区 */
+.vision-test-head {
+  margin-top: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--dsw-border);
+}
+
+.vision-test-error {
+  padding: 8px 10px;
+  border: 1px solid var(--dsw-red);
+  border-radius: 8px;
+  background: var(--dsw-red-soft);
+  color: var(--dsw-red);
+  font-size: 12.5px;
+  line-height: 1.6;
+  word-break: break-all;
+}
+
+.vision-test-result {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.vision-test-meta {
+  font-size: 12px;
+  color: var(--dsw-text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.vision-test-text {
+  margin: 0;
+  max-height: 260px;
+  overflow: auto;
+  padding: 10px;
+  border: 1px solid var(--dsw-border);
+  border-radius: 8px;
+  background: var(--dsw-bg-input);
+  color: var(--dsw-text-1);
+  font-family: var(--dsw-font-mono);
+  font-size: 12px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 </style>

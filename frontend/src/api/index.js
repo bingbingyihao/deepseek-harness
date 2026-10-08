@@ -141,6 +141,14 @@ export const api = {
   saveObjectStorage: (data) =>
     request('/settings/object-storage', { method: 'PUT', body: JSON.stringify(data) }),
 
+  // ---- 设置-图片识别（多模态：默认通义千问 VL） ----
+  getVision: () => request('/settings/vision'),
+  getVisionPresets: () => request('/settings/vision/presets'),
+  saveVision: (data) => request('/settings/vision', { method: 'PUT', body: JSON.stringify(data) }),
+  // 测试识别：用当前保存的配置识别一个已上传附件（key 为上传附件接口返回的 key）
+  testVision: (key, prompt) =>
+    request('/settings/vision/test', { method: 'POST', body: JSON.stringify({ key, prompt }) }),
+
   // ---- 上传：附件（上传到对象存储 OSS） ----
   uploadAttachment: (file) => {
     const fd = new FormData()

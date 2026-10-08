@@ -10,7 +10,8 @@
 
 - **工作区管理**：新建会话时通过目录浏览器挑选一个本地文件夹作为工作区；同一路径复用同一工作区。工作区是文件/命令类工具的执行边界。
 - **真实模型对话**：接入 DeepSeek API，SSE 流式输出，reasoning（深度思考）过程逐行下发。
-- **内置工具调用**：模型可调用 `session_info` / `list_files` / `read_file` / `search_files` / `glob_files` / `file_info` / `git_*` / `edit_file` / `edit_lines` / `write_file` / `apply_patch` / `move_path` / `delete_path` / `create_directory` / `run_command` / `todo_write` 等工具，单条消息最多 200 轮工具往返（`MAX_TOOL_ROUNDS`）。
+- **内置工具调用**：模型可调用 `session_info` / `list_files` / `read_file` / `search_files` / `glob_files` / `recognize_image` / `file_info` / `git_*` / `edit_file` / `edit_lines` / `write_file` / `apply_patch` / `move_path` / `delete_path` / `create_directory` / `run_command` / `todo_write` 等工具，单条消息最多 200 轮工具往返（`MAX_TOOL_ROUNDS`）。
+- **图片识别（多模态）**：内置 `recognize_image` 工具，默认对接通义千问 VL（`qwen-vl-max`），可识别截图 / 照片 / 图表 / 扫描件（文字转写 + 内容描述）；端点、模型、Key、大小与数量限额在「设置-图片识别」中独立配置，因此可以「DeepSeek 对话 + 千问 VL 识图」。
 - **权限分级**：会话权限分为「禁止 / 只读 / 自动（Ask）/ 全部允许」，按 `info / read / write` 三类能力过滤下发给模型的工具定义。
 - **侧边栏按工作区分组**：会话按所属工作区折叠分组，展示工作区路径；支持搜索过滤、单条/批量删除与自定义确认弹窗。
 - **消息体验**：Markdown 渲染 + 代码高亮（marked + highlight.js）、工具调用卡片、会话统计与交付文件展示、深浅主题切换（本地记忆）。
@@ -144,7 +145,34 @@ npm run dev
 | `deepseek.model` | `deepseek-v4-flash` | 默认对话模型（支持环境变量 `DEEPSEEK_MODEL` 覆盖） |
 | `deepseek.timeout-seconds` | `300` | 单次模型请求超时 |
 | `deepseek.thinking-enabled` | `true` | 是否开启深度思考（thinking） |
+| `deepseek.thinking-enabled` | `true` | 是否开启深度思考（thinking） |
 
+> 图片识别的端点 / 模型 / Key 不在 yml 中配置，而是运行时写入数据库（见下文「图片识别」）。
+
+### 图片识别（多模态，可选）
+
+右上角「设置 → 图片识别」可配置一个**独立于对话模型**的多模态端点（默认通义千问 VL），
+配置保存在 `vision_config` 表。启用后 AI 会多出一个只读工具 `recognize_image`：
+
+| 配置项 | 默认值 | 说明 |
+| --- | --- | --- |
+| 启用图片识别工具 | 关 | 开启后才把 `recognize_image` 下发给模型（未开启时模型看不到该工具） |
+| 接口地址（baseUrl） | `https://dashscope.aliyuncs.com/compatible-mode/v1` | 阿里云百炼（DashScope）OpenAI 兼容端点 |
+| 模型名 | `qwen-vl-max` | 多模态模型，另有 `qwen-vl-plus` 等可选档位 |
+| API Key | 空 | 留空时回退到「设置-模型」当前生效提供商的 Key |
+| 单张图片上限 / 单次数量上限 | 10MB / 6 张 | 防止把过大/过多的图片灌进请求 |
+| 识别超时 | 120s | 单次识别请求超时 |
+| 允许识别公网图片 URL | 关 | 开启后仍会拦截内网/回环地址（防 SSRF） |
+| 附加识别指令 | 空 | 追加到每次识别提示词后，如「所有输出使用简体中文」 |
+
+使用方式（对话里直接说即可）：
+
+- 「识别一下 assets/login.png 这张图里的报错信息」——工作区内相对路径，越界会被拒绝；
+- 「看图：attachments/202601/xxx.png」——已上传附件的对象 key；
+- 「识别这张图并转成 markdown 表格：`data:image/png;base64,...`」——内联图片。
+
+> 端点与对话模型相互独立，因此可以「DeepSeek 对话 + 千问 VL 识图」；也可以在「设置-图片识别」
+> 里用「测试识别」填一个附件 key 做一次真实调用，验证配置是否正确（详见 [docs/api.md](docs/api.md)）。
 ### 前端配置
 
 | 环境变量 | 说明 |
@@ -176,6 +204,7 @@ $env:VITE_ENABLE_MOCK = "true"; npm run dev
 
 - `session_info` / `todo_write`：会话与工作区信息、多步任务清单
 - `list_files` / `read_file` / `search_files` / `glob_files` / `file_info`：目录列举、带行号的分页读取、按内容/文件名搜索、通配符查找、文件元信息
+- `recognize_image`：图片识别（多模态；需在「设置-图片识别」中启用，未启用时不注入该工具）
 - `git_status` / `git_diff` / `git_log`：只读 git 查询（固定只读子命令，避免模型顺手执行写操作）
 - `edit_file` / `edit_lines` / `write_file` / `apply_patch`：字符串替换、按行号编辑、创建/覆盖文件、多处编辑（全有或全无）
 - `move_path` / `delete_path` / `create_directory`：移动/重命名、删除、建目录
@@ -244,8 +273,8 @@ npm run format      # Prettier 格式化
 - **对话一直无回复 / 报鉴权错误**：未注入 `DEEPSEEK_API_KEY`，或 Key 无效/额度不足。
 - **工具报「当前会话未绑定工作区目录」**：新建会话时选择了一个文件夹；对未绑定会话可用「绑定文件夹」补选。
 - **工具报「路径超出工作区范围」**：模型给出的相对路径越界被安全拦截，属预期行为。
-- **前端页面无数据但控制台无报错**：可能启用了 MSW Mock（`VITE_ENABLE_MOCK=true`）；清掉该环境变量即回真实后端。
-
-## 许可证
+- **图片识别报「未配置图片识别接口地址 / 模型名」**：到「设置-图片识别」填写 baseUrl 与模型名（如 `qwen-vl-max`）并打开「启用图片识别工具」。
+- **图片识别报鉴权失败 / 401**：该配置未单独填 Key 时会回退「设置-模型」当前生效提供商的 Key；若都不可用，请在「设置-图片识别」里单独填写 DashScope 的 API Key。
+- **模型不会调用 `recognize_image`**：该工具仅在图片识别已启用且配置完整时才下发给模型；确认权限不是「禁止」，且已在「设置-图片识别」中启用。
 
 见 [LICENSE](LICENSE)。
