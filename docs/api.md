@@ -390,6 +390,11 @@ data: {"text":"优化"}
 | `git_status` | 只读 | 仓库状态（`git status --short --branch`） |
 | `git_diff` | 只读 | 改动内容（可 `staged` / `base` / `path` 限定） |
 | `git_log` | 只读 | 提交历史（`limit` / `path` 限定） |
+| `security_scan` | 只读 | 代码安全检查（固定规则集静态扫描；`path` / `min_severity` / `rules` / `max_files`） |
+| `git_commit_check` | 只读 | 提交前检查（状态 / 改动规模 / 冲突标记 / 调试代码 / 疑似密钥 + 建议提交信息；不执行 commit） |
+| `builtin_workflow` | 信息 | 查询内置能力清单（`action=list`）或某能力的详细执行流程（`action=playbook&id=...`） |
+| `unit_test` | 写操作 | 执行单元测试（自动识别技术栈，可用 `command` 覆盖；`path` / `timeout_seconds`） |
+| `functional_test` | 写操作 | 执行功能测试（`commands` 多条顺序执行，或 `command`；也可自动识别兜底） |
 | `edit_file` | 写操作 | 字符串替换（`old_text` 需唯一） |
 | `edit_lines` | 写操作 | 按行号编辑（1-based 闭区间；replace / delete / insert_before / insert_after） |
 | `write_file` | 写操作 | 创建或覆盖文件（默认 `overwrite=false`） |
@@ -410,6 +415,59 @@ data: {"text":"优化"}
 > 由各工具以只读方式生成（`Tool.preview`），用户可在批准前看清将发生的改动；
 > 生成失败或该工具未实现时该字段缺省，不影响审批流程。
 文件/命令类工具的根目录取当前会话所属工作区的 `path`；未绑定路径时文件操作会返回错误。
+
+### 内置工程能力（安全检查 / 测试 / 提交检查 / 优化 / 修复）
+
+能力清单、触发时机与执行要点集中定义在 `BuiltinWorkflows`，摘要随系统提示注入对话
+（`MessageService.BUILTIN_PROMPT`）。设计要点：
+
+- **按需触发**：默认不主动执行；用户明确要求时执行；编程任务中由模型按「能显著降低交付风险」自行判断时机。
+- **两类承载**：能用固定命令/规则确定完成的做成专用工具（结论可复现）；需要判断与迭代的做成
+  **流程指导（playbook）**，由模型按清单复用已有工具执行，不引入新的执行面。
+- **细节不常驻**：系统提示只讲「有什么、什么时候用」，详细步骤由 `builtin_workflow` 按需加载。
+
+| 能力代号 | 承载工具 |
+| --- | --- |
+| `security_check` | `security_scan` |
+| `unit_test` | `unit_test` |
+| `functional_test` | `functional_test` |
+| `commit_check` | `git_commit_check` |
+| `code_optimize` / `security_fix` / `code_review` / `bug_fix` / `dependency_check` / `perf_check` | 无专用工具，走 playbook |
+
+`security_scan` 参数：
+
+```json
+{ "path": "backend/src/main/java", "min_severity": "medium", "rules": ["SEC001", "SEC003"], "max_files": 2000 }
+```
+
+- `path`：限定扫描目录（相对工作区根）；缺省全工作区。
+- `min_severity`：`high` / `medium`（默认）/ `low`；低危噪音较多，仅在要求全面排查时使用。
+- `rules`：只跑指定规则编号（`SEC001`~`SEC020`），缺省全部。
+- `max_files`：扫描文件数上限（默认 2000，超出会提示缩小范围）。
+
+输出为「文件:行号 + 规则编号 + 问题 + 片段 + 修复建议」，按级别分组，并显式标注
+**规则命中 ≠ 确认漏洞**（需模型结合上下文判断）。文档类文件（`*.md`/`*.txt` 等）与
+`.git`/`node_modules`/`target` 等噪音目录自动跳过。
+
+`git_commit_check` 参数：`{ "path": "backend", "staged": false }`。
+输出「仓库状态 → 改动规模 → 逐项检查（冲突标记 / 疑似密钥 / 调试代码）→ 结论 → 建议的提交信息」；
+命中冲突标记或疑似密钥时结论为「不建议现在提交」。**该工具只读，不会执行 `git commit` / `git push`**，
+提交信息仅作建议，由用户确认后执行。
+
+`unit_test` / `functional_test` 参数：
+
+```json
+{ "commands": ["curl -s http://localhost:8080/api/v1/config", "npm run e2e"], "path": ".", "timeout_seconds": 300 }
+```
+
+- 不传命令时按项目类型自动识别（Maven / Gradle / npm / pnpm / yarn / pytest / go / cargo / dotnet）；
+  识别不到或该类型没有通用功能测试命令时**明确报错**并提示用 `command` 指定，不会硬跑一条必然失败的命令。
+- `commands` 最多 10 条，顺序执行且某条失败不中断后续（便于一次跑完整个验证清单）；
+  `command` 支持用换行分隔多条。
+- 超时默认 300s、上限 1800s；越界路径同样被拒绝。
+
+> 权限：`security_scan` / `git_commit_check` / `builtin_workflow` 为只读（`只读` 权限可用）；
+> `unit_test` / `functional_test` 为写类，`自动（Ask）` 下需用户批准。
 
 ---
 

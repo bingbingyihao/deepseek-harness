@@ -10,7 +10,8 @@
 
 - **工作区管理**：新建会话时通过目录浏览器挑选一个本地文件夹作为工作区；同一路径复用同一工作区。工作区是文件/命令类工具的执行边界。
 - **真实模型对话**：接入 DeepSeek API，SSE 流式输出，reasoning（深度思考）过程逐行下发。
-- **内置工具调用**：模型可调用 `session_info` / `list_files` / `read_file` / `search_files` / `glob_files` / `recognize_image` / `file_info` / `git_*` / `edit_file` / `edit_lines` / `write_file` / `apply_patch` / `move_path` / `delete_path` / `create_directory` / `run_command` / `todo_write` 等工具，单条消息最多 200 轮工具往返（`MAX_TOOL_ROUNDS`）。
+- **内置工具调用**：模型可调用 `session_info` / `list_files` / `read_file` / `search_files` / `glob_files` / `recognize_image` / `file_info` / `git_*` / `security_scan` / `git_commit_check` / `unit_test` / `functional_test` / `builtin_workflow` / `edit_file` / `edit_lines` / `write_file` / `apply_patch` / `move_path` / `delete_path` / `create_directory` / `run_command` / `todo_write` 等工具，单条消息最多 200 轮工具往返（`MAX_TOOL_ROUNDS`）。
+- **内置工程能力**：代码安全检查、单元测试、功能测试、Git 提交检查、代码优化、安全缺陷修复等（详见下文「内置能力」，按需触发，不强制每次都跑）。
 - **图片识别（多模态）**：内置 `recognize_image` 工具，默认对接通义千问 VL（`qwen-vl-max`），可识别截图 / 照片 / 图表 / 扫描件（文字转写 + 内容描述）；端点、模型、Key、大小与数量限额在「设置-图片识别」中独立配置，因此可以「DeepSeek 对话 + 千问 VL 识图」。
 - **权限分级**：会话权限分为「禁止 / 只读 / 自动（Ask）/ 全部允许」，按 `info / read / write` 三类能力过滤下发给模型的工具定义。
 - **侧边栏按工作区分组**：会话按所属工作区折叠分组，展示工作区路径；支持搜索过滤、单条/批量删除与自定义确认弹窗。
@@ -206,6 +207,10 @@ $env:VITE_ENABLE_MOCK = "true"; npm run dev
 - `list_files` / `read_file` / `search_files` / `glob_files` / `file_info`：目录列举、带行号的分页读取、按内容/文件名搜索、通配符查找、文件元信息
 - `recognize_image`：图片识别（多模态；需在「设置-图片识别」中启用，未启用时不注入该工具）
 - `git_status` / `git_diff` / `git_log`：只读 git 查询（固定只读子命令，避免模型顺手执行写操作）
+- `security_scan`：代码安全检查（只读），用固定规则集扫描硬编码凭据、SQL/命令注入、不安全反序列化、关闭 TLS 校验、XSS、目录穿越、弱加密、越权与调试开关等风险点，输出「文件:行号 + 规则编号 + 修复建议」
+- `git_commit_check`：提交前检查（只读），汇总分支/暂存/改动规模，检查冲突标记、遗留调试代码与疑似密钥，给出「可以提交 / 不建议提交」结论与建议的提交信息（**不会**自行 commit / push）
+- `unit_test` / `functional_test`：执行单元测试 / 功能测试（写类），自动识别技术栈（Maven/Gradle/npm/pnpm/yarn/pytest/go/cargo/dotnet）或按 `command(s)` 显式指定，返回退出码、耗时与失败摘要
+- `builtin_workflow`：查询内置能力清单与详细执行流程（按需加载，避免流程细节常驻系统提示）
 - `edit_file` / `edit_lines` / `write_file` / `apply_patch`：字符串替换、按行号编辑、创建/覆盖文件、多处编辑（全有或全无）
 - `move_path` / `delete_path` / `create_directory`：移动/重命名、删除、建目录
 - `run_command` / `process_status` / `process_stop`：命令执行与后台进程管理（写类操作）
@@ -216,6 +221,41 @@ $env:VITE_ENABLE_MOCK = "true"; npm run dev
 - 会话未绑定工作区目录时，文件操作工具不可用（工具返回明确错误提示）。
 - 模型最多连续发起 200 轮工具调用（`ChatStreamService.MAX_TOOL_ROUNDS`），避免死循环。
 - 「自动（Ask）」权限下写类工具需人工批准：工具卡上点「允许执行/拒绝」，可勾选「本次任务都允许」后跳过后续询问；单个请求等待批准超时（300s）按拒绝处理。**写类工具的改动预览（简版 diff）会在批准前展示**，便于先看清将写入的内容。
+
+## 内置能力（检查 / 验证 / 优化）
+
+除通用文件与命令工具外，环境还预置了一组「工程能力」，定义集中在
+[`BuiltinWorkflows`](backend/src/main/java/com/deepseek/harness/business/tool/BuiltinWorkflows.java)，
+其摘要会随系统提示注入对话。**触发原则是「按需」而非「每次都跑」**：
+
+- **用户明确要求时触发**：说出功能名或意图（如「安全扫描」「跑下单测」「提交前检查」）即执行；
+- **编程任务中由模型判断时机自行触发**：改了实现代码 → 跑单元测试验证；改了涉及鉴权/输入校验/文件读写/密钥的代码
+  → 顺手做一次范围限定的安全检查；准备汇报「改动完成」且涉及多个文件 → 做一次提交前检查；
+- **默认不主动触发**，也不在回答里推销这些能力；改动很小（如改文案、改注释）且与某能力无关时直接跳过。
+
+| 能力 | 承载方式 | 触发时机 |
+| --- | --- | --- |
+| 代码安全检查 | `security_scan` 工具 | 用户要求安全扫描；或刚改完鉴权/输入校验/文件读写/SQL 与命令拼接/密钥处理的代码准备收尾 |
+| 单元测试 | `unit_test` 工具 | 用户要求跑单测；或改了实现代码需要验证没破坏既有行为 |
+| 功能测试 | `functional_test` 工具 | 用户要求功能/端到端验证；或完成需要实际跑起来才能验证的改动 |
+| Git 提交检查 | `git_commit_check` 工具 | 用户要求提交前检查；或准备汇报「改动完成」且本次涉及多个文件 |
+| 代码优化 | 流程指导（playbook） | 用户要求优化/重构；或发现明显重复、低效、可读性问题且顺手即可收敛 |
+| 代码安全缺陷修复 | 流程指导（playbook） | 用户要求修复漏洞；或 `security_scan` 扫出高危项后继续处理 |
+| 代码审查 / Bug 定位 / 依赖安全检查 / 性能分析 | 流程指导（playbook） | 见 `builtin_workflow` 工具的能力清单 |
+
+两类承载方式的取舍：**能用固定命令或固定规则确定完成的**（安全检查、测试执行、提交检查）做成专用工具，
+保证结论可复现、不依赖模型当时的注意力；**需要模型自主判断与迭代的**（代码优化、安全修复、代码审查等）
+做成流程指导（playbook），由模型按清单逐步执行，复用已有的读写/命令/搜索工具，不引入新的执行面。
+
+流程细节不常驻系统提示：系统提示只说明「有什么、什么时候该用」，需要时由 `builtin_workflow` 工具
+（`action=playbook&id=<代号>`）按需把某个能力的详细步骤拉进上下文，避免长提示挤占上下文预算。
+
+安全检查的规则集见 [`SecurityRules`](backend/src/main/java/com/deepseek/harness/business/tool/SecurityRules.java)
+（编号 `SEC001`~`SEC020`，分高危/中危/低危三档，默认只报中危以上）。规则只负责**确定性地定位可疑点**，
+是否为真实漏洞由模型读代码判断；文档类文件（README/*.md 等）与依赖/构建产物目录统一跳过以减少噪音。
+
+> 权限说明：`security_scan` / `git_commit_check` / `builtin_workflow` 为只读，只读权限下即可使用；
+> `unit_test` / `functional_test` 会真实拉起进程，归为写类，`自动（Ask）` 下需批准后执行。
 
 ## 会话数据结构
 

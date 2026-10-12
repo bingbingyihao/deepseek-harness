@@ -47,6 +47,23 @@ final class GitCommandSupport {
      * @param extraArgs 该子命令的附加参数（由各工具固定构造，不接受模型自由拼接）
      */
     static Output run(ToolContext ctx, HarnessProperties properties, String subcommand, List<String> extraArgs) {
+        return run(ctx, properties, subcommand, extraArgs, MAX_OUTPUT_CHARS);
+    }
+
+    /**
+     * 在工作区根目录执行一条只读 git 命令。
+     *
+     * @param subcommand 子命令（必须在白名单内）
+     * @param extraArgs 该子命令的附加参数（由各工具固定构造，不接受模型自由拼接）
+     * @param maxOutputChars 输出字符上限；超出即截断。提交检查需要更大窗口来完整分析 diff，
+     *     故单独开放该参数（缺省重载行为不变）
+     */
+    static Output run(
+            ToolContext ctx,
+            HarnessProperties properties,
+            String subcommand,
+            List<String> extraArgs,
+            int maxOutputChars) {
         if (!READ_ONLY_SUBCOMMANDS.contains(subcommand)) {
             return new Output(false, "不支持的 git 子命令: " + subcommand);
         }
@@ -91,8 +108,9 @@ final class GitCommandSupport {
             drain.join(1000);
             int exit = process.exitValue();
             String text = out.toString();
-            if (text.length() > MAX_OUTPUT_CHARS) {
-                text = text.substring(0, MAX_OUTPUT_CHARS) + "\n…（输出过长，已截断）";
+            int limit = maxOutputChars > 0 ? maxOutputChars : MAX_OUTPUT_CHARS;
+            if (text.length() > limit) {
+                text = text.substring(0, limit) + "\n…（输出过长，已截断）";
             }
             if (exit != 0 && text.isBlank()) {
                 return new Output(false, "git " + subcommand + " 退出码 " + exit + "（无输出）");

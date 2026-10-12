@@ -5,6 +5,7 @@ import com.deepseek.harness.business.dao.MessageMapper;
 import com.deepseek.harness.business.pojo.entity.ChatMessage;
 import com.deepseek.harness.business.pojo.vo.ContextVO;
 import com.deepseek.harness.business.pojo.vo.MessageVO;
+import com.deepseek.harness.business.tool.BuiltinWorkflows;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -24,6 +25,14 @@ public class MessageService {
     /** 模型调用时注入的系统提示。 */
     private static final String SYSTEM_PROMPT =
             "你是 DeepSeek Harness 的编程助手，擅长解答编程问题、分析代码与给出可执行方案。" + "回答使用中文，条理清晰，必要时给出代码示例与 markdown 结构。";
+
+    /**
+     * 系统提示中紧随其后的「内置能力清单」，内容由 {@link BuiltinWorkflows} 统一维护。
+     *
+     * <p>刻意只讲「有哪些能力、什么时候该用」而不展开执行细节：细节由 {@code builtin_workflow}
+     * 工具按需加载，避免常驻内容挤占上下文预算；同时让「非必要不触发」这条约束每次对话都被重申。
+     */
+    private static final String BUILTIN_PROMPT = BuiltinWorkflows.systemPromptBlock();
 
     /**
      * 发送给模型的历史内容 token 估算预算（2 字符 ≈ 1 token）。
@@ -185,6 +194,8 @@ public class MessageService {
 
         List<Map<String, Object>> messages = new ArrayList<>();
         messages.add(Map.of("role", "system", "content", SYSTEM_PROMPT));
+        // 内置能力清单：紧跟在默认系统提示之后（技能指令由 ChatStreamService 再插到更后面）
+        messages.add(Map.of("role", "system", "content", BUILTIN_PROMPT));
 
         // 最近一次压缩点之后才是模型可见的历史；压缩摘要以 system 提示注入，原文不再发送
         int summaryIdx = lastSummaryIndex(history);

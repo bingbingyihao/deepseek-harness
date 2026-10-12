@@ -5,11 +5,16 @@ import com.deepseek.harness.business.mcp.McpManager;
 import com.deepseek.harness.business.pojo.entity.ChatMessage;
 import com.deepseek.harness.business.pojo.entity.Skill;
 import com.deepseek.harness.business.pojo.entity.Workspace;
+import com.deepseek.harness.business.tool.BuiltinWorkflowTool;
+import com.deepseek.harness.business.tool.FunctionalTestTool;
+import com.deepseek.harness.business.tool.GitCommitCheckTool;
 import com.deepseek.harness.business.tool.RecognizeImageTool;
+import com.deepseek.harness.business.tool.SecurityScanTool;
 import com.deepseek.harness.business.tool.Tool;
 import com.deepseek.harness.business.tool.ToolContext;
 import com.deepseek.harness.business.tool.ToolRegistry;
 import com.deepseek.harness.business.tool.ToolResult;
+import com.deepseek.harness.business.tool.UnitTestTool;
 import com.deepseek.harness.common.BizException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -904,6 +909,11 @@ public class ChatStreamService {
                 } else if (node.has("from")) {
                     shortArgs =
                             node.get("from").asText() + " → " + node.path("to").asText("");
+                } else if (node.has("commands")) {
+                    JsonNode commands = node.get("commands");
+                    shortArgs = commands.isArray() ? "共 " + commands.size() + " 条命令" : "";
+                } else if (node.has("action")) {
+                    shortArgs = node.path("id").asText("");
                 } else if (node.has("images")) {
                     JsonNode images = node.get("images");
                     if (images.isArray() && !images.isEmpty()) {
@@ -934,6 +944,11 @@ public class ChatStreamService {
             case "git_diff" -> "查看 git 改动";
             case "git_log" -> "查看 git 历史";
             case "todo_write" -> "更新任务清单";
+            case SecurityScanTool.NAME -> "安全检查 " + shortArgs;
+            case GitCommitCheckTool.NAME -> "提交前检查";
+            case UnitTestTool.NAME -> "执行单元测试";
+            case FunctionalTestTool.NAME -> "执行功能测试";
+            case BuiltinWorkflowTool.NAME -> "查询内置能力";
             case "process_status" -> shortArgs.isEmpty() ? "查询后台进程列表" : "查询后台进程 " + shortArgs;
             case "process_stop" -> "停止后台进程 " + shortArgs;
             case "session_info" -> "查询会话信息";
