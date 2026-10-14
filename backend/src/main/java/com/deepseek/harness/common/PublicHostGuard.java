@@ -59,16 +59,70 @@ public final class PublicHostGuard {
         }
         byte[] ip = address.getAddress();
         if (ip.length == 4) {
-            int first = ip[0] & 0xFF;
-            int second = ip[1] & 0xFF;
-            // 100.64.0.0/10（运营商级 NAT）、192.0.0.0/24、198.18.0.0/15（基准测试段）
-            if (first == 100 && second >= 64 && second <= 127) return true;
-            if (first == 192 && second == 0) return true;
-            if (first == 198 && (second == 18 || second == 19)) return true;
-            if (first >= 240) return true;
+            return isPrivateIpv4(ip);
+        }
+        // IPv4-mapped IPv6（::ffff:a.b.c.d，前缀 ::ffff:0:0/96）：抽取内嵌 IPv4 后按 IPv4 规则判定。
+        // 不能依赖 JDK 是否把该地址折叠为 Inet4Address——不同实现/平台存在差异，
+        // 一旦返回 Inet6Address，此处若只看 fc00::/7 就会让 http://[::ffff:169.254.169.254]/ 绕过防护。
+        if (isIpv4Mapped(ip)) {
+            return isPrivateIpv4(new byte[] {ip[12], ip[13], ip[14], ip[15]});
+        }
+        // IPv4-compatible IPv6（::a.b.c.d，前缀 ::/96，已废弃但仍可解析）
+        if (isIpv4Compatible(ip)) {
+            return isPrivateIpv4(new byte[] {ip[12], ip[13], ip[14], ip[15]});
+        }
+        // IPv6：唯一本地地址 fc00::/7、链路本地 fe80::/10
+        if ((ip[0] & 0xFE) == 0xFC) {
+            return true;
+        }
+        return (ip[0] & 0xFF) == 0xFE && (ip[1] & 0xC0) == 0x80;
+    }
+
+    /** 是否为 IPv4-mapped IPv6 地址（前 10 字节为 0，第 11、12 字节为 0xFF）。 */
+    private static boolean isIpv4Mapped(byte[] ip) {
+        if (ip.length != 16) {
             return false;
         }
-        // IPv6：唯一本地地址 fc00::/7
-        return (ip[0] & 0xFE) == 0xFC;
+        for (int i = 0; i < 10; i++) {
+            if (ip[i] != 0) {
+                return false;
+            }
+        }
+        return (ip[10] & 0xFF) == 0xFF && (ip[11] & 0xFF) == 0xFF;
+    }
+
+    /** 是否为 IPv4-compatible IPv6 地址（前 12 字节为 0；:: 与 ::1 已由回环/任意地址判定覆盖）。 */
+    private static boolean isIpv4Compatible(byte[] ip) {
+        if (ip.length != 16) {
+            return false;
+        }
+        for (int i = 0; i < 12; i++) {
+            if (ip[i] != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** IPv4 私网/保留网段判定。 */
+    private static boolean isPrivateIpv4(byte[] ip) {
+        int first = ip[0] & 0xFF;
+        int second = ip[1] & 0xFF;
+        // 10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、127.0.0.0/8、169.254.0.0/16
+        if (first == 10 || first == 127 || first == 169 && second == 254) {
+            return true;
+        }
+        if (first == 172 && second >= 16 && second <= 31) {
+            return true;
+        }
+        if (first == 192 && second == 168) {
+            return true;
+        }
+        // 100.64.0.0/10（运营商级 NAT）、192.0.0.0/24、198.18.0.0/15（基准测试段）
+        if (first == 100 && second >= 64 && second <= 127) return true;
+        if (first == 192 && second == 0) return true;
+        if (first == 198 && (second == 18 || second == 19)) return true;
+        if (first == 0) return true;
+        return first >= 240;
     }
 }

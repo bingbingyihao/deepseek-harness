@@ -1,5 +1,6 @@
 package com.deepseek.harness.business.service;
 
+import com.deepseek.harness.business.config.HarnessProperties;
 import com.deepseek.harness.common.BizException;
 import java.io.IOException;
 import java.io.InputStream;
@@ -38,6 +39,9 @@ import org.springframework.web.multipart.MultipartFile;
 @RequiredArgsConstructor
 @Slf4j
 public class FileService {
+
+    /** 服务端安全配置（用于 root 范围约束，见 harness.file-roots）。 */
+    private final HarnessProperties props;
 
     /** 允许在线编辑的单个文件大小上限。 */
     private static final long MAX_EDIT_BYTES = 512L * 1024;
@@ -290,7 +294,45 @@ public class FileService {
         if (!Files.isDirectory(base)) {
             throw new BizException(400, "根目录不存在或不可访问: " + base);
         }
+        ensureRootAllowed(base);
         return base;
+    }
+
+    /**
+     * root 是否落在服务端允许的目录范围内（{@code harness.file-roots}）。
+     *
+     * <p>root 完全由客户端指定：默认（未配置白名单）下即为「进程权限内的任意目录」，
+     * 这是「用户主动打开任意本地文件夹编辑」的既定产品行为，边界由本地访问控制链承担。
+     * 配置 {@code harness.file-roots} 后收敛为「只能是这些目录及其子目录」，
+     * 比较前先解析真实路径，避免用指向白名单内的符号链接绕到外部。
+     */
+    private void ensureRootAllowed(Path base) {
+        List<String> allowed = props.getFileRoots();
+        if (allowed == null || allowed.isEmpty()) {
+            return;
+        }
+        Path baseReal;
+        try {
+            baseReal = base.toRealPath();
+        } catch (IOException e) {
+            throw new BizException(400, "根目录解析失败（可能存在符号链接循环）: " + base);
+        }
+        for (String raw : allowed) {
+            if (raw == null || raw.isBlank()) {
+                continue;
+            }
+            Path allowedReal;
+            try {
+                allowedReal = Path.of(raw.trim()).toAbsolutePath().normalize().toRealPath();
+            } catch (IOException e) {
+                log.warn("harness.file-roots 中的目录不可用，已跳过: {}", raw);
+                continue;
+            }
+            if (baseReal.equals(allowedReal) || baseReal.startsWith(allowedReal)) {
+                return;
+            }
+        }
+        throw new BizException(400, "该目录不在服务端允许的编辑范围内: " + base);
     }
 
     /**

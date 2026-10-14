@@ -1,6 +1,7 @@
 package com.deepseek.harness.business.service;
 
 import com.deepseek.harness.business.config.DeepSeekProperties;
+import com.deepseek.harness.business.config.HarnessProperties;
 import com.deepseek.harness.business.pojo.entity.ModelProvider;
 import com.deepseek.harness.business.pojo.entity.VisionConfig;
 import com.deepseek.harness.business.tool.ToolContext;
@@ -81,6 +82,7 @@ public class ImageRecognitionService {
     private final ProviderService providerService;
     private final ObjectStorageService objectStorageService;
     private final DeepSeekProperties props;
+    private final HarnessProperties harnessProperties;
 
     private final HttpClient httpClient =
             HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
@@ -484,13 +486,21 @@ public class ImageRecognitionService {
         HttpRequest request;
         try {
             String json = objectMapper.writeValueAsString(body);
+            String url = normalizedBaseUrl(endpoint.baseUrl()) + "/chat/completions";
+            // SSRF 防护：端点地址来自「设置-图片识别」的用户输入，且在运行期可被修改，
+            // 因此每次调用前校验而非只在构造/保存时校验（与 MCP HTTP 传输思路一致）。
+            assertAllowedEndpoint(url);
             request = HttpRequest.newBuilder()
-                    .uri(URI.create(normalizedBaseUrl(endpoint.baseUrl()) + "/chat/completions"))
+                    .uri(URI.create(url))
                     .timeout(Duration.ofSeconds(endpoint.timeoutSeconds()))
                     .header("Content-Type", "application/json")
                     .header("Authorization", "Bearer " + endpoint.apiKey())
                     .POST(HttpRequest.BodyPublishers.ofString(json, StandardCharsets.UTF_8))
                     .build();
+        } catch (BizException e) {
+            // 地址校验（SSRF）等业务异常必须原样抛出：若被下面的宽泛 catch 包装成 500，
+            // 「用户填错地址」会被误报为「服务端故障」，前端提示与排查方向都会跑偏。
+            throw e;
         } catch (Exception e) {
             throw new BizException(500, "构建图片识别请求失败: " + e.getMessage());
         }
@@ -581,6 +591,37 @@ public class ImageRecognitionService {
         } catch (Exception e) {
             return "：" + abbreviate(body);
         }
+    }
+    /**
+     * 图片识别端点地址校验（SSRF 防护）。
+     *
+     * <p>此前的缺口：{@code baseUrl} 由用户在「设置-图片识别」中填写，直接用于出站请求而未做任何
+     * 主机校验，成为服务端 SSRF 出口（可探测内网端口 / 访问内网 HTTP 服务）。此处与 MCP HTTP 传输
+     * 复用同一套内网判定（{@link PublicHostGuard}），并支持 {@code harness.vision-allowed-hosts}
+     * 白名单——本机自建 Ollama 等 OpenAI 兼容端点是常见用法，默认放行 localhost/127.0.0.1/::1，
+     * 确需访问其他内网地址时由用户显式声明。
+     */
+    private void assertAllowedEndpoint(String rawUrl) {
+        URI uri;
+        try {
+            uri = URI.create(rawUrl);
+        } catch (Exception e) {
+            throw new BizException(400, "图片识别接口地址格式不正确: " + rawUrl);
+        }
+        String scheme = uri.getScheme();
+        if (scheme == null || !("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))) {
+            throw new BizException(400, "图片识别接口地址仅支持 http/https: " + rawUrl);
+        }
+        String host = uri.getHost();
+        if (!StringUtils.hasText(host)) {
+            throw new BizException(400, "图片识别接口地址缺少主机名: " + rawUrl);
+        }
+        for (String allowed : harnessProperties.getVisionAllowedHosts()) {
+            if (allowed != null && allowed.trim().equalsIgnoreCase(host)) {
+                return;
+            }
+        }
+        PublicHostGuard.assertPublicHost(uri, "图片识别接口地址");
     }
 
     /** 去除 baseUrl 末尾斜杠，兼容用户填 https://xxx/v1/ 的写法。 */

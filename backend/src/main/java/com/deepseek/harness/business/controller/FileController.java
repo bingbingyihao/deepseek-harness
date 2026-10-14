@@ -28,8 +28,9 @@ import org.springframework.web.multipart.MultipartFile;
 /**
  * 文件编辑 REST API（编辑器页面的目录树浏览 / 读取 / 保存）。
  *
- * <p>所有接口都要求携带 root（工作区根目录绝对路径），且目标路径必须在 root 之内，
- * 与 AI 工具的工作区约束保持一致。
+ * <p>所有接口都要求携带 root（工作区根目录绝对路径），且目标路径必须在 root 之内。
+ * 注意：root 本身由客户端指定，默认不限定在会话工作区内（面向「用户主动打开任意文件夹」的场景），
+ * 可用 {@code harness.file-roots} 收敛其范围；接口的安全边界由本地访问控制链承担。
  */
 @RestController
 @RequestMapping("/api/v1/files")

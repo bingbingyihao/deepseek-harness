@@ -11,14 +11,21 @@ import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import lombok.RequiredArgsConstructor;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
+import org.springframework.web.util.UriUtils;
 
 /**
- * 本地访问控制过滤器（作用于全部 /api 接口）。
+ * 本地访问控制过滤器（默认作用于<b>全部</b>请求，fail-closed）。
+ *
+ * <p>判定方向是「默认校验，仅豁免显式声明的路径前缀」而非「命中 /api 前缀才校验」：
+ * 后者会被 URL 编码绕过——Tomcat 在路由阶段把 {@code %61pi} 解码为 {@code api} 并正常分发，
+ * 过滤器若用未解码的 {@code getRequestURI()} 判前缀就会整体放行（详见 docs/review-report.md P0-1）。
  *
  * <ul>
  *   <li>令牌校验：{@code harness.auth-token}（HARNESS_TOKEN）配置后，请求必须携带等值
@@ -48,13 +55,19 @@ public class LocalAccessFilter implements Filter {
         HttpServletRequest req = (HttpServletRequest) request;
         HttpServletResponse resp = (HttpServletResponse) response;
 
-        String path = req.getRequestURI();
-        if (path == null || !path.startsWith("/api/")) {
+        // CORS 预检交给 CorsConfig 处理：预检不携带自定义请求头，无法在此校验令牌；
+        // 且预检不会触达任何 Controller 方法，放行不构成绕过。
+        if ("OPTIONS".equalsIgnoreCase(req.getMethod())) {
             chain.doFilter(request, response);
             return;
         }
-        // CORS 预检请求交给 CorsConfig 处理，不做本地校验
-        if ("OPTIONS".equalsIgnoreCase(req.getMethod())) {
+        // 判定方向：默认校验全部请求，仅对显式声明的豁免路径放行（fail-closed）。
+        //
+        // 此前是「用 getRequestURI() 判断是否 /api/ 前缀，命中才校验」，而 Tomcat 在路由阶段
+        // 会解码 %61 这类转义：过滤器看到 /%61pi/v1/... 判定为非 /api 而整体放行，
+        // 控制器却按解码后的 /api/v1/... 正常路由，导致 Token/Host/Origin 三道防线同时被跳过。
+        // 现改为不依赖「路径长什么样」来决定是否设防，从根上消除该绕过（见 docs/review-report.md P0-1）。
+        if (isExemptPath(normalizedPath(req))) {
             chain.doFilter(request, response);
             return;
         }
@@ -80,6 +93,72 @@ public class LocalAccessFilter implements Filter {
             }
         }
         chain.doFilter(request, response);
+    }
+
+    /**
+     * 归一化后的请求路径：解码百分号转义、统一反斜杠，使其与 Tomcat 路由所用路径一致。
+     *
+     * <p>仅用于豁免路径判定。解码失败（非法转义）时原样返回，从而不匹配任何豁免项、
+     * 走完整校验（宁可多校验，不可漏校验）。
+     */
+    private String normalizedPath(HttpServletRequest req) {
+        String raw = req.getRequestURI();
+        if (raw == null || raw.isEmpty()) {
+            return "";
+        }
+        String decoded;
+        try {
+            decoded = UriUtils.decode(raw, StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            return raw;
+        }
+        return normalizeSegments(decoded.replace('\\', '/'));
+    }
+
+    /**
+     * 归一化路径中的 {@code .} 与 {@code ..} 段，与 Tomcat 路由前的路径处理保持一致。
+     *
+     * <p>必要性：若豁免判定只看字符串前缀，{@code /public/../api/v1/config} 会因以豁免前缀开头
+     * 而被放行，但 Tomcat 会把它归一化为 {@code /api/v1/config} 交给高权限控制器——豁免范围被意外扩大。
+     * 含越界 {@code ..}（溢出到根之上）时返回原值，从而不匹配任何豁免项、走完整校验。
+     */
+    private static String normalizeSegments(String path) {
+        if (path.indexOf('.') < 0) {
+            return path;
+        }
+        List<String> out = new ArrayList<>();
+        boolean trailingSlash = path.endsWith("/");
+        for (String segment : path.split("/", -1)) {
+            if (segment.isEmpty() || ".".equals(segment)) {
+                continue;
+            }
+            if ("..".equals(segment)) {
+                if (out.isEmpty()) {
+                    // 溢出到根之上：无法安全归一化，交由完整校验处理
+                    return path;
+                }
+                out.remove(out.size() - 1);
+                continue;
+            }
+            out.add(segment);
+        }
+        return "/" + String.join("/", out) + (trailingSlash && !out.isEmpty() ? "/" : "");
+    }
+    /**
+     * 是否为配置声明的豁免路径（前缀匹配；列表默认为空，即所有请求都校验）。
+     *
+     * <p>入参须是 {@link #normalizedPath} 归一化后的路径，避免「编码或 {@code ..} 变形绕过豁免判定」。
+     */
+    private boolean isExemptPath(String path) {
+        if (path == null || path.isEmpty()) {
+            return false;
+        }
+        for (String prefix : props.getAuthExemptPaths()) {
+            if (prefix != null && !prefix.isBlank() && path.startsWith(prefix.trim())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** 请求方是否为回环地址（127.0.0.1 / ::1）。 */

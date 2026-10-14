@@ -39,6 +39,9 @@ harness:
   # 本地访问令牌：配置后所有 /api 请求必须携带 X-Harness-Token 请求头。
   # 留空 = 不校验令牌（适合纯开发直连）；桌面模式启动时自动生成随机令牌并经 HARNESS_TOKEN 注入。
   auth-token: ${HARNESS_TOKEN:}
+  # 无需本地访问校验即可访问的路径前缀，默认空 = 所有请求都校验（fail-closed）。
+  # 仅用于确需公开的端点（如健康检查），不要填入 /api 下的路径。
+  auth-exempt-paths: []
   # Host 白名单（不含端口）：仅对来自回环地址的请求生效，用于防御 DNS Rebinding。
   # 若经 Nginx 等反向代理部署，请把对外域名加入该列表。
   allowed-hosts:
@@ -51,6 +54,10 @@ harness:
     - http://127.0.0.1:5173
     - http://localhost:48037
     - http://127.0.0.1:48037
+  # 文件编辑器（/api/v1/files/*）允许作为 root 的目录白名单。默认空 = 不额外限制，
+  # 保持「用户主动打开任意本地文件夹编辑」的行为（边界由令牌 + Host/Origin + 回环监听承担）。
+  # 如需收敛到固定目录（如仅允许项目目录），在此填入目录绝对路径。
+  file-roots: []
   # MCP stdio 允许的启动命令（可执行文件名，自动忽略大小写与 .exe/.cmd 等扩展名）
   mcp-allowed-commands:
     - npx
@@ -71,6 +78,13 @@ harness:
   # 拦截内网/回环/保留地址（如 169.254.169.254、10.x、192.168.x）；确需访问内网自建 MCP
   # Server 时，把其主机名或 IP 加到这里。
   mcp-allowed-hosts:
+    - localhost
+    - 127.0.0.1
+    - ::1
+  # 图片识别端点允许的主机白名单（不含端口）。不在此列表内的主机按 SSRF 规则拦截内网/回环/保留
+  # 地址；默认放行本机（本地 Ollama / LM Studio 等 OpenAI 兼容端点是常见用法），确需访问其他
+  # 内网地址时把其主机名或 IP 加到这里。
+  vision-allowed-hosts:
     - localhost
     - 127.0.0.1
     - ::1

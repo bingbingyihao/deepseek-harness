@@ -21,10 +21,29 @@ public class HarnessProperties {
     private List<String> corsAllowedOrigins = List.of(
             "http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:48037", "http://127.0.0.1:48037");
 
+    /**
+     * 无需本地访问校验即可访问的路径前缀（默认空：所有请求都须通过 Token/Host/Origin 校验）。
+     *
+     * <p>仅在确实需要对外公开某个端点（如将来的健康检查）时按前缀填写；
+     * 不要填入 /api 下的路径——那会重新打开被收敛的高权限接口。
+     */
+    private List<String> authExemptPaths = List.of();
+
+    /**
+     * 文件编辑器（{@code /api/v1/files/*}）允许作为 root 的目录白名单。
+     *
+     * <p>默认为空 = 不额外限制，保持「用户主动打开任意本地文件夹进行编辑」的既有产品行为；
+     * 该能力的安全性依赖访问控制链（令牌 + Host/Origin 白名单 + 默认仅回环监听）。
+     * 如需把编辑器收敛到固定目录（如仅允许项目目录），在此填入目录绝对路径：
+     * 配置后 root 必须位于其中某个目录之内（按真实路径比较，可拦住符号链接绕行）。
+     */
+    private List<String> fileRoots = List.of();
+
     /** MCP stdio 允许的启动命令（可执行文件名，忽略大小写与 .exe/.cmd 等扩展名）。 */
     private List<String> mcpAllowedCommands = List.of(
             "npx", "node", "npm", "python", "python3", "uvx", "uv", "deno", "bun", "java", "git", "sh", "bash",
             "docker");
+
     /**
      * MCP Streamable HTTP 允许访问的主机白名单（不含端口，忽略大小写）。
      *
@@ -32,6 +51,15 @@ public class HarnessProperties {
      * 默认放行本机（本机自建 MCP Server 是常见用法），如需访问其他内网地址请显式加入本列表。
      */
     private List<String> mcpAllowedHosts = List.of("localhost", "127.0.0.1", "::1");
+
+    /**
+     * 图片识别端点的允许主机白名单（不含端口，忽略大小写）。
+     *
+     * <p>与 {@link #mcpAllowedHosts} 同一语义：不在白名单内的主机按 SSRF 规则拦截内网/回环/保留地址，
+     * 默认放行本机（本地部署 Ollama / LM Studio 等 OpenAI 兼容端点属常见用法）；确需访问其他
+     * 内网地址时由用户显式加入本列表。
+     */
+    private List<String> visionAllowedHosts = List.of("localhost", "127.0.0.1", "::1");
 
     /** run_command / 后台进程子进程在基础白名单之外额外继承的宿主环境变量名（默认不追加）。 */
     private List<String> commandEnvAllowKeys = List.of();
