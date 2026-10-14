@@ -166,7 +166,11 @@ public class McpManager {
             if (previous != null) {
                 previous.close();
             }
-            McpSession session = new McpSession(server, objectMapper, harnessProperties.getMcpAllowedCommands());
+            McpSession session = new McpSession(
+                    server,
+                    objectMapper,
+                    harnessProperties.getMcpAllowedCommands(),
+                    harnessProperties.getMcpAllowedHosts());
             sessions.put(server.getId(), session);
             signatures.put(server.getId(), signature);
             return session;

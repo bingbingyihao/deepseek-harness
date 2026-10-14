@@ -1,7 +1,9 @@
 package com.deepseek.harness.business.mcp;
 
 import com.deepseek.harness.business.pojo.entity.McpServer;
+import com.deepseek.harness.common.BizException;
 import com.deepseek.harness.common.EnvGuard;
+import com.deepseek.harness.common.PublicHostGuard;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -53,6 +55,7 @@ public class McpSession implements AutoCloseable {
     private final McpServer config;
     private final ObjectMapper mapper;
     private final Set<String> allowedCommands;
+    private final Set<String> allowedHosts;
     private final HttpClient httpClient =
             HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
 
@@ -75,7 +78,11 @@ public class McpSession implements AutoCloseable {
     /** 当前加载的工具缓存（连接建立后按需刷新一次）。 */
     private List<ToolDef> toolCache;
 
-    public McpSession(McpServer config, ObjectMapper mapper, List<String> allowedCommands) {
+    /**
+     * @param allowedCommands MCP stdio 允许的启动命令
+     * @param allowedHosts    MCP HTTP 允许访问的主机（不含端口）；其余主机按 SSRF 规则拦截内网地址
+     */
+    public McpSession(McpServer config, ObjectMapper mapper, List<String> allowedCommands, List<String> allowedHosts) {
         this.config = config;
         this.mapper = mapper;
         this.allowedCommands = allowedCommands == null
@@ -83,6 +90,12 @@ public class McpSession implements AutoCloseable {
                 : allowedCommands.stream()
                         .filter(c -> c != null && !c.isBlank())
                         .map(c -> baseNameOf(c.trim()))
+                        .collect(Collectors.toUnmodifiableSet());
+        this.allowedHosts = allowedHosts == null
+                ? Set.of()
+                : allowedHosts.stream()
+                        .filter(h -> h != null && !h.isBlank())
+                        .map(h -> h.trim().toLowerCase(Locale.ROOT))
                         .collect(Collectors.toUnmodifiableSet());
     }
 
@@ -343,6 +356,40 @@ public class McpSession implements AutoCloseable {
         }
         return name.toLowerCase(Locale.ROOT);
     }
+    /**
+     * MCP Streamable HTTP 目标地址校验（SSRF 防护）。
+     *
+     * <p>stdio 传输有启动命令白名单，http 传输此前完全没有地址校验：用户填
+     * {@code http://169.254.169.254/...} 或任意内网地址即成为服务端 SSRF 出口。
+     * 此处与图片识别复用同一套内网判定（{@link PublicHostGuard}），并额外支持
+     * {@code harness.mcp-allowed-hosts} 白名单——本机自建 MCP Server 是常见用法，
+     * 默认放行 localhost/127.0.0.1/::1；确需访问其他内网地址时由用户显式声明。
+     */
+    private void validateHttpUrl(String rawUrl) {
+        URI uri;
+        try {
+            uri = URI.create(rawUrl.trim());
+        } catch (Exception e) {
+            throw new McpException("MCP Server 地址格式不正确: " + rawUrl);
+        }
+        String scheme = uri.getScheme();
+        if (scheme == null || !("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))) {
+            throw new McpException("MCP Server 地址仅支持 http/https: " + rawUrl);
+        }
+        String host = uri.getHost();
+        if (host == null || host.isBlank()) {
+            throw new McpException("MCP Server 地址缺少主机名: " + rawUrl);
+        }
+        if (allowedHosts.contains(host.toLowerCase(Locale.ROOT))) {
+            return;
+        }
+        try {
+            PublicHostGuard.assertPublicHost(uri, "MCP Server 地址");
+        } catch (BizException e) {
+            throw new McpException(
+                    e.getMessage() + "（如确需访问内网地址，请在 application.yml 的 harness.mcp-allowed-hosts 中显式声明该主机）");
+        }
+    }
 
     private void applyEnv(ProcessBuilder pb) {
         // 不继承宿主进程的全部环境变量（其中可能含 DEEPSEEK_API_KEY、数据库口令等密钥），
@@ -432,6 +479,8 @@ public class McpSession implements AutoCloseable {
      */
     private JsonNode httpSend(ObjectNode message, int timeoutSeconds, boolean expectResponse) {
         try {
+            // SSRF 防护：目标地址每次发送前校验（配置可能在运行期被改，不能只在构造时查一次）
+            validateHttpUrl(config.getUrl());
             Map<String, String> headers = extraHeaders();
             HttpRequest.Builder builder = HttpRequest.newBuilder()
                     .uri(URI.create(config.getUrl().trim()))

@@ -65,7 +65,7 @@ CREATE TABLE IF NOT EXISTS app_config (
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='应用配置表';
 
 -- 模型提供商表（设置-模型：多提供商管理，active 为当前对话实际使用的提供商）
--- context_window 为该模型的上下文窗口 token 数（空=使用默认 128000，用于历史截断与上下文占用展示）
+-- context_window 为该模型的上下文窗口 token 数（空=使用默认 1000000，见 ProviderService.DEFAULT_CONTEXT_WINDOW，用于历史截断与上下文占用展示）
 CREATE TABLE IF NOT EXISTS model_provider (
     id             BIGINT        NOT NULL AUTO_INCREMENT COMMENT '主键',
     provider_key   VARCHAR(64)   NOT NULL COMMENT '内置预设 key 或 custom',

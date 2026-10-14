@@ -2,7 +2,6 @@ package com.deepseek.harness.business.tool;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import java.io.IOException;
-import java.nio.file.FileVisitOption;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
@@ -88,7 +87,9 @@ public class GlobFilesTool implements Tool {
             List<Path> hits = new ArrayList<>();
             int scanned = 0;
             boolean truncated = false;
-            try (Stream<Path> stream = Files.walk(base, FileVisitOption.FOLLOW_LINKS)) {
+            // 不跟随符号链接（Files.walk 默认）：符号链接可指向工作区外，
+            // 跟随会越过工作区边界枚举外部条目名，且目录环会导致遍历放大
+            try (Stream<Path> stream = Files.walk(base)) {
                 for (Path p : (Iterable<Path>) stream::iterator) {
                     if (scanned++ >= MAX_SCAN) {
                         truncated = true;
@@ -98,7 +99,7 @@ public class GlobFilesTool implements Tool {
                         continue;
                     }
                     Path relPath = base.relativize(p);
-                    if (underNoiseDir(base, relPath)) {
+                    if (ToolFs.underNoiseDir(relPath)) {
                         continue;
                     }
                     boolean isDir = Files.isDirectory(p);
@@ -150,15 +151,6 @@ public class GlobFilesTool implements Tool {
         } catch (IllegalStateException | IOException | IllegalArgumentException e) {
             return ToolResult.error(e.getMessage());
         }
-    }
-
-    private static boolean underNoiseDir(Path base, Path relPath) {
-        for (Path part : relPath) {
-            if (ToolFs.isNoiseDir(base.resolve(part))) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private static FileTime lastModified(Path p) {

@@ -132,11 +132,16 @@ public class SecurityScanTool implements Tool {
                 if (result.files > maxFiles) {
                     break;
                 }
-                if (!Files.isRegularFile(p) || underNoiseDir(base, p)) {
+                if (!Files.isRegularFile(p) || ToolFs.underNoiseDir(base.relativize(p))) {
                     continue;
                 }
                 String ext = extOf(p);
                 if (SecurityRules.isDocExt(ext)) {
+                    continue;
+                }
+                // 跳过规则集自身的定义文件：其中的正则会命中自己（自匹配误报），
+                // 让用户每次扫描都要人工过滤掉一批噪音（见 SEC001/SEC006/SEC011）
+                if (isRuleDefinitionFile(p)) {
                     continue;
                 }
                 List<SecurityRules.Rule> forFile =
@@ -301,15 +306,16 @@ public class SecurityScanTool implements Tool {
         return trimmed.length() > MAX_SNIPPET_CHARS ? trimmed.substring(0, MAX_SNIPPET_CHARS) + "…" : trimmed;
     }
 
-    /** 路径中任一目录段为噪音目录（.git/node_modules/target 等）时跳过。 */
-    private static boolean underNoiseDir(Path base, Path file) {
-        Path rel = base.relativize(file);
-        for (Path part : rel) {
-            if (ToolFs.isNoiseDir(part)) {
-                return true;
-            }
-        }
-        return false;
+    /**
+     * 是否为安全检查规则集自身的定义文件。
+     *
+     * <p>规则定义里写的是「用来匹配问题的正则字面量」，这些字面量会被同一套规则命中
+     * （例如定义「硬编码凭据」的那一行本身含 {@code password = "..."} 形状的样例），
+     * 属于结构性自匹配误报。规则集自身不是「待检查的业务代码」，因此整体跳过。
+     */
+    private static boolean isRuleDefinitionFile(Path file) {
+        String name = file.getFileName().toString();
+        return "SecurityRules.java".equals(name) || "SecurityRulesTest.java".equals(name);
     }
 
     /** 小写扩展名（不含点）；无扩展名返回空串。 */

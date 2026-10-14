@@ -212,6 +212,25 @@ final class ToolFs {
         return NOISE_DIRS.contains(dir.getFileName().toString());
     }
 
+    /**
+     * 相对路径中是否存在噪音目录段（.git / node_modules / target 等）。
+     *
+     * <p><b>必须按段名判断</b>：早期实现写成 {@code base.resolve(part)} 且未累积路径，
+     * 相当于始终只判断 {@code base/第一段之中的某一段}——对 {@code a/b/node_modules/x} 判定的是
+     * {@code base/node_modules} 而非 {@code base/a/b/node_modules}，导致深层依赖目录不被跳过；
+     * 反过来若工作区根下恰好存在 {@code node_modules}，则任何含该名字路径段的文件都会被误跳过。
+     *
+     * @param relPath 相对工作区根（或所给 base）的路径
+     */
+    static boolean underNoiseDir(Path relPath) {
+        for (Path part : relPath) {
+            if (isNoiseDir(part)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     static boolean isProbablyText(Path file) {
         String name = file.getFileName().toString().toLowerCase();
         int dot = name.lastIndexOf('.');

@@ -113,8 +113,6 @@ public class VisionConfigService {
         if (dto.getBaseUrl() != null) config.setBaseUrl(trimToEmpty(dto.getBaseUrl()));
         config.setApiKey(resolveSecret(dto.getApiKey(), dto.getClearApiKey(), config.getApiKey()));
         if (dto.getModel() != null) config.setModel(trimToEmpty(dto.getModel()));
-        config.setApiKey(resolveSecret(dto.getApiKey(), dto.getClearApiKey(), config.getApiKey()));
-        if (dto.getModel() != null) config.setModel(trimToNull(dto.getModel()));
         if (dto.getMaxImageMb() != null) {
             config.setMaxImageMb(clamp(dto.getMaxImageMb(), MIN_IMAGE_MB, MAX_IMAGE_MB, "单张图片大小上限"));
         }
@@ -273,11 +271,6 @@ public class VisionConfigService {
             return "";
         }
         return StringUtils.hasText(submitted) ? submitted.trim() : current;
-    }
-
-    private String blankToNull(String value) {
-        String trimmed = trimToNull(value);
-        return trimmed == null ? null : trimmed;
     }
 
     /** 空/空白一律归一为空串（用于可清空的列，空串可被 MyBatis-Plus 正常写入）。 */

@@ -18,6 +18,7 @@ import com.deepseek.harness.business.tool.UnitTestTool;
 import com.deepseek.harness.common.BizException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.annotation.PreDestroy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -32,9 +33,11 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import lombok.RequiredArgsConstructor;
@@ -101,11 +104,39 @@ public class ChatStreamService {
     /** 会话 → 当前活跃运行。保证同一会话并发安全（并发请求直接拒绝）。 */
     private final Map<Long, Run> activeRuns = new ConcurrentHashMap<>();
 
-    /** 生成任务执行线程池：线程数与全局并发上限一致，任务都在 handle() 中兜底释放。 */
-    private final ExecutorService executor = Executors.newFixedThreadPool(MAX_CONCURRENT_RUNS);
+    /**
+     * 生成任务执行线程池：线程数与全局并发上限一致，任务都在 handle() 中兜底释放。
+     *
+     * <p>用「命名线程 + 关闭钩子」而非无参 newFixedThreadPool：默认线程是守护线程之外的
+     * non-daemon，不收敛会让 JVM 退出时残留；线程名便于排查线程泄漏（见 {@link #init}）。
+     */
+    private final ExecutorService executor = Executors.newFixedThreadPool(MAX_CONCURRENT_RUNS, runThreadFactory());
+
+    private static ThreadFactory runThreadFactory() {
+        AtomicInteger seq = new AtomicInteger(1);
+        return r -> {
+            Thread t = new Thread(r, "chat-stream-" + seq.getAndIncrement());
+            t.setDaemon(true);
+            return t;
+        };
+    }
 
     /** 全局并发许可：超过上限的新生成任务直接返回 429（避免无限堆线程）。 */
     private final Semaphore runSlots = new Semaphore(MAX_CONCURRENT_RUNS);
+
+    /** 应用关闭时收敛线程池与在途运行，避免 JVM 退出时残留非守护线程与孤儿子进程。 */
+    @PreDestroy
+    public void shutdown() {
+        activeRuns.values().forEach(run -> {
+            try {
+                run.token.cancel();
+            } catch (RuntimeException e) {
+                log.warn("关闭时取消会话 {} 的运行失败: {}", run.sessionId, e.getMessage());
+            }
+        });
+        executor.shutdownNow();
+        log.info("对话流式线程池已关闭");
+    }
 
     /** 单轮工具调用的结果。 */
     private record ToolRound(
@@ -133,8 +164,10 @@ public class ChatStreamService {
      * <p>支持多个 SSE 客户端（原始发送方 + 断线重连后的续播方）：
      * 每个事件先追加到 {@code log}（供新客户端回放），再广播给当前存活客户端；
      * 某一客户端断连不影响其余客户端与后台生成。
+     *
+     * <p>包内可见（而非 private）以便同包单测直接驱动权限门控（见 ChatStreamServiceToolPermissionTest）。
      */
-    private static final class Run {
+    static final class Run {
         private record SseEvent(String name, Object data) {}
 
         private static final class Client {
@@ -546,7 +579,6 @@ public class ChatStreamService {
                             deniedCard.put("preview", preview);
                         }
                         roundCards.add(deniedCard);
-                        messageService.updateTools(processRow.getId(), fitDbText(writeJson(roundCards)));
                         // 落库 tool 结果消息并回传模型，让模型知道该调用未被批准
                         messageService.save(sessionId, "tool", denied, null, null, null, null, null, null, call.id());
                         messages.add(Map.of("role", "tool", "tool_call_id", call.id(), "content", denied));
@@ -556,7 +588,7 @@ public class ChatStreamService {
                     long toolStart = System.currentTimeMillis();
                     sendTool(run, call.id(), call.name(), title, "running", 0, null, command);
 
-                    ToolResult result = executeTool(call, toolContext);
+                    ToolResult result = executeTool(run, call, toolContext);
                     long toolMs = System.currentTimeMillis() - toolStart;
                     toolTotalMs += toolMs;
                     anyToolDone = true;
@@ -587,12 +619,16 @@ public class ChatStreamService {
                         card.put("preview", preview);
                     }
                     roundCards.add(card);
-                    messageService.updateTools(processRow.getId(), fitDbText(writeJson(roundCards)));
-
                     // 落库 tool 结果消息
                     messageService.save(sessionId, "tool", detail, null, null, null, null, null, null, call.id());
                     // 回传模型
                     messages.add(Map.of("role", "tool", "tool_call_id", call.id(), "content", detail));
+                }
+                // 工具卡整轮一次性落库：此前是「每执行完一个就重写全部已累积卡片」，
+                // 一轮 N 个工具会写 N 次且第 k 次写前 k 张卡（总写入量 O(N²)）。
+                // 现在只在轮内全部执行完后更新一次（单个工具失败不影响其余卡片的落库）。
+                if (!roundCards.isEmpty()) {
+                    messageService.updateTools(processRow.getId(), fitDbText(writeJson(roundCards)));
                 }
             }
 
@@ -767,7 +803,18 @@ public class ChatStreamService {
         return fitDbText(writeJson(reasoning));
     }
 
-    private ToolResult executeTool(DeepSeekClient.ToolCallRef call, ToolContext ctx) {
+    /**
+     * 执行模型请求的工具。
+     *
+     * <p><b>执行侧必须再按本次运行生效的权限复检一次能力类别</b>：按权限过滤下发的工具定义只是
+     * 「不给模型看」，并不能保证模型不会输出未下发的工具名（幻觉、多轮历史里残留的工具名，
+     * 或被工作区文件内容 prompt injection 诱导）。若此处不复检，只读/禁止权限下的写类工具
+     * 会被直接执行且绕过审批门控（{@link #askIfNeeded} 只在 Ask 模式下要求审批），
+     * 反而比 Ask 更宽松 —— 即 fail-open。故此处对越权调用与未知权限一律拒绝执行。
+     *
+     * <p>包内可见（而非 private）以便同包单测直接驱动该门控（见 ChatStreamServiceToolPermissionTest）。
+     */
+    ToolResult executeTool(Run run, DeepSeekClient.ToolCallRef call, ToolContext ctx) {
         JsonNode args;
         try {
             args = objectMapper.readTree(
@@ -776,8 +823,13 @@ public class ChatStreamService {
         } catch (Exception e) {
             args = objectMapper.createObjectNode();
         }
+        // fail-closed：未知/空权限 → capabilitiesFor 返回空集合 → 一律不执行
+        Set<String> capabilities = Permissions.capabilitiesFor(run.effectivePermission);
         Tool tool = toolRegistry.get(call.name());
         if (tool != null) {
+            if (!capabilities.contains(tool.capability())) {
+                return rejectByPermission(run, call.name(), "capability=" + tool.capability());
+            }
             try {
                 return tool.execute(ctx, args);
             } catch (RuntimeException e) {
@@ -785,8 +837,12 @@ public class ChatStreamService {
                 return ToolResult.error("工具执行失败: " + e.getMessage());
             }
         }
-        // MCP Server 动态工具：经 McpManager 调用
+        // MCP Server 动态工具：经 McpManager 调用。MCP 工具均属写类（见 isWriteClass），
+        // 故此处要求当前权限包含 write，避免只读/禁止权限下调用外部进程工具
         if (mcpManager.isMcpTool(call.name())) {
+            if (!capabilities.contains(ToolRegistry.CAP_WRITE)) {
+                return rejectByPermission(run, call.name(), "MCP 写类工具");
+            }
             try {
                 return ToolResult.ok(mcpManager.callTool(call.name(), args));
             } catch (Exception e) {
@@ -795,6 +851,13 @@ public class ChatStreamService {
             }
         }
         return ToolResult.error("未知工具: " + call.name());
+    }
+
+    /** 权限不允许时的统一拒绝：记审计日志并返回模型可读的说明（不执行任何动作）。 */
+    private ToolResult rejectByPermission(Run run, String toolName, String reason) {
+        log.warn("会话 {} 越权工具调用已拒绝: {}（{}），当前权限={}", run.sessionId, toolName, reason, run.effectivePermission);
+        return ToolResult.error(
+                "当前权限（" + run.effectivePermission + "）不允许执行工具 " + toolName + "，已拒绝执行。请改用当前权限允许的方式完成任务，或让用户调整会话权限。");
     }
 
     /**

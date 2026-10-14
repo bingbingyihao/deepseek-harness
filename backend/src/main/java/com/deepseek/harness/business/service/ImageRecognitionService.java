@@ -5,12 +5,12 @@ import com.deepseek.harness.business.pojo.entity.ModelProvider;
 import com.deepseek.harness.business.pojo.entity.VisionConfig;
 import com.deepseek.harness.business.tool.ToolContext;
 import com.deepseek.harness.common.BizException;
+import com.deepseek.harness.common.PublicHostGuard;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.net.InetAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -328,7 +328,8 @@ public class ImageRecognitionService {
         if (scheme == null || !("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))) {
             throw new BizException(400, "仅支持 http/https 的图片 URL");
         }
-        assertPublicHost(uri);
+        // SSRF 防护：拒绝内网/回环/保留地址（与 MCP HTTP 传输复用同一实现，见 PublicHostGuard）
+        PublicHostGuard.assertPublicHost(uri, "图片 URL");
         HttpRequest request;
         try {
             request = HttpRequest.newBuilder(uri)
@@ -366,53 +367,6 @@ public class ImageRecognitionService {
         } catch (IOException e) {
             throw new BizException(502, "读取图片内容失败: " + e.getMessage());
         }
-    }
-
-    /**
-     * 拦截指向内网/回环/保留地址的主机（SSRF 防护）。
-     *
-     * <p>解析域名得到全部 IP，任一 IP 属于内网范围即拒绝，避免通过公网域名绕过检查。
-     */
-    private void assertPublicHost(URI uri) {
-        String host = uri.getHost();
-        if (!StringUtils.hasText(host)) {
-            throw new BizException(400, "图片 URL 缺少主机名");
-        }
-        InetAddress[] addresses;
-        try {
-            addresses = InetAddress.getAllByName(host);
-        } catch (Exception e) {
-            throw new BizException(400, "无法解析图片 URL 的主机名: " + host);
-        }
-        for (InetAddress address : addresses) {
-            if (isPrivateAddress(address)) {
-                throw new BizException(400, "出于安全考虑，禁止访问内网/本机地址: " + host);
-            }
-        }
-    }
-
-    /** 是否为回环 / 私网 / 链路本地 / 保留地址。 */
-    private boolean isPrivateAddress(InetAddress address) {
-        if (address.isLoopbackAddress()
-                || address.isAnyLocalAddress()
-                || address.isSiteLocalAddress()
-                || address.isLinkLocalAddress()
-                || address.isMulticastAddress()) {
-            return true;
-        }
-        byte[] ip = address.getAddress();
-        if (ip.length == 4) {
-            int first = ip[0] & 0xFF;
-            int second = ip[1] & 0xFF;
-            // 100.64.0.0/10（运营商级 NAT）、192.0.0.0/24、198.18.0.0/15（基准测试段）
-            if (first == 100 && second >= 64 && second <= 127) return true;
-            if (first == 192 && second == 0) return true;
-            if (first == 198 && (second == 18 || second == 19)) return true;
-            if (first >= 240) return true;
-            return false;
-        }
-        // IPv6：唯一本地地址 fc00::/7
-        return (ip[0] & 0xFE) == 0xFC;
     }
 
     private void requireSize(long bytes, long maxBytes, String label) {

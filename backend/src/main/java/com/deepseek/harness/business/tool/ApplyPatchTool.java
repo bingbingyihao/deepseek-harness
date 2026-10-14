@@ -8,6 +8,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
 /**
@@ -21,6 +22,7 @@ import org.springframework.stereotype.Component;
  * 「先改 A 再改 B」这类依赖关系。
  */
 @Component
+@Slf4j
 public class ApplyPatchTool implements Tool {
 
     private static final long MAX_BYTES = 1024L * 1024;
@@ -113,10 +115,13 @@ public class ApplyPatchTool implements Tool {
                 byFile.get(file).add(new String[] {oldText, newText});
             }
 
-            // 先在内存中逐个文件应用全部编辑；任一处失败立即返回，不写任何文件
+            // 先在内存中逐个文件应用全部编辑；任一处失败立即返回，不写任何文件。
+            // 同时保留原始内容，供落盘中途失败时回滚（维持「全有或全无」语义）
             Map<Path, String> updatedTexts = new LinkedHashMap<>();
+            Map<Path, String> originalTexts = new LinkedHashMap<>();
             for (Path file : order) {
                 String content = ToolFs.readText(file, MAX_BYTES);
+                originalTexts.put(file, content);
                 for (String[] edit : byFile.get(file)) {
                     String oldText = edit[0];
                     String newText = edit[1];
@@ -138,10 +143,19 @@ public class ApplyPatchTool implements Tool {
                 updatedTexts.put(file, content);
             }
 
-            // 全部校验通过：逐个原子落盘
+            // 全部校验通过：逐个原子落盘。落盘阶段任何异常都回滚已写入的文件，
+            // 保证「全有或全无」的承诺与提示文案一致（此前失败时会谎报「未做任何改动」）
+            List<Path> written = new ArrayList<>();
+            try {
+                for (Path file : order) {
+                    ToolFs.writeTextAtomic(file, updatedTexts.get(file));
+                    written.add(file);
+                }
+            } catch (IllegalStateException | IOException | IllegalArgumentException e) {
+                return ToolResult.error(rollback(ctx, originalTexts, written, e.getMessage()));
+            }
             StringBuilder sb = new StringBuilder("已完成 " + editsNode.size() + " 处编辑，涉及 " + order.size() + " 个文件：\n");
             for (Path file : order) {
-                ToolFs.writeTextAtomic(file, updatedTexts.get(file));
                 sb.append("- ")
                         .append(ToolFs.displayPath(ctx.root(), file))
                         .append("（")
@@ -150,8 +164,31 @@ public class ApplyPatchTool implements Tool {
             }
             return ToolResult.ok(sb.toString());
         } catch (IllegalStateException | IOException | IllegalArgumentException e) {
+            // 内存校验阶段失败：确实未落盘
             return ToolResult.error(e.getMessage() + "（本次未做任何改动）");
         }
+    }
+
+    /**
+     * 落盘阶段失败后的回滚：把已写入的文件恢复为原内容。
+     *
+     * <p>回滚本身也可能失败（如磁盘已满），此时如实汇报「哪些文件已被改动」，
+     * 不再使用「未做任何改动」这类会误导模型后续决策的措辞。
+     */
+    private String rollback(ToolContext ctx, Map<Path, String> originalTexts, List<Path> written, String cause) {
+        List<String> failed = new ArrayList<>();
+        for (Path file : written) {
+            try {
+                ToolFs.writeTextAtomic(file, originalTexts.get(file));
+            } catch (IOException | RuntimeException e) {
+                failed.add(ToolFs.displayPath(ctx.root(), file));
+                log.warn("apply_patch 回滚失败: {}", file, e);
+            }
+        }
+        if (failed.isEmpty()) {
+            return "写入失败：" + cause + "（已回滚全部已写入文件，本次未做任何改动）";
+        }
+        return "写入失败：" + cause + "；回滚未完全成功，以下文件可能停留在已修改状态，请人工核对其内容：" + String.join("、", failed);
     }
 
     @Override

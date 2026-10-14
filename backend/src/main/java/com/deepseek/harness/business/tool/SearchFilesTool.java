@@ -113,7 +113,7 @@ public class SearchFilesTool implements Tool {
                         continue;
                     }
                     Path relPath = base.relativize(p);
-                    if (underNoiseDir(base, relPath)) {
+                    if (ToolFs.underNoiseDir(relPath)) {
                         continue;
                     }
                     if (!Files.isRegularFile(p)) {
@@ -224,16 +224,6 @@ public class SearchFilesTool implements Tool {
                 sb.append(String.format("%5s: %s%n", no, line));
             }
         }
-    }
-
-    /** 路径中任一目录段为噪音目录（.git/node_modules 等）时跳过。 */
-    private boolean underNoiseDir(Path base, Path relPath) {
-        for (Path part : relPath) {
-            if (ToolFs.isNoiseDir(base.resolve(part))) {
-                return true;
-            }
-        }
-        return false;
     }
 
     /**

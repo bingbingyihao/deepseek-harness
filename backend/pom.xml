@@ -102,6 +102,10 @@
                             <artifactId>lombok</artifactId>
                         </exclude>
                     </excludes>
+                    <!-- 缩短 HttpClient 空闲连接保活时间（Server 模式 / mvn spring-boot:run 同样生效；
+                         桌面端另经 -D 参数注入）。模型网关回收空闲连接更早，过长保活会让池中缓存
+                         对端已关闭的死连接，下次复用即 Connection reset。 -->
+                    <jvmArguments>-Djdk.httpclient.keepalive.timeout=15</jvmArguments>
                 </configuration>
             </plugin>
 

@@ -65,16 +65,9 @@ public class ListFilesTool implements Tool {
                     }
                     if (!recursive && p.equals(dir)) continue;
                     Path relPath = dir.relativize(p);
-                    // 递归时跳过噪音目录
-                    if (recursive) {
-                        boolean underNoise = false;
-                        for (Path part : relPath) {
-                            if (ToolFs.isNoiseDir(dir.resolve(part))) {
-                                underNoise = true;
-                                break;
-                            }
-                        }
-                        if (underNoise) continue;
+                    // 递归时跳过噪音目录（深层 node_modules/target 等也要跳过，见 ToolFs.underNoiseDir）
+                    if (recursive && ToolFs.underNoiseDir(relPath)) {
+                        continue;
                     }
                     boolean isDir = Files.isDirectory(p);
                     sb.append(isDir ? "[dir]  " : "       ")

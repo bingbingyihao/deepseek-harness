@@ -154,14 +154,11 @@ public class MessageService {
      *                   补上后，对话过程中的占用占比也能随生成实时增长
      */
     public ContextVO getContext(Long sessionId, long extraChars) {
-        List<ChatMessage> messages = messageMapper.selectList(new LambdaQueryWrapper<ChatMessage>()
-                .eq(ChatMessage::getSessionId, sessionId)
-                .orderByAsc(ChatMessage::getId));
+        // 只读「最近压缩点之后」的消息：压缩点之前的原文已由摘要代表，既不计入占用、
+        // 也不需要读出来。长会话下避免每次（前端 1s 轮询）都全量加载历史（含 MEDIUMTEXT）
+        List<ChatMessage> messages = selectMessagesFrom(sessionId, messageMapper.selectLastSummaryId(sessionId));
         long chars = 0;
-        // 只统计「当前上下文」内的消息：最近一次压缩点（含摘要本身）之后的内容，
-        // 已压缩的更早原文不再进入模型上下文，因此不计入占用
-        for (int i = contextStartIndex(messages); i < messages.size(); i++) {
-            ChatMessage m = messages.get(i);
+        for (ChatMessage m : messages) {
             chars += len(m.getContent());
             chars += len(m.getReasoning());
             chars += len(m.getTools());
@@ -179,6 +176,19 @@ public class MessageService {
     }
 
     /**
+     * 读取会话中 id 大于 {@code afterId} 的消息（按 id 升序）；{@code afterId} 为 null 时返回全部。
+     *
+     * <p>压缩点之后的消息才是模型的当前上下文，压缩前的原文只用于用户回看，
+     * 因此读库范围可据此收窄（见 {@link MessageMapper#selectLastSummaryId}）。
+     */
+    private List<ChatMessage> selectMessagesFrom(Long sessionId, Long afterId) {
+        LambdaQueryWrapper<ChatMessage> query = new LambdaQueryWrapper<ChatMessage>()
+                .eq(ChatMessage::getSessionId, sessionId)
+                .gt(afterId != null, ChatMessage::getId, afterId)
+                .orderByAsc(ChatMessage::getId);
+        return messageMapper.selectList(query);
+    }
+    /**
      * 组装模型调用所需的消息列表（OpenAI 格式）。
      *
      * <p>包含系统提示与按 token 估算预算截取的最新历史（已含本次新写入的用户消息）。
@@ -188,9 +198,11 @@ public class MessageService {
      * DB 中的原文不受影响。
      */
     public List<Map<String, Object>> buildLlmMessages(Long sessionId) {
-        List<ChatMessage> history = messageMapper.selectList(new LambdaQueryWrapper<ChatMessage>()
-                .eq(ChatMessage::getSessionId, sessionId)
-                .orderByAsc(ChatMessage::getId));
+        // 压缩点（role=summary）本身也要读出来：它既标记上下文起点，也是注入模型的摘要正文。
+        // 因此读库范围收窄到「最近压缩点及其之后」，压缩前的原文不再加载（长会话显著省内存与 IO）。
+        Long summaryId = messageMapper.selectLastSummaryId(sessionId);
+        List<ChatMessage> history =
+                summaryId == null ? selectMessagesFrom(sessionId, null) : selectMessagesFrom(sessionId, summaryId - 1);
 
         List<Map<String, Object>> messages = new ArrayList<>();
         messages.add(Map.of("role", "system", "content", SYSTEM_PROMPT));
@@ -294,10 +306,9 @@ public class MessageService {
      * <p>供上下文压缩服务读取「需要被汇总的内容」：压缩点之前的原文已由摘要代表。
      */
     public List<ChatMessage> contextMessages(Long sessionId) {
-        List<ChatMessage> history = messageMapper.selectList(new LambdaQueryWrapper<ChatMessage>()
-                .eq(ChatMessage::getSessionId, sessionId)
-                .orderByAsc(ChatMessage::getId));
-        return new ArrayList<>(history.subList(contextStartIndex(history), history.size()));
+        // 同样只读最近压缩点起的内容：压缩服务汇总的正是这一段
+        Long summaryId = messageMapper.selectLastSummaryId(sessionId);
+        return selectMessagesFrom(sessionId, summaryId == null ? null : summaryId - 1);
     }
 
     /** 单条正文发送给模型前的长度截断（仅影响请求体，不影响落库原文）。 */

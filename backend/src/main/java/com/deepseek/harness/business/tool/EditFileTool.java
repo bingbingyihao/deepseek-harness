@@ -2,8 +2,6 @@ package com.deepseek.harness.business.tool;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
 import org.springframework.stereotype.Component;
@@ -68,7 +66,9 @@ public class EditFileTool implements Tool {
                 return ToolResult.error("old_text 在文件中出现多次，请提供更多上下文使其唯一");
             }
             String updated = content.substring(0, index) + newText + content.substring(index + oldText.length());
-            Files.writeString(file, updated, StandardCharsets.UTF_8);
+            // 走统一原子写（临时文件 + ATOMIC_MOVE）：避免写一半崩溃留下截断文件，与
+            // write_file / edit_lines / apply_patch 保持一致
+            ToolFs.writeTextAtomic(file, updated);
 
             String head = updated.replace("\r", "").lines().findFirst().orElse("");
             String shortPath = ctx.root().relativize(file).toString().replace('\\', '/');

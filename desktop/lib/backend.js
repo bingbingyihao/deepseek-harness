@@ -34,6 +34,9 @@ function spawnBackend(jar, settings, backendPort, logFile, localToken) {
     '?createDatabaseIfNotExist=true&useUnicode=true&characterEncoding=utf8&useSSL=false' +
     '&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai'
   const args = [
+    // JVM 参数必须放在 -jar 之前：-jar 之后的内容会被当作应用程序参数传给 main()，
+    // 系统属性不会生效（此处的注释与 pom 中 spring-boot:run 的 jvmArguments 对应）
+    '-Djdk.httpclient.keepalive.timeout=15',
     '-jar',
     jar,
     `--server.port=${backendPort}`,

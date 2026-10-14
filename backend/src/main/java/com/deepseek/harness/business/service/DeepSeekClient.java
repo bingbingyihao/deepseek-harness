@@ -37,12 +37,15 @@ public class DeepSeekClient {
 
     private final ObjectMapper objectMapper;
 
-    static {
-        // 缩短 HttpClient 空闲连接在池中的保活时间：模型网关/代理对空闲连接的回收往往更早，
-        // 过长保活会让池中缓存对端已静默关闭（RST/丢弃）的死连接，下次复用即触发 Connection reset
-        System.setProperty("jdk.httpclient.keepalive.timeout", "15");
-    }
-
+    /**
+     * 模型调用专用的 HttpClient。
+     *
+     * <p>空闲连接保活时间由 JVM 启动参数 {@code -Djdk.httpclient.keepalive.timeout=15} 配置
+     * （桌面端见 {@code desktop/lib/backend.js}，Server 模式见 pom 的 spring-boot 插件 jvmArguments）：
+     * 模型网关/代理对空闲连接的回收往往更早，过长保活会让池中缓存对端已静默关闭（RST/丢弃）的
+     * 死连接，下次复用即触发 Connection reset。该属性由 JDK 的 HttpClient 在类初始化时读取，
+     * 因此不能在此处按实例临时设置（构建完再设置对已初始化的实现无效）。
+     */
     private final HttpClient httpClient =
             HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
 

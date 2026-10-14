@@ -25,6 +25,13 @@ public class HarnessProperties {
     private List<String> mcpAllowedCommands = List.of(
             "npx", "node", "npm", "python", "python3", "uvx", "uv", "deno", "bun", "java", "git", "sh", "bash",
             "docker");
+    /**
+     * MCP Streamable HTTP 允许访问的主机白名单（不含端口，忽略大小写）。
+     *
+     * <p>不在白名单内的主机一律按 SSRF 规则拦截内网/回环/保留地址（与图片识别同一套判定，见 PublicHostGuard）。
+     * 默认放行本机（本机自建 MCP Server 是常见用法），如需访问其他内网地址请显式加入本列表。
+     */
+    private List<String> mcpAllowedHosts = List.of("localhost", "127.0.0.1", "::1");
 
     /** run_command / 后台进程子进程在基础白名单之外额外继承的宿主环境变量名（默认不追加）。 */
     private List<String> commandEnvAllowKeys = List.of();

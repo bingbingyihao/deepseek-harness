@@ -67,6 +67,13 @@ harness:
     - sh
     - bash
     - docker
+  # MCP Streamable HTTP 允许访问的主机白名单（不含端口）。不在此列表内的主机按 SSRF 规则
+  # 拦截内网/回环/保留地址（如 169.254.169.254、10.x、192.168.x）；确需访问内网自建 MCP
+  # Server 时，把其主机名或 IP 加到这里。
+  mcp-allowed-hosts:
+    - localhost
+    - 127.0.0.1
+    - ::1
   # run_command / 后台进程子进程额外继承的宿主环境变量白名单（默认只继承基础变量，
   # 避免 DEEPSEEK_API_KEY / HARNESS_TOKEN 等密钥泄漏给被拉起进程）。如需
   # 让命令可见 JAVA_HOME、MAVEN_HOME 等构建变量，可在此按需追加。

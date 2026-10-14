@@ -24,18 +24,19 @@ Base URL：`/api/v1`（开发环境由 MSW 拦截，生产环境由网关/后端
 ```ts
 // 工作区：由会话按文件夹路径自动生成（同一路径复用），前端只读展示、不手工新增/编辑
 interface Workspace {
-  id: string
+  id: number
   name: string // 自动取路径末尾目录名
   path: string // 根目录（绝对路径），文件/命令类工具的执行范围
 }
 
 // 会话
 interface Session {
-  id: string
+  id: number
   uuid: string      // 会话唯一标识，地址栏路由用（/session/:uuid）
   title: string     // 空字符串表示未命名，首次对话后自动用首条消息命名
-  workspaceId: string | null // 所属工作区 id；新会话选择文件夹后由服务端绑定
-  updatedAt: string // ISO 时间
+  permission: string | null // 会话级权限覆盖：自动（Ask）/只读/全部允许/禁止；null 表示跟随全局配置
+  workspaceId: number | null // 所属工作区 id；新会话选择文件夹后由服务端绑定
+  updatedAt: string // 时间字符串（yyyy-MM-dd HH:mm:ss，时区 Asia/Shanghai）
 }
 
 // 思考过程步骤

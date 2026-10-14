@@ -146,7 +146,6 @@ npm run dev
 | `deepseek.model` | `deepseek-v4-flash` | 默认对话模型（支持环境变量 `DEEPSEEK_MODEL` 覆盖） |
 | `deepseek.timeout-seconds` | `300` | 单次模型请求超时 |
 | `deepseek.thinking-enabled` | `true` | 是否开启深度思考（thinking） |
-| `deepseek.thinking-enabled` | `true` | 是否开启深度思考（thinking） |
 
 > 图片识别的端点 / 模型 / Key 不在 yml 中配置，而是运行时写入数据库（见下文「图片识别」）。
 
