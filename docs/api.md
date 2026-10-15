@@ -254,11 +254,16 @@ interface ContextInfo {
 | `tool` | `ToolCall` | 工具调用：先 `status=running`，执行结束再发同 `id` 的 `status=done`；前端按 id 合并 |
 | `message_start` | `{}` | 正文开始 |
 | `message_delta` | `{ "text": "..." }` | 正文增量片段（流式） |
+| `notice` | `{ "message": "..." }` | 非致命提示（如输出达到长度上限被截断），本轮仍为成功 |
+| `heartbeat` | `{ "ts": 1730000000000 }` | 心跳保活（约 15s 一次）：工具执行/模型长时间思考期间也保持连接活跃，前端无需处理 |
 | `stats` | `MessageStats` | 会话统计 |
 | `done` | `{ "messageId": "m123" }` | 全部结束 |
 | `stopped` | `{ "messageId": "m123" }` | 被用户主动停止（已生成的部分内容会落库） |
-| `error` | `{ "message": "..." }` | 出错终止 |
+| `error` | `{ "message": "..." }` | 出错终止（已生成的部分内容同样会落库，刷新可见） |
 
+> 收尾保证：无论成功、被停止还是失败，服务端都会关闭 SSE 连接；失败时先落库已生成内容再下发 `error`。
+> 因此前端若在**没有任何终止事件**的情况下发现流结束，即可判定为连接被中途掐断，
+> 应调用 `/messages/current` 确认后台任务是否仍在执行，必要时用 `/messages/resume` 接续。
 事件帧格式（SSE 标准）：
 
 ```

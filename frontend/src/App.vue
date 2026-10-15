@@ -248,6 +248,22 @@ function stopBgPoll() {
   bgRunning.value = false
 }
 
+/**
+ * 查询该会话后端是否仍有进行中的生成任务。
+ *
+ * <p>用于「流在没有任何终止事件的情况下结束」的兜底判断：任务还在跑就接续展示，
+ * 已结束则直接与库内状态对齐（见 onSend 的收尾）。
+ */
+async function currentRunning(sid) {
+  if (!sid) return false
+  try {
+    return !!(await api.getCurrentStatus(sid))?.running
+  } catch (e) {
+    console.warn('getCurrentStatus failed:', e)
+    return false
+  }
+}
+
 function startBgPoll(sid) {
   // 已有更积极的停止后同步轮询（startBgPollThenSync）在跑时，不再叠加普通轮询
   if (stopSyncSid === sid) return
@@ -454,6 +470,12 @@ async function startResume(sid) {
     },
     stats: (d) => {
       if (ph) ph.stats = d
+    },
+    // 心跳仅保活，界面无需呈现
+    heartbeat: () => {},
+    // 非致命提示（如输出被长度上限截断）
+    notice: (d) => {
+      if (ph && d?.message) pushStreamText(ph, `\n\n> ${d.message}`)
     },
     done: () => {
       settled = true
@@ -890,9 +912,6 @@ async function onSend(text) {
           pushStreamText(assistant, d.text)
           scheduleContextRefresh()
         },
-        stats: (d) => {
-          assistant.stats = d
-        },
         done: () => {
           settledBy = 'done'
           assistant.streaming = false
@@ -908,6 +927,7 @@ async function onSend(text) {
           refreshContextNow()
         },
         error: (d) => {
+          settledBy = 'error'
           assistant.streaming = false
           // 用户主动停止导致的断流不应展示为错误
           if (!turnStopped.value) {
@@ -924,6 +944,19 @@ async function onSend(text) {
     if (settledBy) {
       // 以服务端落库的过程式消息替换本地占位，展示逐轮“思考/播报/工具”的真实顺序
       await syncMessagesToServer(id)
+    } else if (!turnStopped.value) {
+      // 关键兜底：连接在没有任何终止事件（done/stopped/error）的情况下结束，
+      // 说明是中途断流（中间层掐断、网络抖动等），此前这里什么都不做，界面只是静默复位，
+      // 用户完全无从知道发生了什么。此处主动与后端对齐，并给出可感知的提示。
+      const running = await currentRunning(id)
+      if (running) {
+        assistant.streaming = true
+        showMessage('连接中断，正在从后台继续接收本轮回复…')
+        startResume(id)
+      } else {
+        showMessage('连接中断，本轮生成已结束，请查看最新内容', 'error')
+        await syncMessagesToServer(id)
+      }
     }
   } catch (e) {
     assistant.streaming = false

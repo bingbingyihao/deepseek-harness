@@ -144,7 +144,8 @@ npm run dev
 | `deepseek.base-url` | `https://api.deepseek.com` | 兼容 OpenAI 协议的基础地址（支持环境变量 `DEEPSEEK_BASE_URL` 覆盖） |
 | `deepseek.api-key` | 空 | **必须通过环境变量 `DEEPSEEK_API_KEY` 注入**，不要硬编码到配置文件 |
 | `deepseek.model` | `deepseek-v4-flash` | 默认对话模型（支持环境变量 `DEEPSEEK_MODEL` 覆盖） |
-| `deepseek.timeout-seconds` | `300` | 单次模型请求超时 |
+| `deepseek.timeout-seconds` | `300` | 等待模型响应头的超时（不影响流式读取） |
+| `deepseek.idle-timeout-seconds` | `120` | 流式读取的空闲超时：超过该时长无任何数据即判定上游挂死并中断本轮（`0` 表示不启用） |
 | `deepseek.thinking-enabled` | `true` | 是否开启深度思考（thinking） |
 
 > 图片识别的端点 / 模型 / Key 不在 yml 中配置，而是运行时写入数据库（见下文「图片识别」）。

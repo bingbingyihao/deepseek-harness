@@ -98,8 +98,8 @@ public class ContextCompressService {
     /** 调用当前生效模型生成压缩摘要（强制关闭深度思考：摘要不需要推理链，可显著降低耗时）。 */
     private String summarize(String transcript) {
         DeepSeekClient.Endpoint base = providerService.resolveEndpoint();
-        DeepSeekClient.Endpoint endpoint =
-                new DeepSeekClient.Endpoint(base.baseUrl(), base.apiKey(), base.model(), false, base.timeoutSeconds());
+        DeepSeekClient.Endpoint endpoint = new DeepSeekClient.Endpoint(
+                base.baseUrl(), base.apiKey(), base.model(), false, base.timeoutSeconds(), base.idleTimeoutSeconds());
 
         List<Map<String, Object>> messages = new ArrayList<>();
         messages.add(Map.of("role", "system", "content", SYSTEM_PROMPT));

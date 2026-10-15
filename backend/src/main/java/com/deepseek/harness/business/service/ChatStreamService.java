@@ -77,6 +77,22 @@ public class ChatStreamService {
     /** 全局同时进行的生成任务上限（对应执行线程数）。 */
     private static final int MAX_CONCURRENT_RUNS = 16;
 
+    /**
+     * SSE 心跳间隔（秒）：长时间无业务事件时周期性下发 heartbeat 事件。
+     *
+     * <p>取值需明显小于常见中间层（网关 / Nginx / 企业代理）的空闲回收阈值（多为 60s），
+     * 故取 15s。
+     */
+    private static final int SSE_HEARTBEAT_SECONDS = 15;
+
+    /** 心跳调度器：所有会话共用（守护线程，应用关闭时随线程池一起收敛）。 */
+    private static final java.util.concurrent.ScheduledExecutorService heartbeatScheduler =
+            Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "sse-heartbeat");
+                t.setDaemon(true);
+                return t;
+            });
+
     /** Run 事件日志环形上限：超过后丢弃最早事件，控制断线重连回放的内存与耗时。 */
     private static final int MAX_LOG_EVENTS = 2000;
 
@@ -145,7 +161,14 @@ public class ChatStreamService {
             List<Map<String, Object>> callDefs,
             Map<String, Object> usage) {}
 
-    /** 一次挂起的 Ask 批准请求：用户决定后由 {@link #decideTool} 完成 future。 */
+    /** 开局准备的产物（见 {@link #prepare}）：模型端点 + 初始消息序列 + 工具定义 + 工具上下文。 */
+    private record Prepared(
+            DeepSeekClient.Endpoint endpoint,
+            String resolvedModel,
+            ToolContext toolContext,
+            List<Map<String, Object>> messages,
+            List<Map<String, Object>> toolDefs) {}
+
     private static final class PendingAsk {
         final Long id;
         final CompletableFuture<Boolean> decided = new CompletableFuture<>();
@@ -223,6 +246,42 @@ public class ChatStreamService {
             this.sessionId = sessionId;
         }
 
+        /** 心跳任务：长时间无业务事件时（如工具执行数分钟）仍让中间层看到连接存活。 */
+        private java.util.concurrent.ScheduledFuture<?> heartbeatTask;
+
+        /**
+         * 启动心跳：按 {@link ChatStreamService#SSE_HEARTBEAT_SECONDS} 周期下发 heartbeat 事件。
+         *
+         * <p>必要性：工具执行、模型长时间思考期间 SSE 上没有任何字节流动，中间的网关/代理会按
+         * 「空闲」回收连接，前端于是在无任何事件的情况下静默停住（且后端任务仍在跑，
+         * 再发消息还会撞上 409）。心跳让连接始终处于活动状态。
+         */
+        synchronized void startHeartbeat() {
+            if (heartbeatTask != null) {
+                return;
+            }
+            heartbeatTask = ChatStreamService.heartbeatScheduler.scheduleWithFixedDelay(
+                    () -> {
+                        try {
+                            if (!heartbeat()) {
+                                stopHeartbeat();
+                            }
+                        } catch (RuntimeException e) {
+                            ChatStreamService.log.debug("会话 {} 的心跳发送失败: {}", sessionId, e.getMessage());
+                        }
+                    },
+                    ChatStreamService.SSE_HEARTBEAT_SECONDS,
+                    ChatStreamService.SSE_HEARTBEAT_SECONDS,
+                    TimeUnit.SECONDS);
+        }
+
+        /** 停止心跳（幂等）：运行结束或客户端全部断开时调用，避免定时任务空转。 */
+        synchronized void stopHeartbeat() {
+            if (heartbeatTask != null) {
+                heartbeatTask.cancel(false);
+                heartbeatTask = null;
+            }
+        }
         /** 用户中断时把尚未决定的批准请求全部按拒绝完成，让 run 线程尽快醒来收尾。 */
         synchronized void denyAllPendingAsks() {
             pendingAsks.values().forEach(a -> a.decided.complete(false));
@@ -254,6 +313,26 @@ public class ChatStreamService {
             if (log.size() > ChatStreamService.MAX_LOG_EVENTS) {
                 log.subList(0, log.size() - ChatStreamService.MAX_LOG_EVENTS).clear();
             }
+            broadcast(name, data);
+        }
+
+        /**
+         * 心跳：只广播给当前存活的客户端，不写入事件日志。
+         *
+         * <p>不写日志的原因：断线重连时会回放整个日志，心跳帧既会挤占回放体积、也会无谓地刷屏；
+         * 心跳的唯一作用是让中间层看到连接仍在活动，重放历史心跳没有意义。
+         *
+         * @return 是否还有存活客户端（false 表示已全部断开，可由调用方停止心跳）
+         */
+        synchronized boolean heartbeat() {
+            if (completed.get() || clients.isEmpty()) {
+                return false;
+            }
+            return broadcast("heartbeat", Map.of("ts", System.currentTimeMillis()));
+        }
+
+        /** 把一条事件广播给所有存活客户端，并剔除发送失败的连接；返回是否还有存活客户端。 */
+        private boolean broadcast(String name, Object data) {
             int dropped = 0;
             List<Client> alive = new ArrayList<>(clients.size());
             for (Client c : clients) {
@@ -268,6 +347,7 @@ public class ChatStreamService {
             if (dropped > 0) {
                 logClientDisconnected(dropped);
             }
+            return !alive.isEmpty();
         }
 
         /** 客户端断连属正常现象，仅记一行便于排查，不中断后台生成。 */
@@ -328,7 +408,20 @@ public class ChatStreamService {
             throw e;
         }
         run.attach(emitter);
-        executor.execute(() -> handle(run));
+        run.startHeartbeat();
+        try {
+            executor.execute(() -> handle(run));
+        } catch (RuntimeException e) {
+            // 线程池已关闭/队列拒绝（如应用正在关闭）：必须自己回收占位与许可，
+            // 否则 activeRuns 残留会让该会话永远无法再发起对话，许可泄漏累积到上限后
+            // 所有会话的新对话都会报 429「同时进行的生成任务过多」。
+            log.error("会话 {} 的生成任务提交失败: {}", sessionId, e.getMessage(), e);
+            run.stopHeartbeat();
+            activeRuns.remove(sessionId);
+            runSlots.release();
+            completeEmitter(run);
+            throw new BizException(503, "服务正在关闭或繁忙，请稍后重试");
+        }
         return emitter;
     }
 
@@ -344,6 +437,8 @@ public class ChatStreamService {
             return emitter;
         }
         run.attach(emitter);
+        // 续播方接入：确保心跳在运行（此前可能因客户端全部断开而被停掉）
+        run.startHeartbeat();
         return emitter;
     }
 
@@ -427,14 +522,25 @@ public class ChatStreamService {
         } finally {
             // 兜底：任务结束（含异常/中断）时若有挂起审批未决定，一律按拒绝完成并释放
             run.denyAllPendingAsks();
+            // 先停心跳再关连接，避免心跳在连接关闭后又往已 complete 的 emitter 上写
+            run.stopHeartbeat();
+            // 兜底关闭 SSE：emitter 以 0L（永不超时）创建，任何未被 handleInner 覆盖的异常出口
+            // 都必须在这里收尾，否则连接会一直悬挂、前端始终停在「生成中」且收不到任何错误提示
+            completeEmitter(run);
             activeRuns.remove(run.sessionId);
             runSlots.release();
         }
     }
 
-    private void handleInner(Run run) {
+    /**
+     * 开局准备：解析模型端点、装配初始消息序列与工具定义。
+     *
+     * <p>单独成方法是为了让调用方用一个 {@code try} 包住全部准备步骤：准备阶段同样可能抛异常
+     * （DB 抖动、配置读取失败，尤其 MCP 工具加载会真实建连，单服务器握手最长 120s），
+     * 若不兜住，异常会直接冒泡出 {@link #handleInner}，导致 SSE 连接永不 complete。
+     */
+    private Prepared prepare(Run run) {
         Long sessionId = run.sessionId;
-        long start = System.currentTimeMillis();
         // 本次对话的模型端点（由「设置-模型」中当前生效提供商决定，缺省回退 yml）
         DeepSeekClient.Endpoint endpoint = providerService.resolveEndpoint();
         String resolvedModel = endpoint.model();
@@ -455,6 +561,27 @@ public class ChatStreamService {
         if (capabilities.contains(ToolRegistry.CAP_WRITE)) {
             toolDefs.addAll(mcpManager.toolDefinitions());
         }
+        return new Prepared(endpoint, resolvedModel, toolContext, messages, toolDefs);
+    }
+
+    private void handleInner(Run run) {
+        Long sessionId = run.sessionId;
+        long start = System.currentTimeMillis();
+        Prepared prepared;
+        try {
+            prepared = prepare(run);
+        } catch (Exception e) {
+            // 准备阶段失败：必须发 error 并关闭连接，否则前端只能靠刷新页面才知悉（观感是「什么都没发生」）
+            log.error("会话 {} 的准备阶段失败，本次生成已终止: {}", sessionId, e.getMessage(), e);
+            send(run, "error", Map.of("message", errorMessage(e)));
+            completeEmitter(run);
+            return;
+        }
+        DeepSeekClient.Endpoint endpoint = prepared.endpoint();
+        String resolvedModel = prepared.resolvedModel();
+        ToolContext toolContext = prepared.toolContext();
+        List<Map<String, Object>> messages = prepared.messages();
+        List<Map<String, Object>> toolDefs = prepared.toolDefs();
 
         // 跨轮次的展示状态（steps 为「当前轮」已产生的思考行，按轮收束后清空）
         StringBuilder reasoningBuf = new StringBuilder();
@@ -476,6 +603,8 @@ public class ChatStreamService {
         String finalContent = "";
         String finalReasoningJson = null; // 最终轮思考（紧贴最终正文展示）
         boolean cancelled = false;
+        /** 异常中途终止时的错误说明：非 null 表示本次是「失败收尾」，需先落库已生成内容再报错。 */
+        String failureMessage = null;
 
         try {
             // 工具调用循环：模型要求工具时执行并回传，最多 MAX_TOOL_ROUNDS 轮
@@ -644,16 +773,23 @@ public class ChatStreamService {
             cancelled = true;
             log.info("会话 {} 的生成被用户中断", sessionId);
         } catch (Exception e) {
-            log.error("对话流式处理失败: {}", e.getMessage());
-            send(run, "error", Map.of("message", errorMessage(e)));
-            completeEmitter(run);
-            return;
+            // 打全堆栈：此前只打 message，排查时拿不到抛出点（「莫名中断」难定位的根源之一）
+            log.error("对话流式处理失败: {}", e.getMessage(), e);
+            // 不在这里直接 return：先让下面的收尾逻辑把已生成的内容落库，
+            // 否则「跑了很久后失败」会让用户此前看到的内容在刷新后凭空消失。
+            failureMessage = errorMessage(e);
         }
 
-        // ---- 收尾：正常完成或中断时都尽量把已有内容落库 ----
+        // ---- 收尾：正常完成 / 中断 / 失败都尽量把已有内容落库 ----
         long totalMs = System.currentTimeMillis() - start;
         String content;
-        if (cancelled) {
+        if (failureMessage != null) {
+            // 失败收尾：保留已流式产出的正文（思考片段已随最终行保存）
+            content = streamedText.toString();
+            if (content.isBlank()) {
+                content = "(本轮未产生回复)";
+            }
+        } else if (cancelled) {
             content = streamedText.toString();
             if (content.isBlank() && reasonedSteps == 0 && !anyToolDone) {
                 // 尚未产生任何可保存内容（例如刚发出即被中断）
@@ -695,10 +831,13 @@ public class ChatStreamService {
                     null,
                     null);
 
-            // 最终回复（含已中断时的部分内容）已落库：清零实时增量
+            // 最终回复（含已中断/失败时的部分内容）已落库：清零实时增量
             run.resetLiveChars();
 
-            if (!cancelled) {
+            if (failureMessage != null) {
+                // 失败收尾：内容已落库（刷新可见），但仍要明确告知本轮是失败的
+                send(run, "error", Map.of("message", failureMessage));
+            } else if (!cancelled) {
                 // 收尾：若无正文消息事件（纯思考无正文），补发空正文
                 if (reasoningStarted.get() && !messageStarted.get()) {
                     messageStarted.set(true);
@@ -734,7 +873,7 @@ public class ChatStreamService {
         AtomicReference<Map<String, Object>> usage = new AtomicReference<>();
         List<DeepSeekClient.ToolCallRef> calls = new ArrayList<>();
 
-        deepSeekClient.streamChat(
+        DeepSeekClient.StreamOutcome outcome = deepSeekClient.streamChat(
                 endpoint,
                 messages,
                 toolDefs,
@@ -771,6 +910,16 @@ public class ChatStreamService {
                 usage::set,
                 run.token);
 
+        if (outcome.interrupted()) {
+            // 静默断流：上游没给结束信号就关了连接。已收到的正文/思考保留（收尾会照常落库），
+            // 但必须作为「异常结束」上报，否则用户只会看到回复莫名截断而无任何提示。
+            throw new BizException(502, "模型响应在结束前被中断（未收到结束标记，连接可能被网关或网络中断）。已保留本次已生成的内容，可重试或继续对话。");
+        }
+        if (outcome.truncated()) {
+            // 达到输出长度上限：内容不完整，明确告知而不是让用户以为答完了
+            log.warn("会话 {} 的模型输出达到长度上限被截断（finish_reason=length）", run.sessionId);
+            send(run, "notice", Map.of("message", "本次输出达到模型长度上限，内容可能被截断。可回复「继续」让模型接着输出。"));
+        }
         return new ToolRound(contentBuf.toString(), calls, buildCallDefs(calls), usage.get());
     }
 

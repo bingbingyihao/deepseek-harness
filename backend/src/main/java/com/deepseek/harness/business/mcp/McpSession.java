@@ -52,6 +52,9 @@ public class McpSession implements AutoCloseable {
     private static final int INIT_TIMEOUT_SECONDS = 60;
     private static final int REQUEST_TIMEOUT_SECONDS = 300;
 
+    /** MCP 工具结果字符上限（与内置 run_command 的 20k 口径一致，见 RunCommandTool.MAX_OUTPUT_CHARS）。 */
+    private static final int MAX_RESULT_CHARS = 20_000;
+
     private final McpServer config;
     private final ObjectMapper mapper;
     private final Set<String> allowedCommands;
@@ -147,8 +150,21 @@ public class McpSession implements AutoCloseable {
         params.put("arguments", arguments == null || !arguments.isObject() ? Map.of() : arguments);
         JsonNode result = sendReceive(buildRequest("tools/call", params), REQUEST_TIMEOUT_SECONDS);
         boolean isError = result.path("isError").asBoolean(false);
-        String text = renderContent(result.path("content"));
+        String text = clip(renderContent(result.path("content")));
         return isError ? "MCP 工具返回错误：" + text : text;
+    }
+
+    /**
+     * 截断过长的工具结果：MCP 工具输出不可控（可能是整份文件、整段日志、图片 base64），
+     * 不设上限会把巨大内容灌进落库与下一轮上下文 —— 既可能撑爆 DB 列导致整轮落库失败，
+     * 也会让后续请求 token 超限。口径与内置 {@code run_command} 保持一致（保留末尾）。
+     */
+    private static String clip(String text) {
+        if (text == null || text.length() <= MAX_RESULT_CHARS) {
+            return text == null ? "" : text;
+        }
+        log.warn("MCP 工具结果过长（{} 字符），已截断为末尾 {} 字符", text.length(), MAX_RESULT_CHARS);
+        return "…（MCP 工具输出过长，仅保留末尾 " + MAX_RESULT_CHARS + " 字符）\n" + text.substring(text.length() - MAX_RESULT_CHARS);
     }
 
     @Override

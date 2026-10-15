@@ -184,13 +184,15 @@ public class ProviderService {
                     props.getApiKey(),
                     props.getModel(),
                     props.isThinkingEnabled(),
-                    props.getTimeoutSeconds());
+                    props.getTimeoutSeconds(),
+                    props.getIdleTimeoutSeconds());
         }
         String apiKey = hasText(provider.getApiKey()) ? provider.getApiKey().trim() : props.getApiKey();
         String baseUrl = hasText(provider.getBaseUrl()) ? provider.getBaseUrl().trim() : props.getBaseUrl();
         String model = hasText(provider.getModel()) ? provider.getModel().trim() : props.getModel();
         boolean thinking = provider.getThinking() == null || provider.getThinking() == 1;
-        return new DeepSeekClient.Endpoint(baseUrl, apiKey, model, thinking, props.getTimeoutSeconds());
+        return new DeepSeekClient.Endpoint(
+                baseUrl, apiKey, model, thinking, props.getTimeoutSeconds(), props.getIdleTimeoutSeconds());
     }
 
     private void ensureSeeded() {

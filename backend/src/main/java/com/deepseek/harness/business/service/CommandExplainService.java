@@ -38,8 +38,8 @@ public class CommandExplainService {
         String commandText = command.trim();
         // 解释属于轻量辅助功能：强制关闭深度思考以降低首字延迟与开销（reasoner 类模型不受此参数影响）
         DeepSeekClient.Endpoint base = providerService.resolveEndpoint();
-        DeepSeekClient.Endpoint endpoint =
-                new DeepSeekClient.Endpoint(base.baseUrl(), base.apiKey(), base.model(), false, base.timeoutSeconds());
+        DeepSeekClient.Endpoint endpoint = new DeepSeekClient.Endpoint(
+                base.baseUrl(), base.apiKey(), base.model(), false, base.timeoutSeconds(), base.idleTimeoutSeconds());
 
         List<Map<String, Object>> messages = new ArrayList<>();
         messages.add(Map.of("role", "system", "content", SYSTEM_PROMPT));
