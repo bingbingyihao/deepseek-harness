@@ -23,7 +23,7 @@ mysql -u root -p deepseek_harness < ../backend/doc/schema.sql
 
 
 # 安装jdk
-yum install -y java-17-openjdk-devel.x86_64
+yum install -y java-1.8.0-openjdk-devel.x86_64
 
 
 # 安装nodejs
@@ -32,13 +32,7 @@ npm config set registry https://registry.npmmirror.com
 
 
 # 安装 maven
-tar -zxf apache-maven-3.9.3-bin.tar.gz -C /opt
-
-# 配置环境变量（追加到 /etc/profile）
-export MAVEN_HOME="/opt/apache-maven-3.9.3"
-export PATH="/opt/apache-maven-3.9.3/bin:$PATH"
-source /etc/profile
-
+yum install maven -y
 mvn -version
 sed -i '/<mirrors>/a \
     <mirror>\
@@ -46,7 +40,7 @@ sed -i '/<mirrors>/a \
         <mirrorOf>*</mirrorOf>\
         <name>Aliyun Maven</name>\
         <url>https://maven.aliyun.com/repository/public</url>\
-    </mirror>' ${MAVEN_HOME}/conf/settings.xml
+    </mirror>' /etc/maven/settings.xml
 
 
 # 安装 nginx
