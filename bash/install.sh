@@ -31,8 +31,22 @@ yum -y install nodejs
 npm config set registry https://registry.npmmirror.com
 
 
-# 安装 maven
-yum install maven -y
+# 安装 maven（手动安装 3.9.3，yum 源版本 3.6.2 过低）
+MAVEN_VERSION=3.9.3
+MAVEN_HOME=/opt/apache-maven-${MAVEN_VERSION}
+curl -fL -o /tmp/apache-maven-${MAVEN_VERSION}-bin.tar.gz \
+    https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz
+tar -zxf /tmp/apache-maven-${MAVEN_VERSION}-bin.tar.gz -C /opt
+rm -f /tmp/apache-maven-${MAVEN_VERSION}-bin.tar.gz
+
+# 配置 maven 环境变量
+cat > /etc/profile.d/maven.sh <<EOF
+export MAVEN_HOME=${MAVEN_HOME}
+export PATH=\${MAVEN_HOME}/bin:\${PATH}
+EOF
+chmod +x /etc/profile.d/maven.sh
+source /etc/profile.d/maven.sh
+
 mvn -version
 sed -i '/<mirrors>/a \
     <mirror>\
@@ -40,7 +54,7 @@ sed -i '/<mirrors>/a \
         <mirrorOf>*</mirrorOf>\
         <name>Aliyun Maven</name>\
         <url>https://maven.aliyun.com/repository/public</url>\
-    </mirror>' /etc/maven/settings.xml
+    </mirror>' ${MAVEN_HOME}/conf/settings.xml
 
 
 # 安装 nginx
