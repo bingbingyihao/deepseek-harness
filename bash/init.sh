@@ -9,10 +9,10 @@ yum -y install unzip
 yum -y install dos2unix
 
 # 解压
-unzip personal-blog-system.zip
+unzip deepseek-harness.zip
 
 # 进入脚本目录
-cd personal-blog-system/bash
+cd deepseek-harness/bash
 
 # 转一下文件
 dos2unix install.sh
