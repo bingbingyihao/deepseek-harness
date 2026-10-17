@@ -19,7 +19,7 @@ mysql -u root -e "ALTER USER USER() IDENTIFIED BY 'xxx'; flush privileges;"
 mysql -u root -p -e "CREATE DATABASE IF NOT EXISTS deepseek_harness;"
 
 # 2. 导入 SQL 文件到 deepseek_harness
-mysql -u root -p deepseek_harness < ../db/deepseek_harness.sql
+mysql -u root -p deepseek_harness < ../backend/doc/schema.sql
 
 
 # 安装jdk

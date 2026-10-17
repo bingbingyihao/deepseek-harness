@@ -30,6 +30,7 @@ start_backend() {
     check_dir "$dir"
     echo "🚀 启动后端..."
     cd "$dir" || exit 1
+    mvn spotless:apply > "$SCRIPT_DIR/backend_logs/spotless.log" 2>&1 &
     mvn spring-boot:run > "$SCRIPT_DIR/backend_logs/backend.log" 2>&1 &
     BACKEND_PID=$!
     echo "后端 PID: $BACKEND_PID"
