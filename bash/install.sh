@@ -54,3 +54,5 @@ yum install nginx -y
 systemctl enable nginx
 systemctl start nginx
 systemctl status nginx
+
+echo "执行完该命令后手动在终端执行：source ~/.bashrc"

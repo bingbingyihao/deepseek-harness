@@ -24,7 +24,6 @@ dos2unix nginx_mod_https.sh
 dos2unix sync_nginx.sh
 dos2unix enable_maintenance.sh
 dos2unix disable_maintenance.sh
-dos2unix maven_init.sh
 
 cd ../config
 
