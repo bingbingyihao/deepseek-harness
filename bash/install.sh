@@ -31,17 +31,12 @@ yum -y install nodejs
 npm config set registry https://registry.npmmirror.com
 
 
-# 安装 maven（手动安装 3.9.3，yum 源版本 3.6.2 过低）
-MAVEN_VERSION=3.9.3
-MAVEN_HOME=/opt/apache-maven-${MAVEN_VERSION}
-curl -fL -o /tmp/apache-maven-${MAVEN_VERSION}-bin.tar.gz \
-    https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz
-tar -zxf /tmp/apache-maven-${MAVEN_VERSION}-bin.tar.gz -C /opt
-rm -f /tmp/apache-maven-${MAVEN_VERSION}-bin.tar.gz
+# 安装 maven
+tar -zxf apache-maven-3.9.3-bin.tar.gz -C /opt
 
 # 配置环境变量（追加到 /etc/profile）
-export MAVEN_HOME=/opt/apache-maven-${MAVEN_VERSION}
-export PATH=\$MAVEN_HOME/bin:\$PATH
+export MAVEN_HOME="/opt/apache-maven-3.9.3"
+export PATH="/opt/apache-maven-3.9.3/bin:$PATH"
 source /etc/profile
 
 mvn -version
