@@ -54,7 +54,7 @@ http {
         listen 80;
         server_name localhost;
 
-        root /usr/share/nginx/html/user;
+        root /usr/share/nginx/html/frontend;
         index index.html;
 
         client_max_body_size 5M;

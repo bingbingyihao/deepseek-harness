@@ -94,7 +94,7 @@ http {
         listen 443 ssl http2;
         server_name bingbingyihao.cn www.bingbingyihao.cn;
 
-        root /usr/share/nginx/html/user;
+        root /usr/share/nginx/html/frontend;
         index index.html;
 
         client_max_body_size 5M;
