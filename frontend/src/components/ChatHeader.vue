@@ -10,6 +10,8 @@ const props = defineProps({
   sessionId: { type: Number, default: null },
   // 会话级权限覆盖（无覆盖为 null → 跟随全局配置）
   sessionPermission: { type: String, default: null },
+  // 当前会话绑定的工作区目录（为空表示尚未选择文件夹，此时禁用导出入口）
+  workspacePath: { type: String, default: '' },
 })
 
 const pills = ref(null)
@@ -18,8 +20,14 @@ const openMenu = ref(null)
 const theme = ref(getTheme())
 
 // 触发的事件：open-editor（右上角打开文件编辑器新标签页）、open-settings（打开设置弹窗）、
-// clear-messages（清空当前会话记录）
-const emit = defineEmits(['open-editor', 'open-settings', 'clear-messages', 'permission-changed'])
+// export-workspace（导出当前工作区为 ZIP）、clear-messages（清空当前会话记录）
+const emit = defineEmits([
+  'open-editor',
+  'open-settings',
+  'export-workspace',
+  'clear-messages',
+  'permission-changed',
+])
 
 // 下拉菜单可选项的 key 顺序（每个 pill 拥有独立下拉框）
 const menuKeys = ['model', 'preset', 'permission', 'thinking']
@@ -129,6 +137,14 @@ function onKeydown(e) {
         </button>
         <button
           class="icon-btn"
+          :disabled="!workspacePath"
+          :title="workspacePath ? '导出工作区为 ZIP' : '选择文件夹后即可导出工作区'"
+          @click="emit('export-workspace')"
+        >
+          <AppIcon name="download" />
+        </button>
+        <button
+          class="icon-btn"
           :title="theme === 'dark' ? '切换到浅色主题' : '切换到深色主题'"
           @click="toggleTheme"
         >
@@ -219,6 +235,12 @@ function onKeydown(e) {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+}
+
+/* 禁用态（如未绑定工作区时的导出入口）：仅降透明度，按钮不位移 */
+.header-actions .icon-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
 }
 
 .header-pills {

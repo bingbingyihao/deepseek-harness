@@ -13,6 +13,63 @@ const encoder = new TextEncoder()
 const sseEvent = (event, data) =>
   encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
 
+/**
+ * 构造一个只含指定顶层目录条目的最小可解压 ZIP（仅 mock 使用）。
+ *
+ * <p>手写 ZIP 结构而非引入依赖：本地文件头 + 中央目录 + 结束记录，条目用 STORE（不压缩），
+ * 保证浏览器下载后能被常见解压工具正常打开。
+ */
+function emptyZip(dirName) {
+  const nameBytes = encoder.encode(`${dirName}/`)
+  const crc = crc32(new Uint8Array(0))
+  const local = new Uint8Array(30 + nameBytes.length)
+  const lv = new DataView(local.buffer)
+  lv.setUint32(0, 0x04034b50, true) // 本地文件头签名
+  lv.setUint16(4, 20, true) // 解压所需版本
+  lv.setUint16(6, 0x0800, true) // 通用标志位：文件名 UTF-8
+  lv.setUint16(8, 0, true) // 压缩方法：STORE
+  lv.setUint32(14, crc, true) // CRC-32（空内容）
+  lv.setUint32(18, 0, true) // 压缩后大小
+  lv.setUint32(22, 0, true) // 未压缩大小
+  lv.setUint16(26, nameBytes.length, true)
+  local.set(nameBytes, 30)
+
+  const central = new Uint8Array(46 + nameBytes.length)
+  const cv = new DataView(central.buffer)
+  cv.setUint32(0, 0x02014b50, true) // 中央目录头签名
+  cv.setUint16(4, 20, true) // 创建版本
+  cv.setUint16(6, 20, true) // 解压所需版本
+  cv.setUint16(8, 0x0800, true)
+  cv.setUint16(10, 0, true)
+  cv.setUint32(16, crc, true)
+  cv.setUint32(24, nameBytes.length, true)
+  cv.setUint32(38, 0x10, true) // 外部属性：目录
+  cv.setUint32(42, 0, true) // 本地头偏移
+  central.set(nameBytes, 46)
+
+  const end = new Uint8Array(22)
+  const ev = new DataView(end.buffer)
+  ev.setUint32(0, 0x06054b50, true) // 结束记录签名
+  ev.setUint16(8, 1, true) // 本盘条目数
+  ev.setUint16(10, 1, true) // 总条目数
+  ev.setUint32(12, central.length, true)
+  ev.setUint32(16, local.length, true)
+
+  return new Blob([local, central, end], { type: 'application/zip' })
+}
+
+/** CRC-32（ZIP 条目校验用；这里内容恒为空，仍按标准算一遍以免解压工具报损坏）。 */
+function crc32(bytes) {
+  let crc = 0xffffffff
+  for (const byte of bytes) {
+    crc ^= byte
+    for (let i = 0; i < 8; i++) {
+      crc = crc & 1 ? (crc >>> 1) ^ 0xedb88320 : crc >>> 1
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0
+}
+
 // 格式化当前时间为 HH:mm
 function hhmm() {
   const d = new Date()
@@ -20,7 +77,6 @@ function hhmm() {
 }
 
 export const handlers = [
-  // ---------- 工作区（只读列表 + 目录浏览）----------
   http.get(`${BASE}/workspaces`, async () => {
     await delay(200)
     return ok({ items: db.getWorkspaces() })
@@ -32,6 +88,21 @@ export const handlers = [
     const url = new URL(request.url)
     const path = url.searchParams.get('path')
     return ok({ path: path || 'mock:/home', parent: null, dirs: [], drives: [] })
+  }),
+
+  // 工作区导出：真实后端返回 ZIP 字节流，mock 下返回一个最小可解压的 ZIP
+  // （保持「下载」链路在纯前端调试时也能走通；包内容无实际意义）
+  http.get(`${BASE}/files/export`, async ({ request }) => {
+    await delay(400)
+    const url = new URL(request.url)
+    const root = url.searchParams.get('root') || 'workspace'
+    const name = root.split(/[\\/]/).filter(Boolean).pop() || 'workspace'
+    return new HttpResponse(emptyZip(name), {
+      headers: {
+        'Content-Type': 'application/zip',
+        'Content-Disposition': `attachment; filename="${name}.zip"`,
+      },
+    })
   }),
 
   // ---------- 会话 ----------

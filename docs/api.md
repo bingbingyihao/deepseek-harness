@@ -532,9 +532,40 @@ data: {"text":"优化"}
 - `GET /api/v1/files/list?root=&dir=` —— 列出目录直接子项
 - `GET /api/v1/files/content?root=&path=` —— 读取文本文件（UTF-8，二进制拒绝）
 - `GET /api/v1/files/preview?root=&path=` —— 图片只读预览（扩展名白名单）
+- `GET /api/v1/files/export?root=&dir=&excludeNoise=` —— 导出工作区目录为 ZIP 下载（见下）
 - `PUT /api/v1/files/content` —— 保存文本 `{ root, path, content }`
 - `POST /api/v1/files/upload` —— multipart 上传：`root`、`files`、`paths`(可选 JSON 数组)、
   `overwrite`(可选)
+
+### 导出工作区为 ZIP
+
+`GET /api/v1/files/export?root=D:/code/my-project&dir=&excludeNoise=true`
+
+把工作区（或其中某个子目录）打包为 ZIP 直接下载，便于用户在浏览器端拿到自己的工作成果。
+
+| Query | 类型 | 说明 |
+| --- | --- | --- |
+| root | string | 必填，工作区根目录绝对路径 |
+| dir | string | 可选，要导出的子目录（相对或绝对）；缺省导出整个 root |
+| excludeNoise | boolean | 可选，默认 `true`：排除 `.git` / `node_modules` / `target` / `dist` / `build` 等构建产物与依赖目录 |
+
+响应为 **ZIP 字节流**（非 `{ code, message, data }` 包装）：
+
+```
+Content-Type: application/zip
+Content-Disposition: attachment; filename="my-project.zip"; filename*=UTF-8''my-project.zip
+X-Export-Files: 128
+X-Export-Bytes: 2941337
+```
+
+- 压缩包内以「源目录名」为顶层目录（如 `my-project/src/...`），空目录也会写入，解压后目录结构完整；
+- **只读**：不会修改工作区内容；边界校验与其余文件接口一致（必须位于 root 之内，防 `../` 越界与符号链接逃逸）；
+- 不跟随符号链接（避免把工作区之外的内容打进包里）；压缩包内条目名会清洗，避免用户在本地解压时被 `../` 写到目标目录之外；
+- 打包前先扫描并校验上限（20000 个文件 / 未压缩 1GB），超限返回 400 且**不会**产生半截的坏包；
+- 个别文件读取失败（被其他程序占用/权限不足）时跳过该文件并在服务端日志中记录，不影响整包导出。
+
+前端交互：顶栏「导出工作区」按钮（未绑定工作区时置灰）或侧栏工作区分组头右侧的导出图标 →
+弹窗中选择范围与是否排除构建产物 → 点击「导出 ZIP」由浏览器接管下载与进度显示。
 
 ### 附件（S3 兼容对象存储）
 

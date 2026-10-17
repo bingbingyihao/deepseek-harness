@@ -17,6 +17,7 @@ import Composer from './components/Composer.vue'
 import DirectoryPicker from './components/DirectoryPicker.vue'
 import FeedbackHost from './components/FeedbackHost.vue'
 import SettingsDialog from './components/SettingsDialog.vue'
+import WorkspaceExportDialog from './components/WorkspaceExportDialog.vue'
 import AppIcon from './components/AppIcon.vue'
 import { api, streamChat, resumeChat } from './api/index.js'
 import { showMessage } from './utils/message.js'
@@ -50,6 +51,10 @@ let stopFallbackTimer = null
 const pickerOpen = ref(false) // 文件夹选择器（新会话选择工作区用）
 const pendingPath = ref('') // 已选但尚未绑定到会话的文件夹路径
 const settingsOpen = ref(false) // 设置弹窗（右上角设置按钮）
+// 工作区导出弹窗：记录要导出的工作区（null = 未打开）。导出是只读操作，
+// 不触碰会话/生成状态，因此独立于对话流程，不与 sending/resume 等状态互相影响
+const exportTarget = ref(null)
+const exportOpen = ref(false)
 // 正在压缩上下文的会话 id（null = 当前没有压缩任务在跑）：压缩状态必须按会话归属，
 // 否则一个会话在压缩时，切到其它会话也会显示「压缩中…」
 const compressingSessionId = ref(null)
@@ -199,6 +204,21 @@ function openEditor() {
   const base = location.origin + (import.meta.env.BASE_URL || '/')
   const url = `${base}editor${root ? `?root=${encodeURIComponent(root)}` : ''}`
   window.open(url, '_blank')
+}
+
+/** 打开工作区导出弹窗：入口来自顶栏（当前会话工作区）或侧栏工作区分组头。 */
+function onOpenExport(ws) {
+  const path = ws?.path || currentWorkspace.value?.path || ''
+  if (!path) {
+    showMessage('请先为会话选择工作区文件夹，再导出', 'error')
+    return
+  }
+  exportTarget.value = {
+    path,
+    // 侧栏传入的是工作区对象；顶栏入口用当前工作区名兜底
+    name: ws?.name || currentWorkspace.value?.name || '',
+  }
+  exportOpen.value = true
 }
 
 const headerTitle = computed(() => {
@@ -1124,6 +1144,7 @@ onBeforeUnmount(() => {
       @select="onSelectSession"
       @new-session="onNewSession"
       @new-workspace-session="onNewWorkspaceSession"
+      @export-workspace="onOpenExport"
       @delete="onDeleteSession"
       @delete-many="onDeleteSessions"
     />
@@ -1132,8 +1153,10 @@ onBeforeUnmount(() => {
         :title="headerTitle"
         :session-id="sessionId"
         :session-permission="currentSession?.permission || null"
+        :workspace-path="currentWorkspace?.path || ''"
         @open-editor="openEditor"
         @open-settings="settingsOpen = true"
+        @export-workspace="onOpenExport"
         @clear-messages="onClearMessages"
         @permission-changed="refreshSessions"
       />
@@ -1208,6 +1231,11 @@ onBeforeUnmount(() => {
     </main>
     <DirectoryPicker v-model="pickerOpen" @select="onFolderPick" />
     <SettingsDialog v-model="settingsOpen" />
+    <WorkspaceExportDialog
+      v-model="exportOpen"
+      :root="exportTarget?.path || ''"
+      :name="exportTarget?.name || ''"
+    />
   </div>
   <!-- 全局反馈层（确认弹窗 + 轻提示）：对话页与编辑器页共用 -->
   <FeedbackHost />

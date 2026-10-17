@@ -109,6 +109,10 @@ export const api = {
   // 保存文本文件（UTF-8 覆盖写入）
   saveFile: (root, path, content) =>
     request('/files/content', { method: 'PUT', body: JSON.stringify({ root, path, content }) }),
+  // 导出（下载）工作区目录为 ZIP：直接给出下载地址（<a> 引用时由浏览器接管下载与进度）
+  exportWorkspaceUrl: (root, { dir = '', excludeNoise = true } = {}) =>
+    `${BASE}/files/export?root=${encodeURIComponent(root)}` +
+    `${dir ? `&dir=${encodeURIComponent(dir)}` : ''}&excludeNoise=${excludeNoise ? 'true' : 'false'}`,
 
   // ---- 设置-模型提供商 ----
   getProviders: () => request('/settings/providers'),

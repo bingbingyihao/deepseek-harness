@@ -21,6 +21,7 @@ const emit = defineEmits([
   'select',
   'new-session',
   'new-workspace-session',
+  'export-workspace',
   'delete',
   'delete-many',
 ])
@@ -202,6 +203,16 @@ async function onDeleteSelected() {
               @click.stop="emit('new-workspace-session', g.ws)"
             >
               <AppIcon name="plus" :size="13" />
+            </button>
+            <!-- 导出该工作区为 ZIP：仅当工作区已绑定目录且非批量选择模式时可用 -->
+            <button
+              v-if="g.ws?.path && !selectionMode"
+              type="button"
+              class="nav-group-add"
+              title="导出该工作区为 ZIP"
+              @click.stop="emit('export-workspace', g.ws)"
+            >
+              <AppIcon name="download" :size="13" />
             </button>
           </div>
 

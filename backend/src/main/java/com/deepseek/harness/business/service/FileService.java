@@ -154,6 +154,21 @@ public class FileService {
         return file;
     }
 
+    /**
+     * 解析「只读批量导出」的源目录：root 内的某个目录（dir 缺省即 root 本身）。
+     *
+     * <p>复用与读写接口完全相同的边界校验（root 白名单 + 越界拒绝 + 符号链接逃逸防护），
+     * 避免导出接口成为比编辑器更宽松的旁路；这里只做路径解析与存在性校验，不读取任何内容。
+     */
+    public Path resolveExportSource(String root, String dir) {
+        Path base = requireDirectory(root);
+        Path target = resolveUnder(base, blankToRoot(base, dir));
+        if (!Files.isDirectory(target)) {
+            throw new BizException(400, "目录不存在或不可访问: " + target);
+        }
+        return target;
+    }
+
     /** 保存文本文件（UTF-8 覆盖写入）；父目录不存在时在根目录内自动创建。 */
     public Map<String, Object> save(String root, String path, String content) {
         if (content == null) {
