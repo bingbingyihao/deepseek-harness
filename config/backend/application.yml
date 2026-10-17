@@ -1,0 +1,74 @@
+server:
+  port: 8080
+  address: ${HARNESS_ADDRESS:127.0.0.1}
+
+spring:
+  application:
+    name: deepseek-harness-server
+  datasource:
+    url: jdbc:mysql://localhost:3306/deepseek_harness
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    username: root
+    password: 123456
+  jackson:
+    date-format: yyyy-MM-dd HH:mm:ss
+    time-zone: Asia/Shanghai
+  servlet:
+    multipart:
+      max-file-size: 200MB
+      max-request-size: 400MB
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+
+deepseek:
+  base-url: ${DEEPSEEK_BASE_URL:https://api.deepseek.com}
+  api-key: ${DEEPSEEK_API_KEY:}
+  model: ${DEEPSEEK_MODEL:deepseek-v4-flash}
+  timeout-seconds: 300
+  idle-timeout-seconds: 120
+  thinking-enabled: true
+
+harness:
+  auth-token: ${HARNESS_TOKEN:}
+  auth-exempt-paths: []
+  allowed-hosts:
+    - localhost
+    - 127.0.0.1
+    - "::1"
+  cors-allowed-origins:
+    - http://localhost:5173
+    - http://127.0.0.1:5173
+    - http://localhost:48037
+    - http://127.0.0.1:48037
+  file-roots: []
+  mcp-allowed-commands:
+    - npx
+    - node
+    - npm
+    - python
+    - python3
+    - uvx
+    - uv
+    - deno
+    - bun
+    - java
+    - git
+    - sh
+    - bash
+    - docker
+  mcp-allowed-hosts:
+    - localhost
+    - 127.0.0.1
+    - ::1
+  vision-allowed-hosts:
+    - localhost
+    - 127.0.0.1
+    - ::1
+  command-env-allow-keys:
+    - JAVA_HOME
+
+logging:
+  level:
+    com.deepseek.harness: INFO

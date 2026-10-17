@@ -1,7 +1,5 @@
 server:
   port: 8080
-  # 默认只监听回环地址（本机使用）。如需局域网/远程访问，显式改为 0.0.0.0 或指定网卡，
-  # 并务必同时配置强随机 HARNESS_TOKEN（所有 /api 接口依赖它鉴权）。
   address: ${HARNESS_ADDRESS:127.0.0.1}
 
 spring:
@@ -13,12 +11,10 @@ spring:
     username: root
     password: 123456
   jackson:
-    # 时间字段统一输出为字符串（yyyy-MM-dd HH:mm:ss）
     date-format: yyyy-MM-dd HH:mm:ss
     time-zone: Asia/Shanghai
   servlet:
     multipart:
-      # 上传文件/目录与附件允许的单个文件与请求体大小
       max-file-size: 200MB
       max-request-size: 400MB
 
@@ -26,44 +22,27 @@ mybatis-plus:
   configuration:
     map-underscore-to-camel-case: true
 
-# DeepSeek 模型接入配置
 deepseek:
   base-url: ${DEEPSEEK_BASE_URL:https://api.deepseek.com}
   api-key: ${DEEPSEEK_API_KEY:}
   model: ${DEEPSEEK_MODEL:deepseek-v4-flash}
-  # 整体请求超时（秒）：只约束「请求发出 → 收到响应头」这一段
   timeout-seconds: 300
-  # 响应体读取阶段的空闲超时（秒）：两片流式数据之间超过该时长无任何数据即判定上游挂死并中断
-  # 本轮（HttpRequest.timeout 不覆盖响应体读取，缺此看门狗时上游只挂不断会让对话永久卡住）。
-  # 深度思考模型首个 token 可能等待较久，默认 120s；0 或负数表示不启用。
   idle-timeout-seconds: 120
   thinking-enabled: true
 
-# 本地访问安全收敛（仅回环监听 + 可选令牌 + 白名单 Host/CORS + MCP 命令白名单）
 harness:
-  # 本地访问令牌：配置后所有 /api 请求必须携带 X-Harness-Token 请求头。
-  # 留空 = 不校验令牌（适合纯开发直连）；桌面模式启动时自动生成随机令牌并经 HARNESS_TOKEN 注入。
   auth-token: ${HARNESS_TOKEN:}
-  # 无需本地访问校验即可访问的路径前缀，默认空 = 所有请求都校验（fail-closed）。
-  # 仅用于确需公开的端点（如健康检查），不要填入 /api 下的路径。
   auth-exempt-paths: []
-  # Host 白名单（不含端口）：仅对来自回环地址的请求生效，用于防御 DNS Rebinding。
-  # 若经 Nginx 等反向代理部署，请把对外域名加入该列表。
   allowed-hosts:
     - localhost
     - 127.0.0.1
     - "::1"
-  # CORS 允许的跨域来源（精确匹配，禁止通配）；同源反代场景下该列表通常不会被用到。
   cors-allowed-origins:
     - http://localhost:5173
     - http://127.0.0.1:5173
     - http://localhost:48037
     - http://127.0.0.1:48037
-  # 文件编辑器（/api/v1/files/*）允许作为 root 的目录白名单。默认空 = 不额外限制，
-  # 保持「用户主动打开任意本地文件夹编辑」的行为（边界由令牌 + Host/Origin + 回环监听承担）。
-  # 如需收敛到固定目录（如仅允许项目目录），在此填入目录绝对路径。
   file-roots: []
-  # MCP stdio 允许的启动命令（可执行文件名，自动忽略大小写与 .exe/.cmd 等扩展名）
   mcp-allowed-commands:
     - npx
     - node
@@ -79,23 +58,14 @@ harness:
     - sh
     - bash
     - docker
-  # MCP Streamable HTTP 允许访问的主机白名单（不含端口）。不在此列表内的主机按 SSRF 规则
-  # 拦截内网/回环/保留地址（如 169.254.169.254、10.x、192.168.x）；确需访问内网自建 MCP
-  # Server 时，把其主机名或 IP 加到这里。
   mcp-allowed-hosts:
     - localhost
     - 127.0.0.1
     - ::1
-  # 图片识别端点允许的主机白名单（不含端口）。不在此列表内的主机按 SSRF 规则拦截内网/回环/保留
-  # 地址；默认放行本机（本地 Ollama / LM Studio 等 OpenAI 兼容端点是常见用法），确需访问其他
-  # 内网地址时把其主机名或 IP 加到这里。
   vision-allowed-hosts:
     - localhost
     - 127.0.0.1
     - ::1
-  # run_command / 后台进程子进程额外继承的宿主环境变量白名单（默认只继承基础变量，
-  # 避免 DEEPSEEK_API_KEY / HARNESS_TOKEN 等密钥泄漏给被拉起进程）。如需
-  # 让命令可见 JAVA_HOME、MAVEN_HOME 等构建变量，可在此按需追加。
   command-env-allow-keys:
     - JAVA_HOME
 
