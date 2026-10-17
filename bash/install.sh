@@ -46,7 +46,7 @@ sed -i '/<mirrors>/a \
         <mirrorOf>*</mirrorOf>\
         <name>Aliyun Maven</name>\
         <url>https://maven.aliyun.com/repository/public</url>\
-    </mirror>'/opt/apache-maven-3.9.3/conf/settings.xml
+    </mirror>' /opt/apache-maven-3.9.3/conf/settings.xml
 
 
 # 安装 nginx
