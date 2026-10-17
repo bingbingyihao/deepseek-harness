@@ -40,8 +40,8 @@ tar -zxf /tmp/apache-maven-${MAVEN_VERSION}-bin.tar.gz -C /opt
 rm -f /tmp/apache-maven-${MAVEN_VERSION}-bin.tar.gz
 
 # 配置环境变量（追加到 /etc/profile）
-echo "export MAVEN_HOME=/opt/apache-maven-${MAVEN_VERSION}" >> /etc/profile
-echo "export PATH=\$MAVEN_HOME/bin:\$PATH" >> /etc/profile
+export MAVEN_HOME=/opt/apache-maven-${MAVEN_VERSION}
+export PATH=\$MAVEN_HOME/bin:\$PATH
 source /etc/profile
 
 mvn -version
