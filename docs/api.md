@@ -276,6 +276,10 @@ data: {"text":"优化"}
 > - 思考内容可能很长，后端按行聚合成 steps 下发；前端将其渲染为「可折叠 + 内部滚动」的连续文本，避免逐条堆叠。
 > - 同一会话同一时刻只允许一个生成任务：若上一轮尚未结束（如页面刷新后旧任务仍在后台执行），再次发送会返回 409。
 > - SSE 连接断开（页面关闭/刷新）不会中断后台生成；重新打开后可通过 `GET /messages/resume` 把正在生成的这一轮「接着展示」（见下），任务完成后最终内容照常落库。
+> - **反向代理必须关闭响应缓冲**：nginx 默认 `proxy_buffering on`，会把上游响应攒满 4k/8k 才吐给客户端；
+>   而 SSE 单帧仅几十字节，表现为正文「停一下、出一段」地卡顿（本地直连或 vite proxy 不复现）。
+>   本服务已在 SSE 响应上设置 `X-Accel-Buffering: no`，并在 `bash/nginx_mod*.sh` 的 SSE location 内配置了
+>   `proxy_buffering off` / `proxy_cache off` / `gzip off` 以及放大的 `proxy_read_timeout`。
 
 ### 续播正在后台生成的回合（SSE）
 

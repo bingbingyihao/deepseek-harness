@@ -10,6 +10,7 @@ import com.deepseek.harness.business.service.CommandExplainService;
 import com.deepseek.harness.business.service.MessageService;
 import com.deepseek.harness.business.service.SessionService;
 import com.deepseek.harness.common.ApiResult;
+import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import java.util.Map;
 import lombok.RequiredArgsConstructor;
@@ -55,18 +56,39 @@ public class MessageController {
         return ApiResult.ok();
     }
 
-    /** 续播：接入当前正在后台生成的回合（回放已产生事件 + 实时增量），无任务则空流结束。 */
+    /**
+     * 续播：接入当前正在后台生成的回合（回放已产生事件 + 实时增量），无任务则空流结束。
+     *
+     * <p>显式设置 {@code X-Accel-Buffering: no} 响应头：nginx 读到该头会自动关闭对该响应的
+     * 缓冲，即便部署环境的反代没配 {@code proxy_buffering off} 也能保持流式透传
+     * （该头是响应头，由上游设置、nginx 读取）。
+     */
     @GetMapping(value = "/resume", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public SseEmitter resume(@PathVariable Long sessionId) {
+    public SseEmitter resume(@PathVariable Long sessionId, HttpServletResponse response) {
+        disableProxyBuffering(response);
         return chatStreamService.resume(sessionId);
     }
 
     /** 发送消息：返回 SSE 事件流（text/event-stream）。 */
     @PostMapping(produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public SseEmitter send(@PathVariable Long sessionId, @Valid @RequestBody SendMessageDTO dto) {
+    public SseEmitter send(
+            @PathVariable Long sessionId, @Valid @RequestBody SendMessageDTO dto, HttpServletResponse response) {
+        disableProxyBuffering(response);
         String content = dto.getContent() == null ? "" : dto.getContent();
         log.info("收到会话 {} 的流式对话请求（前 200 字）: {}", sessionId, abbreviate(content));
         return chatStreamService.stream(sessionId, content);
+    }
+
+    /**
+     * 关闭中间层的响应缓冲（见 docs/api.md 的 SSE 章节）。
+     *
+     * <p>{@code X-Accel-Buffering} 是「响应头」：由上游（本服务）设置、由 nginx 读取，
+     * 因此这里设置才有效；在 nginx 侧用 {@code proxy_set_header} 发请求头是无效写法。
+     * 同时用 {@code Cache-Control: no-cache} 避免中间层缓存这条长连接响应。
+     */
+    private static void disableProxyBuffering(HttpServletResponse response) {
+        response.setHeader("X-Accel-Buffering", "no");
+        response.setHeader("Cache-Control", "no-cache");
     }
 
     /** 「AI 解释命令」：让模型解释一条 Shell 命令（工具卡「查看完整命令」弹窗使用）。 */

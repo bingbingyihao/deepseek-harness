@@ -72,8 +72,12 @@ http {
 
     sendfile        on;
     keepalive_timeout  65;
+    # 关闭 Nagle 算法：SSE 增量帧都是几十字节的小包，配合对端 delayed ACK 会产生约 40ms 的
+    # 粘滞延迟，表现为「一个字一个字往外蹦」。
+    tcp_nodelay     on;
 
-    # Gzip 压缩优化
+    # Gzip 压缩优化（注意：text/event-stream 绝不能加入 gzip_types，压缩器必须攒够数据块
+    # 才能输出，会把流式响应整体吃掉；SSE location 内已显式 gzip off）
     gzip  on;
     gzip_types text/plain application/json application/javascript text/css;
 
@@ -119,6 +123,40 @@ http {
         location / {
             try_files \$uri \$uri/ /index.html;
             limit_req zone=frontend burst=20 nodelay;
+        }
+
+        # ========== SSE 流式对话（正则 location 优先级高于前缀 location）==========
+        #
+        # 覆盖 POST /api/v1/sessions/{id}/messages 与 GET /api/v1/sessions/{id}/messages/resume，
+        # 两者都是 text/event-stream。正则精确锚定，不影响 /messages/stop、/messages/current、
+        # /messages/tool-decisions 等普通 JSON 接口。
+        #
+        # 关键：nginx 默认 proxy_buffering on，会把上游响应先攒进 4k/8k 缓冲区，攒满或上游
+        # 断连才吐给客户端 —— SSE 单帧仅几十字节，攒满 4k 需要几百帧，客户端于是
+        # 「停一下、哗地出一段、再停一下」。必须 off。
+        location ~ ^/api/v1/sessions/[^/]+/messages(/resume)?\$ {
+            proxy_pass http://localhost:8080;
+            proxy_http_version 1.1;
+            # 空 Connection 让 nginx 与上游复用长连接（默认 http/1.0 会 close）
+            proxy_set_header Connection "";
+            proxy_set_header Host \$host;
+            proxy_set_header X-Real-IP \$remote_addr;
+            proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto \$scheme;
+
+            # 关闭响应缓冲与缓存：事件产生即透传，这是「不卡顿」的核心
+            proxy_buffering off;
+            proxy_cache off;
+            # 注意：X-Accel-Buffering 是「响应头」（由上游设置、nginx 读取），
+            # 用 proxy_set_header 发请求头给后端是无效的；后端已在 SSE 响应上主动设置了该头。
+
+            # 关闭压缩：压缩需攒够数据块，会直接破坏流式效果
+            gzip off;
+
+            # SSE 可能长时间无数据（模型思考、工具执行），默认 proxy_read_timeout 60s 会掐断；
+            # 后端有 15s 心跳保活，这里仍放大到 1h 更稳妥。
+            proxy_read_timeout 3600s;
+            proxy_send_timeout 3600s;
         }
 
         location /api/ {
