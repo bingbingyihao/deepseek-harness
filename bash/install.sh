@@ -39,13 +39,10 @@ curl -fL -o /tmp/apache-maven-${MAVEN_VERSION}-bin.tar.gz \
 tar -zxf /tmp/apache-maven-${MAVEN_VERSION}-bin.tar.gz -C /opt
 rm -f /tmp/apache-maven-${MAVEN_VERSION}-bin.tar.gz
 
-# 配置 maven 环境变量
-cat > /etc/profile.d/maven.sh <<EOF
-export MAVEN_HOME=${MAVEN_HOME}
-export PATH=\${MAVEN_HOME}/bin:\${PATH}
-EOF
-chmod +x /etc/profile.d/maven.sh
-source /etc/profile.d/maven.sh
+# 配置环境变量（追加到 /etc/profile）
+echo "export MAVEN_HOME=/opt/apache-maven-${MAVEN_VERSION}" >> /etc/profile
+echo "export PATH=\$MAVEN_HOME/bin:\$PATH" >> /etc/profile
+source /etc/profile
 
 mvn -version
 sed -i '/<mirrors>/a \
