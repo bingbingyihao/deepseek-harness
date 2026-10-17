@@ -20,8 +20,10 @@ const props = defineProps({
   folderPath: { type: String, default: '' },
   // 是否允许更换文件夹（仅“已选未绑定”状态）
   folderChangeable: { type: Boolean, default: false },
-  // 是否正在压缩上下文（App 侧请求中）：压缩按钮显示进度并禁用
+  // 是否正在压缩上下文（当前会话所属的压缩请求）：压缩按钮显示进度并禁用
   compressing: { type: Boolean, default: false },
+  // 是否有其它会话正在压缩（全局同时只跑一个压缩任务）：本会话按钮置灰并说明原因
+  compressBusy: { type: Boolean, default: false },
   // 压缩点之后是否还有新对话内容（没有时可压缩按钮置灰，避免白点一次）
   compressable: { type: Boolean, default: true },
 })
@@ -101,12 +103,13 @@ const showHandoffTip = computed(
 )
 
 // ---------- 手动压缩上下文：不等 80%，只要上下文里还有对话内容就能压缩 ----------
-/** 是否可压缩：有会话、未在生成/压缩中，且当前上下文里有内容。 */
+/** 是否可压缩：有会话、未在生成/压缩中（含其它会话在压缩），且当前上下文里有内容。 */
 const canCompress = computed(
   () =>
     !!props.sessionId &&
     !props.sending &&
     !props.compressing &&
+    !props.compressBusy &&
     props.compressable &&
     context.value.used > 0
 )
@@ -116,6 +119,8 @@ const compressTitle = computed(() => {
   if (!props.sessionId) return '新会话还没有可压缩的对话内容'
   if (props.sending) return '生成中，完成或停止后才能压缩上下文'
   if (props.compressing) return '正在压缩上下文…'
+  // 其它会话正在压缩：全局同时只跑一个压缩任务，避免误以为按钮失效
+  if (props.compressBusy) return '另一个会话正在压缩上下文，完成后再试'
   if (!props.compressable) return '上次压缩之后还没有新对话，无需再次压缩'
   if (context.value.used <= 0) return '当前上下文为空，无需压缩'
   return `压缩上下文：把已有对话汇总成摘要，之后每轮的输入 token 更少（当前 ${context.value.used}k / ${context.value.total}k）`

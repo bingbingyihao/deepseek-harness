@@ -43,12 +43,24 @@ const resumeActive = ref(false) // 是否正在通过 resume 续播某个后台�
 let resumeAbort = null
 // 发送/流式序号：切会话、停止、清空都会自增；过期请求的收尾不得复位 sending / 清理他人控制器
 let sendSeq = 0
+// 消息列表加载序号：切会话/重新拉取都会自增，过期请求的返回结果直接丢弃，避免跨会话写串
+let messageLoadSeq = 0
 // 「停止」的兜底定时器句柄：重发/切会话/删除时须先清除，避免误杀新请求
 let stopFallbackTimer = null
 const pickerOpen = ref(false) // 文件夹选择器（新会话选择工作区用）
 const pendingPath = ref('') // 已选但尚未绑定到会话的文件夹路径
 const settingsOpen = ref(false) // 设置弹窗（右上角设置按钮）
-const compressing = ref(false) // 上下文压缩请求中（Composer 的「压缩」按钮显示进度）
+// 正在压缩上下文的会话 id（null = 当前没有压缩任务在跑）：压缩状态必须按会话归属，
+// 否则一个会话在压缩时，切到其它会话也会显示「压缩中…」
+const compressingSessionId = ref(null)
+// 当前会话是否正在压缩：只有它自己展示「压缩中…」进度
+const compressingCurrent = computed(
+  () => compressingSessionId.value != null && compressingSessionId.value === sessionId.value
+)
+// 是否有「其它会话」正在压缩：同一时刻只跑一个压缩任务，此时本会话按钮置灰并说明原因
+const compressingElsewhere = computed(
+  () => compressingSessionId.value != null && compressingSessionId.value !== sessionId.value
+)
 
 // ---------- 上下文占用实时刷新：生成过程中按节流刷新，让占比随输出实时增长 ----------
 const CONTEXT_REFRESH_MS = 1000 // 两次刷新之间的最小间隔，避免每个 token 都打后端
@@ -214,9 +226,13 @@ function hhmm() {
 
 async function loadMessages(id) {
   if (!id) return
+  const seq = ++messageLoadSeq
   loading.value = true
   try {
     const { items } = await api.getMessages(id)
+    // 请求返回时若已切到其它会话（或又发起了更新的加载），本次结果直接丢弃：
+    // 否则上一个会话的消息（如刚落库的压缩摘要卡片）会被写进当前会话，造成跨会话串数据
+    if (seq !== messageLoadSeq || id !== sessionId.value) return
     messageList.value = items
     // 新加载的会话默认展示最新消息
     autoFollow.value = true
@@ -228,13 +244,15 @@ async function loadMessages(id) {
     // 尝试续播该会话的后台生成任务（页面刷新/断线重连场景）
     startResume(id)
   } catch (e) {
+    if (seq !== messageLoadSeq || id !== sessionId.value) return
     // 加载失败：清空并复位，避免残留上一会话的消息造成跨会话数据可见
     console.warn('loadMessages failed:', e)
     messageList.value = []
     stopBgPoll()
     stopResume()
   } finally {
-    loading.value = false
+    // 仅最新一次加载负责收起「加载中」提示，过期请求不得改写
+    if (seq === messageLoadSeq) loading.value = false
   }
 }
 
@@ -553,6 +571,9 @@ function resetToEmpty() {
   messageList.value = []
   autoFollow.value = true
   showJump.value = false
+  // 令仍在飞的会话消息加载请求作废，并收起「加载中」（否则它的收尾会被序号守卫拦下）
+  messageLoadSeq += 1
+  loading.value = false
   navigateTo(null)
 }
 
@@ -728,18 +749,32 @@ async function onClearMessages() {
  */
 async function onCompress() {
   const sid = sessionId.value
-  if (!sid || compressing.value || outputting.value) return
-  compressing.value = true
+  // 同一时刻只跑一个压缩任务：别的会话正在压缩时不再重复发起
+  if (!sid || compressingSessionId.value != null || outputting.value) return
+  compressingSessionId.value = sid
   try {
     const res = await api.compressContext(sid)
-    await loadMessages(sid) // 重新拉取：压缩摘要以卡片形式出现在记录中
-    refreshContextNow()
-    showMessage(`上下文已压缩：当前占用 ${res?.used ?? 0}k / ${res?.total ?? 0}k tokens`)
+    // 压缩期间用户可能已切走：只有仍停留在该会话时才重新拉取并刷新占用。
+    // 否则（切到了别的会话）当前聊天区展示的是别的会话，不应把本次压缩结果放上去
+    const stillHere = sessionId.value === sid
+    if (stillHere) {
+      await loadMessages(sid) // 重新拉取：压缩摘要以卡片形式出现在记录中
+      refreshContextNow()
+    }
+    const used = `${res?.used ?? 0}k / ${res?.total ?? 0}k tokens`
+    if (stillHere) {
+      showMessage(`上下文已压缩：当前占用 ${used}`)
+    } else {
+      // 已切走：提示里带上归属会话，避免误以为压缩的是当前会话
+      const title = sessions.value.find((s) => s.id === sid)?.title || '新会话'
+      showMessage(`会话「${title}」上下文已压缩：当前占用 ${used}`)
+    }
   } catch (e) {
     console.warn('compressContext failed:', e)
     showMessage(`压缩失败：${e.message}`, 'error')
   } finally {
-    compressing.value = false
+    // 仅本次压缩仍持有状态时才复位，避免覆盖其它会话后续发起的压缩
+    if (compressingSessionId.value === sid) compressingSessionId.value = null
   }
 }
 
@@ -1157,7 +1192,8 @@ onBeforeUnmount(() => {
       <Composer
         ref="composerEl"
         :sending="outputting"
-        :compressing="compressing"
+        :compressing="compressingCurrent"
+        :compress-busy="compressingElsewhere"
         :compressable="hasCompressibleContext"
         :session-id="sessionId"
         :needs-folder="needsFolder"
