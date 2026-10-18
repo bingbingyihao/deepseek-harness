@@ -1852,3 +1852,21 @@ textarea.mono {
   word-break: break-word;
 }
 </style>
+/* ============================================================ 窄屏适配（断点与 src/utils/device.js
+保持一致） ------------------------------------------------------------
+设置面板字段密集，是手机上最容易被「两列挤压 + 页签裁切」破坏的界面： ·
+≤768px：弹窗改为贴底满宽（顶部圆角），表单两列压成一列； · 页签过多会超出屏宽，改为横向滚动（保留
+.active 高亮可见）； · 输入框字号 16px：iOS 聚焦时不会自动放大页面。
+============================================================ */ @media (max-width: 768px) {
+.set-mask { padding: 0; align-items: flex-end; } .set-card { width: 100%; max-height: 90dvh;
+border-radius: 16px 16px 0 0; border-bottom: none; padding-bottom: env(safe-area-inset-bottom, 0px);
+} .set-head { padding: 12px 14px; } /* 关闭按钮：触控目标加高 */ .set-close { width: 36px; height:
+36px; } .set-tabs { overflow-x: auto; overflow-y: hidden; -webkit-overflow-scrolling: touch;
+padding: 6px 10px 0; scrollbar-width: none; } .set-tabs::-webkit-scrollbar { display: none; }
+.set-tab { flex-shrink: 0; padding: 9px 12px 11px; } .set-body { padding: 12px 14px 16px; } /*
+两列表单压成一列：手机上双列会把 label 与输入框挤到不可读 */ .form-grid { grid-template-columns:
+minmax(0, 1fr); } .field.span2 { grid-column: auto; } .field input, .field select, .field textarea {
+font-size: 16px; /* 防 iOS 聚焦放大 */ } /* 行卡片：操作按钮换行，避免与标题挤在一行溢出 */
+.row-card { flex-wrap: wrap; } .row-actions { width: 100%; justify-content: flex-end; flex-wrap:
+wrap; } /* 底部按钮整行铺开，方便拇指点击 */ .form-actions { flex-wrap: wrap; } .form-actions .btn {
+flex: 1; min-height: 42px; } }

@@ -108,6 +108,15 @@ body,
   height: 100%;
 }
 
+/* 移动浏览器地址栏收放会改变可视高度：支持 dvh 时改用可视高度，避免 100vh 溢出（键盘弹出同理） */
+@supports (height: 100dvh) {
+  html,
+  body,
+  #app {
+    height: 100dvh;
+  }
+}
+
 body {
   font-family: var(--dsw-font);
   background: var(--dsw-bg-base);
@@ -115,6 +124,11 @@ body {
   font-size: 14px;
   line-height: 1.6;
   -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+
+/* 底部抽屉打开时锁定页面滚动：避免在抽屉内滑动带动背后的消息列表（移动端橡皮筋） */
+body.dsw-sheet-open {
   overflow: hidden;
 }
 
@@ -316,6 +330,28 @@ textarea {
   border-top: 1px solid var(--dsw-border);
   margin: 1.2em 0;
 }
+/* 图片：模型输出的图片可能远宽于消息列，窄屏下会直接把整条消息（含横向滚动容器）撑破。
+   限制在容器内等比缩放，并允许点击查看原图（外链由 markdown.js 统一加 no-referrer）。 */
+.md img {
+  max-width: 100%;
+  height: auto;
+  border-radius: var(--dsw-radius-md);
+}
+
+/* 宽表格：内容超过列宽时不再裁掉右侧，改为表格自身横向滚动（窄屏可读性关键） */
+.md .md-table-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* 容器内表格：宽度按内容自然展开（不压缩列到不可读），但至少铺满一行。
+   注意不能再用 width:100%（那会让表格永远等于容器宽、滚动条永不出现）。 */
+.md .md-table-scroll table {
+  width: max-content;
+  min-width: 100%;
+  margin: 0;
+}
 
 .md table {
   width: 100%;
@@ -402,4 +438,237 @@ textarea {
   font-size: 13px;
   line-height: 1.6;
   background: transparent;
+}
+
+/* ============================================================
+   移动端适配区
+   ------------------------------------------------------------
+   约定：
+   · 抽屉式布局只作用于 ≤768px（与 src/utils/device.js 的 MOBILE_QUERY 保持一致）；
+     769–1024px 仅做间距/排版微调，双栏布局保持不变；
+   · 这里只放跨组件通用的规则，组件自身的窄屏调整写在各自的 scoped 样式里。
+   ============================================================ */
+
+/* 触屏设备没有 hover：把「悬浮才显示」的操作按钮改为常显，否则手机上点不到。
+   用 (hover: none) 而非宽度断点：桌面窄窗口仍保留悬浮交互。 */
+@media (hover: none) {
+  .md pre .code-head .code-copy {
+    opacity: 1;
+  }
+}
+
+/* 触屏下扩大图标按钮的命中区域（触控目标建议值）：
+   只扩大可点范围，不改变视觉尺寸，避免撑开桌面/窄屏桌面窗口的布局。
+
+   扩张量必须受「相邻按钮间距」约束：顶栏操作组 gap 只有 6px，
+   若按 44px 目标整体扩 8px，相邻按钮的命中框会互相重叠 10px，
+   点「设置」可能命中旁边的「清空」。这里改用 3px（28px→34px，两侧共 6px），
+   恰好铺满间距而不越界；需要更大命中区的场合（如移动端顶栏）
+   由该处样式直接把按钮本体放大，而不是靠覆盖层硬撑。 */
+@media (hover: none) and (pointer: coarse) {
+  .icon-btn {
+    position: relative;
+  }
+
+  .icon-btn::after {
+    content: '';
+    position: absolute;
+    inset: -3px;
+    border-radius: inherit;
+  }
+}
+
+/* ============================================================
+   底部抽屉内的通用列表样式
+   ------------------------------------------------------------
+   抽屉（BottomSheet）的内容由各调用方提供，但「一行一个操作」的外观需要统一，
+   因此放在全局：ChatHeader（更多 / 状态）与 Composer（输入选项）共用同一套类名，
+   避免同一个类名在两个 scoped 样式里各写一遍、后续改一处漏一处。
+   ============================================================ */
+
+.sheet-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 48px; /* 触控目标高度 */
+  padding: 11px 12px;
+  border-radius: var(--dsw-radius-md);
+  color: var(--dsw-text-2);
+  font-size: 14px;
+  text-align: left;
+  transition:
+    background 0.13s,
+    color 0.13s;
+}
+
+.sheet-item:hover:not(:disabled) {
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-1);
+}
+
+.sheet-item:disabled,
+.sheet-item.is-busy {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.sheet-item.danger {
+  color: var(--dsw-red);
+}
+
+.sheet-item.danger:hover:not(:disabled) {
+  background: var(--dsw-red-soft);
+}
+
+.sheet-item > svg {
+  flex-shrink: 0;
+  color: var(--dsw-text-3);
+}
+
+.sheet-item.danger > svg {
+  color: var(--dsw-red);
+}
+
+.sheet-item-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 右侧补充说明（如「新标签页」「ZIP」「可多选」） */
+.sheet-item-note {
+  flex-shrink: 0;
+  font-size: 12.5px;
+  color: var(--dsw-text-3);
+}
+
+/* 右侧当前值（状态抽屉里展示配置现状） */
+.sheet-item-value {
+  flex-shrink: 0;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  color: var(--dsw-text-2);
+}
+
+.sheet-item.selected {
+  color: var(--dsw-accent-hover);
+}
+
+.sheet-item-check {
+  flex-shrink: 0;
+  color: var(--dsw-accent-hover);
+}
+
+.sheet-item-arrow {
+  flex-shrink: 0;
+  color: var(--dsw-text-3);
+}
+
+/* 抽屉里的说明文字 */
+.sheet-tip {
+  padding: 8px 12px 2px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--dsw-text-3);
+}
+
+.sheet-tip-tail {
+  padding-bottom: 4px;
+}
+
+.sheet-loading {
+  padding: 24px 0;
+  text-align: center;
+  font-size: 13px;
+  color: var(--dsw-text-3);
+}
+
+/* 抽屉里的分组块（如上下文占用） */
+.sheet-section {
+  margin: 10px 12px 4px;
+  padding-top: 10px;
+  border-top: 1px solid var(--dsw-border);
+}
+
+.sheet-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.sheet-section-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--dsw-text-1);
+}
+
+.sheet-section-value {
+  font-size: 12.5px;
+  color: var(--dsw-text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.sheet-section-value.warn {
+  color: var(--dsw-amber);
+}
+
+.sheet-track {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--dsw-bg-surface);
+  overflow: hidden;
+}
+
+.sheet-fill {
+  height: 100%;
+  border-radius: 3px;
+  background: linear-gradient(90deg, var(--dsw-accent), var(--dsw-accent-hover));
+  transition: width 0.3s ease;
+}
+
+.sheet-fill.warn {
+  background: linear-gradient(90deg, var(--dsw-amber), var(--dsw-red));
+}
+
+/* 抽屉里的开关（如「Enter 直接发送」）：与设置页开关同一外观 */
+.sheet-switch {
+  position: relative;
+  display: inline-block;
+  width: 38px;
+  height: 21px;
+  border-radius: 999px;
+  background: var(--dsw-bg-surface);
+  border: 1px solid var(--dsw-border-strong);
+  flex-shrink: 0;
+  transition: all 0.16s;
+}
+
+.sheet-switch::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: var(--dsw-text-3);
+  transition: all 0.16s;
+}
+
+.sheet-switch.on {
+  background: var(--dsw-accent);
+  border-color: var(--dsw-accent);
+}
+
+.sheet-switch.on::after {
+  left: 19px;
+  background: #fff;
 }

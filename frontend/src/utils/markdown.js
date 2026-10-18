@@ -74,6 +74,15 @@ export function renderMarkdown(text) {
       img.setAttribute('referrerpolicy', 'no-referrer')
     }
   })
+  // 宽表格（列多/单元格长）在窄屏会被压到不可读：套一层横向滚动容器，
+  // 让表格保持自身宽度、由容器滚动，而不是撑破整条消息或裁掉右侧列
+  host.querySelectorAll('table').forEach((table) => {
+    if (table.parentElement?.classList.contains('md-table-scroll')) return
+    const wrap = document.createElement('div')
+    wrap.className = 'md-table-scroll'
+    table.replaceWith(wrap)
+    wrap.appendChild(table)
+  })
   return host.innerHTML
 }
 

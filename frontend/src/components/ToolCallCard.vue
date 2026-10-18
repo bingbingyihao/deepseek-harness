@@ -663,4 +663,103 @@ function decide(approved) {
 .cmd-fade-leave-to .cmd-card {
   transform: scale(0.96);
 }
+/* ============================================================
+   窄屏适配：工具卡与「完整命令」弹窗
+   ------------------------------------------------------------
+   工具卡是手机上操作最密集的区域：
+   · Ask 审批区（「本次任务都允许」+ 允许/拒绝）在窄屏会挤成一行溢出，
+     且批准按钮是危险操作前的最后一步，必须够大好点；
+   · 命令正文/输出是长文本，需允许横向滚动而不是撑破卡片。
+   ============================================================ */
+@media (max-width: 768px) {
+  /* 卡片主行：加高到触控目标，避免点到相邻卡片 */
+  .tool-card-main {
+    min-height: 48px;
+    padding: 10px 12px;
+  }
+
+  /* Ask 审批区：勾选与按钮各占一行 */
+  .tool-ask-actions {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding: 10px 12px;
+  }
+
+  .ask-always {
+    min-height: 32px;
+  }
+
+  .ask-btns {
+    gap: 8px;
+  }
+
+  .ask-btns .btn-mini {
+    flex: 1;
+    min-height: 42px;
+    font-size: 13.5px;
+  }
+
+  /* 「查看完整命令」入口：加高点击区域 */
+  .tool-cmd-bar {
+    padding: 6px 12px 10px;
+  }
+
+  .tool-cmd-btn {
+    min-height: 36px;
+    padding: 6px 10px;
+  }
+
+  /* 详情/预览：长行不撑破卡片，改为横向滚动 */
+  .tool-detail-pre,
+  .tool-preview-pre {
+    font-size: 12px;
+    max-height: 240px;
+  }
+
+  /* 完整命令弹窗：贴底满宽，按钮整行铺开 */
+  .cmd-mask {
+    padding: 0;
+    align-items: flex-end;
+  }
+
+  .cmd-card {
+    width: 100%;
+    max-height: 88dvh;
+    border-radius: 16px 16px 0 0;
+    border-bottom: none;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  .cmd-head {
+    padding: 12px 14px;
+  }
+
+  .cmd-close {
+    width: 36px;
+    height: 36px;
+  }
+
+  .cmd-scroll {
+    padding: 12px 14px;
+    max-height: 30dvh;
+  }
+
+  .cmd-foot {
+    flex-wrap: wrap;
+    padding: 10px 14px;
+  }
+
+  .cmd-btn {
+    min-height: 42px;
+  }
+
+  .cmd-foot .cmd-btn {
+    flex: 1;
+  }
+
+  .cmd-explain {
+    padding: 12px 14px 14px;
+  }
+}
 </style>

@@ -203,3 +203,13 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
   transform: translateY(-8px);
 }
 </style>
+/* ============================================================ 窄屏适配：确认弹窗与轻提示
+------------------------------------------------------------
+确认弹窗是所有删除/清空操作的必经界面，手机上按钮必须够大、 文案不能贴边；轻提示在刘海屏下 top
+需避开状态栏。 ============================================================ */ @media (max-width:
+768px) { .modal-card { width: calc(100% - 24px); max-width: none; padding: 16px 16px 14px; } /*
+操作按钮：纵向排列（主操作在上），高度抬到触控目标 */ .modal-actions { flex-direction:
+column-reverse; gap: 8px; } .modal-btn { width: 100%; min-height: 44px; font-size: 14px; } /*
+轻提示：顶到安全区下方，并允许长文案换行（原样式强制单行 + 省略号，手机上读不全） */ .toast-wrap {
+top: calc(12px + env(safe-area-inset-top, 0px)); left: 12px; right: 12px; transform: none; } .toast
+{ max-width: 100%; white-space: normal; text-align: center; line-height: 1.5; } }

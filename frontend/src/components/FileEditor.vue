@@ -12,6 +12,7 @@ import { getTheme, setTheme } from '../utils/theme.js'
 import { showMessage } from '../utils/message.js'
 import { confirmDialog } from '../utils/modal.js'
 import { isImagePath } from '../utils/file.js'
+import { useIsMobile } from '../utils/device.js'
 
 const props = defineProps({
   // 新标签页打开时从 URL query 带入的工作区根目录（绝对路径）；为空则先让用户选文件夹
@@ -25,6 +26,17 @@ const rootLoading = ref(false)
 const rootError = ref('')
 const pickerOpen = ref(false)
 const showHidden = ref(false) // 是否显示隐藏/构建产物目录
+
+// ---------- 窄屏（≤768px）：文件树改为抽屉 ----------
+// 编辑器是「活动栏 42px + 文件树 240px + 主区」的三栏结构，手机上按固定宽度排下来
+// 主区只剩不到 90px，Monaco 基本不可用。因此窄屏下把文件树收进抽屉，主区占满。
+const isMobile = useIsMobile()
+const treeOpen = ref(false)
+/** 窄屏下选中文件后自动收起文件树，把整屏让给编辑区。 */
+function openFileAndClose(node) {
+  treeOpen.value = false
+  openFile(node)
+}
 
 // 与 AI 工具一致：默认折叠这些高频大目录，避免误展开造成卡顿
 const NOISE_DIRS = new Set([
@@ -363,9 +375,11 @@ function ensureEditor() {
   editor = monaco.editor.create(editorEl.value, {
     theme: themeId(),
     automaticLayout: true,
-    fontSize: 13,
+    // 窄屏：字号加大（触屏不易看清 13px），并关闭 minimap——
+    // 手机上 minimap 会吃掉近半屏宽度，正文只剩很窄一列
+    fontSize: isMobile.value ? 14 : 13,
     fontFamily: "'SF Mono', 'JetBrains Mono', 'Cascadia Code', Consolas, 'Courier New', monospace",
-    minimap: { enabled: true },
+    minimap: { enabled: !isMobile.value },
     scrollBeyondLastLine: false,
     renderLineHighlight: 'all',
     smoothScrolling: true,
@@ -377,6 +391,8 @@ function ensureEditor() {
     roundedSelection: false,
     renderWhitespace: 'none',
     tabSize: 4,
+    // 窄屏下长行折行显示，避免横向滚动找代码
+    wordWrap: isMobile.value ? 'on' : 'off',
   })
 
   // 内容变化 → 对应标签标记未保存（创建模型 / 切换模型不触发本事件，不会误标）
@@ -532,7 +548,16 @@ async function goChat() {
         <AppIcon name="whale" :size="20" />
       </button>
       <div class="fe-activity-spacer"></div>
-      <button class="fe-activity-btn active" title="资源管理器">
+      <!-- 窄屏（≤768px）：文件树收进抽屉，这里给出开关；宽屏常驻侧栏，按钮隐藏 -->
+      <button
+        v-if="isMobile"
+        class="fe-activity-btn active"
+        :title="treeOpen ? '收起文件树' : '打开文件树'"
+        @click="treeOpen = !treeOpen"
+      >
+        <AppIcon name="file-code" :size="18" />
+      </button>
+      <button v-else class="fe-activity-btn active" title="资源管理器">
         <AppIcon name="file-code" :size="18" />
       </button>
       <div class="fe-activity-spacer"></div>
@@ -541,14 +566,21 @@ async function goChat() {
       </button>
     </div>
 
-    <!-- 侧栏：目录树 -->
-    <aside class="fe-side">
+    <!-- 窄屏：文件树抽屉的遮罩（点击关闭）；宽屏不渲染，避免影响常驻侧栏 -->
+    <div v-if="isMobile && treeOpen" class="fe-tree-scrim" @click="treeOpen = false"></div>
+
+    <!-- 侧栏：目录树（窄屏下变为抽屉，宽度/定位见样式里的 .fe-side 媒体查询） -->
+    <aside class="fe-side" :class="{ 'is-drawer': isMobile, 'is-open': treeOpen }">
       <div class="fe-side-head">
         <span class="fe-side-title" :title="root">
           <AppIcon v-if="root" name="folder-open" :size="13" class="fe-side-title-icon" />
           {{ root ? baseName(root) : '文件编辑器' }}
         </span>
         <div class="fe-side-actions">
+          <!-- 窄屏抽屉：多一个显式关闭入口 -->
+          <button v-if="isMobile" class="fe-side-btn" title="收起文件树" @click="treeOpen = false">
+            <AppIcon name="x" :size="14" />
+          </button>
           <button class="fe-side-btn" title="重新加载目录" @click="refreshRoot">
             <AppIcon name="refresh" :size="14" />
           </button>
@@ -582,14 +614,13 @@ async function goChat() {
             :depth="0"
             :active-path="activePath"
             :load-dir="loadDir"
-            @open-file="openFile"
+            @open-file="openFileAndClose"
           />
           <div v-if="rootNode.children.length === 0" class="fe-tree-tip">（空目录）</div>
         </template>
         <div v-else class="fe-tree-tip">未选择文件夹，点击右上角文件夹图标开始。</div>
       </div>
     </aside>
-
     <!-- 主区：标签页 + 编辑器 + 状态栏 -->
     <div class="fe-main">
       <div v-if="tabs.length" class="fe-tabs">
@@ -1126,5 +1157,126 @@ async function goChat() {
   align-items: center;
   gap: 12px;
   flex-shrink: 0;
+}
+/* ============================================================
+   窄屏适配（断点与 src/utils/device.js 保持一致）
+   ------------------------------------------------------------
+   编辑器是「活动栏 + 文件树 + 主区」三栏：手机上若文件树仍按固定 240px 排，
+   Monaco 主区只剩几十像素、完全不可用。因此 ≤768px 把文件树收进左侧抽屉，
+   主区占满宽度；平板（769–1024px）只收窄文件树，仍保持三栏常驻。
+   ============================================================ */
+@media (max-width: 1024px) {
+  .fe-side {
+    width: 200px;
+    min-width: 160px;
+  }
+}
+
+@media (max-width: 768px) {
+  /* 移动浏览器地址栏收放会改变可视高度：用 dvh 避免底栏/状态栏被裁 */
+  .fe {
+    height: 100vh;
+  }
+
+  @supports (height: 100dvh) {
+    .fe {
+      height: 100dvh;
+    }
+  }
+
+  /* 活动栏收窄，把横向空间让给编辑区 */
+  .fe-activity {
+    width: 38px;
+  }
+
+  .fe-activity-btn {
+    width: 34px;
+    height: 34px;
+  }
+
+  /* 文件树 → 左侧抽屉：脱离文档流覆盖在主区之上，默认左移出屏 */
+  .fe-side.is-drawer {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 60;
+    width: min(84vw, 320px);
+    min-width: 0;
+    transform: translateX(-100%);
+    transition: transform 0.24s cubic-bezier(0.32, 0.72, 0, 1);
+    box-shadow: none;
+    padding-left: env(safe-area-inset-left, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  .fe-side.is-drawer.is-open {
+    transform: none;
+    box-shadow: var(--dsw-shadow-pop);
+  }
+
+  .fe-tree-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 55;
+    background: rgba(0, 0, 0, 0.45);
+    backdrop-filter: blur(2px);
+  }
+
+  /* 抽屉内的树条目放大到触控目标 */
+  .fe-side-head {
+    padding: 10px 8px 10px 12px;
+    padding-top: calc(10px + env(safe-area-inset-top, 0px));
+  }
+
+  .fe-side-btn {
+    width: 32px;
+    height: 32px;
+  }
+
+  .fe-tree {
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+  }
+
+  /* 标签栏与标签：加高，方便手指点选/关闭 */
+  .fe-tabs {
+    height: 40px;
+  }
+
+  .fe-tab {
+    padding: 0 10px 0 12px;
+  }
+
+  .fe-tab-close {
+    width: 22px;
+    height: 22px;
+  }
+
+  .fe-tabs-right {
+    padding: 0 6px;
+  }
+
+  .fe-tab-action {
+    height: 28px;
+    padding: 0 8px;
+  }
+
+  /* 状态栏：去掉次要信息，避免窄屏挤成两行 */
+  .fe-status {
+    font-size: 11px;
+  }
+
+  /* 空状态/错误态文案留白收窄 */
+  .fe-empty-desc {
+    padding: 0 14px;
+  }
+
+  /* 尊重系统「减少动态效果」设置 */
+  @media (prefers-reduced-motion: reduce) {
+    .fe-side.is-drawer {
+      transition: none;
+    }
+  }
 }
 </style>

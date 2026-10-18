@@ -23,9 +23,28 @@ import AppIcon from './components/AppIcon.vue'
 import { api, streamChat, resumeChat } from './api/index.js'
 import { showMessage } from './utils/message.js'
 import { confirmDialog } from './utils/modal.js'
+import { useIsMobile } from './utils/device.js'
 
 // 文件编辑器（含 monaco）体积较大：按需懒加载，仅在 /editor 新标签页中加载
 const FileEditor = defineAsyncComponent(() => import('./components/FileEditor.vue'))
+
+// ---------- 移动端（≤768px）：侧栏改为左侧抽屉，顶栏与输入区的次要操作收进底部抽屉 ----------
+// 以下状态纯 UI，不参与会话/生成流程；桌面端（isMobile=false）不渲染相关节点，行为与改动前一致。
+const isMobile = useIsMobile() // 抽屉式布局开关，断点与 theme.css 的媒体查询保持一致
+const navOpen = ref(false) // 左侧会话抽屉是否展开
+// 底部抽屉当前内容：'' 未打开 / 'actions' 顶栏「更多」/ 'status' 模型·预设·权限·推理 / 'composer' 输入区工具。
+// 由 App 统一持有并下发给顶栏与输入区，保证任何时刻最多只开一个抽屉。
+const sheet = ref('')
+
+// 尺寸跨过移动端断点（旋转屏幕 / 拖动窗口）时，抽屉会随 v-if 一起从 DOM 移除，
+// 但 navOpen/sheet 里的「打开」状态会留着：切回移动端布局时抽屉会「自己弹出来」，
+// 而且 BottomSheet 的 body 滚动锁是按状态加的，残留状态会让页面滚不动。这里统一复位。
+watch(isMobile, (mobile) => {
+  if (!mobile) {
+    navOpen.value = false
+    sheet.value = ''
+  }
+})
 
 const listEl = ref(null)
 const composerEl = ref(null)
@@ -681,7 +700,13 @@ async function init() {
   }
 }
 
+/** 关闭移动端左侧抽屉（桌面端侧栏常驻，此调用无副作用）。 */
+function closeNav() {
+  navOpen.value = false
+}
+
 function onSelectSession(id) {
+  closeNav() // 移动端：选中会话后立即让位给内容区，省掉一次手动关闭
   if (id === sessionId.value) return
   const session = sessions.value.find((s) => s.id === id)
   if (session) openSession(session)
@@ -689,11 +714,13 @@ function onSelectSession(id) {
 
 // 新建会话：进入空会话草稿；真正创建发生在用户选好文件夹发出首条消息时
 function onNewSession() {
+  closeNav()
   resetToEmpty()
 }
 
 /** 在某工作区下快捷新建会话：复用该工作区已绑定的目录直接创建并打开，无需再次选择文件夹。 */
 async function onNewWorkspaceSession(ws) {
+  closeNav()
   if (!ws?.path) {
     showMessage('该工作区未绑定目录，无法直接新建会话', 'error')
     return
@@ -712,6 +739,7 @@ async function onNewWorkspaceSession(ws) {
 
 // 打开文件夹选择器（Composer / 空会话引导均触发此事件）
 function onOpenPicker() {
+  sheet.value = '' // 从抽屉里点「选择文件夹」：先收起抽屉，避免与选择器弹窗叠在一起
   pickerOpen.value = true
 }
 
@@ -723,6 +751,7 @@ function onFolderPick(path) {
 
 /** 删除单个会话；若删除的是当前会话则回到空会话。 */
 async function onDeleteSession(id) {
+  closeNav()
   const session = sessions.value.find((s) => s.id === id)
   try {
     await api.deleteSession(id)
@@ -853,6 +882,7 @@ async function onHandoff() {
 
 /** 批量删除会话；若包含当前会话则回到空会话。 */
 async function onDeleteSessions(ids) {
+  closeNav()
   try {
     await Promise.all(ids.map((id) => api.deleteSession(id)))
   } catch (e) {
@@ -1166,11 +1196,17 @@ onBeforeUnmount(() => {
 <template>
   <!-- 文件编辑器页：独立新标签页路由 /editor，左右风格沿用全局深浅主题 -->
   <FileEditor v-if="isEditorRoute" :initial-root="editorRoot" />
-  <div v-else class="app">
+  <div v-else class="app" :class="{ 'nav-open': navOpen }">
+    <!-- 移动端：侧栏抽屉遮罩（桌面端侧栏常驻，不渲染遮罩） -->
+    <Transition name="scrim">
+      <div v-if="isMobile && navOpen" class="nav-scrim" @click="closeNav"></div>
+    </Transition>
     <Sidebar
+      class="app-sidebar"
       :active-session-id="sessionId"
       :sessions="sessions"
       :workspaces="workspaces"
+      :is-mobile="isMobile"
       @select="onSelectSession"
       @new-session="onNewSession"
       @new-workspace-session="onNewWorkspaceSession"
@@ -1178,6 +1214,7 @@ onBeforeUnmount(() => {
       @delete="onDeleteSession"
       @delete-many="onDeleteSessions"
       @rename="onRenameSession"
+      @close-nav="closeNav"
     />
     <main class="main">
       <ChatHeader
@@ -1185,6 +1222,9 @@ onBeforeUnmount(() => {
         :session-id="sessionId"
         :session-permission="currentSession?.permission || null"
         :workspace-path="currentWorkspace?.path || ''"
+        :is-mobile="isMobile"
+        :sheet="sheet"
+        @update:sheet="sheet = $event"
         @open-editor="openEditor"
         @open-settings="settingsOpen = true"
         @export-workspace="onOpenExport"
@@ -1192,6 +1232,7 @@ onBeforeUnmount(() => {
         @permission-changed="refreshSessions"
         @rename="(title) => sessionId && onRenameSession(sessionId, title)"
         @open-stats="statsOpen = true"
+        @open-nav="navOpen = true"
       />
       <div class="chat-scroll">
         <div ref="listEl" class="message-list" @scroll.passive="onListScroll">
@@ -1255,6 +1296,9 @@ onBeforeUnmount(() => {
         :needs-folder="needsFolder"
         :folder-path="folderPath"
         :folder-changeable="folderChangeable"
+        :is-mobile="isMobile"
+        :sheet="sheet"
+        @update:sheet="sheet = $event"
         @send="onSend"
         @stop="onStop"
         @pick-folder="onOpenPicker"
@@ -1286,6 +1330,32 @@ onBeforeUnmount(() => {
   display: flex;
   height: 100vh;
   overflow: hidden;
+}
+
+/* 支持 dvh 时跟随移动浏览器可视高度（地址栏/键盘收放不再溢出），与 theme.css 保持一致 */
+@supports (height: 100dvh) {
+  .app {
+    height: 100dvh;
+  }
+}
+
+/* 侧栏抽屉遮罩：仅移动端渲染（见模板 v-if），桌面端侧栏常驻无需遮罩 */
+.nav-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 55;
+  background: rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(2px);
+}
+
+.scrim-enter-active,
+.scrim-leave-active {
+  transition: opacity 0.2s ease;
+}
+
+.scrim-enter-from,
+.scrim-leave-to {
+  opacity: 0;
 }
 
 .main {
@@ -1454,5 +1524,84 @@ onBeforeUnmount(() => {
 .ws-welcome-btn:hover {
   background: var(--dsw-accent-hover);
   box-shadow: 0 2px 12px rgba(77, 107, 254, 0.4);
+}
+
+/* ============================================================
+   窄屏适配（断点与 src/utils/device.js 保持一致）
+   ============================================================ */
+
+/* 平板 / 窄窗口（≤1024px）：仍是双栏，只收窄留白，把横向空间还给正文 */
+@media (max-width: 1024px) {
+  .message-column {
+    padding: 8px 16px 20px;
+  }
+
+  .ws-welcome {
+    padding: 72px 20px 32px;
+  }
+}
+
+/* 移动端（≤768px）：侧栏变左侧抽屉，主区全宽 */
+@media (max-width: 768px) {
+  /* 抽屉态侧栏：脱离文档流覆盖在内容之上，默认左移出屏，展开时滑入。
+     宽度与内部排版由 Sidebar 的窄屏样式负责，这里只管定位与动画。 */
+  .app-sidebar {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 60;
+    transform: translateX(-100%);
+    transition: transform 0.24s cubic-bezier(0.32, 0.72, 0, 1);
+    box-shadow: none;
+    /* 横屏刘海机在左侧时的安全区留白 */
+    padding-left: env(safe-area-inset-left, 0px);
+  }
+
+  .app.nav-open .app-sidebar {
+    transform: none;
+    box-shadow: var(--dsw-shadow-pop);
+  }
+
+  /* 尊重系统「减少动态效果」设置 */
+  @media (prefers-reduced-motion: reduce) {
+    .app-sidebar {
+      transition: none;
+    }
+  }
+
+  .message-column {
+    max-width: 100%;
+    padding: 6px 12px 16px;
+  }
+
+  /* 「回到底部」抬高，避开输入区与手势条 */
+  .jump-bottom {
+    right: 14px;
+    bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+  }
+
+  /* 后台生成提示：窄屏不再强制单行，避免长文案溢出 */
+  .bg-run-banner {
+    top: 10px;
+    max-width: calc(100% - 20px);
+    white-space: normal;
+    text-align: center;
+    line-height: 1.45;
+  }
+
+  .ws-welcome {
+    padding: 48px 16px 24px;
+  }
+
+  .ws-welcome-icon {
+    width: 60px;
+    height: 60px;
+    border-radius: 18px;
+  }
+
+  .loading-hint {
+    padding: 28px 0;
+  }
 }
 </style>

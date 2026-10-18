@@ -16,6 +16,8 @@ const props = defineProps({
   // 会话/工作区列表由父组件（App）统一管理并在刷新后下发，避免两侧数据不同步
   sessions: { type: Array, default: () => [] },
   workspaces: { type: Array, default: () => [] },
+  // 移动端（≤768px）：侧栏以抽屉呈现，需要多一个显式的关闭入口
+  isMobile: { type: Boolean, default: false },
 })
 const emit = defineEmits([
   'select',
@@ -25,6 +27,7 @@ const emit = defineEmits([
   'delete',
   'delete-many',
   'rename',
+  'close-nav',
 ])
 
 const keyword = ref('')
@@ -207,9 +210,19 @@ async function onDeleteSelected() {
         <button class="icon-btn new-session" title="新建会话" @click="emit('new-session')">
           <AppIcon name="plus" :size="18" />
         </button>
+        <!-- 移动端抽屉：多一个显式关闭入口（点遮罩、选中会话也会自动收起） -->
+        <button
+          v-if="isMobile"
+          class="icon-btn new-session"
+          title="收起会话列表"
+          @click="emit('close-nav')"
+        >
+          <AppIcon name="x" :size="16" />
+        </button>
       </div>
     </div>
 
+    <!-- 搜索 -->
     <!-- 搜索 -->
     <div class="sidebar-search">
       <AppIcon name="search" :size="14" />
@@ -786,5 +799,102 @@ async function onDeleteSelected() {
 .status-dot.off {
   background: var(--dsw-red);
   box-shadow: 0 0 0 3px var(--dsw-red-soft);
+}
+
+/* ============================================================
+   窄屏适配（断点与 src/utils/device.js 保持一致）
+   侧栏的定位/抽屉动画由 App.vue 的 .app-sidebar 负责，这里只调整内部排版。
+   ============================================================ */
+
+/* 平板/窄窗口（≤1024px）：略收窄侧栏，给正文让出横向空间 */
+@media (max-width: 1024px) {
+  .sidebar {
+    width: 232px;
+  }
+}
+
+/* 移动端（≤768px）：变成抽屉后按屏宽取宽，并把会话项放大到适合手指点击 */
+@media (max-width: 768px) {
+  .sidebar {
+    width: min(84vw, 320px);
+    height: 100%;
+    border-right: 1px solid var(--dsw-border-strong);
+  }
+
+  .sidebar-header {
+    padding: 14px 14px 10px;
+    padding-top: calc(14px + env(safe-area-inset-top, 0px));
+  }
+
+  .sidebar-search {
+    height: 38px;
+  }
+
+  .sidebar-search input {
+    /* 16px 以下 iOS 聚焦时会自动放大页面，输入框统一用 16px 规避 */
+    font-size: 16px;
+  }
+
+  .sidebar-nav {
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+  }
+
+  /* 会话项：加高到 44px 左右的触控目标 */
+  .nav-item {
+    min-height: 44px;
+    padding: 10px 9px;
+  }
+
+  .nav-group-toggle {
+    padding: 9px 0;
+  }
+
+  /* 触屏没有 hover：重命名/删除/分组新建按钮改为常显，否则手机上点不到 */
+  .nav-item-rename,
+  .nav-item-delete,
+  .nav-group-add {
+    opacity: 1;
+  }
+
+  .nav-item-rename,
+  .nav-item-delete {
+    width: 26px;
+    height: 26px;
+  }
+
+  .nav-group-add {
+    width: 26px;
+    height: 26px;
+  }
+  .nav-group-count {
+    line-height: 18px;
+  }
+
+  .batch-bar {
+    padding: 8px 14px;
+    padding-bottom: calc(8px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .batch-btn {
+    padding: 7px 14px;
+  }
+
+  .sidebar-footer {
+    padding-bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+  }
+}
+/* 触屏设备（手机与触屏平板）没有 hover：重命名/删除/分组头「新建会话」
+   默认 opacity: 0 且只由 :hover 显示。手机断点内已处理，但触屏平板（769–1024px）
+   不在宽度断点里，会留下永远点不到的隐形按钮；这里用 (hover: none) 补齐。
+   放在移动端断点之外，两个断点都能命中（媒体查询彼此独立、可同时生效）。 */
+@media (hover: none) {
+  .nav-item-rename,
+  .nav-item-delete,
+  .nav-group-add {
+    opacity: 1;
+    width: 26px;
+    height: 26px;
+  }
 }
 </style>

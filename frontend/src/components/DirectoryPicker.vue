@@ -326,4 +326,60 @@ watch(
 .modal-leave-to .dp-card {
   transform: scale(0.96);
 }
+/* ============================================================
+   窄屏适配（断点与 src/utils/device.js 保持一致）
+   ------------------------------------------------------------
+   目录选择器是手机上「选工作区」的必经步骤，必须能顺畅点选：
+   弹窗贴底满宽、列表项加高到 44px 触控目标、底部按钮整行铺开。
+   同时高度用 dvh：iOS 地址栏收放时不会把「选择此文件夹」按钮挤到屏外。
+   ============================================================ */
+@media (max-width: 768px) {
+  .dp-mask {
+    padding: 0;
+    align-items: flex-end;
+  }
+
+  .dp-card {
+    width: 100%;
+    height: 88dvh;
+    max-height: 88dvh;
+    border-radius: 16px 16px 0 0;
+    border-bottom: none;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  .dp-header {
+    padding: 12px 14px;
+  }
+
+  .dp-close {
+    width: 36px;
+    height: 36px;
+  }
+
+  .dp-path {
+    margin: 10px 12px 6px;
+  }
+
+  /* 列表项加高：手机上 7px 内边距的条目很容易误点 */
+  .dp-item {
+    min-height: 44px;
+    padding: 10px 12px;
+    font-size: 14px;
+  }
+
+  .dp-actions {
+    gap: 6px;
+    padding: 10px 12px;
+  }
+
+  .dp-btn {
+    min-height: 42px;
+    padding: 8px 14px;
+  }
+
+  .dp-actions .dp-btn.primary {
+    flex: 1; /* 主操作占满剩余宽度，拇指好按 */
+  }
+}
 </style>

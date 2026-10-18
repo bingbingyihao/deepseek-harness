@@ -613,4 +613,51 @@ watch(
 .modal-leave-to .st-card {
   transform: scale(0.96);
 }
+/* ============================================================
+   窄屏适配：会话统计弹窗
+   ------------------------------------------------------------
+   统计是 2 列指标网格，手机上列宽不足会把数值挤成换行/截断；
+   这里压成单列并贴底满宽，同时用 dvh 防止地址栏收放遮挡关闭按钮。
+   ============================================================ */
+@media (max-width: 768px) {
+  .st-mask {
+    padding: 0;
+  }
+
+  .st-card {
+    width: 100%;
+    max-height: 88dvh;
+    border-radius: 16px 16px 0 0;
+    border-bottom: none;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  .st-header {
+    padding: 12px 14px;
+  }
+
+  .st-close {
+    width: 36px;
+    height: 36px;
+  }
+
+  .st-body {
+    padding: 12px 14px 4px;
+  }
+
+  /* 指标网格：两列 → 单列，避免「标签 + 数值」在窄列里互相挤压 */
+  .st-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .st-actions {
+    padding: 12px 14px;
+    padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .st-btn {
+    min-height: 42px;
+    padding: 8px 18px;
+  }
+}
 </style>

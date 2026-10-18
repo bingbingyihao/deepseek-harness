@@ -519,4 +519,61 @@ watch([subDir, excludeNoise], () => loadStat())
 .modal-leave-to .ex-card {
   transform: scale(0.96);
 }
+/* ============================================================
+   窄屏适配：导出工作区弹窗
+   ------------------------------------------------------------
+   导出范围是「药丸按钮 + 目录名」的横向流式排版，窄屏会占满多行；
+   这里给足换行空间并加高触控目标，底部主操作按钮整行铺开。
+   ============================================================ */
+@media (max-width: 768px) {
+  .ex-mask {
+    padding: 0;
+    align-items: flex-end;
+  }
+
+  .ex-card {
+    width: 100%;
+    max-height: 88dvh;
+    border-radius: 16px 16px 0 0;
+    border-bottom: none;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  .ex-header {
+    padding: 12px 14px;
+  }
+
+  .ex-close {
+    width: 36px;
+    height: 36px;
+  }
+
+  .ex-body {
+    padding: 12px 14px 4px;
+  }
+
+  /* 范围按钮：加高到触控目标，目录名截断宽度收窄 */
+  .ex-dir {
+    min-height: 38px;
+    padding: 8px 12px;
+  }
+
+  .ex-dir-name {
+    max-width: 160px;
+  }
+
+  .ex-actions {
+    padding: 12px 14px;
+    padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .ex-btn {
+    min-height: 42px;
+    padding: 8px 14px;
+  }
+
+  .ex-actions .ex-btn.primary {
+    flex: 1;
+  }
+}
 </style>

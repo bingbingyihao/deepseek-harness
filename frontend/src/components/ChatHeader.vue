@@ -1,6 +1,7 @@
 <script setup>
-import { ref, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import AppIcon from './AppIcon.vue'
+import BottomSheet from './BottomSheet.vue'
 import { api } from '../api/index.js'
 import { getTheme, setTheme } from '../utils/theme.js'
 
@@ -12,6 +13,10 @@ const props = defineProps({
   sessionPermission: { type: String, default: null },
   // 当前会话绑定的工作区目录（为空表示尚未选择文件夹，此时禁用导出入口）
   workspacePath: { type: String, default: '' },
+  // 移动端（≤768px）：切换为「☰ + 标题 + ⋯」单行，次要操作收进底部抽屉
+  isMobile: { type: Boolean, default: false },
+  // 移动端当前打开的底部抽屉（''/'actions'/'status'）：由父组件统一持有，保证与其他抽屉互斥
+  sheet: { type: String, default: '' },
 })
 
 const pills = ref(null)
@@ -21,7 +26,8 @@ const theme = ref(getTheme())
 
 // 触发的事件：open-editor（右上角打开文件编辑器新标签页）、open-settings（打开设置弹窗）、
 // export-workspace（导出当前工作区为 ZIP）、clear-messages（清空当前会话记录）、
-// rename（重命名当前会话，携带新标题）、open-stats（打开会话统计弹窗）
+// rename（重命名当前会话，携带新标题）、open-stats（打开会话统计弹窗）、
+// open-nav（移动端：打开左侧会话抽屉）、update:sheet（移动端：切换底部抽屉）
 const emit = defineEmits([
   'open-editor',
   'open-settings',
@@ -30,10 +36,32 @@ const emit = defineEmits([
   'permission-changed',
   'rename',
   'open-stats',
+  'open-nav',
+  'update:sheet',
 ])
 
 // 下拉菜单可选项的 key 顺序（每个 pill 拥有独立下拉框）
 const menuKeys = ['model', 'preset', 'permission', 'thinking']
+
+// 移动端「状态」抽屉中各分组的标题（与 menuKeys 一一对应）
+const menuLabels = {
+  model: '模型',
+  preset: '预设',
+  permission: '权限',
+  thinking: '推理等级',
+}
+
+// 移动端两个抽屉的开合：直接读写父组件下发的 sheet（而不是各留一份本地状态），
+// 这样「顶栏更多」与「输入区工具」两条抽屉天然互斥，不会同时展开。
+const actionsOpen = computed({
+  get: () => props.sheet === 'actions',
+  set: (v) => emit('update:sheet', v ? 'actions' : ''),
+})
+
+const statusOpen = computed({
+  get: () => props.sheet === 'status',
+  set: (v) => emit('update:sheet', v ? 'status' : ''),
+})
 
 // 全局配置中的权限值缓存（无会话级覆盖时生效）
 const globalPermission = ref('')
@@ -146,10 +174,6 @@ function cancelRename() {
   renameInput.value = ''
 }
 
-/**
- * 提交重命名：空内容或与原标题相同视为取消（不发请求）。
- * 持久化由父组件完成，本组件仅退出编辑态。
- */
 function commitRename() {
   if (!renaming.value) return
   const next = renameInput.value.trim()
@@ -158,14 +182,88 @@ function commitRename() {
   if (!next || next === current) return
   emit('rename', next)
 }
+
+// ---------- 移动端顶部抽屉 ----------
+// 状态抽屉里当前展开的分组（null=只显示四个分组标题，点开后显示该组的选项列表）
+const openStateGroup = ref(null)
+
+/** 打开「更多」抽屉：先收起桌面用下拉菜单，避免两套菜单同时存在。 */
+function openActions() {
+  closeMenus()
+  emit('update:sheet', 'actions')
+}
+
+/** 打开「状态」抽屉：每次打开都回到分组列表首页，不保留上一次展开的分组。 */
+function openStatus() {
+  closeMenus()
+  openStateGroup.value = null
+  emit('update:sheet', 'status')
+}
+
+/** 在状态抽屉里选中某项：复用桌面端同一套 choose()（含会话级权限覆盖逻辑）。 */
+function chooseInSheet(key, value) {
+  choose(key, value)
+  openStateGroup.value = null // 选完退回分组列表，便于继续调其它项
+}
+
+/**
+ * 「更多」抽屉里的动作：先收起抽屉再执行。
+ *
+ * <p>必须先收起：① 后续动作常会打开弹窗/确认框（z-index 低于抽屉），不收会被盖住；
+ * ② 遮罩留在屏上会让人以为点击没生效。
+ */
+function emitAction(name, payload) {
+  emit('update:sheet', '')
+  emit(name, payload)
+}
 </script>
 
 <template>
   <header class="chat-header">
-    <!-- 第一行：标题 + 右侧操作 -->
-    <div class="header-top">
+    <!-- ===== 移动端（≤768px）单行顶栏：☰ 会话抽屉 · 标题 · ⋯ 更多 ===== -->
+    <div v-if="isMobile" class="header-bar">
+      <button class="icon-btn" title="会话列表" @click="emit('open-nav')">
+        <AppIcon name="menu" :size="18" />
+      </button>
+
+      <div class="header-bar-title">
+        <input
+          v-if="renaming"
+          ref="renameEl"
+          v-model="renameInput"
+          class="header-title-input"
+          type="text"
+          maxlength="100"
+          placeholder="会话标题"
+          @keydown.enter.prevent="commitRename"
+          @keydown.esc.prevent="cancelRename"
+          @blur="commitRename"
+        />
+        <template v-else>
+          <h1 class="header-title">{{ title }}</h1>
+          <button
+            v-if="sessionId"
+            class="icon-btn rename-btn"
+            title="重命名会话"
+            @click="startRename"
+          >
+            <AppIcon name="pencil" :size="14" />
+          </button>
+        </template>
+      </div>
+
+      <button class="icon-btn" title="状态与设置" @click="openStatus">
+        <AppIcon name="sliders-h" :size="18" />
+      </button>
+
+      <button class="icon-btn" title="更多" @click="openActions">
+        <AppIcon name="more-horizontal" :size="18" />
+      </button>
+    </div>
+
+    <!-- ===== 桌面端：第一行标题 + 右侧操作 ===== -->
+    <div v-else class="header-top">
       <div class="header-title-wrap">
-        <!-- 就地编辑态：回车提交、Esc 取消、失焦提交（空值等同取消） -->
         <input
           v-if="renaming"
           ref="renameEl"
@@ -232,8 +330,9 @@ function commitRename() {
       </div>
     </div>
 
-    <!-- 第二行：状态区（模型 / 预设 / 权限 / 推理等级），每个下拉框锚定在自己的 pill 下 -->
-    <div v-if="pills" class="header-pills">
+    <!-- 第二行：状态区（模型 / 预设 / 权限 / 推理等级），每个下拉框锚定在自己的 pill 下。
+         移动端不渲染：改为 ⋯ 抽屉里的「状态」列表（见下方 BottomSheet），保持单行顶栏。 -->
+    <div v-if="pills && !isMobile" class="header-pills">
       <div ref="pillGroupEl" class="pill-group">
         <div v-for="key in menuKeys" :key="key" class="pill-wrap">
           <button class="pill" @click="toggleMenu(key)">
@@ -260,6 +359,85 @@ function commitRename() {
 
       <span class="header-hint">@ 引用文件 · / 技能</span>
     </div>
+
+    <!-- ===== 移动端「更多」抽屉：顶部操作按钮的列表形态 ===== -->
+    <BottomSheet v-if="isMobile" v-model="actionsOpen" title="更多">
+      <button class="sheet-item" @click="emitAction('open-editor')">
+        <AppIcon name="file-code" :size="17" />
+        <span class="sheet-item-label">文件编辑器</span>
+        <span class="sheet-item-note">新标签页</span>
+      </button>
+      <button class="sheet-item" :disabled="!workspacePath" @click="emitAction('export-workspace')">
+        <AppIcon name="download" :size="17" />
+        <span class="sheet-item-label">导出工作区</span>
+        <span class="sheet-item-note">{{ workspacePath ? 'ZIP' : '需先选择文件夹' }}</span>
+      </button>
+      <button class="sheet-item" @click="toggleTheme">
+        <AppIcon :name="theme === 'dark' ? 'moon' : 'sun'" :size="17" />
+        <span class="sheet-item-label">切换主题</span>
+        <span class="sheet-item-note">{{ theme === 'dark' ? '当前深色' : '当前浅色' }}</span>
+      </button>
+      <button class="sheet-item" :disabled="!sessionId" @click="emitAction('open-stats')">
+        <AppIcon name="gauge" :size="17" />
+        <span class="sheet-item-label">会话统计</span>
+        <span class="sheet-item-note">{{ sessionId ? '' : '新会话暂无数据' }}</span>
+      </button>
+      <button v-if="sessionId" class="sheet-item danger" @click="emitAction('clear-messages')">
+        <AppIcon name="trash" :size="17" />
+        <span class="sheet-item-label">清空会话记录</span>
+        <span class="sheet-item-note">保留会话与工作区</span>
+      </button>
+      <button class="sheet-item" @click="emitAction('open-settings')">
+        <AppIcon name="settings" :size="17" />
+        <span class="sheet-item-label">设置</span>
+      </button>
+    </BottomSheet>
+
+    <!-- ===== 移动端「状态」抽屉：模型 / 预设 / 权限 / 推理等级 =====
+         两层结构：先看四个分组的当前值，点开某一组再选具体选项（避免四个长列表堆在一起） -->
+    <BottomSheet v-if="isMobile" v-model="statusOpen" title="状态与设置">
+      <template v-if="pills">
+        <template v-if="!openStateGroup">
+          <button
+            v-for="key in menuKeys"
+            :key="key"
+            class="sheet-item"
+            @click="openStateGroup = key"
+          >
+            <AppIcon :name="pills[key].icon" :size="17" />
+            <span class="sheet-item-label">{{ menuLabels[key] }}</span>
+            <span class="sheet-item-value">{{ pills[key].label }}</span>
+            <AppIcon name="chevron-right" :size="14" class="sheet-item-arrow" />
+          </button>
+        </template>
+
+        <template v-else>
+          <button class="sheet-back" @click="openStateGroup = null">
+            <AppIcon name="arrow-left" :size="15" />
+            {{ menuLabels[openStateGroup] }}
+          </button>
+          <button
+            v-for="opt in pills[openStateGroup].options"
+            :key="opt"
+            class="sheet-item"
+            :class="{ selected: pills[openStateGroup].label === opt }"
+            @click="chooseInSheet(openStateGroup, opt)"
+          >
+            <span class="sheet-item-label">{{ opt }}</span>
+            <AppIcon
+              v-if="pills[openStateGroup].label === opt"
+              name="check"
+              :size="15"
+              class="sheet-item-check"
+            />
+          </button>
+          <p v-if="openStateGroup === 'permission'" class="sheet-tip">
+            权限将覆盖到当前会话；未设置时跟随全局配置。
+          </p>
+        </template>
+      </template>
+      <div v-else class="sheet-loading">加载中…</div>
+    </BottomSheet>
   </header>
 </template>
 
@@ -408,5 +586,76 @@ function commitRename() {
 .menu-leave-to {
   opacity: 0;
   transform: translateY(-4px);
+}
+
+/* ===== 移动端单行顶栏 ===== */
+.header-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* 移动端顶栏图标按钮：直接放大本体到触控目标（而不是靠覆盖层扩命中区，
+   那样在 gap 只有 8px 的按钮组里会互相重叠、点「状态」命中旁边的「更多」）。 */
+.header-bar .icon-btn {
+  width: 40px;
+  height: 40px;
+  flex-shrink: 0;
+}
+
+.header-bar-title {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+
+.header-bar-title .header-title {
+  max-width: 100%;
+  text-align: center;
+}
+
+/* 移动端就地编辑框占满标题区，避免窄屏下宽度不足 */
+.header-bar-title .header-title-input {
+  width: 100%;
+  max-width: none;
+  font-size: 16px; /* iOS 聚焦不放大 */
+}
+
+/* ===== 抽屉内的列表项外观统一放在 theme.css 的「底部抽屉内的通用列表样式」区，
+   （.sheet-item / -label / -note / -value / -check / -arrow / .sheet-tip / .sheet-loading）
+   这里只保留本组件特有的部分：状态抽屉的「返回分组」入口 ===== */
+.sheet-back {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 8px 12px 10px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--dsw-accent-hover);
+  text-align: left;
+}
+
+/* ===== 窄屏适配 ===== */
+@media (max-width: 1024px) {
+  .chat-header {
+    padding: 10px 14px 8px;
+  }
+}
+
+@media (max-width: 768px) {
+  .chat-header {
+    /* 安全区：刘海/状态栏不遮挡顶栏 */
+    padding: 8px 10px;
+    padding-top: calc(8px + env(safe-area-inset-top, 0px));
+  }
+
+  .header-bar-title .rename-btn {
+    width: 28px;
+    height: 28px;
+  }
 }
 </style>

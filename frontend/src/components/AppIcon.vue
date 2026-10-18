@@ -73,6 +73,8 @@ const paths = {
   route:
     '<circle cx="6" cy="19" r="3"/><path d="M9 19h8.5a3.5 3.5 0 0 0 0-7h-11a3.5 3.5 0 0 1 0-7H15"/><circle cx="18" cy="5" r="3"/>',
   x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+  menu: '<line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="18" y2="18"/>',
+  cornerDownLeft: '<path d="m9 10-5 5 5 5"/><path d="M20 4v7a4 4 0 0 1-4 4H4"/>',
   mic: '<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/>',
   stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
   play: '<polygon points="6 3 20 12 6 21 6 3"/>',
@@ -113,6 +115,7 @@ const strokeMap = {
   'chevrons-up': 'chevronsUp',
   'arrow-right': 'arrowRight',
   'arrow-left': 'arrowLeft',
+  'corner-down-left': 'cornerDownLeft',
   'eye-off': 'eyeOff',
   'book-open': 'bookOpen',
   'sliders-h': 'sliders',

@@ -7,10 +7,10 @@ export default {
 <script setup>
 import { ref, computed, watch, onMounted, onBeforeUnmount, reactive } from 'vue'
 import AppIcon from './AppIcon.vue'
+import BottomSheet from './BottomSheet.vue'
 import { api } from '../api/index.js'
 import { showMessage } from '../utils/message.js'
 import { confirmDialog } from '../utils/modal.js'
-
 const props = defineProps({
   sending: { type: Boolean, default: false },
   sessionId: { type: [String, Number], default: null },
@@ -26,8 +26,13 @@ const props = defineProps({
   compressBusy: { type: Boolean, default: false },
   // 压缩点之后是否还有新对话内容（没有时可压缩按钮置灰，避免白点一次）
   compressable: { type: Boolean, default: true },
+  // 移动端（≤768px）：工具栏精简为「＋ / 输入框 / 发送」，其余入口收进底部抽屉；
+  // 同时把回车默认行为改为换行（可在抽屉里开关）
+  isMobile: { type: Boolean, default: false },
+  // 移动端当前打开的底部抽屉（''/'actions'/'status'/'composer'）：由父组件持有，保证互斥
+  sheet: { type: String, default: '' },
 })
-const emit = defineEmits(['send', 'stop', 'pick-folder', 'handoff', 'compress'])
+const emit = defineEmits(['send', 'stop', 'pick-folder', 'handoff', 'compress', 'update:sheet'])
 
 const input = ref('')
 const attachments = ref([])
@@ -185,13 +190,39 @@ watch(
   { immediate: true }
 )
 
+// ---------- 回车行为 ----------
+// 桌面端沿用一直以来的习惯：Enter 发送、Shift+Enter 换行。
+// 移动端默认改成「Enter 换行、点按钮发送」——触屏打字时误触回车就发出去很难受；
+// 想要 Enter 发送的用户可以在输入区「＋」抽屉里打开开关（持久化到 localStorage）。
+const ENTER_SEND_KEY = 'dsw-mobile-enter-send'
+
+const mobileEnterSend = ref(false)
+try {
+  mobileEnterSend.value = localStorage.getItem(ENTER_SEND_KEY) === '1'
+} catch {
+  /* 隐私模式等场景下存储不可用：保持默认（Enter 换行） */
+}
+
+function setMobileEnterSend(on) {
+  mobileEnterSend.value = !!on
+  try {
+    if (on) localStorage.setItem(ENTER_SEND_KEY, '1')
+    else localStorage.removeItem(ENTER_SEND_KEY)
+  } catch {
+    /* 存储不可用时仅当前会话生效 */
+  }
+}
+
+/** 当前是否启用「Enter 直接发送」：桌面端恒为 true，移动端由用户开关决定。 */
+const enterSends = computed(() => !props.isMobile || mobileEnterSend.value)
+
 function handleKeydown(e) {
   // 输入法组合态（选词/未提交）中的回车用于确认候选词，不触发发送
   if (e.isComposing || e.keyCode === 229) return
-  if (e.key === 'Enter' && !e.shiftKey) {
-    e.preventDefault()
-    send()
-  }
+  if (e.key !== 'Enter' || e.shiftKey) return
+  if (!enterSends.value) return // 移动端默认：回车留给换行
+  e.preventDefault()
+  send()
 }
 
 function send() {
@@ -237,6 +268,38 @@ async function addAttachment(e) {
   }
 }
 
+// ---------- 上传文件/目录到工作区（支持单/多文件、目录，覆盖需确认） ----------
+function toggleFileMenu() {
+  if (fileBusy.value) return
+  fileMenuOpen.value = !fileMenuOpen.value
+}
+
+// ---------- 移动端：输入区抽屉 ----------
+// 抽屉里的动作多为「先选文件再上传」：选完文件系统会弹原生选择器，此时抽屉必须先收起，
+// 否则原生选择器返回后仍盖着遮罩，看起来像卡住。因此这里统一先用 closeSheetThen 收口。
+const toolsOpen = computed({
+  get: () => props.sheet === 'composer',
+  set: (v) => emit('update:sheet', v ? 'composer' : ''),
+})
+
+/** 收起抽屉后再执行动作（打开原生选择器 / 触发确认框 / 打开文件夹选择器都适用）。 */
+function closeSheetThen(fn) {
+  emit('update:sheet', '')
+  fn()
+}
+
+function pickFiles(dirMode) {
+  fileMenuOpen.value = false
+  if (fileBusy.value) return
+  if (!props.folderPath) {
+    showMessage('请先为会话选择文件夹作为工作区', 'error')
+    emit('pick-folder')
+    return
+  }
+  if (dirMode) dirInput.value?.click()
+  else fileInput.value?.click()
+}
+
 async function uploadOneAttachment(item, file) {
   try {
     const res = await api.uploadAttachment(file)
@@ -265,24 +328,6 @@ function isImageAttachment(a) {
 function modelUrl(a) {
   if (a.publicUrl && /^https?:\/\//i.test(a.publicUrl)) return a.publicUrl
   return absUrl(a.url || '')
-}
-
-// ---------- 上传文件/目录到工作区（支持单/多文件、目录，覆盖需确认） ----------
-function toggleFileMenu() {
-  if (fileBusy.value) return
-  fileMenuOpen.value = !fileMenuOpen.value
-}
-
-function pickFiles(dirMode) {
-  fileMenuOpen.value = false
-  if (fileBusy.value) return
-  if (!props.folderPath) {
-    showMessage('请先为会话选择文件夹作为工作区', 'error')
-    emit('pick-folder')
-    return
-  }
-  if (dirMode) dirInput.value?.click()
-  else fileInput.value?.click()
 }
 
 async function onFilesPicked(e) {
@@ -369,6 +414,11 @@ function formatSize(bytes) {
     </div>
 
     <div v-else class="composer">
+      <!-- 隐藏的原生文件选择器：桌面与移动端共用。
+           必须放在 isMobile 分支之外——桌面工具栏在移动端不渲染，
+           若把它留在桌面分支里，手机上点「上传文件到工作区 / 上传整个目录」会静默无反应。 -->
+      <input ref="fileInput" type="file" multiple hidden @change="onFilesPicked" />
+      <input ref="dirInput" type="file" webkitdirectory multiple hidden @change="onFilesPicked" />
       <!-- 当前工作区路径（绑定后只读；已选未绑定可更换） -->
       <div v-if="folderPath" class="folder-chip">
         <AppIcon name="folder" :size="13" class="folder-chip-icon" />
@@ -455,92 +505,211 @@ function formatSize(bytes) {
         ></textarea>
 
         <div class="composer-toolbar">
-          <div class="composer-tools-left">
-            <label
-              class="composer-icon-btn"
-              title="添加附件（上传到对象存储，随消息把文件名+链接发给模型）"
+          <!-- 移动端工具栏：只留「＋ / 输入框（上方） / 发送」，其余入口进抽屉 -->
+          <template v-if="isMobile">
+            <button
+              class="composer-icon-btn plus-btn"
+              title="更多输入选项"
+              @click="toolsOpen = true"
             >
-              <AppIcon name="paperclip" :size="16" />
-              <input type="file" multiple hidden @change="addAttachment" />
-            </label>
-            <div ref="fileMenuEl" class="file-add-wrap">
-              <button
-                class="composer-icon-btn"
-                :class="{ 'btn-busy': fileBusy }"
-                title="上传文件/目录到工作区"
-                @click.stop="toggleFileMenu"
-              >
-                <span v-if="fileBusy" class="mini-spinner"></span>
-                <AppIcon v-else name="file-plus" :size="16" />
-              </button>
-              <transition name="menu">
-                <div v-if="fileMenuOpen" class="file-menu">
-                  <button class="file-menu-item" @click="pickFiles(false)">
-                    上传文件（可多选）…
-                  </button>
-                  <button class="file-menu-item" @click="pickFiles(true)">上传整个目录…</button>
-                </div>
-              </transition>
-              <input ref="fileInput" type="file" multiple hidden @change="onFilesPicked" />
-              <input
-                ref="dirInput"
-                type="file"
-                webkitdirectory
-                multiple
-                hidden
-                @change="onFilesPicked"
-              />
-            </div>
-            <button class="composer-icon-btn" title="语音输入">
-              <AppIcon name="mic" :size="16" />
+              <AppIcon name="plus" :size="18" />
             </button>
-          </div>
+            <span class="context-mini" :class="{ 'context-near-full': contextNearFull }">
+              <span class="context-mini-track">
+                <span class="context-mini-fill" :style="{ width: contextPct + '%' }"></span>
+              </span>
+              <span class="context-mini-pct">{{ contextPct }}%</span>
+            </span>
+            <button
+              class="send-btn"
+              :class="sending ? 'send-stop-active' : { disabled: !canSend }"
+              :title="sending ? '停止生成' : '发送'"
+              @click="onPrimaryAction"
+            >
+              <span v-if="sending" class="send-stop"><AppIcon name="stop" :size="14" /></span>
+              <AppIcon v-else name="send" :size="15" />
+            </button>
+          </template>
 
-          <!-- 上下文占用条 -->
-          <div
-            class="context-bar"
-            :class="{ 'context-near-full': contextNearFull }"
-            :title="`上下文占用 ${context.used}k / ${context.total}k tokens（达 ${CONTEXT_HANDOFF_PCT}% 会提示导入到新对话继续；也可随时点右侧「压缩」把历史汇总为摘要）`"
-          >
-            <span class="context-label">上下文</span>
-            <div class="context-track">
-              <div class="context-fill" :style="{ width: contextPct + '%' }"></div>
+          <!-- 桌面端工具栏：保持原样 -->
+          <template v-else>
+            <div class="composer-tools-left">
+              <label
+                class="composer-icon-btn"
+                title="添加附件（上传到对象存储，随消息把文件名+链接发给模型）"
+              >
+                <AppIcon name="paperclip" :size="16" />
+                <input type="file" multiple hidden @change="addAttachment" />
+              </label>
+              <div ref="fileMenuEl" class="file-add-wrap">
+                <button
+                  class="composer-icon-btn"
+                  :class="{ 'btn-busy': fileBusy }"
+                  title="上传文件/目录到工作区"
+                  @click.stop="toggleFileMenu"
+                >
+                  <span v-if="fileBusy" class="mini-spinner"></span>
+                  <AppIcon v-else name="file-plus" :size="16" />
+                </button>
+                <transition name="menu">
+                  <div v-if="fileMenuOpen" class="file-menu">
+                    <button class="file-menu-item" @click="pickFiles(false)">
+                      上传文件（可多选）…
+                    </button>
+                    <button class="file-menu-item" @click="pickFiles(true)">上传整个目录…</button>
+                  </div>
+                </transition>
+              </div>
+              <button class="composer-icon-btn" title="语音输入">
+                <AppIcon name="mic" :size="16" />
+              </button>
             </div>
-            <span class="context-pct">{{ contextPct }}%</span>
-          </div>
 
-          <!-- 手动压缩上下文：不限占用率，用户可随时把已有对话汇总为摘要、释放上下文 -->
-          <button
-            class="compress-btn"
-            :class="{ busy: compressing }"
-            :title="compressTitle"
-            :disabled="!canCompress"
-            @click="emit('compress')"
-          >
-            <span v-if="compressing" class="mini-spinner"></span>
-            <AppIcon v-else name="box-package" :size="13" />
-            <span class="compress-btn-text">{{ compressing ? '压缩中…' : '压缩' }}</span>
-          </button>
+            <!-- 上下文占用条 -->
+            <div
+              class="context-bar"
+              :class="{ 'context-near-full': contextNearFull }"
+              :title="`上下文占用 ${context.used}k / ${context.total}k tokens（达 ${CONTEXT_HANDOFF_PCT}% 会提示导入到新对话继续；也可随时点右侧「压缩」把历史汇总为摘要）`"
+            >
+              <span class="context-label">上下文</span>
+              <div class="context-track">
+                <div class="context-fill" :style="{ width: contextPct + '%' }"></div>
+              </div>
+              <span class="context-pct">{{ contextPct }}%</span>
+            </div>
 
-          <button
-            class="send-btn"
-            :class="sending ? 'send-stop-active' : { disabled: !canSend }"
-            :title="sending ? '停止生成' : '发送（Enter）'"
-            @click="onPrimaryAction"
-          >
-            <span v-if="sending" class="send-stop"><AppIcon name="stop" :size="14" /></span>
-            <AppIcon v-else name="send" :size="15" />
-          </button>
+            <!-- 手动压缩上下文：不限占用率，用户可随时把已有对话汇总为摘要、释放上下文 -->
+            <button
+              class="compress-btn"
+              :class="{ busy: compressing }"
+              :title="compressTitle"
+              :disabled="!canCompress"
+              @click="emit('compress')"
+            >
+              <span v-if="compressing" class="mini-spinner"></span>
+              <AppIcon v-else name="box-package" :size="13" />
+              <span class="compress-btn-text">{{ compressing ? '压缩中…' : '压缩' }}</span>
+            </button>
+
+            <button
+              class="send-btn"
+              :class="sending ? 'send-stop-active' : { disabled: !canSend }"
+              :title="sending ? '停止生成' : '发送（Enter）'"
+              @click="onPrimaryAction"
+            >
+              <span v-if="sending" class="send-stop"><AppIcon name="stop" :size="14" /></span>
+              <AppIcon v-else name="send" :size="15" />
+            </button>
+          </template>
         </div>
       </div>
 
-      <!-- 底部提示 -->
-      <div class="composer-footer">
+      <!-- 底部提示：移动端不展示（触屏没有键盘快捷键概念，且要省竖向空间） -->
+      <div v-if="!isMobile" class="composer-footer">
         <span>DeepSeek Harness · 内容由 AI 生成，请注意甄别</span>
         <span class="composer-shortcuts">
           <kbd>Enter</kbd> 发送 · <kbd>Shift</kbd> + <kbd>Enter</kbd> 换行
         </span>
       </div>
+
+      <!-- ===== 移动端「输入区工具」抽屉：附件 / 上传 / 语音 / 上下文 ===== -->
+      <BottomSheet v-if="isMobile" v-model="toolsOpen" title="输入选项">
+        <label class="sheet-item">
+          <AppIcon name="paperclip" :size="17" />
+          <span class="sheet-item-label">添加附件</span>
+          <span class="sheet-item-note">上传到对象存储</span>
+          <input type="file" multiple hidden @change="addAttachment" />
+        </label>
+
+        <button
+          class="sheet-item"
+          :class="{ 'is-busy': fileBusy }"
+          :disabled="fileBusy"
+          @click="closeSheetThen(() => pickFiles(false))"
+        >
+          <span v-if="fileBusy" class="mini-spinner"></span>
+          <AppIcon v-else name="file-plus" :size="17" />
+          <span class="sheet-item-label">上传文件到工作区</span>
+          <span class="sheet-item-note">可多选</span>
+        </button>
+
+        <button
+          class="sheet-item"
+          :disabled="fileBusy"
+          @click="closeSheetThen(() => pickFiles(true))"
+        >
+          <AppIcon name="folder-open" :size="17" />
+          <span class="sheet-item-label">上传整个目录</span>
+        </button>
+
+        <button class="sheet-item" @click="closeSheetThen(() => showMessage('语音输入即将支持'))">
+          <AppIcon name="mic" :size="17" />
+          <span class="sheet-item-label">语音输入</span>
+          <span class="sheet-item-note">即将支持</span>
+        </button>
+
+        <!-- 上下文占用与压缩：触屏看不到占用条的 tooltip，因此把口径说明直接写在这里 -->
+        <div class="sheet-section">
+          <div class="sheet-section-head">
+            <span class="sheet-section-title">上下文占用</span>
+            <span class="sheet-section-value" :class="{ warn: contextNearFull }">
+              {{ context.used }}k / {{ context.total }}k · {{ contextPct }}%
+            </span>
+          </div>
+          <div class="sheet-track">
+            <div
+              class="sheet-fill"
+              :class="{ warn: contextNearFull }"
+              :style="{ width: contextPct + '%' }"
+            ></div>
+          </div>
+          <p class="sheet-tip">
+            达 {{ CONTEXT_HANDOFF_PCT }}% 会提示「导入到新对话继续」；压缩会把已有对话汇总成摘要，
+            之后每轮输入 token 更少（原记录保留）。
+          </p>
+        </div>
+
+        <button
+          class="sheet-item"
+          :disabled="!canCompress"
+          :title="compressTitle"
+          @click="emit('compress')"
+        >
+          <span v-if="compressing" class="mini-spinner"></span>
+          <AppIcon v-else name="box-package" :size="17" />
+          <span class="sheet-item-label">{{ compressing ? '压缩中…' : '压缩上下文' }}</span>
+          <span class="sheet-item-note">汇总为摘要</span>
+        </button>
+
+        <button
+          class="sheet-item"
+          :disabled="sending"
+          @click="closeSheetThen(() => emit('handoff'))"
+        >
+          <AppIcon name="sparkles" :size="17" />
+          <span class="sheet-item-label">导入到新对话继续</span>
+          <span class="sheet-item-note">只带对话正文</span>
+        </button>
+
+        <button
+          v-if="folderChangeable"
+          class="sheet-item"
+          @click="closeSheetThen(() => emit('pick-folder'))"
+        >
+          <AppIcon name="folder" :size="17" />
+          <span class="sheet-item-label">更换工作区文件夹</span>
+        </button>
+
+        <!-- Enter 键行为开关：移动端默认换行，习惯直接发送的用户可打开 -->
+        <button class="sheet-item" @click="setMobileEnterSend(!mobileEnterSend)">
+          <AppIcon name="corner-down-left" :size="17" />
+          <span class="sheet-item-label">Enter 直接发送</span>
+          <span class="sheet-switch" :class="{ on: mobileEnterSend }"></span>
+        </button>
+        <p class="sheet-tip sheet-tip-tail">
+          关闭时 Enter 用于换行，靠右侧按钮发送（推荐）；开启后按 Enter 立即发送。
+        </p>
+      </BottomSheet>
     </div>
   </footer>
 </template>
@@ -1122,5 +1291,128 @@ kbd {
 .menu-leave-to {
   opacity: 0;
   transform: translateY(4px);
+}
+
+/* ===== 移动端：精简工具栏 ===== */
+/* 「＋」打开输入区抽屉 */
+.plus-btn {
+  width: 34px;
+  height: 34px;
+  color: var(--dsw-text-2);
+}
+
+.plus-btn:hover {
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-1);
+}
+
+/* 移动端工具栏里只保留一条迷你占用指示：完整口径说明在抽屉里 */
+.context-mini {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 0 2px;
+}
+
+.context-mini-track {
+  flex: 1;
+  height: 5px;
+  border-radius: 3px;
+  background: var(--dsw-bg-surface-2);
+  overflow: hidden;
+  min-width: 30px;
+}
+
+.context-mini-fill {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+  background: linear-gradient(90deg, var(--dsw-accent), var(--dsw-accent-hover));
+  transition: width 0.3s ease;
+}
+
+.context-mini-pct {
+  font-size: 11.5px;
+  color: var(--dsw-text-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.context-mini.context-near-full .context-mini-fill {
+  background: linear-gradient(90deg, var(--dsw-amber), var(--dsw-red));
+}
+
+.context-mini.context-near-full .context-mini-pct {
+  color: var(--dsw-amber);
+}
+
+/* ===== 窄屏适配（断点与 src/utils/device.js 保持一致） ===== */
+@media (max-width: 1024px) {
+  .composer-wrap {
+    padding: 10px 16px 12px;
+  }
+}
+
+@media (max-width: 768px) {
+  .composer-wrap {
+    /* 安全区：让输入区不被 Home 指示条压住 */
+    padding: 8px 10px 10px;
+    padding-bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .composer {
+    border-radius: 18px;
+  }
+
+  .composer-input {
+    padding: 10px 12px 8px;
+  }
+
+  .composer-input textarea {
+    /* ≥16px 时 iOS 聚焦不会自动放大页面 */
+    font-size: 16px;
+  }
+
+  .composer-toolbar {
+    margin-top: 6px;
+    gap: 8px;
+  }
+
+  .send-btn {
+    width: 38px;
+    height: 38px;
+    border-radius: 12px;
+  }
+
+  /* 附件：窄屏下允许换行并压缩名称宽度，避免撑破一行 */
+  .attachment-name {
+    max-width: 120px;
+  }
+
+  .attachments {
+    padding: 10px 12px 0;
+  }
+
+  /* 接近上限的提示条：窄屏改纵向排列，按钮独占一行 */
+  .context-handoff {
+    flex-wrap: wrap;
+    margin: 10px 12px 2px;
+  }
+
+  .context-handoff-btn {
+    width: 100%;
+    margin-top: 4px;
+  }
+
+  .folder-pick {
+    flex-wrap: wrap;
+    padding: 14px 16px;
+  }
+
+  .folder-pick-btn {
+    width: 100%;
+  }
 }
 </style>
