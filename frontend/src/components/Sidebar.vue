@@ -5,7 +5,7 @@ export default {
 </script>
 
 <script setup>
-import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, reactive, computed, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import AppIcon from './AppIcon.vue'
 import { api } from '../api/index.js'
 import { confirmDialog } from '../utils/modal.js'
@@ -24,6 +24,7 @@ const emit = defineEmits([
   'export-workspace',
   'delete',
   'delete-many',
+  'rename',
 ])
 
 const keyword = ref('')
@@ -131,6 +132,44 @@ async function onSingleDelete(s) {
   if (ok) emit('delete', s.id)
 }
 
+// ---------- 会话重命名（会话项内就地编辑） ----------
+// 正在编辑的会话 id 与编辑框内容；同一时刻只允许编辑一项
+const renameId = ref(null)
+const renameText = ref('')
+const renameEl = ref(null)
+
+/**
+ * 函数式 ref：编辑框渲染在 v-for 内，字符串 ref 会被收集成数组；
+ * 同一时刻最多只有一个编辑框，这里直接记录该元素即可。
+ */
+function setRenameEl(el) {
+  if (el) renameEl.value = el
+}
+/** 进入某会话的重命名态：预填当前标题并聚焦全选；不触发进入会话。 */
+async function startRename(s) {
+  renameId.value = s.id
+  renameText.value = s.title || ''
+  await nextTick()
+  renameEl.value?.focus()
+  renameEl.value?.select()
+}
+
+function cancelRename() {
+  renameId.value = null
+  renameText.value = ''
+}
+
+/** 提交重命名：空内容或与原标题相同视为取消；持久化由父组件完成。 */
+function commitRename(s) {
+  if (renameId.value !== s.id) return
+  const next = renameText.value.trim()
+  const current = (s.title || '').trim()
+  renameId.value = null
+  renameText.value = ''
+  if (!next || next === current) return
+  emit('rename', s.id, next)
+}
+
 async function onDeleteSelected() {
   const ids = [...selectedIds.value]
   if (!ids.length) return
@@ -204,16 +243,6 @@ async function onDeleteSelected() {
             >
               <AppIcon name="plus" :size="13" />
             </button>
-            <!-- 导出该工作区为 ZIP：仅当工作区已绑定目录且非批量选择模式时可用 -->
-            <button
-              v-if="g.ws?.path && !selectionMode"
-              type="button"
-              class="nav-group-add"
-              title="导出该工作区为 ZIP"
-              @click.stop="emit('export-workspace', g.ws)"
-            >
-              <AppIcon name="download" :size="13" />
-            </button>
           </div>
 
           <div v-show="!isCollapsed(g.key)" class="nav-items">
@@ -222,32 +251,57 @@ async function onDeleteSelected() {
             </div>
             <div v-if="!g.items.length" class="ws-empty-hint">（该工作区暂无会话）</div>
 
-            <button
-              v-for="s in g.items"
-              :key="s.id"
-              class="nav-item"
-              :class="{ active: !selectionMode && s.id === activeSessionId }"
-              @click="onItemClick(s)"
-            >
-              <span
-                v-if="selectionMode"
-                class="nav-item-check"
-                :class="{ checked: isSelected(s.id) }"
+            <template v-for="s in g.items" :key="s.id">
+              <!-- 重命名态：input 不能嵌在 button 内，故与普通会话项互斥渲染 -->
+              <div v-if="renameId === s.id" class="nav-item nav-item-editing">
+                <AppIcon name="message" :size="15" class="nav-item-icon" />
+                <input
+                  :ref="setRenameEl"
+                  v-model="renameText"
+                  class="nav-item-input"
+                  type="text"
+                  maxlength="100"
+                  placeholder="会话标题"
+                  @click.stop
+                  @keydown.enter.prevent="commitRename(s)"
+                  @keydown.esc.prevent="cancelRename"
+                  @blur="commitRename(s)"
+                />
+              </div>
+              <button
+                v-else
+                class="nav-item"
+                :class="{ active: !selectionMode && s.id === activeSessionId }"
+                @click="onItemClick(s)"
               >
-                <AppIcon v-if="isSelected(s.id)" name="check" :size="12" />
-              </span>
-              <AppIcon v-else name="message" :size="15" class="nav-item-icon" />
-              <span class="nav-item-label">{{ s.title || '新会话' }}</span>
-              <span v-if="!selectionMode" class="nav-item-time">{{ s.time }}</span>
-              <span
-                v-if="!selectionMode"
-                class="nav-item-delete"
-                title="删除会话"
-                @click.stop="onSingleDelete(s)"
-              >
-                <AppIcon name="trash" :size="13" />
-              </span>
-            </button>
+                <span
+                  v-if="selectionMode"
+                  class="nav-item-check"
+                  :class="{ checked: isSelected(s.id) }"
+                >
+                  <AppIcon v-if="isSelected(s.id)" name="check" :size="12" />
+                </span>
+                <AppIcon v-else name="message" :size="15" class="nav-item-icon" />
+                <span class="nav-item-label">{{ s.title || '新会话' }}</span>
+                <span v-if="!selectionMode" class="nav-item-time">{{ s.time }}</span>
+                <span
+                  v-if="!selectionMode"
+                  class="nav-item-rename"
+                  title="重命名会话"
+                  @click.stop="startRename(s)"
+                >
+                  <AppIcon name="pencil" :size="13" />
+                </span>
+                <span
+                  v-if="!selectionMode"
+                  class="nav-item-delete"
+                  title="删除会话"
+                  @click.stop="onSingleDelete(s)"
+                >
+                  <AppIcon name="trash" :size="13" />
+                </span>
+              </button>
+            </template>
           </div>
         </div>
       </template>
@@ -569,6 +623,56 @@ async function onDeleteSelected() {
 .nav-item-delete:hover {
   color: var(--dsw-red);
   background: var(--dsw-red-soft);
+}
+
+/* 重命名入口：与删除按钮同样悬浮显示（编辑态为常显的输入框） */
+.nav-item-rename {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  color: var(--dsw-text-3);
+  opacity: 0;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition:
+    opacity 0.13s,
+    color 0.13s,
+    background 0.13s;
+}
+
+.nav-item:hover .nav-item-rename {
+  opacity: 1;
+}
+
+.nav-item-rename:hover {
+  color: var(--dsw-accent-hover);
+  background: var(--dsw-accent-softer);
+}
+
+/* 重命名编辑态：占位与会话项一致，避免切换时列表高度抖动 */
+.nav-item-editing {
+  cursor: default;
+}
+
+.nav-item-editing:hover {
+  background: var(--dsw-bg-surface-2);
+  color: var(--dsw-text-1);
+}
+
+.nav-item-input {
+  flex: 1;
+  min-width: 0;
+  padding: 1px 6px;
+  border: 1px solid var(--dsw-border-accent);
+  border-radius: 5px;
+  background: var(--dsw-bg-surface);
+  color: var(--dsw-text-1);
+  font-size: 13.5px;
+  font-family: inherit;
+  outline: none;
 }
 
 /* 批量选择复选框 */

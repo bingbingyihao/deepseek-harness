@@ -1,5 +1,5 @@
 <script setup>
-import { ref, watch, onMounted, onBeforeUnmount } from 'vue'
+import { ref, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import AppIcon from './AppIcon.vue'
 import { api } from '../api/index.js'
 import { getTheme, setTheme } from '../utils/theme.js'
@@ -20,13 +20,16 @@ const openMenu = ref(null)
 const theme = ref(getTheme())
 
 // 触发的事件：open-editor（右上角打开文件编辑器新标签页）、open-settings（打开设置弹窗）、
-// export-workspace（导出当前工作区为 ZIP）、clear-messages（清空当前会话记录）
+// export-workspace（导出当前工作区为 ZIP）、clear-messages（清空当前会话记录）、
+// rename（重命名当前会话，携带新标题）、open-stats（打开会话统计弹窗）
 const emit = defineEmits([
   'open-editor',
   'open-settings',
   'export-workspace',
   'clear-messages',
   'permission-changed',
+  'rename',
+  'open-stats',
 ])
 
 // 下拉菜单可选项的 key 顺序（每个 pill 拥有独立下拉框）
@@ -120,6 +123,41 @@ onBeforeUnmount(() => {
 function onKeydown(e) {
   if (e.key === 'Escape') closeMenus()
 }
+
+// ---------- 重命名会话：标题旁按钮 → 就地编辑（仅已有会话可用，空会话草稿无记录可改） ----------
+const renaming = ref(false)
+const renameInput = ref('')
+const renameEl = ref(null)
+
+/** 进入编辑态：以当前标题预填并聚焦全选，让用户直接覆写。 */
+async function startRename() {
+  if (!props.sessionId) return
+  closeMenus()
+  renaming.value = true
+  renameInput.value = props.title || ''
+  await nextTick()
+  renameEl.value?.focus()
+  renameEl.value?.select()
+}
+
+/** 退出编辑态（不提交）。 */
+function cancelRename() {
+  renaming.value = false
+  renameInput.value = ''
+}
+
+/**
+ * 提交重命名：空内容或与原标题相同视为取消（不发请求）。
+ * 持久化由父组件完成，本组件仅退出编辑态。
+ */
+function commitRename() {
+  if (!renaming.value) return
+  const next = renameInput.value.trim()
+  const current = (props.title || '').trim()
+  renaming.value = false
+  if (!next || next === current) return
+  emit('rename', next)
+}
 </script>
 
 <template>
@@ -127,8 +165,30 @@ function onKeydown(e) {
     <!-- 第一行：标题 + 右侧操作 -->
     <div class="header-top">
       <div class="header-title-wrap">
-        <h1 class="header-title">{{ title }}</h1>
-        <button class="icon-btn" title="重命名会话"><AppIcon name="more-horizontal" /></button>
+        <!-- 就地编辑态：回车提交、Esc 取消、失焦提交（空值等同取消） -->
+        <input
+          v-if="renaming"
+          ref="renameEl"
+          v-model="renameInput"
+          class="header-title-input"
+          type="text"
+          maxlength="100"
+          placeholder="会话标题"
+          @keydown.enter.prevent="commitRename"
+          @keydown.esc.prevent="cancelRename"
+          @blur="commitRename"
+        />
+        <template v-else>
+          <h1 class="header-title">{{ title }}</h1>
+          <button
+            v-if="sessionId"
+            class="icon-btn rename-btn"
+            title="重命名会话"
+            @click="startRename"
+          >
+            <AppIcon name="pencil" :size="14" />
+          </button>
+        </template>
       </div>
 
       <div class="header-actions">
@@ -150,7 +210,14 @@ function onKeydown(e) {
         >
           <AppIcon :name="theme === 'dark' ? 'moon' : 'sun'" />
         </button>
-        <button class="icon-btn" title="会话统计"><AppIcon name="gauge" /></button>
+        <button
+          class="icon-btn"
+          :disabled="!sessionId"
+          :title="sessionId ? '会话统计' : '新会话暂无可统计的数据'"
+          @click="emit('open-stats')"
+        >
+          <AppIcon name="gauge" />
+        </button>
         <button
           v-if="sessionId"
           class="icon-btn"
@@ -228,6 +295,30 @@ function onKeydown(e) {
   overflow: hidden;
   text-overflow: ellipsis;
   max-width: 420px;
+}
+
+/* 重命名就地编辑框：外观贴近标题文本，避免编辑时布局跳动 */
+.header-title-input {
+  width: 260px;
+  max-width: 42vw;
+  padding: 3px 8px;
+  border: 1px solid var(--dsw-border-accent);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-bg-surface);
+  color: var(--dsw-text-1);
+  font-size: 15px;
+  font-weight: 600;
+  outline: none;
+}
+
+/* 重命名入口：常显但低对比度，悬浮时才突出（触屏下也保持可见可点） */
+.rename-btn {
+  flex-shrink: 0;
+  color: var(--dsw-text-3);
+}
+
+.rename-btn:hover {
+  color: var(--dsw-accent-hover);
 }
 
 .header-actions {

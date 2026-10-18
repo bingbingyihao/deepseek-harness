@@ -18,6 +18,7 @@ import DirectoryPicker from './components/DirectoryPicker.vue'
 import FeedbackHost from './components/FeedbackHost.vue'
 import SettingsDialog from './components/SettingsDialog.vue'
 import WorkspaceExportDialog from './components/WorkspaceExportDialog.vue'
+import SessionStatsDialog from './components/SessionStatsDialog.vue'
 import AppIcon from './components/AppIcon.vue'
 import { api, streamChat, resumeChat } from './api/index.js'
 import { showMessage } from './utils/message.js'
@@ -55,6 +56,8 @@ const settingsOpen = ref(false) // 设置弹窗（右上角设置按钮）
 // 不触碰会话/生成状态，因此独立于对话流程，不与 sending/resume 等状态互相影响
 const exportTarget = ref(null)
 const exportOpen = ref(false)
+// 会话统计弹窗（顶栏 gauge 入口）：汇总当前会话已落库的各轮 stats；上下文占用由弹窗自行拉取
+const statsOpen = ref(false)
 // 正在压缩上下文的会话 id（null = 当前没有压缩任务在跑）：压缩状态必须按会话归属，
 // 否则一个会话在压缩时，切到其它会话也会显示「压缩中…」
 const compressingSessionId = ref(null)
@@ -735,6 +738,33 @@ async function onDeleteSession(id) {
   await refreshWorkspaces() // 工作区随会话清理
 }
 
+/**
+ * 重命名会话（顶栏就地编辑与侧栏会话项共用）。
+ *
+ * <p>单字段幂等更新，不影响会话消息与生成状态；成功后本地展示与列表同步刷新。
+ * 失败时回滚本地标题并重新拉取列表，避免界面上留下未落库的标题。
+ */
+async function onRenameSession(id, title) {
+  const next = String(title || '').trim()
+  if (!id || !next) return
+  const session = sessions.value.find((s) => s.id === id)
+  if (session && (session.title || '') === next) return
+  // 乐观更新：先改本地展示，避免等待往返期间标题看起来没反应
+  const previous = session ? session.title : undefined
+  if (session) session.title = next
+  try {
+    const updated = await api.renameSession(id, next)
+    // 以服务端返回为准（后端可能对标题做裁剪），保证两侧一致
+    if (session && updated) session.title = updated.title
+    showMessage('已重命名会话')
+  } catch (e) {
+    console.warn('renameSession failed:', e)
+    if (session) session.title = previous
+    showMessage(`重命名失败：${e.message}`, 'error')
+    refreshSessions()
+  }
+}
+
 /** 清空当前会话的全部消息（保留会话与工作区，进行中的生成会被后端中断）。 */
 async function onClearMessages() {
   const sid = sessionId.value
@@ -1147,6 +1177,7 @@ onBeforeUnmount(() => {
       @export-workspace="onOpenExport"
       @delete="onDeleteSession"
       @delete-many="onDeleteSessions"
+      @rename="onRenameSession"
     />
     <main class="main">
       <ChatHeader
@@ -1159,6 +1190,8 @@ onBeforeUnmount(() => {
         @export-workspace="onOpenExport"
         @clear-messages="onClearMessages"
         @permission-changed="refreshSessions"
+        @rename="(title) => sessionId && onRenameSession(sessionId, title)"
+        @open-stats="statsOpen = true"
       />
       <div class="chat-scroll">
         <div ref="listEl" class="message-list" @scroll.passive="onListScroll">
@@ -1235,6 +1268,13 @@ onBeforeUnmount(() => {
       v-model="exportOpen"
       :root="exportTarget?.path || ''"
       :name="exportTarget?.name || ''"
+    />
+    <!-- 会话统计：汇总当前会话已落库的各轮 stats（消息列表直接下发，避免重复拉取） -->
+    <SessionStatsDialog
+      v-model="statsOpen"
+      :session-id="sessionId"
+      :title="headerTitle"
+      :messages="messageList"
     />
   </div>
   <!-- 全局反馈层（确认弹窗 + 轻提示）：对话页与编辑器页共用 -->
