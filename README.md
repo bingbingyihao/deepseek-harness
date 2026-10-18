@@ -1,0 +1,141 @@
+# DeepSeek Harness
+
+本地优先的 AI 编程助手：在浏览器/桌面端与模型对话，让它读代码、改文件、跑命令、做代码检查。
+
+模型走 OpenAI 兼容接口（默认 DeepSeek），工具的执行范围被限制在你选择的本地文件夹（工作区）内。
+
+## 功能特性
+
+- **流式对话**：思考过程、正文、工具调用卡片实时增量展示；页面刷新/断线后仍可续播正在后台执行的回合，不丢内容
+- **工作区**：新建会话时选择一个本地文件夹，文件读写与命令执行都限定在该目录内
+- **内置工具 25+**：文件增删改查、全文搜索、git 查看、命令执行与后台进程管理，以及 `security_scan`（安全检查）、`unit_test`、`git_commit_check`（提交前检查）等工程能力
+- **权限分级**：`禁止` / `只读` / `全部允许` / `自动（Ask）`；Ask 模式下写类操作弹出审批，并附改动预览
+- **上下文管理**：实时显示 token 占用，一键把历史压缩成摘要，长会话不爆窗口
+- **配套能力**：会话统计、重命名/清空、工作区导出 ZIP、Monaco 文件编辑器（多标签）、图片上传与识图（多模态）
+- **设置中心**：多模型提供商切换、MCP Server、技能（Skill）、S3 兼容对象存储、图片识别端点，密钥只标记「已配置」不回传明文
+- **三种形态**：开发模式（Vite + Spring Boot）、服务器部署（Nginx 反代）、Windows 桌面安装包（Electron + 内置后端 jar，复用本机 JDK 与 MySQL）
+
+## 技术栈
+
+| 层 | 技术 |
+| --- | --- |
+| 前端 | Vue 3 + Vite + Monaco Editor + marked/highlight.js（MSW 可选 mock） |
+| 后端 | Java 17 + Spring Boot 3.4 + MyBatis-Plus + MySQL |
+| 桌面 | Electron 33 + electron-builder（NSIS） |
+| 部署 | Nginx 反向代理（含 SSE 免缓冲配置） |
+
+## 目录结构
+
+```
+backend/    Spring Boot 后端（业务、工具、SSE 网关）；doc/schema.sql 为建表脚本
+frontend/   Vue 3 前端（对话界面、设置中心、文件编辑器）
+desktop/    Electron 桌面壳（启动本地后端 + 反代 + 窗口/引导页）
+config/     部署用配置与初始化脚本
+bash/       Linux 部署脚本（安装、启动、停止、Nginx、维护模式）
+scripts/    Windows 一键脚本（启动开发环境、打包桌面版、代码格式化）
+docs/       API 文档
+```
+
+## 快速开始
+
+### 前置要求
+
+- JDK 17+、Maven 3.6+、Node.js 18+、MySQL 8
+- 一个 OpenAI 兼容的模型 API Key（默认对接 DeepSeek）
+
+### 1. 初始化数据库
+
+```bash
+mysql -u root -p -e "CREATE DATABASE IF NOT EXISTS deepseek_harness DEFAULT CHARSET utf8mb4;"
+mysql -u root -p deepseek_harness < backend/doc/schema.sql
+```
+
+按需修改 `backend/src/main/resources/application.yml` 中的数据库账号密码（默认 `root/123456`）。
+
+### 2. 启动
+
+Windows 一键拉起前后端（首次会自动 `npm install`）：
+
+```powershell
+.\scripts\start-dev.ps1 -ApiKey sk-xxxx
+# 若被执行策略拦截：powershell -ExecutionPolicy Bypass -File scripts\start-dev.ps1
+```
+
+手动启动：
+
+```bash
+# 后端 → http://localhost:8080
+cd backend && mvn spring-boot:run
+
+# 前端 → http://localhost:5173（/api/v1 已代理到 8080）
+cd frontend && npm install && npm run dev
+```
+
+纯前端调试（不连后端，走 MSW mock）：`VITE_ENABLE_MOCK=true npm run dev`。
+
+### 3. 使用
+
+1. 打开 http://localhost:5173 ，点「新建会话」并选择一个本地文件夹作为工作区
+2. 输入需求开始对话；模型需要改文件/执行命令时会展示工具卡片，Ask 权限下先由你批准
+3. 顶栏可切换模型/权限/推理等级；右上角进入设置中心、文件编辑器、工作区导出、会话统计
+
+## 常用配置
+
+配置集中在 `backend/src/main/resources/application.yml`，支持环境变量覆盖：
+
+| 环境变量 | 说明 |
+| --- | --- |
+| `DEEPSEEK_API_KEY` | 模型 API Key（也可在设置中心配置提供商） |
+| `DEEPSEEK_BASE_URL` | 接口地址，默认 `https://api.deepseek.com` |
+| `DEEPSEEK_MODEL` | 默认模型，默认 `deepseek-v4-flash` |
+| `HARNESS_ADDRESS` | 监听地址，默认 `127.0.0.1`（仅本机可访问） |
+| `HARNESS_TOKEN` | 本地访问令牌，设置后所有请求须带 `X-Harness-Token` |
+| `VITE_ENABLE_MOCK` | 前端启动时值为 `true` 则使用 mock 数据 |
+| `DEEPSEEK_HARNESS_DATA_DIR` | 桌面版数据目录（配置与后端日志）位置 |
+
+`harness.*` 下的安全项（Host/Origin 白名单、`file-roots` 编辑器目录白名单、MCP 允许的命令与主机）见 `HarnessProperties` 注释。
+
+## 桌面版
+
+```powershell
+.\scripts\package-desktop.ps1 -Mirror   # -Mirror 使用国内镜像下载 Electron
+```
+
+产物：`desktop/dist/DeepSeek Harness-0.1.0-setup.exe`。安装后首次启动会引导填写 MySQL 连接与 API Key（口令用系统级加密落盘），随后由应用拉起内置后端与本地 Web 服务（仅监听回环），MySQL 库表自动创建。
+
+## Linux 服务器部署
+
+```bash
+cd bash
+# 参考 install.sh 安装 MySQL/JDK17/Node/nginx 并导入 schema.sql
+dos2unix *.sh && ./start_backend.sh      # 启动后端（Java 17 环境自动探测）
+./start_front.sh && sudo ./sync_nginx.sh # 构建前端并同步到 Nginx
+./nginx_mod.sh                           # 写入 Nginx 配置（含 SSE 免缓冲）
+./stop.sh                                # 停止服务
+```
+
+> SSE 流式输出依赖反向代理关闭响应缓冲（`proxy_buffering off` + `gzip off`），`nginx_mod.sh` 已配置好；若自行改写 Nginx 配置，注意保留该 location 段。
+
+## 内置工具
+
+对话中模型可调用：`session_info`、`todo_write`、`list_files`、`read_file`、`search_files`、`glob_files`、`file_info`、`git_status`、`git_diff`、`git_log`、`security_scan`、`git_commit_check`、`builtin_workflow`、`recognize_image`、`edit_file`、`edit_lines`、`write_file`、`apply_patch`、`move_path`、`delete_path`、`create_directory`、`run_command`、`process_status`、`process_stop`、`unit_test`、`functional_test`。
+
+按会话权限下发：`只读` 仅给信息与只读类工具，`自动（Ask）` 下写类工具需审批，`禁止` 不下发任何工具。
+
+完整接口、事件与字段说明见 [docs/api.md](docs/api.md)。
+
+## 安全说明
+
+后端默认只监听回环地址，并对所有请求做 Host / Origin 白名单校验（防 DNS Rebinding 与 CSRF），设置 `HARNESS_TOKEN` 后还需携带访问令牌。文件与命令类工具均被限制在当前会话的工作区内。若要把服务暴露到局域网或公网，请自行评估并补齐鉴权，不要直接关闭这些校验。
+
+## 开发约定
+
+```bash
+mvn spotless:apply            # 后端格式化（validate 阶段会强制检查，务必先格式化）
+npm run lint && npm run format  # 前端
+.\scripts\format.ps1          # 一键格式化（后端 + 前端）
+```
+
+## License
+
+[Apache License 2.0](LICENSE)
