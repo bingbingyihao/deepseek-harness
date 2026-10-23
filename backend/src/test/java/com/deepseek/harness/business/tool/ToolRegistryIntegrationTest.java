@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.deepseek.harness.business.config.HarnessProperties;
+import com.deepseek.harness.business.service.MemoryService;
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -21,6 +22,7 @@ class ToolRegistryIntegrationTest {
     /** 模拟 Spring 注入的全部内置工具（新增工具务必在此登记）。 */
     private List<Tool> allBeans() {
         HarnessProperties properties = new HarnessProperties();
+        MemoryService memoryService = new MemoryService(null);
         return List.of(
                 new SessionInfoTool(null, null),
                 new TodoWriteTool(),
@@ -36,6 +38,8 @@ class ToolRegistryIntegrationTest {
                 new SecurityScanTool(),
                 new GitCommitCheckTool(properties),
                 new UnitTestTool(properties),
+                new MemorySaveTool(memoryService),
+                new MemorySearchTool(memoryService),
                 new FunctionalTestTool(properties),
                 new BuiltinWorkflowTool(),
                 new WriteFileTool(),
@@ -78,6 +82,10 @@ class ToolRegistryIntegrationTest {
         assertTrue(allNames.contains("unit_test"));
         assertTrue(allNames.contains("functional_test"));
         assertTrue(allNames.containsAll(readOnlyNames), "全部允许应包含只读能看到的一切");
+        // 记忆读写工具的权限归类：检索在只读权限即可用；写入属写类，必须走 Ask 审批
+        assertTrue(readOnlyNames.contains("memory_search"), "只读权限应可检索记忆");
+        assertTrue(!readOnlyNames.contains("memory_save"), "记忆写入属写类，不应在只读权限下发给模型");
+        assertTrue(allNames.contains("memory_save"));
     }
 
     private Set<String> names(ToolRegistry registry, String permission) {

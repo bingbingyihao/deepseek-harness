@@ -366,6 +366,133 @@ export const updateConfig = (patch) => {
   }
   return config
 }
+// ---------- 全局记忆（跨会话的用户长期偏好）----------
+// 与后端一致的约束：单条 500 字上限、常驻注入 1200 字符预算、按确认次数排序。
+const MEMORY_MAX_CONTENT_CHARS = 500
+const MEMORY_INJECT_BUDGET_CHARS = 1200
+
+const memoryCategoryLabel = (key) =>
+  ({ preference: '偏好', habit: '习惯', env: '环境', tool: '工具链' })[key] || '其他'
+
+export const memories = [
+  {
+    id: 'm1',
+    category: 'tool',
+    content: '前端包管理偏好使用 pnpm 而不是 npm',
+    hits: 4,
+    enabled: true,
+    sourceSessionId: 's1',
+    createdAt: iso(-2880),
+    updatedAt: iso(-120),
+    lastUsedAt: iso(-5),
+  },
+  {
+    id: 'm2',
+    category: 'preference',
+    content: '回复与代码注释使用中文，提交信息不加 emoji',
+    hits: 3,
+    enabled: true,
+    sourceSessionId: 's2',
+    createdAt: iso(-1440),
+    updatedAt: iso(-300),
+    lastUsedAt: iso(-5),
+  },
+  {
+    id: 'm3',
+    category: 'habit',
+    content: '改动后端后习惯先跑一遍单元测试再提交',
+    hits: 2,
+    enabled: true,
+    sourceSessionId: 's3',
+    createdAt: iso(-720),
+    updatedAt: iso(-360),
+    lastUsedAt: null,
+  },
+  {
+    id: 'm4',
+    category: 'env',
+    content: '本地 MySQL 端口为 3306，库名固定 deepseek_harness',
+    hits: 1,
+    enabled: false,
+    sourceSessionId: null,
+    createdAt: iso(-200),
+    updatedAt: iso(-200),
+    lastUsedAt: null,
+  },
+]
+
+const toMemoryVO = (m) => ({ ...m, categoryLabel: memoryCategoryLabel(m.category) })
+
+export const getMemories = () => memories.map(toMemoryVO)
+
+export const getMemoryStats = () => {
+  const enabled = memories.filter((m) => m.enabled)
+  const injected = enabled.reduce((sum, m) => sum + m.content.length + 8, 0)
+  return {
+    total: memories.length,
+    enabled: enabled.length,
+    injectedChars: Math.min(injected, MEMORY_INJECT_BUDGET_CHARS),
+    injectBudgetChars: MEMORY_INJECT_BUDGET_CHARS,
+    maxContentChars: MEMORY_MAX_CONTENT_CHARS,
+  }
+}
+
+export const createMemory = ({ content, category }) => {
+  const text = (content || '').trim()
+  if (!text) throw new Error('记忆内容不能为空')
+  if (text.length > MEMORY_MAX_CONTENT_CHARS) {
+    throw new Error(`单条记忆不能超过 ${MEMORY_MAX_CONTENT_CHARS} 字`)
+  }
+  // 归一化后去重：与后端「重复则累加 hits」语义一致
+  const dup = memories.find((m) => m.content === text)
+  if (dup) {
+    dup.hits += 1
+    dup.updatedAt = iso()
+    return toMemoryVO(dup)
+  }
+  const row = {
+    id: nextId('m'),
+    category: category || 'habit',
+    content: text,
+    hits: 1,
+    enabled: true,
+    sourceSessionId: null,
+    createdAt: iso(),
+    updatedAt: iso(),
+    lastUsedAt: null,
+  }
+  memories.push(row)
+  return toMemoryVO(row)
+}
+
+export const updateMemory = (id, patch) => {
+  const row = memories.find((m) => m.id === id)
+  if (!row) throw new Error('记忆不存在')
+  if (patch.content !== undefined) {
+    const text = String(patch.content).trim()
+    if (!text) throw new Error('记忆内容不能为空')
+    if (text.length > MEMORY_MAX_CONTENT_CHARS) {
+      throw new Error(`单条记忆不能超过 ${MEMORY_MAX_CONTENT_CHARS} 字`)
+    }
+    row.content = text
+  }
+  if (patch.category !== undefined) row.category = patch.category
+  if (patch.enabled !== undefined) row.enabled = !!patch.enabled
+  row.updatedAt = iso()
+  return toMemoryVO(row)
+}
+
+export const deleteMemory = (id) => {
+  const idx = memories.findIndex((m) => m.id === id)
+  if (idx < 0) throw new Error('记忆不存在')
+  memories.splice(idx, 1)
+}
+
+export const clearMemories = () => {
+  const deleted = memories.length
+  memories.splice(0, memories.length)
+  return { deleted }
+}
 
 // ---------- 变更方法 ----------
 let idCounter = 100

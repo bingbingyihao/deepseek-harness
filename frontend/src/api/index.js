@@ -149,6 +149,15 @@ export const api = {
   getVision: () => request('/settings/vision'),
   getVisionPresets: () => request('/settings/vision/presets'),
   saveVision: (data) => request('/settings/vision', { method: 'PUT', body: JSON.stringify(data) }),
+  // ---- 设置-全局记忆（跨会话的用户长期偏好） ----
+  getMemories: () => request('/settings/memories'),
+  getMemoryStats: () => request('/settings/memories/stats'),
+  createMemory: (data) =>
+    request('/settings/memories', { method: 'POST', body: JSON.stringify(data) }),
+  updateMemory: (id, data) =>
+    request(`/settings/memories/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
+  deleteMemory: (id) => request(`/settings/memories/${id}`, { method: 'DELETE' }),
+  clearMemories: () => request('/settings/memories', { method: 'DELETE' }),
   // 测试识别：用当前保存的配置识别一个已上传附件（key 为上传附件接口返回的 key）
   testVision: (key, prompt) =>
     request('/settings/vision/test', { method: 'POST', body: JSON.stringify({ key, prompt }) }),

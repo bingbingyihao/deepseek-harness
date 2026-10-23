@@ -142,3 +142,28 @@ CREATE TABLE IF NOT EXISTS object_storage (
     enabled     TINYINT      NOT NULL DEFAULT 0 COMMENT '是否启用：1 是 / 0 否',
     PRIMARY KEY (id)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='对象存储配置表';
+-- 全局记忆表（设置-记忆：跨会话的长期用户偏好，由模型经 memory_save 写入 + 人工可修正）
+--
+-- 为什么独立成表而不并入 app_config：app_config 是「低频人工写入的单行短枚举配置」，
+-- 记忆是「高频自动写入的列表数据」。共用一行时，ConfigService.update 的
+-- 「读出整行 → 改字段 → updateById 整行回写」会把期间新写入的记忆一起覆盖掉。
+--
+-- content_hash = 内容归一化（折叠空白 + 转小写）后的 SHA-256，配合 uk_scope_hash 实现
+-- 「重复出现则累加 hits」而不是新增重复行。单用户场景 scope 固定 'default'：它只用于
+-- 隔离去重范围，不参与任何逻辑分支。
+CREATE TABLE IF NOT EXISTS agent_memory (
+    id                BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
+    scope             VARCHAR(64)  NOT NULL DEFAULT 'default' COMMENT '归属范围（单用户固定 default）',
+    category          VARCHAR(32)  NOT NULL DEFAULT 'habit' COMMENT '分类：preference 偏好 / habit 习惯 / env 环境约定 / tool 工具链',
+    content           VARCHAR(500) NOT NULL COMMENT '记忆内容（一句可读的偏好；刻意不用 TEXT，避免退化成第二份聊天记录）',
+    content_hash      CHAR(64)     NOT NULL COMMENT '归一化后 SHA-256（折叠空白+转小写），用于去重',
+    hits              INT          NOT NULL DEFAULT 1 COMMENT '被重复记录/确认的次数（页面展示与注入排序依据）',
+    enabled           TINYINT      NOT NULL DEFAULT 1 COMMENT '是否参与注入：1 是 / 0 否',
+    source_session_id BIGINT       NULL COMMENT '首次来源会话 id（页面可跳转核查）',
+    created_at        DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    updated_at        DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    last_used_at      DATETIME     NULL COMMENT '最近一次注入到上下文的时间',
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_scope_hash (scope, content_hash),
+    KEY idx_enabled (enabled, hits)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='全局记忆表';

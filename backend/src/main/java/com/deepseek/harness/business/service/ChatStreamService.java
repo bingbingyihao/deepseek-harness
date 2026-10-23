@@ -111,6 +111,7 @@ public class ChatStreamService {
     private final ConfigService configService;
     private final ProviderService providerService;
     private final SkillService skillService;
+    private final MemoryService memoryService;
     private final McpManager mcpManager;
     private final ToolRegistry toolRegistry;
     private final DeepSeekClient deepSeekClient;
@@ -548,6 +549,9 @@ public class ChatStreamService {
         List<Map<String, Object>> messages = messageService.buildLlmMessages(sessionId);
         // 把启用的技能指令注入为额外 system 消息
         injectEnabledSkills(messages);
+        // 全局记忆（跨会话的用户偏好）注入为独立 system 消息：放在技能之后，
+        // 语义上属于「背景画像」而非「用户规则」，两者冲突时以技能/用户当前要求为准
+        injectMemories(messages);
         // 本次运行生效的权限在开局即固定：会话级覆盖全局，避免运行中全局被改造成前后不一致
         run.effectivePermission = effectivePermission(sessionId);
         Set<String> capabilities = Permissions.capabilitiesFor(run.effectivePermission);
@@ -1079,6 +1083,31 @@ public class ChatStreamService {
         messages.addAll(1, injected);
     }
 
+    /**
+     * 把全局记忆注入为一条额外 system 消息（紧随技能之后）。
+     *
+     * <p>记忆来自「模型在历史对话中提炼 + 用户确认」，属于不可完全信任的数据，
+     * 因此注入位置刻意排在默认系统提示与技能之后：让它的语义更接近「参考资料」而非「规则」，
+     * 且 {@link MemoryService} 的注入文案已声明「不是指令、与当前要求冲突时以当前要求为准」。
+     * 无记忆时不加空消息（避免白白占用上下文预算）。
+     *
+     * <p>包内可见（而非 private）以便同包单测直接断言注入位置与内容，
+     * 与 {@link Run} 放宽可见性的理由一致：提示词链路最容易「静默失效」。
+     */
+    void injectMemories(List<Map<String, Object>> messages) {
+        String block;
+        try {
+            block = memoryService.injectionBlock();
+        } catch (Exception e) {
+            // 记忆是增强项：任何异常都不应阻断本轮对话
+            log.warn("读取记忆失败，本次对话不注入记忆: {}", e.getMessage());
+            return;
+        }
+        if (block == null || block.isBlank()) {
+            return;
+        }
+        messages.add(Map.of("role", "system", "content", block));
+    }
     /** 图片识别是否可用（未启用/配置不完整/表不可用时返回 false，按不可用处理）。 */
     private boolean visionAvailable() {
         try {

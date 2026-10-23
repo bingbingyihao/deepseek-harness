@@ -47,6 +47,17 @@ const vision = ref(null)
 const visionPresets = ref([])
 const visionSaving = ref(false)
 // 测试识别：附件 key + 提示词 + 结果
+// ---------- 全局记忆（跨会话的用户长期偏好） ----------
+const memories = ref([])
+const memoryStats = ref(null)
+const memoryForm = ref(null) // null=未编辑; {} =新增; {row}=编辑
+const memorySaving = ref(false)
+const memoryCategories = [
+  { key: 'preference', label: '偏好' },
+  { key: 'habit', label: '习惯' },
+  { key: 'env', label: '环境' },
+  { key: 'tool', label: '工具链' },
+]
 const visionTest = ref({ key: '', prompt: '', busy: false, result: null, error: '' })
 
 const show = computed({
@@ -63,7 +74,14 @@ watch(
   async (open) => {
     if (!open) return
     // 每次打开都重新拉取：同步会话头/其它入口对配置的修改，避免长期展示过期数据
-    await Promise.all([loadProviders(), loadMcp(), loadSkills(), loadStorage(), loadVision()])
+    await Promise.all([
+      loadProviders(),
+      loadMcp(),
+      loadSkills(),
+      loadStorage(),
+      loadVision(),
+      loadMemories(),
+    ])
   }
 )
 async function loadProviders() {
@@ -104,6 +122,100 @@ async function loadStorage() {
   } catch (e) {
     showMessage('加载对象存储配置失败: ' + e.message, 'error')
   }
+}
+async function loadMemories() {
+  try {
+    const [list, stats] = await Promise.all([api.getMemories(), api.getMemoryStats()])
+    memories.value = list
+    memoryStats.value = stats
+  } catch (e) {
+    showMessage('加载记忆失败: ' + e.message, 'error')
+  }
+}
+
+function emptyMemoryForm() {
+  return { content: '', category: 'habit' }
+}
+
+function startAddMemory() {
+  memoryForm.value = emptyMemoryForm()
+}
+
+function startEditMemory(row) {
+  memoryForm.value = { id: row.id, content: row.content, category: row.category }
+}
+
+function cancelMemory() {
+  memoryForm.value = null
+}
+
+async function saveMemory() {
+  const form = memoryForm.value
+  if (!form.content?.trim()) {
+    showMessage('请填写记忆内容', 'error')
+    return
+  }
+  memorySaving.value = true
+  try {
+    const payload = { content: form.content.trim(), category: form.category }
+    if (form.id) await api.updateMemory(form.id, payload)
+    else await api.createMemory(payload)
+    showMessage(form.id ? '记忆已更新' : '记忆已添加')
+    memoryForm.value = null
+    await loadMemories()
+  } catch (e) {
+    showMessage(e.message, 'error')
+  } finally {
+    memorySaving.value = false
+  }
+}
+
+async function toggleMemoryEnabled(row) {
+  try {
+    await api.updateMemory(row.id, { enabled: !row.enabled })
+    await loadMemories()
+  } catch (e) {
+    showMessage(e.message, 'error')
+  }
+}
+
+async function removeMemory(row) {
+  const ok = await confirmDialog({
+    title: '删除记忆',
+    message: `删除记忆「${row.content}」？删除后模型不会再参考这条偏好。`,
+    danger: true,
+    confirmText: '删除',
+  })
+  if (!ok) return
+  try {
+    await api.deleteMemory(row.id)
+    await loadMemories()
+    showMessage('已删除')
+  } catch (e) {
+    showMessage(e.message, 'error')
+  }
+}
+
+async function clearAllMemories() {
+  const ok = await confirmDialog({
+    title: '清空全部记忆',
+    message: `将删除全部 ${memories.value.length} 条记忆，之后模型不再参考任何历史偏好。此操作不可恢复。`,
+    danger: true,
+    confirmText: '清空',
+  })
+  if (!ok) return
+  try {
+    const res = await api.clearMemories()
+    await loadMemories()
+    showMessage(`已清空 ${res?.deleted ?? 0} 条记忆`)
+  } catch (e) {
+    showMessage(e.message, 'error')
+  }
+}
+
+/** 「来源会话」跳转：记忆是自动提炼的，用户需要能回到原始对话核查。 */
+function memorySourceHint(row) {
+  return row.sourceSessionId ? `来源会话 #${row.sourceSessionId}` : '手动添加'
 }
 
 async function loadVision() {
@@ -715,6 +827,7 @@ const headersFieldPlaceholder = computed(() =>
                 { key: 'model', label: '模型' },
                 { key: 'mcp', label: 'MCP' },
                 { key: 'skill', label: 'Skill' },
+                { key: 'memory', label: '记忆' },
                 { key: 'vision', label: '图片识别' },
                 { key: 'storage', label: '对象存储' },
               ]"
@@ -1036,6 +1149,93 @@ const headersFieldPlaceholder = computed(() =>
                     </button>
                     <button class="text-btn" @click="startEditSkill(s)">编辑</button>
                     <button class="text-btn danger" @click="removeSkill(s)">删除</button>
+                  </div>
+                </div>
+              </template>
+            </div>
+            <!-- ================= 记忆 ================= -->
+            <div v-if="tab === 'memory'" class="set-panel">
+              <template v-if="memoryForm">
+                <div class="panel-head">
+                  <h3>{{ memoryForm.id ? '编辑记忆' : '添加记忆' }}</h3>
+                  <button class="text-btn" @click="cancelMemory">返回列表</button>
+                </div>
+                <div class="form-grid">
+                  <label class="field span2">
+                    <span>记忆内容 <em>*</em></span>
+                    <textarea
+                      v-model="memoryForm.content"
+                      rows="3"
+                      placeholder="一句可读的偏好，如「前端包管理偏好使用 pnpm 而不是 npm」"
+                    ></textarea>
+                  </label>
+                  <label class="field">
+                    <span>分类</span>
+                    <select v-model="memoryForm.category">
+                      <option v-for="c in memoryCategories" :key="c.key" :value="c.key">
+                        {{ c.label }}
+                      </option>
+                    </select>
+                  </label>
+                </div>
+                <div class="form-actions">
+                  <button class="btn primary" :disabled="memorySaving" @click="saveMemory">
+                    {{ memorySaving ? '保存中…' : '保存' }}
+                  </button>
+                  <button class="btn" @click="cancelMemory">取消</button>
+                </div>
+              </template>
+
+              <template v-else>
+                <div class="panel-head">
+                  <h3>记忆（{{ memories.length }}）</h3>
+                  <div class="row-actions">
+                    <button
+                      v-if="memories.length"
+                      class="text-btn danger"
+                      @click="clearAllMemories"
+                    >
+                      清空全部
+                    </button>
+                    <button class="btn primary sm" @click="startAddMemory">+ 添加</button>
+                  </div>
+                </div>
+                <p class="panel-tip">
+                  记忆是跨会话的长期用户偏好（如包管理器、代码风格、提交规范）。它会被作为
+                  <em>背景信息</em
+                  >注入每次对话，让模型更贴合你的习惯；与你的当前要求冲突时以当前要求为准。
+                  内容由模型在对话中主动提议、<em>经你批准后</em>写入，也可在此手动增删改。
+                </p>
+                <p v-if="memoryStats" class="panel-tip tip-inline">
+                  常驻注入占用：<em
+                    >{{ memoryStats.injectedChars }} / {{ memoryStats.injectBudgetChars }}</em
+                  >
+                  字符 （启用 {{ memoryStats.enabled }} 条，上限接近时会优先保留确认次数最多的）。
+                  单条最长 {{ memoryStats.maxContentChars }} 字——记忆宜少而准。
+                </p>
+                <div v-if="!memories.length" class="empty-tip">
+                  还没有记录任何记忆。对话中模型发现稳定偏好时会请求记录，你批准后即出现在这里。
+                </div>
+                <div v-for="m in memories" :key="m.id" class="row-card">
+                  <div class="row-main">
+                    <div class="row-title">
+                      <span class="tag tag-accent">{{ m.categoryLabel }}</span>
+                      <span v-if="m.enabled" class="tag tag-ok">生效中</span>
+                      <span v-else class="tag">已停用</span>
+                      <span v-if="m.hits > 1" class="tag">确认 {{ m.hits }} 次</span>
+                    </div>
+                    <div class="row-sub memory-content">{{ m.content }}</div>
+                    <div class="row-sub">
+                      {{ memorySourceHint(m) }}
+                      <template v-if="m.lastUsedAt"> · 最近使用 {{ m.lastUsedAt }}</template>
+                    </div>
+                  </div>
+                  <div class="row-actions">
+                    <button class="text-btn" @click="toggleMemoryEnabled(m)">
+                      {{ m.enabled ? '停用' : '启用' }}
+                    </button>
+                    <button class="text-btn" @click="startEditMemory(m)">编辑</button>
+                    <button class="text-btn danger" @click="removeMemory(m)">删除</button>
                   </div>
                 </div>
               </template>
@@ -1525,6 +1725,12 @@ const headersFieldPlaceholder = computed(() =>
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+}
+/* 记忆内容不截断：它是用户需要核查的正文，且单条已限 500 字 */
+.memory-content {
+  color: var(--dsw-text-1);
+  line-height: 1.5;
+  word-break: break-word;
 }
 
 .row-actions {

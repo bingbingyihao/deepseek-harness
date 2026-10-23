@@ -299,4 +299,51 @@ export const handlers = [
     const body = await request.json().catch(() => ({}))
     return ok(db.updateConfig(body))
   }),
+
+  // ---------- 设置-全局记忆 ----------
+  http.get(`${BASE}/settings/memories`, async () => {
+    await delay(120)
+    return ok(db.getMemories())
+  }),
+
+  http.get(`${BASE}/settings/memories/stats`, async () => {
+    await delay(80)
+    return ok(db.getMemoryStats())
+  }),
+
+  http.post(`${BASE}/settings/memories`, async ({ request }) => {
+    await delay(150)
+    const body = await request.json().catch(() => ({}))
+    try {
+      return ok(db.createMemory(body))
+    } catch (e) {
+      return fail(e.message, 400)
+    }
+  }),
+
+  http.patch(`${BASE}/settings/memories/:id`, async ({ params, request }) => {
+    await delay(150)
+    const body = await request.json().catch(() => ({}))
+    try {
+      return ok(db.updateMemory(params.id, body))
+    } catch (e) {
+      return fail(e.message, 400)
+    }
+  }),
+
+  http.delete(`${BASE}/settings/memories/:id`, async ({ params }) => {
+    await delay(150)
+    try {
+      db.deleteMemory(params.id)
+      return ok(null)
+    } catch (e) {
+      return fail(e.message, 404)
+    }
+  }),
+
+  // 清空全部记忆（路径不含 id，与上面的单条删除区分）
+  http.delete(`${BASE}/settings/memories`, async () => {
+    await delay(200)
+    return ok(db.clearMemories())
+  }),
 ]

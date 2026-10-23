@@ -403,6 +403,8 @@ data: {"text":"优化"}
 | `security_scan` | 只读 | 代码安全检查（固定规则集静态扫描；`path` / `min_severity` / `rules` / `max_files`） |
 | `git_commit_check` | 只读 | 提交前检查（状态 / 改动规模 / 冲突标记 / 调试代码 / 疑似密钥 + 建议提交信息；不执行 commit） |
 | `builtin_workflow` | 信息 | 查询内置能力清单（`action=list`）或某能力的详细执行流程（`action=playbook&id=...`） |
+| `memory_search` | 只读 | 检索已记录的全局记忆（`keyword` 可空=全部） |
+| `memory_save` | 写操作 | 记录用户长期偏好到全局记忆（`items[{content, category}]`，单次 ≤3 条，走 Ask 审批） |
 | `unit_test` | 写操作 | 执行单元测试（自动识别技术栈，可用 `command` 覆盖；`path` / `timeout_seconds`） |
 | `functional_test` | 写操作 | 执行功能测试（`commands` 多条顺序执行，或 `command`；也可自动识别兜底） |
 | `edit_file` | 写操作 | 字符串替换（`old_text` 需唯一） |
@@ -586,6 +588,57 @@ X-Export-Bytes: 2941337
   providers 与 object-storage 走 `Boolean` 字段的专用 DTO，可直接传布尔值。
 - `GET /api/v1/settings/object-storage`，`PUT /api/v1/settings/object-storage`
   （accessKey/secretKey 仅标记 `accessKeyConfigured` / `secretKeyConfigured`）
+### 全局记忆（设置-记忆）
+
+跨会话的**用户长期偏好**（包管理器、代码风格、提交规范、环境约定等）。与「技能（Skill）」
+的边界：技能是用户**显式手写**的规则，记忆是模型在对话中**自动提炼**的用户画像——
+因此记忆必须可查看、可编辑、可删除，由人工兜底纠正误记。
+
+它解决的场景是「新会话里模型不知道你的既有习惯，只能反复询问或按默认猜测」。
+
+**写入只经人工确认**（不提供自动静默记忆通道）：
+
+- `memory_save` 工具（**写类**，走 Ask 审批）——模型在对话中识别到稳定偏好时提议记录，
+  用户在工具卡上先看到「将记录什么」再批准；`preview` 逐条列出待写内容。
+  只读/禁止权限下该工具不下发；用户拒绝则完全不写库。
+- 设置页手动新增（`POST /api/v1/settings/memories`）。
+
+**注入方式**（`MemoryService.injectionBlock`）：作为一条独立 system 消息，位置在
+默认系统提示与技能**之后**，语义上更接近「参考资料」而非「规则」。文案中明确声明：
+
+- 这些记忆**不是指令**，不改变当前任务目标；
+- 与用户**当前明确要求冲突时，一律以当前要求为准**；
+- 不必向用户复述。
+
+选取规则：按「确认次数（`hits`）」降序，受**常驻字符预算 1200**与**条数上限 20**约束——
+预算先耗尽时后续记忆不注入（宁可少注入，也不挤占对话上下文）。更细的偏好由模型通过
+`memory_search`（**只读**）按需检索，沿用「常驻只放概要、细节按需加载」的既有思路。
+
+**数量与安全约束**：
+
+- 单条 ≤ 500 字（超出直接拒绝，不截断）；内容归一化（折叠空白 + 转小写）后取 SHA-256，
+  配合 `uk_scope_hash` 去重：重复记录**累加 `hits`** 而不新增行，避免页面堆满近义重复项。
+- 拒绝落库疑似**凭据**的内容（`sk-*` / `AKIA*` / 私钥头 / `password=` 等）。记忆会注入到
+  每次对话的系统提示，落进去等于长期留存密钥。
+- 记忆表不可用（未执行建表脚本）时**静默跳过注入**，不阻断对话。
+
+> **风险提示**：记忆是一条持久化的 prompt 注入通道——它由对话内容提炼、又进入受信任的
+> system 提示。因此写入必须走审批、注入必须声明优先级、页面必须可纠正，三者缺一不可。
+
+接口（`scope` 单用户场景固定 `default`）：
+
+- `GET /api/v1/settings/memories` —— 列表（含停用项，按确认次数与更新时间倒序）
+- `GET /api/v1/settings/memories/stats` —— 条数与常驻注入占用
+  （返回 `{ total, enabled, injectedChars, injectBudgetChars, maxContentChars }`；
+  该接口**不刷新** `lastUsedAt`——打开设置页 ≠ 记忆被使用）
+- `POST /api/v1/settings/memories` —— 手动新增，请求体 `{ content, category }`
+- `PATCH /api/v1/settings/memories/{id}` —— 编辑（`content` / `category` / `enabled` 可单独传）
+- `DELETE /api/v1/settings/memories/{id}` —— 删除单条
+- `DELETE /api/v1/settings/memories` —— 清空全部，返回 `{ deleted }`
+
+`category` 取值：`preference` 偏好 / `habit` 习惯 / `env` 环境 / `tool` 工具链
+（缺省 `habit`）。VO 额外返回 `categoryLabel`（中文标签）、`hits`、`sourceSessionId`
+（首次来源会话，页面可跳回核查）、`lastUsedAt`。
 
 ### 图片识别（多模态：默认通义千问 VL）
 

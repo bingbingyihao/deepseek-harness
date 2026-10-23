@@ -1,5 +1,6 @@
 package com.deepseek.harness.business.controller;
 
+import com.deepseek.harness.business.pojo.dto.MemorySaveDTO;
 import com.deepseek.harness.business.pojo.dto.ObjectStorageSaveDTO;
 import com.deepseek.harness.business.pojo.dto.ProviderSaveDTO;
 import com.deepseek.harness.business.pojo.dto.VisionSaveDTO;
@@ -7,11 +8,13 @@ import com.deepseek.harness.business.pojo.dto.VisionTestDTO;
 import com.deepseek.harness.business.pojo.entity.McpServer;
 import com.deepseek.harness.business.pojo.entity.Skill;
 import com.deepseek.harness.business.pojo.vo.McpServerVO;
+import com.deepseek.harness.business.pojo.vo.MemoryVO;
 import com.deepseek.harness.business.pojo.vo.ObjectStorageVO;
 import com.deepseek.harness.business.pojo.vo.ProviderVO;
 import com.deepseek.harness.business.pojo.vo.VisionConfigVO;
 import com.deepseek.harness.business.service.ImageRecognitionService;
 import com.deepseek.harness.business.service.McpServerService;
+import com.deepseek.harness.business.service.MemoryService;
 import com.deepseek.harness.business.service.ObjectStorageService;
 import com.deepseek.harness.business.service.ProviderService;
 import com.deepseek.harness.business.service.SkillService;
@@ -48,6 +51,7 @@ public class SettingsController {
     private final ObjectStorageService objectStorageService;
     private final VisionConfigService visionConfigService;
     private final ImageRecognitionService imageRecognitionService;
+    private final MemoryService memoryService;
 
     // ---- 模型提供商 ----
 
@@ -130,6 +134,44 @@ public class SettingsController {
     public ApiResult<Void> deleteSkill(@PathVariable Long id) {
         skillService.delete(id);
         return ApiResult.ok();
+    }
+    // ---- 全局记忆 ----
+
+    /** 记忆列表（含停用项；按确认次数与更新时间倒序）。 */
+    @GetMapping("/memories")
+    public ApiResult<List<MemoryVO>> memories() {
+        return ApiResult.ok(memoryService.list().stream().map(MemoryVO::of).toList());
+    }
+
+    /** 记忆统计：条数与常驻注入占用（页面头部展示）。 */
+    @GetMapping("/memories/stats")
+    public ApiResult<Map<String, Object>> memoryStats() {
+        return ApiResult.ok(memoryService.stats());
+    }
+
+    /** 手动新增记忆（与模型写入共用同一套去重与敏感信息校验）。 */
+    @PostMapping("/memories")
+    public ApiResult<MemoryVO> createMemory(@RequestBody MemorySaveDTO dto) {
+        return ApiResult.ok(MemoryVO.of(memoryService.create(dto.getContent(), dto.getCategory())));
+    }
+
+    /** 编辑记忆（内容/分类/启用状态可单独更新）。 */
+    @PatchMapping("/memories/{id}")
+    public ApiResult<MemoryVO> updateMemory(@PathVariable Long id, @RequestBody MemorySaveDTO dto) {
+        return ApiResult.ok(
+                MemoryVO.of(memoryService.update(id, dto.getContent(), dto.getCategory(), dto.getEnabled())));
+    }
+
+    @DeleteMapping("/memories/{id}")
+    public ApiResult<Void> deleteMemory(@PathVariable Long id) {
+        memoryService.delete(id);
+        return ApiResult.ok();
+    }
+
+    /** 清空全部记忆（返回删除条数）。 */
+    @DeleteMapping("/memories")
+    public ApiResult<Map<String, Object>> clearMemories() {
+        return ApiResult.ok(Map.of("deleted", memoryService.clear()));
     }
 
     // ---- 对象存储 ----
