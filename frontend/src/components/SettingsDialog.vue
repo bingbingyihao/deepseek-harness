@@ -1366,7 +1366,6 @@ const headersFieldPlaceholder = computed(() =>
                   </label>
                   <label class="field span2">
                     <span>公开访问前缀（可选）</span>
-                    <span>公开访问前缀（可选）</span>
                     <input
                       v-model="storage.publicBase"
                       placeholder="如 https://cdn.example.com（Bucket 须公开读）"
