@@ -61,7 +61,8 @@ class ChatStreamServiceToolPermissionTest {
                 registry,
                 null,
                 null,
-                objectMapper);
+                objectMapper,
+                null);
     }
 
     private DeepSeekClient.ToolCallRef call(String name) {
@@ -147,7 +148,7 @@ class ChatStreamServiceToolPermissionTest {
         when(mcpManager.isMcpTool(anyString())).thenReturn(true);
         ToolRegistry registry = new ToolRegistry(List.of());
         ChatStreamService service = new ChatStreamService(
-                null, null, null, null, null, null, null, mcpManager, registry, null, null, objectMapper);
+                null, null, null, null, null, null, null, mcpManager, registry, null, null, objectMapper, null);
 
         ToolResult result = service.executeTool(
                 runWithPermission(Permissions.READ_ONLY), call("mcp__1__doThing"), new ToolContext(null, 1L, null));
@@ -164,7 +165,7 @@ class ChatStreamServiceToolPermissionTest {
         when(mcpManager.callTool(anyString(), any())).thenReturn("mcp 结果");
         ToolRegistry registry = new ToolRegistry(List.of());
         ChatStreamService service = new ChatStreamService(
-                null, null, null, null, null, null, null, mcpManager, registry, null, null, objectMapper);
+                null, null, null, null, null, null, null, mcpManager, registry, null, null, objectMapper, null);
 
         ToolResult result = service.executeTool(
                 runWithPermission(Permissions.ALLOW_ALL), call("mcp__1__doThing"), new ToolContext(null, 1L, null));

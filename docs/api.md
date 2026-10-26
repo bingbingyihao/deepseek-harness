@@ -409,7 +409,7 @@ data: {"text":"优化"}
 | `functional_test` | 写操作 | 执行功能测试（`commands` 多条顺序执行，或 `command`；也可自动识别兜底） |
 | `edit_file` | 写操作 | 字符串替换（`old_text` 需唯一） |
 | `edit_lines` | 写操作 | 按行号编辑（1-based 闭区间；replace / delete / insert_before / insert_after） |
-| `write_file` | 写操作 | 创建或覆盖文件（默认 `overwrite=false`） |
+| `write_file` | 写操作 | 创建 / 覆盖 / 追加文件（`append=true` 分段追加；默认 `overwrite=false`） |
 | `apply_patch` | 写操作 | 一次提交多处编辑，全有或全无 |
 | `move_path` | 写操作 | 移动 / 重命名文件或目录 |
 | `delete_path` | 写操作 | 删除文件或目录（非空目录需 `recursive=true`） |
@@ -427,6 +427,30 @@ data: {"text":"优化"}
 > 由各工具以只读方式生成（`Tool.preview`），用户可在批准前看清将发生的改动；
 > 生成失败或该工具未实现时该字段缺省，不影响审批流程。
 文件/命令类工具的根目录取当前会话所属工作区的 `path`；未绑定路径时文件操作会返回错误。
+
+### 大内容与落库可靠性
+
+对话历史落在 MySQL 的 `chat_message` 表里，其中 `content` / `reasoning` / `tools` /
+`tool_calls` / `stats` / `deliverables` 都是长文本列。历史上的一个真实故障是：
+模型用 `write_file` 写大文件时，工具参数（含整份文件内容）与工具结果会原样进入这些列，
+越过 `TEXT`(64KB) 上限让整条 `insert` 失败，异常又顺着工具调用循环冒泡，
+导致**整轮对话中断**——用户看到的就是「工具调用到一半莫名中断」。
+
+现在有三层防护：
+
+1. **提示模型分段写**：系统提示要求单次 `write_file` 的 `content` 控制在约 32KB 以内，
+   超出部分用 `write_file(append=true)` 逐段追加；读取大文件用 `read_file` 的 `offset`/`limit` 分批读。
+2. **落库前按列容量截断**：`MessageColumnLimits` 启动后从 `information_schema` 读出各列真实类型，
+   按类型换算字节上限（`TEXT`=64KB、`MEDIUMTEXT`=16MB，并留安全余量），
+   落库前统一截断。旧库未迁移也能安全运行，不再因超长而整条失败。
+   注意判定按 **UTF-8 字节**而非字符数（中文 1 字 = 3 字节，按字符判断会漏判 3 倍）。
+3. **落库失败不再中断本轮**：瞬时故障（死锁 / 锁等待超时 / 连接重置）自动退避重试；
+   确定性故障（字段超长等）重试无意义，改为**降级 + 提示**：跳过该条过程记录、
+   照常执行工具与回传结果，并通过 `notice` 事件告知用户，本轮仍以 `done` 正常收尾。
+   工具结果过长时在源头截断并附上「改用分段方式」的引导，让模型自行换一种操作方式重试。
+
+> 历史库建议执行 `backend/doc/schema.sql` 末尾的迁移语句，把 `tool_calls` / `stats` /
+> `deliverables` 从 `TEXT` 升级为 `MEDIUMTEXT`（幂等）。不执行也能工作，只是长内容会被截断存储。
 
 ### 内置工程能力（安全检查 / 测试 / 提交检查 / 优化 / 修复）
 

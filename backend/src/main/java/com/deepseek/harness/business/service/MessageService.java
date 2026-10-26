@@ -1,11 +1,13 @@
 package com.deepseek.harness.business.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.deepseek.harness.business.dao.MessageColumnLimits;
 import com.deepseek.harness.business.dao.MessageMapper;
 import com.deepseek.harness.business.pojo.entity.ChatMessage;
 import com.deepseek.harness.business.pojo.vo.ContextVO;
 import com.deepseek.harness.business.pojo.vo.MessageVO;
 import com.deepseek.harness.business.tool.BuiltinWorkflows;
+import com.deepseek.harness.common.DbRetry;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -25,6 +27,19 @@ public class MessageService {
     /** 模型调用时注入的系统提示。 */
     private static final String SYSTEM_PROMPT =
             "你是 DeepSeek Harness 的编程助手，擅长解答编程问题、分析代码与给出可执行方案。" + "回答使用中文，条理清晰，必要时给出代码示例与 markdown 结构。";
+
+    /**
+     * 大内容写入约定：随系统提示注入，约束模型不要在一次工具调用里塞入超长内容。
+     *
+     * <p>为什么必须写进提示：单次调用塞入几十 KB 内容会同时推高「模型输出长度、工具调用记录落库体积、
+     * SSE 事件体积」三处开销，任一超限都会让这一轮变得脆弱（历史上表现为工具调用中途中断）。
+     * 工具侧已做了截断与分段提示等兜底（见 WriteFileTool），但让模型从源头上就分批写，
+     * 比事后截断更省 token、也不丢内容。
+     */
+    private static final String LARGE_CONTENT_PROMPT = "写大文件时请分段写入：先用 write_file 写入第一段，之后用 write_file(append=true) 逐段追加"
+            + "（单次 content 建议不超过 32KB）。不要在一次工具调用里塞入整份大文件内容——"
+            + "单次内容过长会导致调用失败或本轮中断。"
+            + "读取大文件时同样分段：用 read_file 的 offset/limit 分批读，不要一次读整个大文件。";
 
     /**
      * 系统提示中紧随其后的「内置能力清单」，内容由 {@link BuiltinWorkflows} 统一维护。
@@ -58,6 +73,12 @@ public class MessageService {
     private final MessageMapper messageMapper;
     private final ObjectMapper objectMapper;
     private final ProviderService providerService;
+    private final MessageColumnLimits columnLimits;
+
+    /** 落库重试次数与首次退避毫秒数：只针对瞬时故障（死锁/连接重置），确定性故障立即降级。 */
+    private static final int DB_RETRY_ATTEMPTS = 3;
+
+    private static final long DB_RETRY_BASE_DELAY_MS = 120L;
 
     /**
      * 会话消息列表（按发送顺序）。过程式展示下除 user / 最终 assistant 外，
@@ -99,6 +120,14 @@ public class MessageService {
     /**
      * 保存一条消息并返回回填主键后的实体。
      *
+     * <p>落库前会把各字段截断到「列的真实容量」内（见 {@link MessageColumnLimits}），
+     * 并对瞬时故障退避重试。这两件事放在这里而不是调用方，是因为 save 是消息落库的唯一入口：
+     * 只要有一个调用点漏做兜底，超长字段就会让 insert 整条失败，
+     * 异常一路冒泡打断工具调用循环，用户看到的就是「工具调用好好的突然中断」。
+     *
+     * <p>工具卡与工具结果超限时按「保留最新」裁剪：对模型而言，最近的工具轮次最有价值；
+     * 对用户而言，过程记录少一条远好过整轮对话崩掉。
+     *
      * @param toolCalls 含工具调用的 assistant 消息的 OpenAI tool_calls JSON（其余角色传 null）
      * @param toolCallId role=tool 时关联的 tool_call id（其余角色传 null）
      */
@@ -116,25 +145,39 @@ public class MessageService {
         ChatMessage message = new ChatMessage();
         message.setSessionId(sessionId);
         message.setRole(role);
-        message.setContent(content);
+        message.setContent(fit(MessageColumnLimits.CONTENT, content));
         message.setModel(model);
-        message.setReasoning(reasoning);
-        message.setTools(tools);
-        message.setToolCalls(toolCalls);
+        message.setReasoning(fit(MessageColumnLimits.REASONING, reasoning));
+        message.setTools(fit(MessageColumnLimits.TOOLS, tools));
+        message.setToolCalls(fit(MessageColumnLimits.TOOL_CALLS, toolCalls));
         message.setToolCallId(toolCallId);
-        message.setStats(stats);
-        message.setDeliverables(deliverables);
+        message.setStats(fit(MessageColumnLimits.STATS, stats));
+        message.setDeliverables(fit(MessageColumnLimits.DELIVERABLES, deliverables));
         message.setCreatedAt(LocalDateTime.now());
-        messageMapper.insert(message);
+        DbRetry.run(
+                () -> messageMapper.insert(message),
+                DB_RETRY_ATTEMPTS,
+                DB_RETRY_BASE_DELAY_MS,
+                "消息落库（role=" + role + "）");
         return message;
     }
 
-    /** 回填某条 assistant 消息的工具卡 JSON（过程行：工具执行完毕后再更新）。 */
+    /**
+     * 回填某条 assistant 消息的工具卡 JSON（过程行：工具执行完毕后再更新）。
+     *
+     * <p>工具卡会累积整轮全部工具的完整结果（最占空间的一列），因此落库前同样按列容量裁剪，
+     * 并具备与 {@link #save} 一致的瞬时故障重试。
+     */
     public void updateTools(Long id, String tools) {
         ChatMessage message = new ChatMessage();
         message.setId(id);
-        message.setTools(Objects.requireNonNullElse(tools, ""));
-        messageMapper.updateById(message);
+        message.setTools(Objects.requireNonNullElse(fit(MessageColumnLimits.TOOLS, tools), ""));
+        DbRetry.run(() -> messageMapper.updateById(message), DB_RETRY_ATTEMPTS, DB_RETRY_BASE_DELAY_MS, "工具卡落库");
+    }
+
+    /** 按列的真实容量截断字段（列容量在首次使用时从 information_schema 探测）。 */
+    private String fit(String column, String text) {
+        return columnLimits.fit(column, text);
     }
 
     /**
@@ -208,6 +251,8 @@ public class MessageService {
         messages.add(Map.of("role", "system", "content", SYSTEM_PROMPT));
         // 内置能力清单：紧跟在默认系统提示之后（技能指令由 ChatStreamService 再插到更后面）
         messages.add(Map.of("role", "system", "content", BUILTIN_PROMPT));
+        // 大内容写入约定：与内置能力清单同属「工具使用规范」，紧随其后注入
+        messages.add(Map.of("role", "system", "content", LARGE_CONTENT_PROMPT));
 
         // 最近一次压缩点之后才是模型可见的历史；压缩摘要以 system 提示注入，原文不再发送
         int summaryIdx = lastSummaryIndex(history);

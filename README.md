@@ -51,6 +51,10 @@ mysql -u root -p -e "CREATE DATABASE IF NOT EXISTS deepseek_harness DEFAULT CHAR
 mysql -u root -p deepseek_harness < backend/doc/schema.sql
 ```
 
+> 已有数据库请同时执行 `backend/doc/schema.sql` 末尾的**迁移语句**：把 `chat_message` 的
+> `tool_calls` / `stats` / `deliverables` 从 `TEXT` 升级为 `MEDIUMTEXT`。旧库不迁移也能运行
+> （后端会按列真实容量截断兜底），但长工具结果会被截断存储。
+
 按需修改 `backend/src/main/resources/application.yml` 中的数据库账号密码（默认 `root/123456`）。
 
 ### 2. 启动
@@ -120,6 +124,8 @@ dos2unix *.sh && ./start_backend.sh      # 启动后端（Java 17 环境自动�
 ## 内置工具
 
 对话中模型可调用：`session_info`、`todo_write`、`list_files`、`read_file`、`search_files`、`glob_files`、`file_info`、`git_status`、`git_diff`、`git_log`、`security_scan`、`git_commit_check`、`builtin_workflow`、`recognize_image`、`edit_file`、`edit_lines`、`write_file`、`apply_patch`、`move_path`、`delete_path`、`create_directory`、`run_command`、`process_status`、`process_stop`、`unit_test`、`functional_test`。
+
+写大文件用 `write_file` 分段：先写第一段，再用 `write_file(append=true)` 逐段追加（单次建议 ≤32KB），避免单次内容过长导致调用失败或中断。读取大文件用 `read_file` 的 `offset`/`limit` 分段读。
 
 按会话权限下发：`只读` 仅给信息与只读类工具，`自动（Ask）` 下写类工具需审批，`禁止` 不下发任何工具。
 

@@ -1,6 +1,7 @@
 package com.deepseek.harness.business.service;
 
 import com.deepseek.harness.business.config.Permissions;
+import com.deepseek.harness.business.dao.MessageColumnLimits;
 import com.deepseek.harness.business.mcp.McpManager;
 import com.deepseek.harness.business.pojo.entity.ChatMessage;
 import com.deepseek.harness.business.pojo.entity.Skill;
@@ -16,6 +17,7 @@ import com.deepseek.harness.business.tool.ToolRegistry;
 import com.deepseek.harness.business.tool.ToolResult;
 import com.deepseek.harness.business.tool.UnitTestTool;
 import com.deepseek.harness.common.BizException;
+import com.deepseek.harness.common.Utf8;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PreDestroy;
@@ -97,13 +99,30 @@ public class ChatStreamService {
     private static final int MAX_LOG_EVENTS = 2000;
 
     /**
-     * reasoning / tools 存库 JSON 的兜底上限（bytes）。
+     * reasoning / tools / tool_calls 等 JSON 字段存库的兜底上限（其中 reasoning 的兜底在
+     * {@link #fitDbText} 里按结构精简）。
      *
      * <p>思考内容可能很长，正式列类型应为 MEDIUMTEXT（见 schema.sql 及迁移语句）。
-     * 在尚未执行列迁移的环境下，超过 TEXT(64KB) 会导致整条消息插入失败；
-     * 该兜底会把超长 JSON 精简到该阈值内，保证对话正常完成。
+     * 在尚未执行列迁移的环境下，超过 TEXT(64KB) 会导致整条消息插入失败。
+     *
+     * <p>该值只作为 {@link MessageColumnLimits} 探测不到时的保守参考；
+     * 真正生效的上限由列的真实类型决定（见 {@link #fitAndUpdateTools}）。
      */
     private static final int MAX_DB_JSON_BYTES = 60_000;
+
+    /** 单条工具结果回传模型前的字符上限：超长结果截断后再回传，避免把上下文与落库同时撑爆。 */
+    private static final int MAX_TOOL_RESULT_CHARS = 60_000;
+
+    private static final String TOOL_RESULT_TRUNC_SUFFIX = "\n…（工具结果过长已截断；如需完整内容请分段读取，例如 read_file 的 offset/limit）";
+
+    /**
+     * tool_calls 中单条 arguments 落库/回传前的字节上限。
+     *
+     * <p>超过此值的参数（典型是 write_file 的整份 content）会被替换为占位 JSON：
+     * OpenAI 历史重建只需要 {@code id} + 函数名 + 合法的 arguments 字符串，
+     * 而下一个请求里真正有用的工具结果已在 role=tool 消息中完整存在。
+     */
+    private static final int ARGUMENTS_PERSIST_BYTES = 16_000;
 
     private final SessionService sessionService;
     private final MessageService messageService;
@@ -117,6 +136,7 @@ public class ChatStreamService {
     private final DeepSeekClient deepSeekClient;
     private final ImageRecognitionService imageRecognitionService;
     private final ObjectMapper objectMapper;
+    private final MessageColumnLimits columnLimits;
 
     /** 会话 → 当前活跃运行。保证同一会话并发安全（并发请求直接拒绝）。 */
     private final Map<Long, Run> activeRuns = new ConcurrentHashMap<>();
@@ -125,7 +145,7 @@ public class ChatStreamService {
      * 生成任务执行线程池：线程数与全局并发上限一致，任务都在 handle() 中兜底释放。
      *
      * <p>用「命名线程 + 关闭钩子」而非无参 newFixedThreadPool：默认线程是守护线程之外的
-     * non-daemon，不收敛会让 JVM 退出时残留；线程名便于排查线程泄漏（见 {@link #init}）。
+     * non-daemon，不收敛会让 JVM 退出时残留；线程名便于排查线程泄漏（见 {@link #shutdown}）。
      */
     private final ExecutorService executor = Executors.newFixedThreadPool(MAX_CONCURRENT_RUNS, runThreadFactory());
 
@@ -656,29 +676,24 @@ public class ChatStreamService {
                     break;
                 }
 
-                // 记录含工具调用的 assistant 过程行：播报文字/本轮思考已随行保存（供前端过程式展示）
-                String callJson = writeJson(round.callDefs());
-                ChatMessage processRow = messageService.save(
-                        sessionId,
-                        "assistant",
-                        round.content() == null ? "" : round.content(),
-                        resolvedModel,
-                        roundReasoningJson,
-                        null,
-                        null,
-                        null,
-                        callJson,
-                        null);
+                // 记录含工具调用的 assistant 过程行：播报文字/本轮思考已随行保存（供前端过程式展示）。
+                // tool_calls 里带着模型这次传的完整参数（write_file 就是整份文件内容），是最容易
+                // 撑爆列容量的一处：先按结构瘦身（保留 id/name，压缩 arguments），保证 JSON 仍然合法、
+                // 与随后的 tool 消息成对；超长参数不落库也不会让本轮失败。
+                List<Map<String, Object>> persistedCallDefs = slimCallDefs(round.callDefs());
+                String callJson = writeJson(persistedCallDefs);
+                ChatMessage processRow =
+                        saveProcessRow(run, sessionId, round, resolvedModel, roundReasoningJson, callJson);
                 // 本轮的播报正文/思考已随该行落库并计入上下文占用：清零实时增量，避免重复计入
                 run.resetLiveChars();
-                // assistant 过程行加入本轮模型历史
+                // assistant 过程行加入本轮模型历史（同样用瘦身后的参数，避免把巨量参数反复回传上游）
                 messages.add(Map.of(
                         "role",
                         "assistant",
                         "content",
                         round.content() == null ? "" : round.content(),
                         "tool_calls",
-                        round.callDefs()));
+                        persistedCallDefs));
 
                 // 逐个执行工具并回传结果；工具卡逐个回填到该过程行，中断时已执行部分也不丢失
                 List<Map<String, Object>> roundCards = new ArrayList<>();
@@ -713,7 +728,7 @@ public class ChatStreamService {
                         }
                         roundCards.add(deniedCard);
                         // 落库 tool 结果消息并回传模型，让模型知道该调用未被批准
-                        messageService.save(sessionId, "tool", denied, null, null, null, null, null, null, call.id());
+                        saveToolResult(run, sessionId, call.id(), denied);
                         messages.add(Map.of("role", "tool", "tool_call_id", call.id(), "content", denied));
                         continue;
                     }
@@ -734,7 +749,9 @@ public class ChatStreamService {
                             toolMs,
                             result.ok() ? "成功" : "失败");
 
-                    String detail = result.content() == null ? "" : result.content();
+                    // 超长工具结果在这里就截断（而不是等到落库/发 SSE 时才发现）：SSE 事件日志、
+                    // 模型上下文、数据库三处共用这份文本，任一处失控都足以让本轮崩掉
+                    String detail = truncateToolResult(run, call.name(), result.content());
                     String duration = String.format("%.1fs", toolMs / 1000.0);
                     sendTool(run, call.id(), call.name(), title, "done", toolMs, detail, command);
 
@@ -752,16 +769,18 @@ public class ChatStreamService {
                         card.put("preview", preview);
                     }
                     roundCards.add(card);
-                    // 落库 tool 结果消息
-                    messageService.save(sessionId, "tool", detail, null, null, null, null, null, null, call.id());
-                    // 回传模型
+                    // 落库 tool 结果消息（失败只提示不中断：工具已经真的执行完了，
+                    // 不能因为一条过程记录存不下就丢掉整轮结果）
+                    saveToolResult(run, sessionId, call.id(), detail);
+                    // 回传模型：超长时末尾已带「改用分段方式」的引导（见 truncateToolResult），
+                    // 模型据此可改走 read_file(offset/limit) 或分批写入，而不是继续灌大内容
                     messages.add(Map.of("role", "tool", "tool_call_id", call.id(), "content", detail));
                 }
                 // 工具卡整轮一次性落库：此前是「每执行完一个就重写全部已累积卡片」，
                 // 一轮 N 个工具会写 N 次且第 k 次写前 k 张卡（总写入量 O(N²)）。
                 // 现在只在轮内全部执行完后更新一次（单个工具失败不影响其余卡片的落库）。
-                if (!roundCards.isEmpty()) {
-                    messageService.updateTools(processRow.getId(), fitDbText(writeJson(roundCards)));
+                if (processRow != null && !roundCards.isEmpty()) {
+                    fitAndUpdateTools(run, processRow.getId(), roundCards);
                 }
             }
 
@@ -853,10 +872,43 @@ public class ChatStreamService {
                 send(run, "stopped", Map.of("messageId", assistantMsg.getId()));
             }
         } catch (Exception e) {
-            log.error("会话 {} 收尾落库失败: {}", sessionId, e.getMessage());
-            send(run, "error", Map.of("message", "保存消息失败: " + e.getMessage()));
+            // 收尾落库失败（已重试过的瞬时故障，或极端超长）：仍然走完收尾事件，
+            // 否则前端会永远停在「生成中」且收不到终止信号
+            log.error("会话 {} 收尾落库失败: {}", sessionId, e.getMessage(), e);
+            notifyDbDegrade(run, "本轮回复未能保存到历史记录（" + brief(e) + "），页面上的内容刷新后可能丢失，建议及时复制留存。");
+            finishAfterSaveFailure(run, failureMessage, cancelled, statsMap, reasoningStarted, messageStarted);
         } finally {
             completeEmitter(run);
+        }
+    }
+
+    /**
+     * 最终回复落库失败后的收尾：照常下发终止事件（messageId 为空），让前端结束「生成中」状态。
+     *
+     * <p>若不发终止事件，前端只能靠刷新页面才发现后台任务已结束（观感是「凭空中断、什么都没说」），
+     * 这正是需要避免的体验。此处刻意发送 {@code done}/{@code stopped} 而非 {@code error}：
+     * 内容确实生成完了，只是没能持久化，用户已在页面上看到结果，不应被判定为「本轮失败」。
+     */
+    private void finishAfterSaveFailure(
+            Run run,
+            String failureMessage,
+            boolean cancelled,
+            Map<String, Object> statsMap,
+            AtomicBoolean reasoningStarted,
+            AtomicBoolean messageStarted) {
+        if (failureMessage != null) {
+            send(run, "error", Map.of("message", failureMessage));
+            return;
+        }
+        if (reasoningStarted.get() && !messageStarted.get()) {
+            messageStarted.set(true);
+            send(run, "message_start", Map.of());
+        }
+        if (cancelled) {
+            send(run, "stopped", Map.of());
+        } else {
+            send(run, "stats", statsMap);
+            send(run, "done", Map.of());
         }
     }
 
@@ -1493,6 +1545,182 @@ public class ChatStreamService {
 
     private String formatSec(long ms) {
         return String.format("%.1fs", ms / 1000.0);
+    }
+
+    /**
+     * 保存「含工具调用的 assistant 过程行」，落库失败时降级为「不落该行」而不是中断本轮。
+     *
+     * <p>为什么可以降级：这条行的作用是给前端展示过程、给下一轮重建历史。它落库失败时，
+     * 本轮模型消息序列已经在内存里（{@code messages}，见调用处），工具照样能执行、
+     * 结果照样能回传模型，最终正文也照常落库；损失的只是「这一轮的过程卡片」，
+     * 代价远小于整轮对话中断。
+     *
+     * @return 落库成功的实体；失败时返回 null（调用方据此跳过工具卡回填）
+     */
+    private ChatMessage saveProcessRow(
+            Run run, Long sessionId, ToolRound round, String resolvedModel, String reasoningJson, String callJson) {
+        try {
+            return messageService.save(
+                    sessionId,
+                    "assistant",
+                    round.content() == null ? "" : round.content(),
+                    resolvedModel,
+                    reasoningJson,
+                    null,
+                    null,
+                    null,
+                    callJson,
+                    null);
+        } catch (Exception e) {
+            log.error("会话 {} 的工具调用过程行落库失败，已跳过该行继续本轮执行: {}", sessionId, e.getMessage(), e);
+            notifyDbDegrade(run, "本轮的工具调用记录未能保存（" + brief(e) + "），但工具已正常执行，回复不受影响。");
+            return null;
+        }
+    }
+
+    /**
+     * 保存 role=tool 的工具结果行，失败时只提示不中断。
+     *
+     * <p>工具此刻<b>已经真的执行完了</b>：文件已写、命令已跑。为一条过程记录存不下而抛出异常，
+     * 会让这轮对话停在半路、最终正文也不落库——用户看到的就是「工具执行到一半莫名中断」。
+     */
+    private void saveToolResult(Run run, Long sessionId, String toolCallId, String detail) {
+        try {
+            messageService.save(sessionId, "tool", detail, null, null, null, null, null, null, toolCallId);
+        } catch (Exception e) {
+            log.error("会话 {} 的工具结果落库失败，已跳过该行继续本轮执行: {}", sessionId, e.getMessage(), e);
+            notifyDbDegrade(run, "有一次工具结果未能保存到历史记录（" + brief(e) + "），该工具本身已执行完成。");
+        }
+    }
+
+    /**
+     * 回填整轮工具卡，超长时按「保留最新」裁剪，落库失败只提示不中断。
+     *
+     * <p>工具卡攒的是整轮所有工具的完整结果，是本表最占空间的一处，因此这里做两级降级：
+     * 先按结构裁剪（丢弃较早的卡片、压缩超大 detail），仍失败则放弃回填。
+     */
+    private void fitAndUpdateTools(Run run, Long processRowId, List<Map<String, Object>> roundCards) {
+        if (processRowId == null) {
+            return;
+        }
+        try {
+            messageService.updateTools(processRowId, writeJson(roundCards));
+        } catch (Exception e) {
+            int limit = columnLimits.limitBytes(MessageColumnLimits.TOOLS);
+            log.warn("会话 {} 的工具卡落库失败（上限 {} 字节），尝试裁剪后重试: {}", run.sessionId, limit, e.getMessage());
+            try {
+                List<Map<String, Object>> slim = trimCards(roundCards, limit / 2);
+                messageService.updateTools(processRowId, writeJson(slim));
+                notifyDbDegrade(run, "工具卡内容过长，已只保留最近的 " + slim.size() + " 条记录。");
+            } catch (Exception second) {
+                log.error("会话 {} 的工具卡裁剪后仍落库失败，已放弃回填: {}", run.sessionId, second.getMessage(), second);
+                notifyDbDegrade(run, "本轮工具卡未能保存（" + brief(second) + "），工具已正常执行。");
+            }
+        }
+    }
+
+    /**
+     * 工具卡裁剪：从最早的卡片开始丢弃，保留最近的若干张；单张仍超限时压缩其 detail。
+     *
+     * @param budgetBytes 裁剪目标字节数
+     */
+    private List<Map<String, Object>> trimCards(List<Map<String, Object>> cards, int budgetBytes) {
+        List<Map<String, Object>> trimmed = new ArrayList<>();
+        long used = 0;
+        for (int i = cards.size() - 1; i >= 0; i--) {
+            Map<String, Object> card = cards.get(i);
+            long size = Utf8.byteLength(writeJson(card)) + 2L;
+            if (!trimmed.isEmpty() && used + size > budgetBytes) {
+                break;
+            }
+            Object detail = card.get("detail");
+            if (detail instanceof String text && Utf8.byteLength(text) > budgetBytes / 2) {
+                Map<String, Object> copy = new LinkedHashMap<>(card);
+                copy.put(
+                        "detail",
+                        Utf8.truncateBytes(text, Math.max(budgetBytes / 2, 4_096)) + TOOL_RESULT_TRUNC_SUFFIX);
+                card = copy;
+            }
+            trimmed.add(0, card);
+            used += size;
+        }
+        return trimmed;
+    }
+
+    /**
+     * 回传模型/下发 SSE 的工具结果截断。
+     *
+     * <p>工具结果有三处去处：SSE 事件日志（断线重连会整段回放）、模型上下文、数据库列。
+     * 任一处被超大内容撑爆都会伤到本轮，因此在源头统一截断，并在末尾附上「改用分段方式」的引导——
+     * 模型读到提示后会自己改成 {@code read_file(offset/limit)} 或分批写入，而不是继续灌大内容。
+     */
+    private String truncateToolResult(Run run, String toolName, String content) {
+        String detail = content == null ? "" : content;
+        if (detail.length() <= MAX_TOOL_RESULT_CHARS) {
+            return detail;
+        }
+        log.warn(
+                "会话 {} 工具 {} 的结果过长（{} 字符），已截断为 {} 字符", run.sessionId, toolName, detail.length(), MAX_TOOL_RESULT_CHARS);
+        return detail.substring(0, MAX_TOOL_RESULT_CHARS) + TOOL_RESULT_TRUNC_SUFFIX;
+    }
+
+    /**
+     * 工具调用参数的瘦身版本：用于落库与回传模型。
+     *
+     * <p>{@code tool_calls.function.arguments} 是模型原始输出的 JSON 字符串，
+     * 写文件时它就是整份文件内容（几十 KB 起）。这里把过长的 arguments 替换为一个可读的占位 JSON，
+     * 既保住 {@code id} 与函数名（重建 OpenAI 消息序列时必需），又把体积压回安全范围。
+     *
+     * <p>注意：<b>不</b>动 {@code round.callDefs()} 本身——工具执行还需要原始参数（见上方 executeTool）。
+     */
+    private List<Map<String, Object>> slimCallDefs(List<Map<String, Object>> callDefs) {
+        List<Map<String, Object>> slim = new ArrayList<>(callDefs.size());
+        for (Map<String, Object> def : callDefs) {
+            Map<String, Object> copy = new LinkedHashMap<>(def);
+            Object function = def.get("function");
+            if (function instanceof Map<?, ?> fn) {
+                Map<String, Object> fnCopy = new LinkedHashMap<>();
+                fn.forEach((key, value) -> fnCopy.put(String.valueOf(key), value));
+                Object arguments = fnCopy.get("arguments");
+                if (arguments instanceof String args && Utf8.byteLength(args) > ARGUMENTS_PERSIST_BYTES) {
+                    fnCopy.put("arguments", abbreviatedArguments(args));
+                }
+                copy.put("function", fnCopy);
+            }
+            slim.add(copy);
+        }
+        return slim;
+    }
+
+    /** 超长参数的占位 JSON：保留前缀便于排查，并明确标注已被省略。 */
+    private String abbreviatedArguments(String arguments) {
+        String head = Utf8.truncateBytes(arguments, ARGUMENTS_PERSIST_BYTES / 2);
+        try {
+            return writeJson(Map.of(
+                    "_truncated",
+                    true,
+                    "_originalBytes",
+                    Utf8.byteLength(arguments),
+                    "_hint",
+                    "参数过长已省略（执行时使用的是完整参数，这里仅为历史记录）",
+                    "_head",
+                    head));
+        } catch (RuntimeException e) {
+            return "{\"_truncated\":true}";
+        }
+    }
+
+    /** 落库降级时给用户的一条非致命提示（不改变本轮成功/失败状态）。 */
+    private void notifyDbDegrade(Run run, String message) {
+        send(run, "notice", Map.of("message", message));
+    }
+
+    private String brief(Exception e) {
+        String message = e.getMessage();
+        if (message == null || message.isBlank()) {
+            return e.getClass().getSimpleName();
+        }
+        return message.length() > 120 ? message.substring(0, 120) + "…" : message;
     }
 
     /**

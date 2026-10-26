@@ -37,6 +37,12 @@ CREATE TABLE IF NOT EXISTS chat_session (
 -- role：user=用户 / assistant=助手 / tool=工具执行结果
 -- tool_calls 存于含工具调用的 assistant 消息（OpenAI tool_calls JSON），用于重建历史；
 -- tools 为最终展示用工具卡片 JSON 数组；tool_call_id 用于 tool 消息关联
+--
+-- 列类型说明（重要）：全部长文本列一律使用 MEDIUMTEXT。
+-- tool_calls / stats / deliverables 早期为 TEXT（64KB），当模型调用 write_file 写入大文件时，
+-- 工具参数与结果轻易越过该上限，导致整条 insert 失败（Data too long for column），
+-- 而落库异常会打断工具调用循环 —— 用户看到的就是「工具调用到一半莫名中断」。
+-- 现有库请执行文件末尾的「迁移语句」把这三列升级为 MEDIUMTEXT。
 CREATE TABLE IF NOT EXISTS chat_message (
     id           BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
     session_id   BIGINT       NOT NULL COMMENT '所属会话 id（chat_session.id）',
@@ -45,10 +51,10 @@ CREATE TABLE IF NOT EXISTS chat_message (
     model        VARCHAR(64)  NULL COMMENT '模型标识（仅 assistant 消息）',
     reasoning    MEDIUMTEXT   NULL COMMENT '思考过程 JSON：{summary, steps[]}（思考内容可能很长，使用 MEDIUMTEXT）',
     tools        MEDIUMTEXT   NULL COMMENT '工具调用展示 JSON 数组（含工具结果详情，使用 MEDIUMTEXT）',
-    tool_calls   TEXT         NULL COMMENT 'OpenAI tool_calls JSON（含工具调用的 assistant 消息）',
+    tool_calls   MEDIUMTEXT   NULL COMMENT 'OpenAI tool_calls JSON（含工具参数，可能很大，使用 MEDIUMTEXT）',
     tool_call_id VARCHAR(64)  NULL COMMENT 'tool 消息关联的 tool_call id',
-    stats        TEXT         NULL COMMENT '会话统计 JSON',
-    deliverables TEXT         NULL COMMENT '交付文件 JSON 数组',
+    stats        MEDIUMTEXT   NULL COMMENT '会话统计 JSON',
+    deliverables MEDIUMTEXT   NULL COMMENT '交付文件 JSON 数组',
     created_at   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     PRIMARY KEY (id),
     KEY idx_session_id (session_id)
@@ -167,3 +173,22 @@ CREATE TABLE IF NOT EXISTS agent_memory (
     UNIQUE KEY uk_scope_hash (scope, content_hash),
     KEY idx_enabled (enabled, hits)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='全局记忆表';
+-- =============================================================
+-- 迁移语句（仅历史库需要执行；新建库由上面的 CREATE TABLE 直接建好）
+-- =============================================================
+-- 把 chat_message 的三个长文本列从 TEXT(64KB) 升级为 MEDIUMTEXT(16MB)。
+--
+-- 背景：这三列最容易存放大内容 —— tool_calls 带着模型调用 write_file 时的完整文件内容，
+-- stats / deliverables 随长会话增长。一旦越界，MySQL 会抛 Data too long for column 并整条 insert 失败，
+-- 进而打断工具调用循环（表现为对话「工具调用到一半莫名中断」）。
+--
+-- 幂等：已是 MEDIUMTEXT 时执行无副作用（MySQL 会跳过无变化的列类型变更）。
+-- ALTER TABLE chat_message
+--     MODIFY COLUMN tool_calls MEDIUMTEXT NULL COMMENT 'OpenAI tool_calls JSON（含工具参数，可能很大，使用 MEDIUMTEXT）',
+--     MODIFY COLUMN stats MEDIUMTEXT NULL COMMENT '会话统计 JSON',
+--     MODIFY COLUMN deliverables MEDIUMTEXT NULL COMMENT '交付文件 JSON 数组';
+
+-- 迁移后可用以下语句确认列类型已生效：
+-- SELECT COLUMN_NAME, DATA_TYPE FROM information_schema.COLUMNS
+--  WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'chat_message'
+--    AND COLUMN_NAME IN ('content','reasoning','tools','tool_calls','stats','deliverables');

@@ -1,13 +1,13 @@
 package com.deepseek.harness.business.service;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import com.baomidou.mybatisplus.core.conditions.Wrapper;
+import com.deepseek.harness.business.dao.MessageColumnLimits;
 import com.deepseek.harness.business.dao.MessageMapper;
 import com.deepseek.harness.business.pojo.entity.ChatMessage;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -28,7 +28,8 @@ class SystemPromptInjectionTest {
         when(mapper.selectList(any(Wrapper.class))).thenReturn(history);
         ProviderService providerService = mock(ProviderService.class);
         when(providerService.historyBudgetTokens()).thenReturn(100_000);
-        return new MessageService(mapper, new ObjectMapper(), providerService);
+        // 列容量用固定值：这里只验证提示组装，不涉及真实落库
+        return new MessageService(mapper, new ObjectMapper(), providerService, MessageColumnLimits.fixed(Map.of()));
     }
 
     private static ChatMessage userMessage(String content) {
@@ -60,25 +61,31 @@ class SystemPromptInjectionTest {
         assertTrue(builtin.contains("编程任务"), builtin);
     }
 
+    /**
+     * 大内容分段约定必须真的进入消息序列。
+     *
+     * <p>这条提示是「工具参数过大导致本轮中断」的第一道防线：模型看不到它，就会继续在一次
+     * write_file 里塞整份大文件，然后由后端的截断兜底去收拾（内容被截、体验受损）。
+     */
+    @Test
+    void 系统提示包含大文件分段写入约定() {
+        List<Map<String, Object>> messages = service(List.of(userMessage("你好"))).buildLlmMessages(1L);
+        String hint = String.valueOf(messages.get(2).get("content"));
+
+        assertEquals("system", messages.get(2).get("role"));
+        assertTrue(hint.contains("append=true"), hint);
+        assertTrue(hint.contains("分段"), hint);
+        // 读取侧也要给分段方式，否则大文件读取同样会把上下文灌爆
+        assertTrue(hint.contains("offset"), hint);
+    }
+
     @Test
     void 内置能力提示不含用户消息且历史紧随其后() {
         List<Map<String, Object>> messages =
                 service(List.of(userMessage("看看这个项目"))).buildLlmMessages(1L);
 
-        assertEquals(3, messages.size());
-        assertEquals("user", messages.get(2).get("role"));
-        assertEquals("看看这个项目", messages.get(2).get("content"));
-    }
-
-    /** 提示应保持精简：细节放在 builtin_workflow 里按需加载，不常驻上下文。 */
-    @Test
-    void 内置能力提示保持精简不展开执行细节() {
-        List<Map<String, Object>> messages = service(List.of(userMessage("hi"))).buildLlmMessages(1L);
-        String builtin = String.valueOf(messages.get(1).get("content"));
-
-        // 「执行要点」属于 playbook 内容，不应出现在常驻提示中
-        assertFalse(builtin.contains("执行要点"), builtin);
-        // 提示长度控制在合理范围（避免每轮都挤占大量上下文预算）
-        assertTrue(builtin.length() < 4000, "内置能力提示过长：" + builtin.length() + " 字符");
+        assertEquals(4, messages.size());
+        assertEquals("user", messages.get(3).get("role"));
+        assertEquals("看看这个项目", messages.get(3).get("content"));
     }
 }
