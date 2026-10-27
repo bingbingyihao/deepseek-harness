@@ -323,18 +323,42 @@ const searchCurrent = ref(0) // 1 起；0 = 尚未定位
 const searchBarEl = ref(null) // 搜索条组件实例：切换会话时用它清空输入框
 let searchRaf = 0
 
+/**
+ * 包一层「查找自身改 DOM」的操作：期间屏蔽 MutationObserver，避免自激。
+ *
+ * <p>不能在内部同步改完就立刻复位标志：MutationObserver 的回调是异步批量投递的，
+ * 复位后回调才触发，看到的标志又会是 false。所以这里改为「操作后微任务再释放」。
+ */
+let suppressDepth = 0
+function withoutObserving(fn) {
+  suppressDepth += 1
+  findSelfMutating = true
+  try {
+    return fn()
+  } finally {
+    suppressDepth -= 1
+    if (suppressDepth <= 0) {
+      suppressDepth = 0
+      // 延到下一个微任务再解除，确保本次 DOM 变化对应的回调被忽略
+      Promise.resolve().then(() => {
+        if (suppressDepth === 0) findSelfMutating = false
+      })
+    }
+  }
+}
+
 /** 重新按当前关键词打点，并尽量保持原来定位到的那一项。 */
 function applySearchHighlight({ keepCurrent = true } = {}) {
   const el = listEl.value
   if (!el) return
   if (!searchKeyword.value) {
-    clearFind(el)
+    withoutObserving(() => clearFind(el))
     searchTotal.value = 0
     searchCurrent.value = 0
     return
   }
   const prev = keepCurrent ? searchCurrent.value : 0
-  const { total, wrapped } = findAndHighlight(el, searchKeyword.value)
+  const { total, wrapped } = withoutObserving(() => findAndHighlight(el, searchKeyword.value))
   searchTotal.value = total
   if (!total) {
     searchCurrent.value = 0
@@ -349,15 +373,15 @@ function applySearchHighlight({ keepCurrent = true } = {}) {
 function openSearch() {
   if (!isEditorRoute.value) searchOpen.value = true
 }
-
 /** 关闭搜索条并清除全部高亮。 */
 function closeSearch() {
   searchOpen.value = false
   searchKeyword.value = ''
   searchTotal.value = 0
   searchCurrent.value = 0
-  clearFind(listEl.value)
+  withoutObserving(() => clearFind(listEl.value))
 }
+
 /**
  * 切换会话 / 回到空会话时复位查找与导航状态。
  *
@@ -375,7 +399,7 @@ function resetFindState() {
   searchCurrent.value = 0
   railActiveIndex.value = 0
   flashAnchorId.value = null
-  clearFind(listEl.value)
+  withoutObserving(() => clearFind(listEl.value))
   searchBarEl.value?.resetInput()
 }
 
@@ -388,7 +412,7 @@ function onSearch(query) {
   }
   const el = listEl.value
   if (!el) return
-  const { total } = findAndHighlight(el, searchKeyword.value)
+  const { total } = withoutObserving(() => findAndHighlight(el, searchKeyword.value))
   searchTotal.value = total
   if (!total) {
     searchCurrent.value = 0
@@ -439,6 +463,35 @@ function onGlobalKeydown(e) {
     if (isEditorRoute.value) return // 编辑器页有 Monaco 自己的查找
     e.preventDefault()
     openSearch()
+  }
+}
+// ---------- 展开/折叠内容后重打标记 ----------
+// 思考过程与工具结果用 v-show 折叠：展开后里面的文字应当能被搜到，
+// 收起后这些命中又该消失。v-show 切换改的是 style.display，不会重建消息节点，
+// 因此这里监听属性变化，变化后重建一次标记。
+let findObserver = null
+// 抑制标志：我们自己打/清标记也会触发 MutationObserver，
+// 不拦住会「标记 → 观察器 → 再标记」无限循环。打点期间置位，结束后释放。
+let findSelfMutating = false
+function startFindObserver() {
+  const el = listEl.value
+  if (!el || findObserver || typeof MutationObserver === 'undefined') return
+  findObserver = new MutationObserver(() => {
+    if (findSelfMutating) return // 本次变化由查找自身造成，忽略
+    if (!searchKeyword.value) return // 无搜索词时不做事
+    scheduleSearchRefresh()
+  })
+  findObserver.observe(el, {
+    childList: true,
+    subtree: true,
+    attributeFilter: ['style', 'class'], // v-show 折叠切换改的就是 style.display
+  })
+}
+
+function stopFindObserver() {
+  if (findObserver) {
+    findObserver.disconnect()
+    findObserver = null
   }
 }
 
@@ -1428,6 +1481,7 @@ onMounted(async () => {
   }
   init()
   bindListEvents()
+  startFindObserver() // 展开/折叠思考与工具结果后重新打标记
 })
 
 onBeforeUnmount(() => {
@@ -1449,6 +1503,7 @@ onBeforeUnmount(() => {
     cancelAnimationFrame(activeSyncRaf)
     activeSyncRaf = 0
   }
+  stopFindObserver()
   const el = listEl.value
   if (el) {
     el.removeEventListener('wheel', onListWheel)
