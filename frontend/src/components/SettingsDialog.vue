@@ -43,6 +43,8 @@ const serverForm = ref(null) // null=未编辑; {} =新增; {row}=编辑
 const serverSaving = ref(false)
 // 首次连接需确认主机指纹：核对后落库，之后连接会在密钥交换阶段强校验
 const pendingFingerprint = ref(null)
+// 正在做连接测试（探测指纹）的服务器 id：用于按钮 loading 态
+const testingServerId = ref(null)
 
 function emptyServerForm() {
   return {
@@ -172,6 +174,31 @@ async function confirmFingerprint(row, fingerprint) {
     await loadServers()
   } catch (e) {
     showMessage(e.message, 'error')
+  }
+}
+
+/**
+ * 连接测试 / 首次指纹探测。
+ *
+ * <p>成功后把观测到的指纹放进 {@code pendingFingerprint} 供用户与服务器上的
+ * {@code ssh-keygen -lf /etc/ssh/ssh_host_*_key.pub} 输出逐字核对，
+ * 核对一致再点「确认指纹」。这一步不能省：指纹是本项目防中间人的唯一信任根。
+ */
+async function testServer(row) {
+  testingServerId.value = row.id
+  try {
+    const res = await api.testServer(row.id)
+    if (res?.fingerprint) {
+      pendingFingerprint.value = { id: row.id, name: row.name, fingerprint: res.fingerprint }
+      showMessage('已获取主机指纹，请核对后确认')
+    } else {
+      showMessage('未获取到指纹，请检查主机地址与登录信息', 'error')
+    }
+    await loadServers()
+  } catch (e) {
+    showMessage(e.message, 'error')
+  } finally {
+    testingServerId.value = null
   }
 }
 
@@ -967,6 +994,8 @@ const headersFieldPlaceholder = computed(() =>
                 { key: 'skill', label: 'Skill' },
                 { key: 'server', label: '服务器' },
                 { key: 'memory', label: '记忆' },
+                { key: 'vision', label: '图片识别' },
+                { key: 'storage', label: '对象存储' },
               ]"
               :key="t.key"
               class="set-tab"
@@ -1418,8 +1447,35 @@ const headersFieldPlaceholder = computed(() =>
                     <div v-if="s.hostKeyFp" class="row-sub fingerprint">
                       指纹：{{ s.hostKeyFp }}
                     </div>
+                    <!-- 首次指纹待确认：先测试拿到指纹，再核对确认，之后才允许执行命令 -->
+                    <div
+                      v-if="pendingFingerprint && pendingFingerprint.id === s.id"
+                      class="row-sub fingerprint fp-pending"
+                    >
+                      本次观测到：{{ pendingFingerprint.fingerprint }}
+                    </div>
                   </div>
                   <div class="row-actions">
+                    <button
+                      class="text-btn"
+                      :disabled="testingServerId === s.id"
+                      @click="testServer(s)"
+                    >
+                      {{ testingServerId === s.id ? '测试中…' : '连接测试' }}
+                    </button>
+                    <button
+                      v-if="!s.hostKeyVerified"
+                      class="text-btn"
+                      :disabled="!pendingFingerprint || pendingFingerprint.id !== s.id"
+                      :title="
+                        pendingFingerprint && pendingFingerprint.id === s.id
+                          ? '与服务器上的 ssh-keygen -lf 输出核对一致后再确认'
+                          : '请先点「连接测试」获取指纹'
+                      "
+                      @click="confirmFingerprint(s, pendingFingerprint?.fingerprint)"
+                    >
+                      确认指纹
+                    </button>
                     <button class="text-btn" @click="editServer(s)">编辑</button>
                     <button class="text-btn danger" @click="removeServer(s)">删除</button>
                   </div>
@@ -2329,22 +2385,79 @@ textarea.mono {
   white-space: pre-wrap;
   word-break: break-word;
 }
-</style>
+/* 服务器指纹待确认提示：等宽字体便于逐字核对，醒目但不刺眼 */
+.fingerprint.fp-pending {
+  color: #b8860b;
+}
+
 /* ============================================================ 窄屏适配（断点与 src/utils/device.js
 保持一致） ------------------------------------------------------------
 设置面板字段密集，是手机上最容易被「两列挤压 + 页签裁切」破坏的界面： ·
 ≤768px：弹窗改为贴底满宽（顶部圆角），表单两列压成一列； · 页签过多会超出屏宽，改为横向滚动（保留
 .active 高亮可见）； · 输入框字号 16px：iOS 聚焦时不会自动放大页面。
-============================================================ */ @media (max-width: 768px) {
-.set-mask { padding: 0; align-items: flex-end; } .set-card { width: 100%; max-height: 90dvh;
-border-radius: 16px 16px 0 0; border-bottom: none; padding-bottom: env(safe-area-inset-bottom, 0px);
-} .set-head { padding: 12px 14px; } /* 关闭按钮：触控目标加高 */ .set-close { width: 36px; height:
-36px; } .set-tabs { overflow-x: auto; overflow-y: hidden; -webkit-overflow-scrolling: touch;
-padding: 6px 10px 0; scrollbar-width: none; } .set-tabs::-webkit-scrollbar { display: none; }
-.set-tab { flex-shrink: 0; padding: 9px 12px 11px; } .set-body { padding: 12px 14px 16px; } /*
-两列表单压成一列：手机上双列会把 label 与输入框挤到不可读 */ .form-grid { grid-template-columns:
-minmax(0, 1fr); } .field.span2 { grid-column: auto; } .field input, .field select, .field textarea {
-font-size: 16px; /* 防 iOS 聚焦放大 */ } /* 行卡片：操作按钮换行，避免与标题挤在一行溢出 */
-.row-card { flex-wrap: wrap; } .row-actions { width: 100%; justify-content: flex-end; flex-wrap:
-wrap; } /* 底部按钮整行铺开，方便拇指点击 */ .form-actions { flex-wrap: wrap; } .form-actions .btn {
-flex: 1; min-height: 42px; } }
+============================================================ */
+@media (max-width: 768px) {
+  .set-mask {
+    padding: 0;
+    align-items: flex-end;
+  }
+  .set-card {
+    width: 100%;
+    max-height: 90dvh;
+    border-radius: 16px 16px 0 0;
+    border-bottom: none;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  .set-head {
+    padding: 12px 14px;
+  } /* 关闭按钮：触控目标加高 */
+  .set-close {
+    width: 36px;
+    height: 36px;
+  }
+  .set-tabs {
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    padding: 6px 10px 0;
+    scrollbar-width: none;
+  }
+  .set-tabs::-webkit-scrollbar {
+    display: none;
+  }
+  .set-tab {
+    flex-shrink: 0;
+    padding: 9px 12px 11px;
+  }
+  .set-body {
+    padding: 12px 14px 16px;
+  } /*
+两列表单压成一列：手机上双列会把 label 与输入框挤到不可读 */
+  .form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .field.span2 {
+    grid-column: auto;
+  }
+  .field input,
+  .field select,
+  .field textarea {
+    font-size: 16px; /* 防 iOS 聚焦放大 */
+  } /* 行卡片：操作按钮换行，避免与标题挤在一行溢出 */
+  .row-card {
+    flex-wrap: wrap;
+  }
+  .row-actions {
+    width: 100%;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+  } /* 底部按钮整行铺开，方便拇指点击 */
+  .form-actions {
+    flex-wrap: wrap;
+  }
+  .form-actions .btn {
+    flex: 1;
+    min-height: 42px;
+  }
+}
+</style>

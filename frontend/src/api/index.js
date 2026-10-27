@@ -61,6 +61,8 @@ export const api = {
   // 为已存在但尚未绑定工作区的会话绑定文件夹
   bindSessionWorkspace: (id, path) =>
     request(`/sessions/${id}/workspace`, { method: 'POST', body: JSON.stringify({ path }) }),
+  // 删除会话及其全部消息（此前本行被误删，导致侧栏删除会话整体失效）
+  deleteSession: (id) => request(`/sessions/${id}`, { method: 'DELETE' }),
   // 绑定/解绑会话的远程服务器（serverId 传 null 表示解绑；服务器身份由用户指定，模型无法更改）
   bindSessionServer: (id, serverId) =>
     request(`/sessions/${id}/server`, { method: 'POST', body: JSON.stringify({ serverId }) }),
@@ -174,6 +176,8 @@ export const api = {
   updateServer: (id, data) =>
     request(`/settings/servers/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
   deleteServer: (id) => request(`/settings/servers/${id}`, { method: 'DELETE' }),
+  // 连接测试 / 首次指纹探测：返回 { fingerprint, hostKeyVerified }，供用户核对后再确认
+  testServer: (id) => request(`/settings/servers/${id}/test`, { method: 'POST' }),
   // 确认主机指纹（首次连接防中间人）：核对指纹后调用，落库后该服务器才允许连接
   confirmServerHostKey: (id, fingerprint) =>
     request(`/settings/servers/${id}/host-key`, {

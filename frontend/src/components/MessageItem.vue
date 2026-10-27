@@ -229,7 +229,12 @@ async function onCopyMessage() {
             <span v-if="message.streaming && ri === lastRowIndex" class="stream-cursor">▍</span>
           </div>
           <div v-if="row.tools && row.tools.length" class="round-tools">
-            <ToolCallCard v-for="(t, ti) in row.tools" :key="t.id || ti" :tool="t" />
+            <ToolCallCard
+              v-for="(t, ti) in row.tools"
+              :key="t.id || ti"
+              :tool="t"
+              :live="!!message.streaming"
+            />
           </div>
         </div>
       </template>
@@ -243,7 +248,12 @@ async function onCopyMessage() {
           <span v-if="message.streaming" class="stream-cursor">▍</span>
         </div>
         <div class="round-tools">
-          <ToolCallCard v-for="(t, ti) in toolsList" :key="t.id || ti" :tool="t" />
+          <ToolCallCard
+            v-for="(t, ti) in toolsList"
+            :key="t.id || ti"
+            :tool="t"
+            :live="!!message.streaming"
+          />
         </div>
       </template>
 
@@ -256,7 +266,11 @@ async function onCopyMessage() {
               :lines="seg.lines"
               :auto-open="isAppendingThink(i)"
             />
-            <ToolCallCard v-else-if="seg.kind === 'tool'" :tool="seg.tool" />
+            <ToolCallCard
+              v-else-if="seg.kind === 'tool'"
+              :tool="seg.tool"
+              :live="!!message.streaming"
+            />
           </template>
         </div>
 
@@ -634,7 +648,7 @@ async function onCopyMessage() {
   align-items: center;
   gap: 6px;
   padding: 7px 10px;
-  background: var(--dsw-bg-2, rgba(127, 127, 127, 0.06));
+  background: var(--dsw-bg-base, rgba(127, 127, 127, 0.06));
   border-bottom: 1px solid var(--dsw-border);
   font-size: 12.5px;
   font-weight: 600;

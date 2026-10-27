@@ -18,6 +18,8 @@ import java.security.MessageDigest;
 import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -313,9 +315,16 @@ public class SshSessionManager {
             } else {
                 log.info("服务器 {} 首次连接，观测到指纹 {}（等待用户确认）", server.getName(), fingerprint);
             }
-            // 测试连接同样入池复用，避免用户点完测试还要再连一次
-            Session previous = pool.put(server.getId(), session);
-            disconnectQuietly(previous);
+            // 只有「指纹已确认且校验通过」的连接才允许入池复用。
+            // 未确认时这条连接是以「记录模式」建立的（HostKeyRepository 全程返回 OK，等同于不校验），
+            // 一旦入池，后续 connect() 会直接复用这条未经校验的连接去执行命令——
+            // 中间人只要抢在用户确认指纹之前连一次，就能拿到一条长期有效的会话。
+            if (server.getHostKeyFp() != null && !server.getHostKeyFp().isBlank()) {
+                Session previous = pool.put(server.getId(), session);
+                disconnectQuietly(previous);
+            } else {
+                disconnectQuietly(session);
+            }
             failures.remove(server.getId());
             return fingerprint;
         } catch (JSchException e) {
@@ -369,6 +378,30 @@ public class SshSessionManager {
             recordFailure(server);
             throw new BizException(500, "SSH 连接失败: " + explain(e));
         }
+    }
+
+    /**
+     * 连接测试（对外入口）：校验启用状态后探测主机指纹，供用户核对。
+     *
+     * <p>这是 TOFU 流程的入口：未确认指纹的服务器无法连接执行命令（见 {@link #connect}），
+     * 用户需先把这里返回的指纹与服务器上的 {@code ssh-keygen -lf} 输出核对一致，
+     * 再调用 {@code RemoteServerService#confirmHostKey} 落库。
+     *
+     * <p>这里只做「探测 + 返回」，<b>绝不自动写库</b>：否则「确认」就成了代码自己认自己，
+     * 等于没有校验。已确认过指纹的服务器走严格模式，指纹不符会直接失败。
+     *
+     * @return fingerprint=观测到的 SHA256 指纹；hostKeyVerified=是否已确认过
+     */
+    public Map<String, String> testConnection(Long serverId) {
+        RemoteServer server = remoteServerService.require(serverId);
+        if (server.getEnabled() != null && server.getEnabled() == 0) {
+            throw new BizException(400, "该服务器已停用，请先启用再测试连接");
+        }
+        String fingerprint = probeAndTest(server);
+        Map<String, String> result = new LinkedHashMap<>();
+        result.put("fingerprint", fingerprint);
+        result.put("hostKeyVerified", String.valueOf(StringUtils.hasText(server.getHostKeyFp())));
+        return result;
     }
 
     /** 创建未连接的 Session（注入认证信息与主机密钥校验器）。 */

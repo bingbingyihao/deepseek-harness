@@ -103,7 +103,11 @@ watch(
   () => syncPermissionPill()
 )
 
-// ---------- 远程服务器绑定（会话级：决定 ssh_* 命令打到哪台机器） ----------
+// 打开/关闭某个 pill 的下拉框（同一时刻只允许一个浮层展开）
+function toggleMenu(key) {
+  openMenu.value = openMenu.value === key ? null : key
+}
+
 // ---------- 远程服务器绑定（会话级：决定 ssh_* 命令打到哪台机器） ----------
 const serverList = ref([])
 const serverMenuOpen = ref(false)
@@ -626,6 +630,8 @@ function emitAction(name, payload) {
   font-size: 12px;
   color: var(--dsw-text-3);
   white-space: nowrap;
+  flex: 1;
+  text-align: right;
 }
 
 .pill-menu {

@@ -258,15 +258,25 @@ public class ChatStreamService {
 
     /** 待用户手动执行的命令（挂起清单项）。 */
     private record PendingManual(String toolCallId, String toolName, String target, String command, long askId) {}
-    /** Ask 等待结果：allowed=false 时 reason 为展示给模型/用户的拒绝原因。 */
-    private record Approval(boolean allowed, String reason, Decision decision) {
+
+    /**
+     * Ask 等待结果：allowed=false 时 reason 为展示给模型/用户的拒绝原因。
+     *
+     * <p>{@code askId} 只在真正走过审批的情况下有值。它必须一路传到工具卡事件里：
+     * 用户选「我来执行」后要凭这个 id 回填终端输出，缺了它前端就找不到对应记录。
+     */
+    private record Approval(boolean allowed, String reason, Decision decision, Long askId) {
 
         static Approval allow() {
-            return new Approval(true, null, Decision.allow());
+            return new Approval(true, null, Decision.allow(), null);
+        }
+
+        static Approval manual(Decision decision, Long askId) {
+            return new Approval(true, null, decision, askId);
         }
 
         static Approval deny(String reason) {
-            return new Approval(false, reason, Decision.deny(reason));
+            return new Approval(false, reason, Decision.deny(reason), null);
         }
     }
 
@@ -896,6 +906,20 @@ public class ChatStreamService {
                             deniedCard.put("preview", preview);
                         }
                         roundCards.add(deniedCard);
+                        // 审计留痕：executor=denied。远程命令「被拒绝」这件事同样要可追溯——
+                        // 否则总结里只有 agent 执行过的条目，看不出「有哪些命令被拦下来了」。
+                        if (isRemoteClass(call.name()) && command != null && !command.isBlank()) {
+                            try {
+                                sshAuditService.markDenied(
+                                        sessionId,
+                                        toolContext.serverId(),
+                                        previewTargetOf(call.name(), toolContext),
+                                        command,
+                                        denied);
+                            } catch (Exception e) {
+                                log.warn("记录远程命令拒绝审计失败: {}", e.getMessage());
+                            }
+                        }
                         // 落库 tool 结果消息并回传模型，让模型知道该调用未被批准
                         saveToolResult(run, sessionId, call.id(), denied);
                         messages.add(Map.of("role", "tool", "tool_call_id", call.id(), "content", denied));
@@ -921,17 +945,30 @@ public class ChatStreamService {
                                 log.warn("记录手动执行审计失败: {}", e.getMessage());
                             }
                         }
-                        // 登记到挂起清单，供前端提醒用户「这条命令还没跑」/「已跑请回填输出」
-                        run.pendingManual.put(
-                                run.askSeq.getAndIncrement(),
-                                new PendingManual(
-                                        call.id(), call.name(), previewTargetOf(call.name(), toolContext), command, 0));
-                        sendTool(run, call.id(), call.name(), title, "manual", 0, manualText, command);
+                        // 登记到挂起清单，供前端提醒用户「这条命令还没跑」/「已跑请回填输出」。
+                        // key 与 value.askId 都必须是审批时下发的那个 askId：
+                        // 前端回填输出时只带得回 askId，用别的序号（如 run.askSeq 自增）会永远查不到记录。
+                        Long manualAskId = approval.askId();
+                        if (manualAskId != null) {
+                            run.pendingManual.put(
+                                    manualAskId,
+                                    new PendingManual(
+                                            call.id(),
+                                            call.name(),
+                                            previewTargetOf(call.name(), toolContext),
+                                            command,
+                                            manualAskId));
+                        }
+                        // 卡片事件要带上 askId：用户据此回填终端输出（缺了它回填按钮点了没反应）
+                        sendTool(run, call.id(), call.name(), title, "manual", 0, manualText, command, manualAskId);
                         Map<String, Object> manualCard = new LinkedHashMap<>();
                         manualCard.put("id", call.id());
                         manualCard.put("name", call.name());
                         manualCard.put("title", title);
                         manualCard.put("status", "manual");
+                        if (manualAskId != null) {
+                            manualCard.put("askId", manualAskId);
+                        }
                         manualCard.put("detail", manualText);
                         if (command != null) {
                             manualCard.put("command", command);
@@ -1080,8 +1117,8 @@ public class ChatStreamService {
                 send(run, "stats", statsMap);
                 // 远程操作总结：由代码从审计表确定性生成（不是模型自述），随本轮结束下发给前端展示。
                 // 只有本次会话真的执行过远程命令时才发，避免普通对话多出一条无意义的事件。
+                // 必须在 done 之前下发：前端收到 done 即结束本轮，之后再发就没人处理了。
                 sendSshSummary(run, sessionId);
-                send(run, "done", Map.of("messageId", assistantMsg.getId()));
                 send(run, "done", Map.of("messageId", assistantMsg.getId()));
             } else {
                 send(run, "stopped", Map.of("messageId", assistantMsg.getId()));
@@ -1321,7 +1358,7 @@ public class ChatStreamService {
             }
             return switch (decision.action()) {
                 case ALLOW -> Approval.allow();
-                case MANUAL -> new Approval(true, null, decision);
+                case MANUAL -> Approval.manual(decision, askId);
                 case DENY -> Approval.deny("用户拒绝了该工具调用，未执行。请说明原因或改用其它可行方式。");
             };
         } catch (TimeoutException e) {
@@ -1634,6 +1671,24 @@ public class ChatStreamService {
 
     private void sendTool(
             Run run, String id, String name, String title, String status, long ms, String detail, String command) {
+        sendTool(run, id, name, title, status, ms, detail, command, null);
+    }
+
+    /**
+     * 工具卡事件（可带 askId）。
+     *
+     * <p>{@code askId} 只在 manual（用户自行执行）卡片上带：前端凭它把终端输出回填到对应记录。
+     */
+    private void sendTool(
+            Run run,
+            String id,
+            String name,
+            String title,
+            String status,
+            long ms,
+            String detail,
+            String command,
+            Long askId) {
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("id", id == null || id.isBlank() ? UUID.randomUUID().toString() : id);
         data.put("name", name);
@@ -1644,10 +1699,13 @@ public class ChatStreamService {
         if (command != null && !command.isBlank()) {
             data.put("command", command);
         }
+        if (askId != null) {
+            data.put("askId", askId);
+        }
         if ("done".equals(status)) {
             data.put("duration", String.format("%.1fs", ms / 1000.0));
             data.put("detail", detail == null ? "" : detail);
-        } else if ("denied".equals(status)) {
+        } else if ("denied".equals(status) || "manual".equals(status)) {
             data.put("detail", detail == null ? "" : detail);
         }
         send(run, "tool", data);

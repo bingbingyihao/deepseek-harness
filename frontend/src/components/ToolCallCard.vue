@@ -5,6 +5,8 @@ import { renderMarkdown, copyText } from '../utils/markdown.js'
 
 const props = defineProps({
   tool: { type: Object, required: true },
+  // 该卡片所属回合是否仍在进行中（直播态）。落库后的历史卡片为 false。
+  live: { type: Boolean, default: false },
 })
 
 // App.vue provide 的审批回调（仅在 Ask 权限的进行中回合存在）
@@ -31,8 +33,11 @@ const riskLabel = computed(() => props.tool.riskLabel || '只读')
 const manualOpen = ref(false)
 const manualText = ref('')
 const manualSubmitted = ref(false)
-// 该远程卡片是否待用户手动执行（status=manual 且尚未回填）
-const isManual = computed(() => props.tool.status === 'manual')
+// 该远程卡片是否待用户手动执行。
+// 关键：必须叠加「本轮仍在直播」这个条件。status=manual 会随卡片一起落库并永久保留，
+// 若只判断状态，本轮结束（以及刷新页面）后卡片仍会挂着「待你执行」和回填框，
+// 而那时 agent 早已走完，回填也不再有任何意义。
+const isManual = computed(() => props.tool.status === 'manual' && props.live)
 
 // ---------- 完整命令弹窗（查看完整命令 + AI 解释该命令） ----------
 const cmdOpen = ref(false)
@@ -177,9 +182,13 @@ function submitManualOutput() {
         <AppIcon name="clock" :size="12" />
         等待批准…
       </span>
-      <span v-else-if="tool.status === 'manual'" class="tool-status manual">
+      <span v-else-if="tool.status === 'manual' && live" class="tool-status manual">
         <AppIcon name="clock" :size="12" />
         待你执行
+      </span>
+      <span v-else-if="tool.status === 'manual'" class="tool-status done">
+        <AppIcon name="check" :size="12" />
+        由你执行
       </span>
       <span v-else-if="tool.status === 'denied'" class="tool-status denied">
         <AppIcon name="x" :size="12" />
@@ -197,7 +206,7 @@ function submitManualOutput() {
       <span class="risk-badge" :class="'risk-' + riskLevel">
         {{ riskLabel }}
       </span>
-      <span class="remote-hint">远程命令·每条需人工确认</span>
+      <span v-if="live" class="remote-hint">远程命令·每条需人工确认</span>
     </div>
 
     <!-- 完整命令入口（Ask / 允许模式均可见，可在批准前先查看） -->
@@ -221,6 +230,7 @@ function submitManualOutput() {
     <div
       v-if="tool.status === 'ask' && onDecide && tool.askId != null"
       class="tool-ask-actions"
+      :class="{ 'is-remote': isRemote }"
       @click.stop
     >
       <!-- 本地工具保留「本次任务都允许」；远程操作永不提供该选项（后端也会忽略） -->
@@ -240,7 +250,7 @@ function submitManualOutput() {
         <textarea
           v-model="manualText"
           class="ask-manual-input"
-          rows="3"
+          rows="8"
           placeholder="跑完后可把终端输出粘在这里（可选）。信息获取类命令建议粘贴，agent 才能继续分析；变更类命令不粘也行，agent 会自行验证状态。"
         ></textarea>
       </div>
@@ -304,7 +314,6 @@ function submitManualOutput() {
       <pre class="tool-detail-pre">{{ tool.detail }}</pre>
     </div>
   </div>
-  <!-- 完整命令弹窗：查看完整命令 + AI 解释该命令 -->
   <!-- 完整命令弹窗：查看完整命令 + AI 解释该命令 -->
   <Teleport to="body">
     <Transition name="cmd-fade">
@@ -505,7 +514,7 @@ function submitManualOutput() {
   overflow-y: auto;
 }
 
-/* Ask 审批操作区 */
+/* Ask 审批操作区（本地工具）：左侧「本次任务都允许」+ 右侧按钮，一行铺开 */
 .tool-ask-actions {
   display: flex;
   align-items: center;
@@ -516,6 +525,27 @@ function submitManualOutput() {
   background: rgba(240, 178, 63, 0.05);
   font-size: 12.5px;
   color: var(--dsw-text-2);
+}
+
+/* 远程审批区：与本地工具彻底分开，改为纵向堆叠。
+   远程没有「本次任务都允许」，却多出风险提示与输出回填框；
+   若继续沿用父级的 row + space-between，这些块会横向互相挤压、
+   回填框也会被压成窄条。改为 block 后每个块各自独占一行，
+   两边互不影响：本地工具样式保持改造前的样子。 */
+.tool-ask-actions.is-remote {
+  display: block;
+}
+
+/* 远程：说明文字不再需要 flex: 1 去抢剩余空间，独占一行即可 */
+.tool-ask-actions.is-remote .ask-remote-tip {
+  flex: none;
+}
+
+/* 远程：按钮组靠左，与上方的说明、回填框左对齐 */
+.tool-ask-actions.is-remote .ask-btns {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: right;
 }
 
 .ask-always {
@@ -530,6 +560,7 @@ function submitManualOutput() {
   display: inline-flex;
   gap: 8px;
 }
+
 /* 远程操作：目标与风险提示条 */
 .tool-remote-bar {
   display: flex;
@@ -577,21 +608,28 @@ function submitManualOutput() {
 /* 远程审批：不提供「都允许」，用一段说明替代勾选框 */
 .ask-remote-tip {
   flex: 1;
-  margin: 0;
+  margin: 0 0 10px;
   line-height: 1.5;
   color: var(--dsw-text-2);
 }
 
-/* 「我来执行」的输出回填框 */
-.ask-manual-box,
-.tool-manual-actions {
-  flex: 1 0 100%;
+/* 「我来执行」的输出回填框：必须独占一行。
+   父级已改为 block，但仍显式声明 width + flex-basis：
+   这样即使将来被放回 flex 容器里，它也不会被挤成窄条。 */
+.ask-manual-box {
+  width: 100%;
+  flex: 0 0 100%;
+  margin-bottom: 10px;
 }
 
+/* 「我来执行」之后的待办区（父级是 .tool-card，非 flex）。
+   这里的 flex 是给自己的子元素（说明 / 输入框 / 按钮）排版的，
+   与 Ask 审批区无关，两块互不影响。 */
 .tool-manual-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+  width: 100%;
   padding: 8px 12px;
   border-top: 1px dashed rgba(240, 178, 63, 0.5);
   background: rgba(240, 178, 63, 0.05);
@@ -599,18 +637,35 @@ function submitManualOutput() {
   color: var(--dsw-text-2);
 }
 
+/* 该区里的说明与输入框独占一行，按钮组紧随其后 */
+.tool-manual-actions .ask-remote-tip,
+.tool-manual-actions .ask-manual-input {
+  flex: 0 0 100%;
+}
+
 .ask-manual-input {
   width: 100%;
   box-sizing: border-box;
-  resize: vertical;
+  resize: none;
   padding: 6px 8px;
   border: 1px solid var(--dsw-border);
   border-radius: 6px;
-  background: var(--dsw-bg-2, transparent);
+  background: var(--dsw-bg-base, transparent);
   color: var(--dsw-text-1);
   font-family: var(--dsw-font-mono, monospace);
   font-size: 12px;
   line-height: 1.5;
+  outline: none;
+  transition:
+    border-color 0.2s,
+    box-shadow 0.2s;
+}
+
+.ask-manual-input:focus-within {
+  border-color: var(--dsw-border-accent);
+  box-shadow:
+    0 0 0 3px var(--dsw-accent-softer),
+    var(--dsw-shadow-composer);
 }
 
 .btn-mini {
@@ -886,11 +941,16 @@ function submitManualOutput() {
     padding: 10px 12px;
   }
 
-  /* Ask 审批区：勾选与按钮各占一行 */
+  /* Ask 审批区（本地工具）：勾选与按钮各占一行 */
   .tool-ask-actions {
     flex-direction: column;
     align-items: stretch;
     gap: 8px;
+    padding: 10px 12px;
+  }
+
+  /* 远程审批区已经是 block，这里只补间距（不改 flex-direction，避免与上面的改造打架） */
+  .tool-ask-actions.is-remote {
     padding: 10px 12px;
   }
 

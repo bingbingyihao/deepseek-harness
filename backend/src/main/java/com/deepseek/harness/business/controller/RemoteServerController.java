@@ -3,6 +3,7 @@ package com.deepseek.harness.business.controller;
 import com.deepseek.harness.business.pojo.dto.RemoteServerSaveDTO;
 import com.deepseek.harness.business.pojo.vo.RemoteServerVO;
 import com.deepseek.harness.business.service.RemoteServerService;
+import com.deepseek.harness.business.service.SshSessionManager;
 import com.deepseek.harness.common.ApiResult;
 import java.util.List;
 import java.util.Map;
@@ -30,6 +31,7 @@ import org.springframework.web.bind.annotation.RestController;
 public class RemoteServerController {
 
     private final RemoteServerService remoteServerService;
+    private final SshSessionManager sshSessionManager;
 
     @GetMapping
     public ApiResult<List<RemoteServerVO>> list() {
@@ -50,6 +52,21 @@ public class RemoteServerController {
     public ApiResult<Void> delete(@PathVariable Long id) {
         remoteServerService.delete(id);
         return ApiResult.ok();
+    }
+
+    /**
+     * 连接测试 / 首次指纹探测：返回本次观测到的主机指纹。
+     *
+     * <p>这是 TOFU（首次使用即信任）流程的入口：未确认指纹的服务器无法连接执行命令
+     * （见 {@code SshSessionManager#connect} 的 fail-closed 分支），
+     * 用户必须先在这里拿到指纹、与服务器上的 {@code ssh-keygen -lf} 输出核对一致后，
+     * 再调用 {@link #confirmHostKey} 落库，之后才允许执行命令。
+     *
+     * <p>已确认过指纹的服务器走严格模式：指纹不符会直接失败，不会返回一个「可以确认」的新指纹。
+     */
+    @PostMapping("/{id}/test")
+    public ApiResult<Map<String, String>> testConnection(@PathVariable Long id) {
+        return ApiResult.ok(sshSessionManager.testConnection(id));
     }
 
     /**
