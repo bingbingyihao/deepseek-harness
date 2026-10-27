@@ -23,7 +23,10 @@ const inputEl = ref(null)
 const keyword = ref('')
 // 输入防抖：连续打字时不必每个字符都重建一遍 DOM 标记
 let debounceTimer = null
-const DEBOUNCE_MS = 160
+const DEBOUNCE_MS = 280
+// 输入法组合态（打拼音选词期间）：此阶段 input 事件里的是「拼音字母」而非最终词，
+// 逐个去扫一遍 DOM 纯属浪费，还会让选词框卡顿。组合结束后再搜。
+let composing = false
 
 const hasKeyword = () => !!keyword.value.trim()
 
@@ -32,6 +35,8 @@ function runSearch(immediate = false) {
     clearTimeout(debounceTimer)
     debounceTimer = null
   }
+  // 组合态中不搜索：等 compositionend 后统一触发一次
+  if (composing && !immediate) return
   const q = keyword.value.trim()
   if (!q) {
     emit('search', '')
@@ -49,6 +54,12 @@ function runSearch(immediate = false) {
 
 function onInput() {
   runSearch(false)
+}
+
+/** 拼音选词结束：此时 keyword 才是最终文本，立即搜一次（不必再等防抖）。 */
+function onCompositionEnd() {
+  composing = false
+  runSearch(true)
 }
 
 function onPrev() {
@@ -83,6 +94,8 @@ watch(
 )
 
 function onKeydown(e) {
+  // 输入法选词中的回车用于确认候选词，不能当作「下一个」吞掉
+  if (e.isComposing || e.keyCode === 229) return
   // 搜索框里的回车 / Shift+回车 = 下一个 / 上一个；Esc = 关闭
   if (e.key === 'Enter') {
     e.preventDefault()
@@ -133,6 +146,8 @@ onMounted(() => {
         spellcheck="false"
         autocomplete="off"
         @input="onInput"
+        @compositionstart="composing = true"
+        @compositionend="onCompositionEnd"
         @keydown="onKeydown"
       />
 

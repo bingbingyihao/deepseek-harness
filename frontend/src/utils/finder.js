@@ -15,6 +15,11 @@ const HIT_ATTR = 'data-dsw-find-hit'
 const HIT_CLASS = 'dsw-find-hit'
 const CURRENT_CLASS = 'is-current'
 
+// 单次搜索最多落多少个标记。关键词极短时（单个「的」「a」等）命中数可能上千，
+// 每个命中都要切分文本节点再插一个 <mark>，是输入卡顿的主要来源。
+// 超出上限的部分不再落视觉标记；命中总数照常统计，序号不会因此错位。
+const MAX_HITS = 300
+
 // 不参与查找的子节点：脚本样式、隐藏域、代码块右上角的「复制」按钮文案等
 const SKIP_SELECTOR = 'script, style, textarea, noscript, .code-copy'
 
@@ -71,18 +76,22 @@ export function clearFind(root) {
 }
 
 /**
- * 在容器内高亮全部命中，返回 { total }。
+ * 在容器内高亮全部命中。
  *
  * <p>先把文本节点拼成全文再匹配，因此被行内标签打断的关键词（如 `**加粗**后缀`）
  * 同样能被搜到；命中跨节点时会在每个节点内各包一个 mark（视觉上连续）。
+ *
+ * @returns {{ total: number, wrapped: number }}
+ *   total 为真实命中总数；wrapped 为实际落了标记的个数（受 MAX_HITS 限制，
+ *   total > wrapped 时导航需夹在 wrapped 以内，否则会定位到不存在的标记）。
  */
 export function findAndHighlight(root, query) {
   clearFind(root)
   const needle = String(query || '')
-  if (!root || !needle) return { total: 0 }
+  if (!root || !needle) return { total: 0, wrapped: 0 }
 
   const textNodes = collectTextNodes(root)
-  if (!textNodes.length) return { total: 0 }
+  if (!textNodes.length) return { total: 0, wrapped: 0 }
 
   const segments = []
   let full = ''
@@ -103,23 +112,32 @@ export function findAndHighlight(root, query) {
     matches.push({ start: at, end: at + lowerNeedle.length })
     cursor = at + lowerNeedle.length // 命中之间不重叠
   }
-  if (!matches.length) return { total: 0 }
+  const total = matches.length
+  if (!total) return { total: 0, wrapped: 0 }
 
-  // 从后往前包标记：这样前面文本节点的偏移不会被切分改动
-  for (let mi = matches.length - 1; mi >= 0; mi -= 1) {
+  const wrapped = Math.min(total, MAX_HITS)
+
+  // 从后往前包标记：这样前面文本节点的偏移不会被后续切分改动。
+  // 段指针随命中位置单调下移，把「每个命中都重扫全部文本节点」的 O(n×m) 降为 O(n+m)。
+  let segPtr = segments.length - 1
+  for (let mi = wrapped - 1; mi >= 0; mi -= 1) {
     const { start, end } = matches[mi]
-    for (let si = segments.length - 1; si >= 0; si -= 1) {
+    while (segPtr > 0 && segments[segPtr].start > start) segPtr -= 1
+    for (let si = segPtr; si < segments.length; si += 1) {
       const seg = segments[si]
+      if (seg.start >= end) break
       const localStart = Math.max(start, seg.start) - seg.start
       const localEnd = Math.min(end, seg.end) - seg.start
-      if (localEnd > localStart) wrapRange(seg.node, localStart, localEnd, mi)
+      // 标号从 1 开始，与 UI 的「第 n / m 个」对齐。
+      //（曾用 0 基的 mi，导致首次定位落在第二个命中、第一个命中永远高亮不到）
+      if (localEnd > localStart) wrapRange(seg.node, localStart, localEnd, mi + 1)
     }
   }
-  return { total: matches.length }
+  return { total, wrapped }
 }
 
 /**
- * 把第 index 个命中标为「当前命中」，返回该命中的第一个 <mark>。
+ * 把第 index 个命中标为「当前命中」（index 从 1 开始），返回该命中的第一个 <mark>。
  *
  * <p>不滚动，供「重新高亮后恢复当前项」使用（避免流式输出时把用户滚到别处）。
  */

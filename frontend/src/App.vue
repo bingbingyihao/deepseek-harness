@@ -334,13 +334,14 @@ function applySearchHighlight({ keepCurrent = true } = {}) {
     return
   }
   const prev = keepCurrent ? searchCurrent.value : 0
-  const { total } = findAndHighlight(el, searchKeyword.value)
+  const { total, wrapped } = findAndHighlight(el, searchKeyword.value)
   searchTotal.value = total
   if (!total) {
     searchCurrent.value = 0
     return
   }
-  searchCurrent.value = Math.min(Math.max(prev || 1, 1), total)
+  // 夹在「已落标记」范围内：短关键词超过上限时，尾部命中没有标记可定位
+  searchCurrent.value = Math.min(Math.max(prev || 1, 1), Math.max(wrapped, 1))
   highlightHit(el, searchCurrent.value)
 }
 
@@ -403,12 +404,16 @@ function onSearch(query) {
 /** 上一个 / 下一个命中（step = -1 / 1），首尾循环。 */
 function onSearchStep(step) {
   if (!searchTotal.value) return
-  const total = searchTotal.value
-  const next = ((searchCurrent.value - 1 + step + total) % total) + 1
+  // 以实际落标记的个数为循环长度：total 可能大于已标记数（超 MAX_HITS 的部分）
+  const el = listEl.value
+  if (!el) return
+  const marks = el.querySelectorAll('mark[data-dsw-find-hit]')
+  const span = marks.length || 1
+  const next = ((searchCurrent.value - 1 + step + span) % span) + 1
   searchCurrent.value = next
   autoFollow.value = false
   lastUserScroll = Date.now()
-  scrollToHit(listEl.value, next)
+  scrollToHit(el, next)
 }
 
 /**
