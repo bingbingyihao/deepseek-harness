@@ -20,10 +20,20 @@ import SettingsDialog from './components/SettingsDialog.vue'
 import WorkspaceExportDialog from './components/WorkspaceExportDialog.vue'
 import SessionStatsDialog from './components/SessionStatsDialog.vue'
 import AppIcon from './components/AppIcon.vue'
+import ConversationRail from './components/ConversationRail.vue'
+import ChatSearchBar from './components/ChatSearchBar.vue'
 import { api, streamChat, resumeChat } from './api/index.js'
 import { showMessage } from './utils/message.js'
 import { confirmDialog } from './utils/modal.js'
 import { useIsMobile } from './utils/device.js'
+import {
+  findAndHighlight,
+  clearFind,
+  highlightHit,
+  scrollToHit,
+  scrollIntoContainer,
+  cssEscape,
+} from './utils/finder.js'
 
 // 文件编辑器（含 monaco）体积较大：按需懒加载，仅在 /editor 新标签页中加载
 const FileEditor = defineAsyncComponent(() => import('./components/FileEditor.vue'))
@@ -147,6 +157,7 @@ function onListScroll() {
   autoFollow.value = dist <= FOLLOW_PX
   showJump.value = dist > JUMP_PX
   if (autoFollow.value) lastUserScroll = 0 // 回到底部后恢复跟随
+  scheduleSyncActiveAnchor() // 右侧提问导航的「当前阅读位置」跟着滚动走
 }
 
 // 用户手动上滑（滚轮）时立刻解除跟随，不等 scroll 事件，避免下一帧被强制拉回底部
@@ -185,6 +196,9 @@ function bindListEvents() {
 watch(
   () => messageList.value,
   () => {
+    // 消息内容变了：重打搜索高亮（保持当前定位项），并刷新右侧导航的当前项
+    scheduleSearchRefresh()
+    scheduleSyncActiveAnchor()
     // 距上次用户操作过近时不强拉（用户在滚动/拖动时 AI 仍在输出也不互抢）
     if (!autoFollow.value) return
     if (Date.now() - lastUserScroll < 160) return
@@ -192,6 +206,236 @@ watch(
   },
   { deep: true }
 )
+// ============================================================
+// 提问导航（右侧小圆点）与当前阅读位置
+// ------------------------------------------------------------
+// 每个「用户提问」是一个锚点：右侧一列小点 = 提问地图，
+// 悬停看摘要、点击跳转。当前视口里的那条提问高亮成小胶囊。
+// ============================================================
+const ACTIVE_LINE_PX = 96 // 取「距顶部该距离内」的第一条提问作为当前阅读位置（略低于顶栏）
+
+/** 所有提问锚点的 id（与模板上的 :data-msg-anchor 一一对应）。 */
+const userAnchors = computed(() =>
+  (messageList.value || []).filter((m) => m?.role === 'user' && m?.content).map((m) => m.id)
+)
+
+/** 消息 id → 提问序号（1 起；非提问为 0），用于在 DOM 上打锚点标记。 */
+const anchorIndexMap = computed(() => {
+  const map = new Map()
+  userAnchors.value.forEach((id, i) => map.set(id, i + 1))
+  return map
+})
+
+/** 右侧导航条目：label 取首行前 40 字，excerpt 取整体前 120 字。 */
+const railItems = computed(() => {
+  // 单次遍历生成：长会话里提问可能上百条，避免在 map 里反复 find（O(n²)）
+  const out = []
+  for (const msg of messageList.value || []) {
+    if (msg?.role !== 'user' || !msg?.content) continue
+    const text = String(msg.content).trim()
+    const firstLine = text.split('\n')[0].trim()
+    out.push({
+      id: msg.id,
+      index: out.length + 1,
+      label: firstLine.length > 40 ? `${firstLine.slice(0, 40)}…` : firstLine,
+      excerpt: text.length > 120 ? `${text.slice(0, 120)}…` : text,
+      time: msg.time || '',
+    })
+  }
+  return out
+})
+
+// 当前阅读到的提问序号（1 起；0 = 不在任何提问处）
+const railActiveIndex = ref(0)
+
+/** 滚动时刷新「当前阅读位置」：取最后一条顶部已越过判定线的提问。 */
+function syncActiveAnchor() {
+  const el = listEl.value
+  if (!el || !userAnchors.value.length) {
+    railActiveIndex.value = 0
+    return
+  }
+  const nodes = el.querySelectorAll('[data-msg-anchor]')
+  if (!nodes.length) {
+    railActiveIndex.value = 0
+    return
+  }
+  const top = el.getBoundingClientRect().top + ACTIVE_LINE_PX
+  let index = 0
+  nodes.forEach((node) => {
+    if (node.getBoundingClientRect().top <= top)
+      index = Number(node.dataset.msgAnchorIndex) || index
+  })
+  railActiveIndex.value = index
+}
+
+// 滚动节流：滚动事件很密集，这里用 rAF 合并到每帧最多一次
+let activeSyncRaf = 0
+function scheduleSyncActiveAnchor() {
+  if (activeSyncRaf) return
+  activeSyncRaf = requestAnimationFrame(() => {
+    activeSyncRaf = 0
+    syncActiveAnchor()
+  })
+}
+
+/** 高亮闪烁：跳转后让目标消息短暂描边，便于在长列表里确认落点。 */
+const flashAnchorId = ref(null)
+let flashTimer = null
+function flashAnchor(id) {
+  flashAnchorId.value = null
+  if (flashTimer) clearTimeout(flashTimer)
+  // 先清空再赋值：连续点同一个点时也能重新触发动画
+  nextTick(() => {
+    flashAnchorId.value = id
+    flashTimer = setTimeout(() => {
+      flashAnchorId.value = null
+      flashTimer = null
+    }, 1200)
+  })
+}
+
+/** 点击右侧小点：滚到对应提问并高亮闪烁。 */
+function onJumpToQuestion(item) {
+  const el = listEl.value
+  if (!el || !item?.id) return
+  const target = el.querySelector(`[data-msg-anchor="${cssEscape(item.id)}"]`)
+  if (!target) return
+  // 手动跳转：先解除「钉在底部」的自动跟随，否则下一帧会被拉回底部
+  autoFollow.value = false
+  showJump.value = true
+  lastUserScroll = Date.now()
+  scrollIntoContainer(el, target, { align: 'start', smooth: true })
+  flashAnchor(item.id)
+  railActiveIndex.value = item.index
+}
+
+// ============================================================
+// 会话内搜索（Ctrl/Cmd+F）
+// ------------------------------------------------------------
+// 高亮直接打在已渲染的 DOM 上（见 utils/finder.js），不进入响应式数据，
+// 因此不会和流式输出 / v-html 重渲染互相干扰：内容一变就重新打点。
+// ============================================================
+const searchOpen = ref(false)
+const searchKeyword = ref('')
+const searchTotal = ref(0)
+const searchCurrent = ref(0) // 1 起；0 = 尚未定位
+const searchBarEl = ref(null) // 搜索条组件实例：切换会话时用它清空输入框
+let searchRaf = 0
+
+/** 重新按当前关键词打点，并尽量保持原来定位到的那一项。 */
+function applySearchHighlight({ keepCurrent = true } = {}) {
+  const el = listEl.value
+  if (!el) return
+  if (!searchKeyword.value) {
+    clearFind(el)
+    searchTotal.value = 0
+    searchCurrent.value = 0
+    return
+  }
+  const prev = keepCurrent ? searchCurrent.value : 0
+  const { total } = findAndHighlight(el, searchKeyword.value)
+  searchTotal.value = total
+  if (!total) {
+    searchCurrent.value = 0
+    return
+  }
+  searchCurrent.value = Math.min(Math.max(prev || 1, 1), total)
+  highlightHit(el, searchCurrent.value)
+}
+
+/** 展开搜索条（Ctrl+F / 顶栏按钮）。 */
+function openSearch() {
+  if (!isEditorRoute.value) searchOpen.value = true
+}
+
+/** 关闭搜索条并清除全部高亮。 */
+function closeSearch() {
+  searchOpen.value = false
+  searchKeyword.value = ''
+  searchTotal.value = 0
+  searchCurrent.value = 0
+  clearFind(listEl.value)
+}
+/**
+ * 切换会话 / 回到空会话时复位查找与导航状态。
+ *
+ * <p>消息列表会被整块重建：旧会话的命中计数与「当前第 n 个」若留着，
+ * 会与新的 DOM 对不上（显示 3/6 但页面上一个 mark 都没有）。
+ * 搜索条本身保持展开，只是输入框一并清空，避免「有关键词却显示无结果」的歧义。
+ */
+function resetFindState() {
+  if (searchRaf) {
+    clearTimeout(searchRaf)
+    searchRaf = 0
+  }
+  searchKeyword.value = ''
+  searchTotal.value = 0
+  searchCurrent.value = 0
+  railActiveIndex.value = 0
+  flashAnchorId.value = null
+  clearFind(listEl.value)
+  searchBarEl.value?.resetInput()
+}
+
+/** 搜索条输入变化：重新打点并定位到第一处（找不到时给出提示样式）。 */
+function onSearch(query) {
+  searchKeyword.value = query || ''
+  if (!searchKeyword.value) {
+    applySearchHighlight({ keepCurrent: false })
+    return
+  }
+  const el = listEl.value
+  if (!el) return
+  const { total } = findAndHighlight(el, searchKeyword.value)
+  searchTotal.value = total
+  if (!total) {
+    searchCurrent.value = 0
+    return
+  }
+  searchCurrent.value = 1
+  // 手动跳到命中处：解除自动跟随，避免被流式输出拉回底部
+  autoFollow.value = false
+  lastUserScroll = Date.now()
+  scrollToHit(el, 1)
+}
+
+/** 上一个 / 下一个命中（step = -1 / 1），首尾循环。 */
+function onSearchStep(step) {
+  if (!searchTotal.value) return
+  const total = searchTotal.value
+  const next = ((searchCurrent.value - 1 + step + total) % total) + 1
+  searchCurrent.value = next
+  autoFollow.value = false
+  lastUserScroll = Date.now()
+  scrollToHit(listEl.value, next)
+}
+
+/**
+ * 流式输出 / 消息重载后重新打点。
+ *
+ * <p>只 debounce 一次并保持当前定位项：否则每来一个 token 都把高亮重建一遍，
+ * 既浪费性能，也会让「当前命中」在用户眼前乱跳。
+ */
+function scheduleSearchRefresh() {
+  if (!searchKeyword.value) return
+  if (searchRaf) return
+  searchRaf = setTimeout(() => {
+    searchRaf = 0
+    applySearchHighlight()
+    scheduleSyncActiveAnchor()
+  }, 400)
+}
+
+// Ctrl/Cmd+F 打开会话内搜索：接管浏览器自带查找（它搜不到折叠内容且没有计数）
+function onGlobalKeydown(e) {
+  const key = String(e.key || '').toLowerCase()
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && key === 'f') {
+    if (isEditorRoute.value) return // 编辑器页有 Monaco 自己的查找
+    e.preventDefault()
+    openSearch()
+  }
+}
 
 const currentSession = computed(() => sessions.value.find((s) => s.id === sessionId.value) || null)
 // 当前会话是否处于「生成/输出中」：本端流式发送(sending)、resume 续播或后台轮询到任务时，
@@ -593,6 +837,7 @@ async function openSession(session) {
   stopBgPoll()
   stopLocalStream() // 断开当前会话的本地流式读取（后台任务继续，切回时经 resume 续播）
   clearContextRefresh() // 切换会话：丢弃旧会话待执行的占用刷新
+  resetFindState() // 消息列表将重建：旧的查找计数/高亮不能带过来
   sessionId.value = session.id
   pendingPath.value = ''
   if (!sessions.value.some((s) => s.id === session.id)) {
@@ -609,6 +854,7 @@ function resetToEmpty() {
   stopLocalStream()
   sessionId.value = null
   clearContextRefresh() // 回到空会话草稿：不再刷新上一个会话的占用
+  resetFindState() // 消息已清空：右侧导航与查找命中一并复位
   pendingPath.value = ''
   messageList.value = []
   autoFollow.value = true
@@ -1170,6 +1416,7 @@ function onPopState() {
 
 onMounted(async () => {
   window.addEventListener('popstate', onPopState)
+  window.addEventListener('keydown', onGlobalKeydown)
   if (isEditorRoute.value) {
     // 编辑器新标签页：跳过对话初始化
     return
@@ -1180,14 +1427,29 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('popstate', onPopState)
+  window.removeEventListener('keydown', onGlobalKeydown)
   clearContextRefresh()
   stopBgPoll()
   stopResume()
+  // 查找相关的定时器 / 帧回调：不清理会在组件销毁后继续跑
+  if (searchRaf) {
+    clearTimeout(searchRaf)
+    searchRaf = 0
+  }
+  if (flashTimer) {
+    clearTimeout(flashTimer)
+    flashTimer = null
+  }
+  if (activeSyncRaf) {
+    cancelAnimationFrame(activeSyncRaf)
+    activeSyncRaf = 0
+  }
   const el = listEl.value
   if (el) {
     el.removeEventListener('wheel', onListWheel)
     el.removeEventListener('touchstart', onListTouchStart)
     el.removeEventListener('pointerdown', onListPointerDown)
+    clearFind(el) // 拆掉 mark 标记，还原 DOM 文本节点
   }
   listElReady = null
 })
@@ -1232,11 +1494,13 @@ onBeforeUnmount(() => {
         @permission-changed="refreshSessions"
         @rename="(title) => sessionId && onRenameSession(sessionId, title)"
         @open-stats="statsOpen = true"
+        @open-search="openSearch"
         @open-nav="navOpen = true"
       />
       <div class="chat-scroll">
         <div ref="listEl" class="message-list" @scroll.passive="onListScroll">
-          <div class="message-column">
+          <!-- 有提问时给正文列留出右侧空间，避免右侧导航小点压住行尾文字 -->
+          <div class="message-column" :class="{ 'has-rail': railItems.length }">
             <div v-if="loading" class="loading-hint">加载中…</div>
 
             <!-- 空会话引导：新会话需先选择文件夹作为工作区 -->
@@ -1268,6 +1532,8 @@ onBeforeUnmount(() => {
                 :key="m.id"
                 :message="m"
                 :show-head="i === 0 || messageList[i - 1]?.role !== 'assistant'"
+                :anchor-index="anchorIndexMap.get(m.id) || 0"
+                :flash="flashAnchorId === m.id"
               />
             </template>
           </div>
@@ -1285,6 +1551,22 @@ onBeforeUnmount(() => {
             上一轮回复仍在后台生成，完成后将自动更新…
           </div>
         </transition>
+        <!-- 右侧提问导航：一列小点 = 提问地图，悬停看摘要、点击跳转（长会话快速回看） -->
+        <ConversationRail
+          :items="railItems"
+          :active-index="railActiveIndex"
+          :compact="isMobile"
+          @jump="onJumpToQuestion"
+        />
+        <ChatSearchBar
+          ref="searchBarEl"
+          v-model="searchOpen"
+          :total="searchTotal"
+          :current="searchCurrent"
+          @search="onSearch"
+          @step="onSearchStep"
+          @close="closeSearch"
+        />
       </div>
       <Composer
         ref="composerEl"
@@ -1468,6 +1750,11 @@ onBeforeUnmount(() => {
   margin: 0 auto;
   padding: 8px 24px 20px;
 }
+/* 有提问时给右缘多留一条窄通道，让右侧导航的小点不骑在文字上（窄屏尤其明显）。
+   用 padding 而不是其它手段，正文换行宽度会真正变窄。 */
+.message-column.has-rail {
+  padding-right: 40px;
+}
 
 .loading-hint {
   padding: 40px 0;
@@ -1536,6 +1823,11 @@ onBeforeUnmount(() => {
     padding: 8px 16px 20px;
   }
 
+  /* 平板宽度同样需要为右侧导航留通道 */
+  .message-column.has-rail {
+    padding-right: 34px;
+  }
+
   .ws-welcome {
     padding: 72px 20px 32px;
   }
@@ -1573,6 +1865,11 @@ onBeforeUnmount(() => {
   .message-column {
     max-width: 100%;
     padding: 6px 12px 16px;
+  }
+
+  /* 窄屏右缘通道收窄（小点本身也更紧凑），避免正文被挤得太窄 */
+  .message-column.has-rail {
+    padding-right: 26px;
   }
 
   /* 「回到底部」抬高，避开输入区与手势条 */

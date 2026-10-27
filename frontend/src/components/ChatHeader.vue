@@ -27,6 +27,7 @@ const theme = ref(getTheme())
 // 触发的事件：open-editor（右上角打开文件编辑器新标签页）、open-settings（打开设置弹窗）、
 // export-workspace（导出当前工作区为 ZIP）、clear-messages（清空当前会话记录）、
 // rename（重命名当前会话，携带新标题）、open-stats（打开会话统计弹窗）、
+// open-search（打开会话内搜索，等价 Ctrl/Cmd+F）、
 // open-nav（移动端：打开左侧会话抽屉）、update:sheet（移动端：切换底部抽屉）
 const emit = defineEmits([
   'open-editor',
@@ -36,6 +37,7 @@ const emit = defineEmits([
   'permission-changed',
   'rename',
   'open-stats',
+  'open-search',
   'open-nav',
   'update:sheet',
 ])
@@ -290,6 +292,9 @@ function emitAction(name, payload) {
       </div>
 
       <div class="header-actions">
+        <button class="icon-btn" title="在当前会话中查找（Ctrl+F）" @click="emit('open-search')">
+          <AppIcon name="search" />
+        </button>
         <button class="icon-btn" title="文件编辑器（新标签页）" @click="emit('open-editor')">
           <AppIcon name="file-code" />
         </button>
@@ -362,6 +367,11 @@ function emitAction(name, payload) {
 
     <!-- ===== 移动端「更多」抽屉：顶部操作按钮的列表形态 ===== -->
     <BottomSheet v-if="isMobile" v-model="actionsOpen" title="更多">
+      <button class="sheet-item" @click="emitAction('open-search')">
+        <AppIcon name="search" :size="17" />
+        <span class="sheet-item-label">查找消息</span>
+        <span class="sheet-item-note">关键词</span>
+      </button>
       <button class="sheet-item" @click="emitAction('open-editor')">
         <AppIcon name="file-code" :size="17" />
         <span class="sheet-item-label">文件编辑器</span>

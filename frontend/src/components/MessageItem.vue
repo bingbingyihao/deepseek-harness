@@ -9,6 +9,11 @@ const props = defineProps({
   message: { type: Object, required: true },
   // 是否为同一条助手回复的后续过程行（连续 assistant 消息）：隐藏重复的消息头
   showHead: { type: Boolean, default: true },
+  // 该消息是第几次用户提问（1 起；0 = 不是提问）：右侧提问导航用它做锚点序号，
+  // 渲染成 data-msg-anchor-index 后，滚动时就能判断「当前读到第几问」
+  anchorIndex: { type: Number, default: 0 },
+  // 由右侧导航点击跳转过来时短暂描边一下，帮助在长列表里确认落点
+  flash: { type: Boolean, default: false },
 })
 
 const copied = ref(false)
@@ -160,8 +165,14 @@ async function onCopyMessage() {
     class="message"
     :class="[
       isUser ? 'message-user' : 'message-assistant',
-      { 'message-grouped': !isUser && !showHead, 'message-summary': isSummary },
+      {
+        'message-grouped': !isUser && !showHead,
+        'message-summary': isSummary,
+        'message-flash': flash,
+      },
     ]"
+    :data-msg-anchor="anchorIndex ? message.id : null"
+    :data-msg-anchor-index="anchorIndex || null"
   >
     <!-- ===== 上下文压缩摘要（role=summary）：模型上下文的新起点 ===== -->
     <template v-if="isSummary">
@@ -360,6 +371,34 @@ async function onCopyMessage() {
   to {
     opacity: 1;
     transform: none;
+  }
+}
+
+/* ===== 从右侧提问导航跳转过来的落点提示 =====
+   用 outline/圆角背景做一次短暂闪烁：只闪一次，不改变布局（不参与动画的宽高）。
+   写法上避开 border（会挤出 1~2px 位移，跳转后看起来没对准目标）。 */
+.message-flash {
+  border-radius: var(--dsw-radius-md);
+  animation: msg-flash 1.2s ease-out 1;
+}
+
+@keyframes msg-flash {
+  from {
+    background: var(--dsw-accent-soft);
+    box-shadow: 0 0 0 2px var(--dsw-border-accent);
+  }
+  to {
+    background: transparent;
+    box-shadow: 0 0 0 2px transparent;
+  }
+}
+
+/* 尊重系统「减少动态效果」设置：闪烁退化为短暂静态高亮 */
+@media (prefers-reduced-motion: reduce) {
+  .message-flash {
+    animation: none;
+    background: var(--dsw-accent-softer);
+    box-shadow: 0 0 0 2px var(--dsw-border-accent);
   }
 }
 
