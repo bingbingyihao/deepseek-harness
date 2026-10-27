@@ -12,8 +12,24 @@ import java.nio.file.Path;
  * @param root 工作区根目录（绝对路径）；文件/命令类工具仅允许在其内操作，可为 null 表示未绑定
  * @param sessionId 当前会话 id
  * @param cancelToken 可选的取消令牌：用户点击「停止」时可终止在途的阻塞工具（如前台命令），可为 null
+ * @param serverId 当前会话绑定的远程服务器 id；为 null 表示未绑定，此时所有 ssh_* 工具一律拒绝执行
+ *     （fail-closed，绝不退化成「操作本地」或「默认服务器」）
  */
-public record ToolContext(Path root, Long sessionId, DeepSeekClient.CancelToken cancelToken) {
+public record ToolContext(Path root, Long sessionId, DeepSeekClient.CancelToken cancelToken, Long serverId) {
+
+    /**
+     * 兼容构造：未绑定远程服务器的场景（本地文件/命令类工具与既有单测）。
+     *
+     * <p>显式提供而非依赖补全，是为了让「不传 serverId 就没有远程能力」在代码里一目了然。
+     */
+    public ToolContext(Path root, Long sessionId, DeepSeekClient.CancelToken cancelToken) {
+        this(root, sessionId, cancelToken, null);
+    }
+
+    /** 是否已绑定远程服务器（ssh_* 工具的唯一执行前提）。 */
+    public boolean hasServer() {
+        return serverId != null;
+    }
 
     /** 把相对路径安全解析到工作区内；越界、根目录缺失或符号链接逃逸时抛异常。 */
     public Path resolve(String relative) {

@@ -29,7 +29,16 @@ class SystemPromptInjectionTest {
         ProviderService providerService = mock(ProviderService.class);
         when(providerService.historyBudgetTokens()).thenReturn(100_000);
         // 列容量用固定值：这里只验证提示组装，不涉及真实落库
-        return new MessageService(mapper, new ObjectMapper(), providerService, MessageColumnLimits.fixed(Map.of()));
+        // 未绑定服务器（serverIdOf 返回 null）时不注入远程纪律提示，保持既有断言不变
+        SessionService sessionService = mock(SessionService.class);
+        when(sessionService.serverIdOf(any())).thenReturn(null);
+        return new MessageService(
+                mapper,
+                new ObjectMapper(),
+                providerService,
+                MessageColumnLimits.fixed(Map.of()),
+                sessionService,
+                mock(RemoteServerService.class));
     }
 
     private static ChatMessage userMessage(String content) {

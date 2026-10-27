@@ -9,9 +9,12 @@ import com.deepseek.harness.business.service.ChatStreamService;
 import com.deepseek.harness.business.service.CommandExplainService;
 import com.deepseek.harness.business.service.MessageService;
 import com.deepseek.harness.business.service.SessionService;
+import com.deepseek.harness.business.service.SshAuditService;
 import com.deepseek.harness.common.ApiResult;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -36,6 +39,7 @@ public class MessageController {
     private final ChatStreamService chatStreamService;
     private final CommandExplainService commandExplainService;
     private final SessionService sessionService;
+    private final SshAuditService sshAuditService;
 
     /** 会话消息列表（按发送顺序）。 */
     @GetMapping
@@ -91,12 +95,71 @@ public class MessageController {
         response.setHeader("Cache-Control", "no-cache");
     }
 
-    /** 「AI 解释命令」：让模型解释一条 Shell 命令（工具卡「查看完整命令」弹窗使用）。 */
+    /** 「AI 解释命令」：让模型解释一条 Shell 命令（工具卡与远程审批卡使用）。 */
     @PostMapping("/explain-command")
     public ApiResult<String> explainCommand(@PathVariable Long sessionId, @Valid @RequestBody ExplainCommandDTO dto) {
         sessionService.require(sessionId);
-        String explanation = commandExplainService.explain(dto.getCommand());
+        // refresh=true 时跳过进程内 LRU 缓存，用于「重新解释」或换模型后重问
+        String explanation = commandExplainService.explain(dto.getCommand(), Boolean.TRUE.equals(dto.getRefresh()));
         return ApiResult.ok(explanation);
+    }
+
+    /**
+     * 提交「我来执行」后的终端输出（用户把命令在自己终端跑完，把结果粘回来）。
+     *
+     * <p>为什么需要：信息获取类命令（cat / df / journalctl）如果 agent 拿不到输出就<b>无法继续分析</b>，
+     * 只能再发一条只读命令、再要一次审批。允许回填能让排查流程顺畅走完。
+     * 变更类命令（restart / apt install）没有输出也无妨，agent 会用只读命令验证状态。
+     *
+     * <p>输出同样会先脱敏再入库（见 {@code CommandMask}），避免审计表变成明文口令清单。
+     */
+    @PostMapping("/manual-output")
+    public ApiResult<Void> submitManualOutput(@PathVariable Long sessionId, @RequestBody ToolDecisionDTO dto) {
+        chatStreamService.attachManualOutput(sessionId, dto.getAskId(), dto.getManualOutput());
+        return ApiResult.ok();
+    }
+
+    /**
+     * 本会话「待用户手动执行」的命令清单（供前端显眼提醒）。
+     *
+     * <p>用户点了「我来执行」后可能切走/忘了跑，而 agent 已经在用只读命令验证状态，
+     * 于是双方对「到底跑没跑」产生错位。有这份清单，用户能自己核对还有哪些没落地。
+     */
+    @GetMapping("/pending-manual")
+    public ApiResult<List<Map<String, Object>>> pendingManual(@PathVariable Long sessionId) {
+        return ApiResult.ok(chatStreamService.pendingManual(sessionId));
+    }
+
+    /** 本会话的远程操作审计清单（命令、风险等级、执行者、退出码）。 */
+    @GetMapping("/ssh-audit")
+    public ApiResult<List<Map<String, Object>>> sshAudit(@PathVariable Long sessionId) {
+        sessionService.require(sessionId);
+        return ApiResult.ok(sshAuditService.listBySession(sessionId).stream()
+                .map(row -> {
+                    Map<String, Object> item = new LinkedHashMap<>();
+                    item.put("id", row.getId());
+                    item.put("serverName", row.getServerName());
+                    item.put("command", row.getCommand());
+                    item.put("riskLevel", row.getRiskLevel());
+                    item.put("executor", row.getExecutor());
+                    item.put("exitCode", row.getExitCode());
+                    item.put("note", row.getNote());
+                    item.put("createdAt", row.getCreatedAt());
+                    return item;
+                })
+                .toList());
+    }
+
+    /**
+     * 会话的远程操作总结（由代码从审计表确定性生成，不是模型自述）。
+     *
+     * <p>模型会漏报（上下文被截断后忘了前面做过什么）、会美化（把「试了三次都没起来」写成「已完成」），
+     * 而这份总结逐条列出实际执行过的命令、退出码、影响面与回滚提示，可逐项核对。
+     */
+    @GetMapping("/ssh-summary")
+    public ApiResult<String> sshSummary(@PathVariable Long sessionId) {
+        sessionService.require(sessionId);
+        return ApiResult.ok(sshAuditService.buildSummary(sessionId));
     }
 
     private static String abbreviate(String text) {
@@ -114,10 +177,21 @@ public class MessageController {
         return ApiResult.ok();
     }
 
-    /** Ask 权限：处理工具调用的人工审批（允许/拒绝，可附「本次任务都允许」）。 */
+    /**
+     * Ask 权限：处理工具调用的人工审批。
+     *
+     * <p>支持三态动作（allow / manual / deny）：{@code manual} 表示用户自己在终端执行、
+     * agent 不执行但继续排查；可同时附带用户粘贴回来的终端输出。
+     */
     @PostMapping("/tool-decisions")
     public ApiResult<Void> decideTool(@PathVariable Long sessionId, @RequestBody ToolDecisionDTO dto) {
-        chatStreamService.decideTool(sessionId, dto.getAskId(), dto.isApproved(), dto.isAlwaysAllow());
+        chatStreamService.decideTool(
+                sessionId,
+                dto.getAskId(),
+                dto.getAction(),
+                dto.isApproved(),
+                dto.isAlwaysAllow(),
+                dto.getManualOutput());
         return ApiResult.ok();
     }
 }

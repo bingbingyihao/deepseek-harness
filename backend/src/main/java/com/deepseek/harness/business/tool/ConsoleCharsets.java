@@ -13,7 +13,7 @@ import java.nio.charset.StandardCharsets;
  * 直接按 UTF-8 解码会变成乱码再入库。统一策略：先按严格 UTF-8 解码；解码失败（非合法 UTF-8）时
  * 在 Windows 上回退为 GBK 转码，保证落到数据库/回传给模型的内容始终是 UTF-8 语义的字符串。
  */
-final class ConsoleCharsets {
+public final class ConsoleCharsets {
 
     private static final boolean WINDOWS =
             System.getProperty("os.name", "").toLowerCase().contains("win");
@@ -23,7 +23,7 @@ final class ConsoleCharsets {
     private ConsoleCharsets() {}
 
     /** 将子进程输出的原始字节解码为字符串：UTF-8 优先，Windows 上 GBK 兜底。 */
-    static String decode(byte[] raw) {
+    public static String decode(byte[] raw) {
         if (raw == null || raw.length == 0) {
             return "";
         }

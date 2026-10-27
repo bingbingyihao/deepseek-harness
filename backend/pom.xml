@@ -62,6 +62,13 @@
             <version>2.25.64</version>
         </dependency>
 
+        <!-- SSH 远程操作（远程服务器技能）：使用 mwiede 维护的 JSch 分支（原 com.jcraft:jsch 已停止更新） -->
+        <dependency>
+            <groupId>com.github.mwiede</groupId>
+            <artifactId>jsch</artifactId>
+            <version>0.2.20</version>
+        </dependency>
+
         <!-- Lombok -->
         <dependency>
             <groupId>org.projectlombok</groupId>

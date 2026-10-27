@@ -1,0 +1,224 @@
+package com.deepseek.harness.business.service;
+
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.deepseek.harness.business.dao.RemoteServerMapper;
+import com.deepseek.harness.business.pojo.dto.RemoteServerSaveDTO;
+import com.deepseek.harness.business.pojo.entity.RemoteServer;
+import com.deepseek.harness.business.pojo.vo.RemoteServerVO;
+import com.deepseek.harness.common.BizException;
+import java.time.LocalDateTime;
+import java.util.List;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.stereotype.Service;
+import org.springframework.util.StringUtils;
+
+/**
+ * 远程服务器配置服务（设置-服务器）。
+ *
+ * <p>三条不可逾越的约定：
+ *
+ * <ol>
+ *   <li><b>密码永不出现在任何返回值里</b>：{@link #toVO} 只给 {@code passwordConfigured}；
+ *       唯一的明文出口 {@link #passwordOf} 仅供 SSH 连接层在内存中使用。
+ *   <li>密码入库前一律经 {@link CryptoService} 加密；库里不存在明文密码。
+ *   <li>主机/端口/用户名三者变更后必须重新确认 host key（清空指纹），
+ *       否则改个 host 就能绕过已确认的指纹做中间人。
+ * </ol>
+ */
+@Slf4j
+@Service
+@RequiredArgsConstructor
+public class RemoteServerService {
+
+    /** 认证方式白名单。 */
+    public static final String AUTH_PASSWORD = "password";
+
+    public static final String AUTH_KEY = "key";
+
+    private final RemoteServerMapper mapper;
+    private final CryptoService cryptoService;
+
+    public List<RemoteServerVO> list() {
+        return mapper.selectList(new LambdaQueryWrapper<RemoteServer>().orderByAsc(RemoteServer::getId)).stream()
+                .map(RemoteServerVO::of)
+                .toList();
+    }
+
+    /** 对模型可见的服务器清单（仅 id + 名称 + 备注，供系统提示与前端选择器使用）。 */
+    public List<RemoteServer> listEnabled() {
+        return mapper.selectList(new LambdaQueryWrapper<RemoteServer>()
+                .eq(RemoteServer::getEnabled, 1)
+                .orderByAsc(RemoteServer::getId));
+    }
+
+    public RemoteServerVO create(RemoteServerSaveDTO dto) {
+        RemoteServer server = new RemoteServer();
+        server.setName(requireText(dto.getName(), "请输入服务器名称"));
+        server.setHost(requireText(dto.getHost(), "请输入主机地址").trim());
+        server.setPort(normalizePort(dto.getPort()));
+        server.setUsername(requireText(dto.getUsername(), "请输入用户名").trim());
+        server.setAuthType(normalizeAuthType(dto.getAuthType()));
+        server.setKeyPath(trimToNull(dto.getKeyPath()));
+        server.setRemark(trimToNull(dto.getRemark()));
+        server.setEnabled(dto.getEnabled() == null || dto.getEnabled() ? 1 : 0);
+        server.setPasswordCipher(cryptoService.encrypt(dto.getPassword()));
+        validateAuth(server);
+        LocalDateTime now = LocalDateTime.now();
+        server.setCreatedAt(now);
+        server.setUpdatedAt(now);
+        mapper.insert(server);
+        return RemoteServerVO.of(server);
+    }
+
+    /**
+     * 局部更新。密码留空表示保持原值；{@code clearPassword=true} 显式清空。
+     *
+     * <p>连接目标（host/port/username）变更时清空已确认的 host key 指纹：指纹与「哪台机器」绑定，
+     * 换了目标还沿用旧指纹等于把校验关掉。
+     */
+    public RemoteServerVO update(Long id, RemoteServerSaveDTO dto) {
+        RemoteServer server = require(id);
+        boolean targetChanged = false;
+        if (StringUtils.hasText(dto.getName())) {
+            server.setName(dto.getName().trim());
+        }
+        if (StringUtils.hasText(dto.getHost())) {
+            String host = dto.getHost().trim();
+            targetChanged |= !host.equals(server.getHost());
+            server.setHost(host);
+        }
+        if (dto.getPort() != null) {
+            int port = normalizePort(dto.getPort());
+            targetChanged |= server.getPort() == null || port != server.getPort();
+            server.setPort(port);
+        }
+        if (StringUtils.hasText(dto.getUsername())) {
+            String username = dto.getUsername().trim();
+            targetChanged |= !username.equals(server.getUsername());
+            server.setUsername(username);
+        }
+        if (StringUtils.hasText(dto.getAuthType())) {
+            server.setAuthType(normalizeAuthType(dto.getAuthType()));
+        }
+        if (dto.getKeyPath() != null) {
+            server.setKeyPath(trimToNull(dto.getKeyPath()));
+        }
+        if (dto.getRemark() != null) {
+            server.setRemark(trimToNull(dto.getRemark()));
+        }
+        if (dto.getEnabled() != null) {
+            server.setEnabled(dto.getEnabled() ? 1 : 0);
+        }
+        if (Boolean.TRUE.equals(dto.getClearPassword())) {
+            server.setPasswordCipher("");
+        } else if (StringUtils.hasText(dto.getPassword())) {
+            server.setPasswordCipher(cryptoService.encrypt(dto.getPassword()));
+        }
+        if (targetChanged && StringUtils.hasText(server.getHostKeyFp())) {
+            log.info("服务器 {} 的连接目标已变更，已清除 host key 指纹，需重新确认", server.getName());
+            server.setHostKeyFp(null);
+        }
+        validateAuth(server);
+        server.setUpdatedAt(LocalDateTime.now());
+        mapper.updateById(server);
+        return RemoteServerVO.of(server);
+    }
+
+    public void delete(Long id) {
+        require(id);
+        mapper.deleteById(id);
+    }
+
+    /**
+     * 记录用户确认过的 host key 指纹。
+     *
+     * <p>只在用户明确确认指纹后调用；指纹与连接目标绑定，变更目标会清空（见 {@link #update}）。
+     */
+    public RemoteServerVO confirmHostKey(Long id, String fingerprint) {
+        RemoteServer server = require(id);
+        String fp = requireText(fingerprint, "缺少 host key 指纹").trim();
+        if (!fp.startsWith("SHA256:")) {
+            throw new BizException(400, "host key 指纹格式应为 SHA256:xxx");
+        }
+        server.setHostKeyFp(fp);
+        server.setUpdatedAt(LocalDateTime.now());
+        mapper.updateById(server);
+        log.info("服务器 {}（{}）已确认 host key 指纹", server.getName(), server.getHost());
+        return RemoteServerVO.of(server);
+    }
+
+    /** 取实体（内部用；含密文字段，<b>不得</b>直接序列化返回给前端）。 */
+    public RemoteServer require(Long id) {
+        if (id == null) {
+            throw new BizException(400, "缺少服务器 id");
+        }
+        RemoteServer server = mapper.selectById(id);
+        if (server == null) {
+            throw new BizException(404, "服务器不存在: " + id);
+        }
+        return server;
+    }
+
+    /**
+     * 解密后的明文密码：<b>仅供 SSH 连接层在内存中使用</b>。
+     *
+     * <p>不要在日志、异常信息、审计记录或任何 VO 中输出其返回值。
+     */
+    public String passwordOf(RemoteServer server) {
+        return cryptoService.decrypt(server.getPasswordCipher());
+    }
+
+    /** 会话可用的服务器名（未启用或已删除时返回 null），用于提示与审计快照。 */
+    public String nameOf(Long serverId) {
+        if (serverId == null) {
+            return null;
+        }
+        RemoteServer server = mapper.selectById(serverId);
+        return server == null ? null : server.getName();
+    }
+
+    private void validateAuth(RemoteServer server) {
+        if (AUTH_KEY.equals(server.getAuthType())) {
+            if (!StringUtils.hasText(server.getKeyPath())) {
+                throw new BizException(400, "私钥认证需要填写私钥文件路径");
+            }
+            return;
+        }
+        if (!StringUtils.hasText(server.getPasswordCipher())) {
+            throw new BizException(400, "密码认证需要填写密码");
+        }
+    }
+
+    private String normalizeAuthType(String value) {
+        if (!StringUtils.hasText(value)) {
+            return AUTH_PASSWORD;
+        }
+        String type = value.trim().toLowerCase();
+        if (!AUTH_PASSWORD.equals(type) && !AUTH_KEY.equals(type)) {
+            throw new BizException(400, "认证方式只能是 password 或 key");
+        }
+        return type;
+    }
+
+    private int normalizePort(Integer port) {
+        if (port == null) {
+            return 22;
+        }
+        if (port < 1 || port > 65535) {
+            throw new BizException(400, "端口应在 1-65535 之间");
+        }
+        return port;
+    }
+
+    private String trimToNull(String value) {
+        return StringUtils.hasText(value) ? value.trim() : null;
+    }
+
+    private String requireText(String value, String message) {
+        if (!StringUtils.hasText(value)) {
+            throw new BizException(400, message);
+        }
+        return value;
+    }
+}

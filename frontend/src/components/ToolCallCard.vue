@@ -11,20 +11,43 @@ const props = defineProps({
 const onDecide = inject('onToolDecide', null)
 // App.vue provide 的「AI 解释命令」回调（查看完整命令弹窗使用）
 const onExplain = inject('onExplainCommand', null)
+// App.vue provide 的「回填手动执行输出」回调（status=manual 的远程卡片使用）
+const onManualOutput = inject('onManualOutput', null)
 
 const expanded = ref(false)
 const alwaysAllow = ref(false) // 「本次任务都允许」勾选状态（仅 ask 卡片可见）
 const deciding = ref(false)
 
-// ---------- run_command：完整命令弹窗（查看完整命令 + AI 解释该命令） ----------
+// ---------- 远程操作（ssh_*） ----------
+// 是否为远程工具调用：后端在 ask 事件里带 remote=true，历史卡片按工具名兜底判断
+const REMOTE_TOOLS = ['ssh_exec', 'ssh_read', 'ssh_write', 'ssh_upload']
+const isRemote = computed(
+  () => props.tool.remote === true || REMOTE_TOOLS.includes(props.tool.name)
+)
+// 风险等级（后端用确定性规则算出，不依赖模型；缺省按只读处理）
+const riskLevel = computed(() => props.tool.riskLevel || 'read')
+const riskLabel = computed(() => props.tool.riskLabel || '只读')
+// 「我来执行」后展开的输出回填框
+const manualOpen = ref(false)
+const manualText = ref('')
+const manualSubmitted = ref(false)
+// 该远程卡片是否待用户手动执行（status=manual 且尚未回填）
+const isManual = computed(() => props.tool.status === 'manual')
+
+// ---------- 完整命令弹窗（查看完整命令 + AI 解释该命令） ----------
 const cmdOpen = ref(false)
 const cmdCopied = ref(false)
 const explaining = ref(false)
 const explanation = ref('')
 const explainError = ref('')
 const explainCopied = ref(false)
-// 是否为 run_command 且携带完整命令（历史旧数据可能没有 command 字段，则不展示入口）
-const isCommand = computed(() => props.tool.name === 'run_command' && !!props.tool.command)
+// 是否为「有完整命令可看」的卡片：run_command 与远程命令类工具都提供入口
+// （历史旧数据可能没有 command 字段，则不展示入口）
+const isCommand = computed(
+  () =>
+    (props.tool.name === 'run_command' || REMOTE_TOOLS.includes(props.tool.name)) &&
+    !!props.tool.command
+)
 const explanationHtml = computed(() => (explanation.value ? renderMarkdown(explanation.value) : ''))
 
 function openCommand() {
@@ -103,15 +126,40 @@ const toolMeta = {
 
 const meta = computed(() => toolMeta[props.tool.name] || toolMeta.default)
 
-/** 允许/拒绝一次 Ask 审批（决策回调在 App.vue，失败时已弹提示）。 */
-function decide(approved) {
+/**
+ * 处理一次 Ask 审批（决策回调在 App.vue，失败时已弹提示）。
+ *
+ * @param action 'allow' 让 agent 执行 / 'manual' 用户自己执行 / 'deny' 拒绝
+ */
+function decide(action) {
   if (deciding.value || !onDecide || props.tool.askId == null) return
   deciding.value = true
   Promise.resolve(
-    onDecide({ askId: props.tool.askId, approved, alwaysAllow: alwaysAllow.value })
+    onDecide({
+      askId: props.tool.askId,
+      action,
+      // 远程工具永不置位「本次任务都允许」（后端也会忽略该字段），这里统一传参即可
+      alwaysAllow: isRemote.value ? false : alwaysAllow.value,
+      manualOutput: action === 'manual' ? manualText.value : '',
+    })
   ).finally(() => {
     deciding.value = false
   })
+}
+
+/**
+ * 回填手动执行的终端输出。
+ *
+ * <p>信息获取类命令（cat/df/journalctl）如果没有输出，agent 就无法继续分析；
+ * 变更类命令没有输出也没关系，agent 会用只读命令自行验证状态。
+ */
+function submitManualOutput() {
+  if (!onManualOutput || props.tool.askId == null || !manualText.value.trim()) return
+  Promise.resolve(onManualOutput({ askId: props.tool.askId, manualOutput: manualText.value })).then(
+    () => {
+      manualSubmitted.value = true
+    }
+  )
 }
 </script>
 
@@ -129,6 +177,10 @@ function decide(approved) {
         <AppIcon name="clock" :size="12" />
         等待批准…
       </span>
+      <span v-else-if="tool.status === 'manual'" class="tool-status manual">
+        <AppIcon name="clock" :size="12" />
+        待你执行
+      </span>
       <span v-else-if="tool.status === 'denied'" class="tool-status denied">
         <AppIcon name="x" :size="12" />
         已拒绝
@@ -140,7 +192,15 @@ function decide(approved) {
       <AppIcon :name="expanded ? 'chevron-up' : 'chevron-down'" :size="14" class="tool-chevron" />
     </button>
 
-    <!-- run_command：完整命令入口（Ask / 允许模式均可见，可在批准前先查看） -->
+    <!-- 远程操作：目标服务器 + 风险等级（确定性规则算出，不依赖模型） -->
+    <div v-if="isRemote && tool.command" class="tool-remote-bar">
+      <span class="risk-badge" :class="'risk-' + riskLevel">
+        {{ riskLabel }}
+      </span>
+      <span class="remote-hint">远程命令·每条需人工确认</span>
+    </div>
+
+    <!-- 完整命令入口（Ask / 允许模式均可见，可在批准前先查看） -->
     <div v-if="isCommand" class="tool-cmd-bar">
       <button class="tool-cmd-btn" title="查看该命令的完整文本" @click="openCommand">
         <AppIcon name="eye" :size="13" />
@@ -163,22 +223,88 @@ function decide(approved) {
       class="tool-ask-actions"
       @click.stop
     >
-      <label class="ask-always">
+      <!-- 本地工具保留「本次任务都允许」；远程操作永不提供该选项（后端也会忽略） -->
+      <label v-if="!isRemote" class="ask-always">
         <input v-model="alwaysAllow" type="checkbox" :disabled="deciding" />
         本次任务都允许
       </label>
+      <p v-else class="ask-remote-tip">
+        远程操作必须逐条确认，不提供「都允许」。
+        <template v-if="riskLevel === 'dangerous' || riskLevel === 'blocked'">
+          该命令风险较高，建议选「我来执行」自行核对后运行。
+        </template>
+      </p>
+
+      <!-- 「我来执行」的输出回填框（可选） -->
+      <div v-if="isRemote && manualOpen" class="ask-manual-box">
+        <textarea
+          v-model="manualText"
+          class="ask-manual-input"
+          rows="3"
+          placeholder="跑完后可把终端输出粘在这里（可选）。信息获取类命令建议粘贴，agent 才能继续分析；变更类命令不粘也行，agent 会自行验证状态。"
+        ></textarea>
+      </div>
+
       <div class="ask-btns">
-        <button class="btn-mini danger" :disabled="deciding" @click="decide(false)">拒绝</button>
-        <button class="btn-mini primary" :disabled="deciding" @click="decide(true)">
+        <button class="btn-mini danger" :disabled="deciding" @click="decide('deny')">拒绝</button>
+        <template v-if="isRemote">
+          <button
+            class="btn-mini"
+            :class="riskLevel === 'dangerous' || riskLevel === 'blocked' ? 'primary' : ''"
+            :disabled="deciding"
+            @click="manualOpen ? decide('manual') : (manualOpen = true)"
+          >
+            {{ manualOpen ? '确认已自行执行' : '我来执行' }}
+          </button>
+          <button
+            class="btn-mini"
+            :class="riskLevel === 'dangerous' || riskLevel === 'blocked' ? '' : 'primary'"
+            :disabled="deciding"
+            @click="decide('allow')"
+          >
+            {{ deciding ? '处理中…' : '允许执行' }}
+          </button>
+        </template>
+        <button v-else class="btn-mini primary" :disabled="deciding" @click="decide('allow')">
           {{ deciding ? '处理中…' : '允许执行' }}
         </button>
       </div>
+    </div>
+
+    <!-- 已选择「我来执行」：提示用户去跑，并可回填输出 -->
+    <div v-if="isManual" class="tool-manual-actions" @click.stop>
+      <p class="ask-remote-tip">
+        这条命令等你自行执行。agent 不会执行它，也不会假设它已成功——会用只读命令核实状态。
+      </p>
+      <template v-if="!manualSubmitted">
+        <textarea
+          v-model="manualText"
+          class="ask-manual-input"
+          rows="3"
+          placeholder="跑完后可把终端输出粘在这里（可选），agent 会据此继续分析。"
+        ></textarea>
+        <div class="ask-btns">
+          <button
+            class="btn-mini primary"
+            :disabled="!manualText.trim()"
+            title="提交终端输出，供 agent 继续排查"
+            @click="submitManualOutput"
+          >
+            回填输出
+          </button>
+        </div>
+      </template>
+      <p v-else class="ask-remote-tip">
+        <AppIcon name="check" :size="12" />
+        输出已提交，agent 会继续分析。
+      </p>
     </div>
 
     <div v-show="expanded" class="tool-detail">
       <pre class="tool-detail-pre">{{ tool.detail }}</pre>
     </div>
   </div>
+  <!-- 完整命令弹窗：查看完整命令 + AI 解释该命令 -->
   <!-- 完整命令弹窗：查看完整命令 + AI 解释该命令 -->
   <Teleport to="body">
     <Transition name="cmd-fade">
@@ -403,6 +529,88 @@ function decide(approved) {
 .ask-btns {
   display: inline-flex;
   gap: 8px;
+}
+/* 远程操作：目标与风险提示条 */
+.tool-remote-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-top: 1px dashed var(--dsw-border);
+  font-size: 12px;
+  color: var(--dsw-text-2);
+}
+
+.risk-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 10px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border: 1px solid transparent;
+}
+
+.risk-badge.risk-read {
+  color: var(--dsw-green, #2ea043);
+  background: rgba(46, 160, 67, 0.12);
+  border-color: rgba(46, 160, 67, 0.35);
+}
+
+.risk-badge.risk-change {
+  color: #b8860b;
+  background: rgba(240, 178, 63, 0.14);
+  border-color: rgba(240, 178, 63, 0.45);
+}
+
+.risk-badge.risk-dangerous,
+.risk-badge.risk-blocked {
+  color: var(--dsw-red);
+  background: rgba(220, 60, 60, 0.12);
+  border-color: rgba(220, 60, 60, 0.4);
+}
+
+.remote-hint {
+  color: var(--dsw-text-3, var(--dsw-text-2));
+}
+
+/* 远程审批：不提供「都允许」，用一段说明替代勾选框 */
+.ask-remote-tip {
+  flex: 1;
+  margin: 0;
+  line-height: 1.5;
+  color: var(--dsw-text-2);
+}
+
+/* 「我来执行」的输出回填框 */
+.ask-manual-box,
+.tool-manual-actions {
+  flex: 1 0 100%;
+}
+
+.tool-manual-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  border-top: 1px dashed rgba(240, 178, 63, 0.5);
+  background: rgba(240, 178, 63, 0.05);
+  font-size: 12.5px;
+  color: var(--dsw-text-2);
+}
+
+.ask-manual-input {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  padding: 6px 8px;
+  border: 1px solid var(--dsw-border);
+  border-radius: 6px;
+  background: var(--dsw-bg-2, transparent);
+  color: var(--dsw-text-1);
+  font-family: var(--dsw-font-mono, monospace);
+  font-size: 12px;
+  line-height: 1.5;
 }
 
 .btn-mini {

@@ -63,4 +63,19 @@ public class HarnessProperties {
 
     /** run_command / 后台进程子进程在基础白名单之外额外继承的宿主环境变量名（默认不追加）。 */
     private List<String> commandEnvAllowKeys = List.of();
+
+    /**
+     * 数据目录（存放凭证加密主密钥等本地敏感文件）；留空时用 {@code ${user.home}/.deepseek-harness}。
+     *
+     * <p>桌面版通过 {@code DEEPSEEK_HARNESS_DATA_DIR} 指向 Electron 的 userData 目录，与配置文件同处一地。
+     */
+    private String dataDir = "";
+
+    /**
+     * 凭证加密主密钥（环境变量 {@code HARNESS_SECRET_KEY}）；<b>不落库</b>。
+     *
+     * <p>配置后按 SHA-256 派生 AES-256 密钥；留空则在 {@link #dataDir} 下生成随机密钥文件
+     * （见 {@code CryptoService}）。该值变更会导致已保存的服务器密码无法解密。
+     */
+    private String cryptoKey = "";
 }

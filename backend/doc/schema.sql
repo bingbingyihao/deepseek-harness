@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS chat_session (
     workspace_id BIGINT       NULL COMMENT '所属工作区 id（workspace.id）',
     title        VARCHAR(100) NOT NULL DEFAULT '' COMMENT '会话标题（空字符串表示未命名）',
     permission   VARCHAR(32)  NULL COMMENT '会话级权限覆盖（空=跟随全局配置）',
+    server_id    BIGINT       NULL COMMENT '会话绑定的远程服务器 id（remote_server.id；空=未绑定，ssh 工具拒绝执行）',
     created_at   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     updated_at   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '更新时间',
     PRIMARY KEY (id),
@@ -173,6 +174,62 @@ CREATE TABLE IF NOT EXISTS agent_memory (
     UNIQUE KEY uk_scope_hash (scope, content_hash),
     KEY idx_enabled (enabled, hits)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='全局记忆表';
+
+-- 远程服务器配置表（设置-服务器：SSH 远程操作的目标机器）
+-- password_cipher 为 AES-256-GCM 密文（见 CryptoService），主密钥不落库；
+-- 该字段永不通过任何接口返回，接口只回 passwordConfigured 布尔值。
+-- host_key_fp 为首次连接时由用户确认的 host key 指纹；host/port/username 变更后会被清空并要求重新确认。
+CREATE TABLE IF NOT EXISTS remote_server (
+    id              BIGINT        NOT NULL AUTO_INCREMENT COMMENT '主键',
+    name            VARCHAR(100)  NOT NULL COMMENT '展示名（如 prod-web）',
+    host            VARCHAR(200)  NOT NULL COMMENT '主机地址',
+    port            INT           NOT NULL DEFAULT 22 COMMENT 'SSH 端口',
+    username        VARCHAR(100)  NOT NULL COMMENT '登录用户名',
+    auth_type       VARCHAR(16)   NOT NULL DEFAULT 'password' COMMENT '认证方式：password / key',
+    password_cipher VARCHAR(2000) NULL COMMENT '密码密文（AES-GCM；绝不回传明文）',
+    key_path        VARCHAR(500)  NULL COMMENT '私钥文件路径（auth_type=key）',
+    host_key_fp     VARCHAR(200)  NULL COMMENT '已确认的 host key 指纹（SHA256:...）',
+    remark          VARCHAR(500)  NULL COMMENT '备注/用途说明',
+    enabled         TINYINT       NOT NULL DEFAULT 1 COMMENT '是否启用：1 是 / 0 否',
+    created_at      DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    updated_at      DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (id),
+    KEY idx_enabled (enabled)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='远程服务器配置表';
+
+-- 远程命令审计表：命令执行「前」先插入（exit_code 为空），执行后回填。
+-- 之所以先写：命令可能把服务器搞挂/连接中断，事后没有机会补记录，先写才能查到「最后执行到哪一条」。
+-- executor 区分 agent（agent 执行并捕获输出）/ manual（用户自行执行，无输出）/ denied（用户拒绝）：
+-- 「exit_code 为空」在本表有两种完全不同的含义，不区分就无法事后复盘。
+-- 会话结束时的操作总结由代码读本表确定性生成，不依赖模型自述。
+CREATE TABLE IF NOT EXISTS ssh_audit_log (
+    id            BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
+    session_id    BIGINT       NULL COMMENT '会话 id',
+    server_id     BIGINT       NULL COMMENT '目标服务器 id',
+    server_name   VARCHAR(100) NULL COMMENT '服务器名快照（配置被删/改名后仍可追溯）',
+    command       VARCHAR(4000) NOT NULL COMMENT '实际执行的命令（已脱敏，如 -p***）',
+    risk_level    VARCHAR(16)  NOT NULL DEFAULT 'read' COMMENT '风险等级：read / change / dangerous',
+    executor      VARCHAR(16)  NOT NULL DEFAULT 'agent' COMMENT '执行者：agent / manual / denied',
+    exit_code     INT          NULL COMMENT '退出码（未执行完/手动执行/被拒为空）',
+    output_digest VARCHAR(1000) NULL COMMENT '输出摘要（截断后的头尾片段）',
+    manual_output VARCHAR(1000) NULL COMMENT '用户手动执行后回填的终端输出摘要',
+    duration_ms   INT          NULL COMMENT '执行耗时（毫秒）',
+    note          VARCHAR(1000) NULL COMMENT '备注（失败原因/拒绝原因/命中规则）',
+    created_at    DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    finished_at   DATETIME     NULL COMMENT '完成时间',
+    PRIMARY KEY (id),
+    KEY idx_session (session_id, id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='远程命令审计表';
+
+-- =============================================================
+-- 迁移语句（仅历史库需要执行；新建库由上面的 CREATE TABLE 直接建好）
+-- =============================================================
+-- 历史库补列：会话绑定远程服务器（远程操作技能）
+-- 幂等：列已存在时 MySQL 会报 Duplicate column name，可安全忽略后重复执行其余语句。
+-- ALTER TABLE chat_session
+--     ADD COLUMN server_id BIGINT NULL COMMENT '会话绑定的远程服务器 id（remote_server.id）'
+--         AFTER permission,
+--     ADD KEY idx_server_id (server_id);
 -- =============================================================
 -- 迁移语句（仅历史库需要执行；新建库由上面的 CREATE TABLE 直接建好）
 -- =============================================================

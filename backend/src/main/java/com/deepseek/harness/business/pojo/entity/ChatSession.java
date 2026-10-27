@@ -24,6 +24,15 @@ public class ChatSession {
     /** 会话级权限覆盖（合法取值见 Permissions）；为空表示跟随全局配置（app_config.permission）。 */
     private String permission;
 
+    /**
+     * 会话绑定的远程服务器 id（会话级，<b>不接受模型传参</b>）。
+     *
+     * <p>刻意为会话级而非「全局 active」：否则同时开两个会话操作不同服务器会串台
+     * （A 会话正在排查生产，B 会话切了测试机，A 的命令就打到 B 的机器上）。
+     * 为空表示未绑定——此时 ssh_* 工具一律拒绝执行（fail-closed）。
+     */
+    private Long serverId;
+
     private LocalDateTime createdAt;
 
     private LocalDateTime updatedAt;

@@ -787,6 +787,7 @@ function ensureResumePlaceholder() {
     tools: null,
     stats: null,
     deliverables: null,
+    sshSummary: null,
     streaming: true,
     stopped: false,
   })
@@ -829,6 +830,11 @@ async function startResume(sid) {
       if (!ph) ph = ensureResumePlaceholder()
       pushStreamText(ph, d.text)
       scheduleContextRefresh()
+    },
+    // 远程操作总结（断线续播时同样要能看到）
+    ssh_summary: (d) => {
+      if (!ph) ph = ensureResumePlaceholder()
+      if (d?.summary) ph.sshSummary = d.summary
     },
     stats: (d) => {
       if (ph) ph.stats = d
@@ -1282,8 +1288,7 @@ async function onSend(text) {
     id: `a-${Date.now()}-${seq}`,
     role: 'assistant',
     model: 'deepseek-v4-flash',
-    time,
-    content: '',
+    sshSummary: null,
     reasoning: null,
     tools: null,
     stats: null,
@@ -1330,6 +1335,10 @@ async function onSend(text) {
         message_delta: (d) => {
           pushStreamText(assistant, d.text)
           scheduleContextRefresh()
+        },
+        // 远程操作总结：由后端从审计表确定性生成（不是模型自述），挂到本轮消息上展示
+        ssh_summary: (d) => {
+          if (d?.summary) assistant.sshSummary = d.summary
         },
         done: () => {
           settledBy = 'done'
@@ -1438,27 +1447,67 @@ function onStop() {
   }, 3000)
 }
 
-/** Ask 权限：处理工具卡上的一次审批（允许/拒绝，可勾选「本次任务都允许」）。 */
-async function onToolDecide({ askId, approved, alwaysAllow = false }) {
+/**
+ * Ask 权限：处理工具卡上的一次审批。
+ *
+ * <p>三态 action：allow=让 agent 执行 / manual=用户自己执行 / deny=拒绝。
+ * 远程工具不提供「本次任务都允许」，后端也会忽略该字段（远程操作必须逐条确认）。
+ */
+async function onToolDecide({ askId, action, alwaysAllow = false, manualOutput = '' }) {
   const sid = sessionId.value
   if (!sid || askId == null) return
   try {
-    await api.decideTool(sid, askId, approved, alwaysAllow)
+    await api.decideTool(sid, askId, action, { alwaysAllow, manualOutput })
   } catch (e) {
     console.warn('tool decision failed:', e)
     showMessage(e.message, 'error')
   }
 }
+
+/** 「我来执行」后回填终端输出：agent 下次继续排查时能看到它。 */
+async function onManualOutput({ askId, manualOutput }) {
+  const sid = sessionId.value
+  if (!sid || askId == null || !manualOutput?.trim()) return
+  try {
+    await api.submitManualOutput(sid, askId, manualOutput)
+  } catch (e) {
+    console.warn('manual output submit failed:', e)
+    showMessage(e.message, 'error')
+    throw e
+  }
+}
+
 /** 工具卡「AI 解释命令」：基于当前会话让模型解释一条命令，返回解释文本。 */
-async function onExplainCommand(command) {
+/**
+ * 会话绑定服务器变更后刷新会话信息（服务器名要显示在顶栏）。
+ *
+ * <p>绑定本身由 ChatHeader 调接口完成，这里只做同步：重新拉取会话详情，
+ * 让 currentSession.serverName 立即更新，不必刷新整页。
+ */
+async function onServerChanged() {
+  const sid = sessionId.value
+  if (!sid) return
+  try {
+    const s = await api.getSession(sid)
+    if (s && sessionId.value === sid) {
+      const idx = sessions.value.findIndex((x) => x.id === sid)
+      if (idx >= 0) sessions.value.splice(idx, 1, s)
+    }
+  } catch (e) {
+    console.warn('refresh session after server bind failed:', e)
+  }
+}
+async function onExplainCommand(command, refresh = false) {
   const sid = sessionId.value
   if (!sid) throw new Error('当前没有可用会话')
-  return await api.explainCommand(sid, command)
+  return await api.explainCommand(sid, command, refresh)
 }
 // 供 MessageItem -> ToolCallCard 使用
 provide('onToolDecide', onToolDecide)
 // 供 ToolCallCard 的「AI 解释命令」使用
 provide('onExplainCommand', onExplainCommand)
+// 供 ToolCallCard 的「回填手动执行输出」使用
+provide('onManualOutput', onManualOutput)
 
 // 浏览器前进 / 后退时同步路由（仅对话页；编辑器新标签页内无导航需求）
 function onPopState() {
@@ -1546,12 +1595,15 @@ onBeforeUnmount(() => {
         :workspace-path="currentWorkspace?.path || ''"
         :is-mobile="isMobile"
         :sheet="sheet"
+        :session-server-id="currentSession?.serverId || null"
+        :session-server-name="currentSession?.serverName || ''"
         @update:sheet="sheet = $event"
         @open-editor="openEditor"
         @open-settings="settingsOpen = true"
         @export-workspace="onOpenExport"
         @clear-messages="onClearMessages"
         @permission-changed="refreshSessions"
+        @server-changed="onServerChanged"
         @rename="(title) => sessionId && onRenameSession(sessionId, title)"
         @open-stats="statsOpen = true"
         @open-search="openSearch"

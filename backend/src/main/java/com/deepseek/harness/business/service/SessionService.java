@@ -28,6 +28,7 @@ public class SessionService {
     private final MessageMapper messageMapper;
     private final WorkspaceMapper workspaceMapper;
     private final WorkspaceService workspaceService;
+    private final RemoteServerService remoteServerService;
 
     /**
      * 懒加载引用：SessionService ↔ ChatStreamService 存在构造环，用 ObjectProvider 打破；
@@ -143,6 +144,8 @@ public class SessionService {
         target.setTitle(handoffTitle(source.getTitle()));
         target.setWorkspaceId(source.getWorkspaceId());
         target.setPermission(source.getPermission());
+        // 继承服务器绑定：续聊通常仍在同一台机器上排查
+        target.setServerId(source.getServerId());
         LocalDateTime now = LocalDateTime.now();
         target.setCreatedAt(now);
         target.setUpdatedAt(now);
@@ -197,6 +200,32 @@ public class SessionService {
         session.setUpdatedAt(LocalDateTime.now());
         sessionMapper.updateById(session);
         return toVO(session);
+    }
+
+    /**
+     * 绑定/解绑会话的远程服务器（serverId 为 null 表示解绑）。
+     *
+     * <p>绑定发生在用户侧（设置或会话顶栏），不经过模型：服务器身份是整个远程能力的信任根，
+     * 若让它受模型输出影响，工作区里的恶意文件就能诱导模型操作任意机器。
+     */
+    public SessionVO bindServer(Long id, Long serverId) {
+        ChatSession session = require(id);
+        if (serverId != null) {
+            var server = remoteServerService.require(serverId);
+            if (server.getEnabled() != null && server.getEnabled() == 0) {
+                throw new BizException(400, "该服务器已停用，请先在设置中启用");
+            }
+        }
+        session.setServerId(serverId);
+        session.setUpdatedAt(LocalDateTime.now());
+        sessionMapper.updateById(session);
+        log.info("会话 {} 的远程服务器绑定变更为 {}", id, serverId == null ? "（解绑）" : serverId);
+        return toVO(session);
+    }
+
+    /** 会话绑定的服务器 id；未绑定返回 null。 */
+    public Long serverIdOf(Long id) {
+        return require(id).getServerId();
     }
 
     /** 会话级权限覆盖（null=跟随全局）。 */
@@ -285,12 +314,23 @@ public class SessionService {
     }
 
     private SessionVO toVO(ChatSession session) {
+        Long serverId = session.getServerId();
+        String serverName = null;
+        if (serverId != null) {
+            try {
+                serverName = remoteServerService.nameOf(serverId);
+            } catch (Exception e) {
+                log.debug("解析会话 {} 的服务器名称失败: {}", session.getId(), e.getMessage());
+            }
+        }
         return new SessionVO(
                 session.getId(),
                 session.getUuid(),
                 session.getTitle(),
                 session.getPermission(),
                 session.getWorkspaceId(),
+                serverId,
+                serverName,
                 relativeTime(session.getUpdatedAt()),
                 session.getUpdatedAt());
     }

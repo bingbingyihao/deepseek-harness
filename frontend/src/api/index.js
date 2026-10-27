@@ -61,7 +61,9 @@ export const api = {
   // 为已存在但尚未绑定工作区的会话绑定文件夹
   bindSessionWorkspace: (id, path) =>
     request(`/sessions/${id}/workspace`, { method: 'POST', body: JSON.stringify({ path }) }),
-  deleteSession: (id) => request(`/sessions/${id}`, { method: 'DELETE' }),
+  // 绑定/解绑会话的远程服务器（serverId 传 null 表示解绑；服务器身份由用户指定，模型无法更改）
+  bindSessionServer: (id, serverId) =>
+    request(`/sessions/${id}/server`, { method: 'POST', body: JSON.stringify({ serverId }) }),
 
   // 消息
   getMessages: (id) => request(`/sessions/${id}/messages`),
@@ -69,18 +71,33 @@ export const api = {
   getCurrentStatus: (id) => request(`/sessions/${id}/messages/current`),
   // 中断当前正在执行的生成任务（用户点击「停止」）
   stopChat: (id) => request(`/sessions/${id}/messages/stop`, { method: 'POST' }),
-  // Ask 权限：处理工具调用的人工审批（允许/拒绝，可附 alwaysAllow=本次任务都允许）
-  decideTool: (id, askId, approved, alwaysAllow = false) =>
+  // Ask 权限：处理工具调用的人工审批
+  // action 三态：allow=让 agent 执行 / manual=用户自己在终端执行 / deny=拒绝
+  // manualOutput 为用户手动执行后粘贴回来的终端输出（可选）
+  decideTool: (id, askId, action, { alwaysAllow = false, manualOutput = '' } = {}) =>
     request(`/sessions/${id}/messages/tool-decisions`, {
       method: 'POST',
-      body: JSON.stringify({ askId, approved, alwaysAllow }),
+      body: JSON.stringify({ askId, action, alwaysAllow, manualOutput }),
     }),
+  // 「我来执行」后回填终端输出（信息获取类命令拿不到输出时 agent 无法继续分析）
+  submitManualOutput: (id, askId, manualOutput) =>
+    request(`/sessions/${id}/messages/manual-output`, {
+      method: 'POST',
+      body: JSON.stringify({ askId, manualOutput }),
+    }),
+  // 待用户手动执行的命令清单（提醒别忘了跑）
+  getPendingManual: (id) => request(`/sessions/${id}/messages/pending-manual`),
+  // 远程操作审计清单（命令/风险等级/执行者/退出码）
+  getSshAudit: (id) => request(`/sessions/${id}/messages/ssh-audit`),
+  // 远程操作总结（由代码从审计表确定性生成，非模型自述）
+  getSshSummary: (id) => request(`/sessions/${id}/messages/ssh-summary`),
 
-  // 「AI 解释命令」：让模型解释一条 Shell 命令（工具卡「查看完整命令」弹窗使用）
-  explainCommand: (id, command) =>
+  // 「AI 解释命令」：让模型解释一条 Shell 命令（工具卡与远程审批卡使用）
+  // refresh=true 跳过进程内缓存强制重新解释
+  explainCommand: (id, command, refresh = false) =>
     request(`/sessions/${id}/messages/explain-command`, {
       method: 'POST',
-      body: JSON.stringify({ command }),
+      body: JSON.stringify({ command, refresh }),
     }),
 
   // 上下文
@@ -149,6 +166,20 @@ export const api = {
   getVision: () => request('/settings/vision'),
   getVisionPresets: () => request('/settings/vision/presets'),
   saveVision: (data) => request('/settings/vision', { method: 'PUT', body: JSON.stringify(data) }),
+  // ---- 设置-服务器（远程 SSH 操作目标） ----
+  // 注意：接口只回 passwordConfigured，永远拿不到密码明文
+  getServers: () => request('/settings/servers'),
+  createServer: (data) =>
+    request('/settings/servers', { method: 'POST', body: JSON.stringify(data) }),
+  updateServer: (id, data) =>
+    request(`/settings/servers/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
+  deleteServer: (id) => request(`/settings/servers/${id}`, { method: 'DELETE' }),
+  // 确认主机指纹（首次连接防中间人）：核对指纹后调用，落库后该服务器才允许连接
+  confirmServerHostKey: (id, fingerprint) =>
+    request(`/settings/servers/${id}/host-key`, {
+      method: 'POST',
+      body: JSON.stringify({ fingerprint }),
+    }),
   // ---- 设置-全局记忆（跨会话的用户长期偏好） ----
   getMemories: () => request('/settings/memories'),
   getMemoryStats: () => request('/settings/memories/stats'),

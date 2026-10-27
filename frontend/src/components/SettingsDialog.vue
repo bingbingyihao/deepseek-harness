@@ -37,6 +37,143 @@ const mcpSaving = ref(false)
 const skills = ref([])
 const skillForm = ref(null)
 const skillSaving = ref(false)
+// ---------- 服务器（远程 SSH 操作目标） ----------
+const servers = ref([])
+const serverForm = ref(null) // null=未编辑; {} =新增; {row}=编辑
+const serverSaving = ref(false)
+// 首次连接需确认主机指纹：核对后落库，之后连接会在密钥交换阶段强校验
+const pendingFingerprint = ref(null)
+
+function emptyServerForm() {
+  return {
+    id: null,
+    name: '',
+    host: '',
+    port: 22,
+    username: '',
+    authType: 'password',
+    password: '',
+    clearPassword: false,
+    keyPath: '',
+    remark: '',
+    enabled: true,
+    passwordConfigured: false,
+    hostKeyFp: '',
+  }
+}
+
+async function loadServers() {
+  try {
+    servers.value = await api.getServers()
+  } catch (e) {
+    showMessage(e.message, 'error')
+  }
+}
+
+function editServer(row) {
+  serverForm.value = {
+    ...emptyServerForm(),
+    id: row.id,
+    name: row.name,
+    host: row.host,
+    port: row.port,
+    username: row.username,
+    authType: row.authType,
+    keyPath: row.keyPath || '',
+    remark: row.remark || '',
+    enabled: row.enabled,
+    passwordConfigured: row.passwordConfigured,
+    hostKeyFp: row.hostKeyFp || '',
+  }
+  pendingFingerprint.value = null
+}
+
+function cancelServer() {
+  serverForm.value = null
+  pendingFingerprint.value = null
+}
+
+async function saveServer() {
+  const f = serverForm.value
+  if (!f || serverSaving.value) return
+  if (!f.name.trim() || !f.host.trim() || !f.username.trim()) {
+    showMessage('请填写名称、主机地址与用户名', 'error')
+    return
+  }
+  if (!f.id && !f.password.trim() && f.authType === 'password') {
+    showMessage('密码认证需要填写密码', 'error')
+    return
+  }
+  if (f.authType === 'key' && !f.keyPath.trim()) {
+    showMessage('私钥认证需要填写私钥文件路径', 'error')
+    return
+  }
+  serverSaving.value = true
+  try {
+    const payload = {
+      name: f.name.trim(),
+      host: f.host.trim(),
+      port: Number(f.port) || 22,
+      username: f.username.trim(),
+      authType: f.authType,
+      keyPath: f.keyPath.trim(),
+      remark: f.remark.trim(),
+      enabled: f.enabled,
+    }
+    // 密码语义与模型提供商一致：留空表示保持原值，显式清除用 clearPassword
+    if (f.password) payload.password = f.password
+    if (f.clearPassword) payload.clearPassword = true
+    if (f.id) await api.updateServer(f.id, payload)
+    else await api.createServer(payload)
+    serverForm.value = null
+    pendingFingerprint.value = null
+    showMessage('已保存')
+    await loadServers()
+  } catch (e) {
+    showMessage(e.message, 'error')
+  } finally {
+    serverSaving.value = false
+  }
+}
+
+async function removeServer(row) {
+  const ok = await confirmDialog({
+    title: '删除服务器',
+    message: `确定删除「${row.name}」吗？已保存的密码会一并移除。`,
+    confirmText: '删除',
+    danger: true,
+  })
+  if (!ok) return
+  try {
+    await api.deleteServer(row.id)
+    showMessage('已删除')
+    await loadServers()
+  } catch (e) {
+    showMessage(e.message, 'error')
+  }
+}
+
+/**
+ * 确认主机指纹（TOFU）。
+ *
+ * <p>这是防中间人的关键一步：确认后连接会在密钥交换阶段强校验该指纹，
+ * 不匹配直接拒绝，密码不会发给对方。
+ */
+async function confirmFingerprint(row, fingerprint) {
+  const fp = fingerprint || row.hostKeyFp
+  if (!fp) {
+    showMessage('未获取到指纹，请检查服务器地址与登录信息', 'error')
+    return
+  }
+  try {
+    await api.confirmServerHostKey(row.id, fp)
+    pendingFingerprint.value = null
+    showMessage('已确认主机指纹')
+    await loadServers()
+  } catch (e) {
+    showMessage(e.message, 'error')
+  }
+}
 
 // ---------- 对象存储 ----------
 const storage = ref(null)
@@ -78,6 +215,7 @@ watch(
       loadProviders(),
       loadMcp(),
       loadSkills(),
+      loadServers(),
       loadStorage(),
       loadVision(),
       loadMemories(),
@@ -827,9 +965,8 @@ const headersFieldPlaceholder = computed(() =>
                 { key: 'model', label: '模型' },
                 { key: 'mcp', label: 'MCP' },
                 { key: 'skill', label: 'Skill' },
+                { key: 'server', label: '服务器' },
                 { key: 'memory', label: '记忆' },
-                { key: 'vision', label: '图片识别' },
-                { key: 'storage', label: '对象存储' },
               ]"
               :key="t.key"
               class="set-tab"
@@ -1149,6 +1286,142 @@ const headersFieldPlaceholder = computed(() =>
                     </button>
                     <button class="text-btn" @click="startEditSkill(s)">编辑</button>
                     <button class="text-btn danger" @click="removeSkill(s)">删除</button>
+                  </div>
+                </div>
+              </template>
+            </div>
+            <!-- ================= 服务器（远程 SSH 操作目标） ================= -->
+            <div v-if="tab === 'server'" class="set-panel">
+              <template v-if="serverForm">
+                <div class="panel-head">
+                  <h3>{{ serverForm.id ? '编辑服务器' : '添加服务器' }}</h3>
+                  <button class="text-btn" @click="cancelServer">返回列表</button>
+                </div>
+                <div class="form-grid">
+                  <label class="field">
+                    <span>名称 <em>*</em></span>
+                    <input
+                      v-model="serverForm.name"
+                      placeholder="如 prod-web（模型也只看到这个名字）"
+                    />
+                  </label>
+                  <label class="field">
+                    <span>主机地址 <em>*</em></span>
+                    <input
+                      v-model="serverForm.host"
+                      placeholder="如 10.0.0.5 或 server.example.com"
+                    />
+                  </label>
+                  <label class="field">
+                    <span>端口</span>
+                    <input v-model="serverForm.port" type="number" min="1" max="65535" />
+                  </label>
+                  <label class="field">
+                    <span>用户名 <em>*</em></span>
+                    <input v-model="serverForm.username" placeholder="如 deploy" />
+                  </label>
+                  <label class="field">
+                    <span>认证方式</span>
+                    <select v-model="serverForm.authType">
+                      <option value="password">密码</option>
+                      <option value="key">私钥文件</option>
+                    </select>
+                  </label>
+                  <label v-if="serverForm.authType === 'key'" class="field span2">
+                    <span>私钥路径 <em>*</em></span>
+                    <input v-model="serverForm.keyPath" placeholder="如 C:\Users\me\.ssh\id_rsa" />
+                  </label>
+                  <label v-else class="field span2">
+                    <span>
+                      密码
+                      <template v-if="serverForm.id && serverForm.passwordConfigured">
+                        （已保存，留空则保持不变）
+                      </template>
+                      <em v-else>*</em>
+                    </span>
+                    <input
+                      v-model="serverForm.password"
+                      type="password"
+                      autocomplete="new-password"
+                      :placeholder="
+                        serverForm.id && serverForm.passwordConfigured
+                          ? '留空表示不修改已保存的密码'
+                          : '登录密码'
+                      "
+                    />
+                  </label>
+                  <label v-if="serverForm.id && serverForm.passwordConfigured" class="field span2">
+                    <span>清除已保存的密码</span>
+                    <div class="switch-line">
+                      <span
+                        class="switch"
+                        :class="{ on: serverForm.clearPassword }"
+                        @click="serverForm.clearPassword = !serverForm.clearPassword"
+                      ></span>
+                      <span class="field-hint">开启后保存将删除已存密码（需重新填写才能连接）</span>
+                    </div>
+                  </label>
+                  <label class="field span2">
+                    <span>备注</span>
+                    <input v-model="serverForm.remark" placeholder="用途说明，如 生产环境前端机" />
+                  </label>
+                  <label class="field">
+                    <span>启用</span>
+                    <div class="switch-line">
+                      <span
+                        class="switch"
+                        :class="{ on: serverForm.enabled }"
+                        @click="serverForm.enabled = !serverForm.enabled"
+                      ></span>
+                    </div>
+                  </label>
+                </div>
+                <p class="panel-tip">
+                  密码经 AES-256-GCM 加密后存入本地数据库，<strong>不会发送给模型</strong>；
+                  模型只能调用内置工具在你的这台服务器上执行命令，且每条命令都需你人工确认。
+                </p>
+                <div class="form-actions">
+                  <button class="btn primary" :disabled="serverSaving" @click="saveServer">
+                    {{ serverSaving ? '保存中…' : '保存' }}
+                  </button>
+                  <button class="btn" @click="cancelServer">取消</button>
+                </div>
+              </template>
+
+              <template v-else>
+                <div class="panel-head">
+                  <h3>服务器（{{ servers.length }}）</h3>
+                  <button class="btn primary sm" @click="serverForm = emptyServerForm()">
+                    + 添加
+                  </button>
+                </div>
+                <p class="panel-tip">
+                  配置可被 AI 操作的远程服务器。连接时会强校验主机指纹防中间人；
+                  首次连接需核对指纹后确认，之后才允许执行命令。
+                </p>
+                <div v-if="!servers.length" class="empty-tip">还没有配置服务器。</div>
+                <div v-for="s in servers" :key="s.id" class="row-card">
+                  <div class="row-main">
+                    <div class="row-title">
+                      <span class="name">{{ s.name }}</span>
+                      <span v-if="s.enabled" class="tag tag-ok">启用中</span>
+                      <span v-else class="tag">已停用</span>
+                      <span v-if="s.hostKeyVerified" class="tag tag-ok">指纹已确认</span>
+                      <span v-else class="tag tag-warn">指纹待确认</span>
+                    </div>
+                    <div class="row-sub">
+                      {{ s.username }}@{{ s.host }}:{{ s.port }} ·
+                      {{ s.authType === 'key' ? '私钥认证' : '密码认证' }}
+                      <template v-if="s.passwordConfigured">· 密码已保存</template>
+                    </div>
+                    <div v-if="s.remark" class="row-sub">{{ s.remark }}</div>
+                    <div v-if="s.hostKeyFp" class="row-sub fingerprint">
+                      指纹：{{ s.hostKeyFp }}
+                    </div>
+                  </div>
+                  <div class="row-actions">
+                    <button class="text-btn" @click="editServer(s)">编辑</button>
+                    <button class="text-btn danger" @click="removeServer(s)">删除</button>
                   </div>
                 </div>
               </template>

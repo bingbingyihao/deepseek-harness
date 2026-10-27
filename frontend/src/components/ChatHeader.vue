@@ -17,10 +17,14 @@ const props = defineProps({
   isMobile: { type: Boolean, default: false },
   // 移动端当前打开的底部抽屉（''/'actions'/'status'）：由父组件统一持有，保证与其他抽屉互斥
   sheet: { type: String, default: '' },
+  // 当前会话绑定的远程服务器 id / 名称（null/空表示未绑定）
+  sessionServerId: { type: Number, default: null },
+  sessionServerName: { type: String, default: '' },
 })
 
 const pills = ref(null)
 const pillGroupEl = ref(null)
+const serverPillEl = ref(null)
 const openMenu = ref(null)
 const theme = ref(getTheme())
 
@@ -40,6 +44,7 @@ const emit = defineEmits([
   'open-search',
   'open-nav',
   'update:sheet',
+  'server-changed',
 ])
 
 // 下拉菜单可选项的 key 顺序（每个 pill 拥有独立下拉框）
@@ -98,8 +103,42 @@ watch(
   () => syncPermissionPill()
 )
 
-function toggleMenu(key) {
-  openMenu.value = openMenu.value === key ? null : key
+// ---------- 远程服务器绑定（会话级：决定 ssh_* 命令打到哪台机器） ----------
+// ---------- 远程服务器绑定（会话级：决定 ssh_* 命令打到哪台机器） ----------
+const serverList = ref([])
+const serverMenuOpen = ref(false)
+// 绑定标签文本：未绑定则提示「选择服务器」，否则显示服务器名
+const serverLabel = computed(() => props.sessionServerName || '选择服务器')
+
+async function toggleServerMenu() {
+  if (!props.sessionId) return
+  const next = !serverMenuOpen.value
+  serverMenuOpen.value = next
+  openMenu.value = null
+  if (next) {
+    try {
+      serverList.value = await api.getServers()
+    } catch (e) {
+      console.warn('load servers failed:', e)
+    }
+  }
+}
+
+/**
+ * 切换会话绑定的服务器（传 null 表示解绑）。
+ *
+ * <p>服务器身份必须由用户在这里显式选定：模型不能通过工具参数切换目标，
+ * 否则工作区里的恶意文件就能诱导它把命令发到别的机器。
+ */
+async function chooseServer(id) {
+  if (!props.sessionId) return
+  serverMenuOpen.value = false
+  try {
+    await api.bindSessionServer(props.sessionId, id)
+    emit('server-changed')
+  } catch (e) {
+    console.warn('bind server failed:', e)
+  }
 }
 
 async function choose(key, value) {
@@ -131,8 +170,11 @@ function closeMenus() {
   openMenu.value = null
 }
 
-// 点击下拉框外部区域时关闭菜单
+// 点击下拉框外部区域时关闭菜单（服务器下拉是同级的另一个浮层，需一并判断）
 function onDocClick(e) {
+  if (serverMenuOpen.value && !serverPillEl.value?.contains(e.target)) {
+    serverMenuOpen.value = false
+  }
   if (!openMenu.value) return
   if (pillGroupEl.value?.contains(e.target)) return
   closeMenus()
@@ -361,6 +403,45 @@ function emitAction(name, payload) {
           </transition>
         </div>
       </div>
+      <!-- 远程服务器绑定：决定 ssh_* 命令作用在哪台机器上（仅会话内可选） -->
+      <div v-if="sessionId" ref="serverPillEl" class="pill-wrap pill-server">
+        <button
+          class="pill"
+          :class="{ 'pill-bound': !!sessionServerId }"
+          title="选择当前会话操作的远程服务器（AI 的远程命令只作用于这台机器）"
+          @click="toggleServerMenu"
+        >
+          <AppIcon name="terminal" />
+          <span>{{ serverLabel }}</span>
+          <AppIcon name="chevron-down" :size="12" />
+        </button>
+        <transition name="menu">
+          <div v-if="serverMenuOpen" class="pill-menu server-menu">
+            <button v-if="sessionServerId" class="pill-menu-item" @click="chooseServer(null)">
+              <span>解绑（不使用远程服务器）</span>
+              <AppIcon name="x" :size="14" />
+            </button>
+            <div v-if="!serverList.length" class="server-empty">
+              还没有配置服务器，请到「设置 - 服务器」添加
+            </div>
+            <button
+              v-for="s in serverList"
+              :key="s.id"
+              class="pill-menu-item"
+              :class="{ selected: sessionServerId === s.id }"
+              :disabled="!s.enabled"
+              @click="chooseServer(s.id)"
+            >
+              <span>
+                {{ s.name }}
+                <em v-if="!s.enabled" class="server-off">已停用</em>
+                <em v-else-if="!s.hostKeyVerified" class="server-warn">指纹待确认</em>
+              </span>
+              <AppIcon v-if="sessionServerId === s.id" name="check" :size="14" />
+            </button>
+          </div>
+        </transition>
+      </div>
 
       <span class="header-hint">@ 引用文件 · / 技能</span>
     </div>
@@ -558,6 +639,46 @@ function emitAction(name, payload) {
   border: 1px solid var(--dsw-border-strong);
   border-radius: var(--dsw-radius-md);
   box-shadow: var(--dsw-shadow-pop);
+}
+/* 远程服务器绑定 pill：绑定后高亮，提醒当前命令作用在哪台机器 */
+.pill-server .pill.pill-bound {
+  color: var(--dsw-accent, #4c8dff);
+  border-color: var(--dsw-accent, #4c8dff);
+}
+
+.server-menu {
+  min-width: 220px;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.server-empty {
+  padding: 8px 10px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--dsw-text-3, var(--dsw-text-2));
+}
+
+.server-off,
+.server-warn {
+  margin-left: 6px;
+  font-style: normal;
+  font-size: 11.5px;
+}
+
+.server-off {
+  color: var(--dsw-text-3, var(--dsw-text-2));
+}
+
+.server-warn {
+  color: #b8860b;
+}
+
+/* 设置页：服务器指纹展示（等宽字体便于逐字核对） */
+.fingerprint {
+  font-family: var(--dsw-font-mono, monospace);
+  font-size: 11.5px;
+  word-break: break-all;
 }
 
 .pill-menu-item {

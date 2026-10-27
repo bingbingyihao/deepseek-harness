@@ -293,6 +293,16 @@ async function onCopyMessage() {
           }}</span>
         </div>
       </div>
+      <!-- 远程操作总结：由后端从审计表确定性生成（逐条命令 + 退出码 + 影响面 + 回滚提示），
+           不是模型自述，可逐项核对 -->
+      <div v-if="message.sshSummary" class="ssh-summary">
+        <div class="ssh-summary-head">
+          <AppIcon name="terminal" :size="13" />
+          <span class="ssh-summary-title">远程操作总结</span>
+          <span class="ssh-summary-note">由审计记录生成，非模型自述</span>
+        </div>
+        <pre class="ssh-summary-pre">{{ message.sshSummary }}</pre>
+      </div>
 
       <!-- 操作行（过程轮次行精简，不重复展示） -->
       <div v-if="!roundRow" class="message-actions">
@@ -611,6 +621,44 @@ async function onCopyMessage() {
   font-size: 12px;
 }
 
+/* 远程操作总结（后端从审计表生成，非模型自述） */
+.ssh-summary {
+  margin-top: 10px;
+  border: 1px solid var(--dsw-border);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.ssh-summary-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  background: var(--dsw-bg-2, rgba(127, 127, 127, 0.06));
+  border-bottom: 1px solid var(--dsw-border);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--dsw-text-1);
+}
+
+.ssh-summary-note {
+  font-weight: 400;
+  font-size: 11.5px;
+  color: var(--dsw-text-3, var(--dsw-text-2));
+}
+
+.ssh-summary-pre {
+  margin: 0;
+  padding: 10px;
+  max-height: 420px;
+  overflow: auto;
+  font-family: var(--dsw-font-mono, monospace);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--dsw-text-1);
+}
 /* 交付文件 */
 .deliverables {
   margin: 14px 0 6px;

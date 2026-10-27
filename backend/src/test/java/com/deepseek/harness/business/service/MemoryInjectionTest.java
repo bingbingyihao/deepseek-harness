@@ -28,7 +28,20 @@ class MemoryInjectionTest {
 
     private ChatStreamService service(MemoryService memoryService) {
         return new ChatStreamService(
-                null, null, null, null, null, null, memoryService, null, null, null, null, new ObjectMapper(), null);
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                memoryService,
+                null,
+                null,
+                null,
+                null,
+                new ObjectMapper(),
+                null);
     }
 
     private MemoryService memoryServiceReturning(List<AgentMemory> rows) {

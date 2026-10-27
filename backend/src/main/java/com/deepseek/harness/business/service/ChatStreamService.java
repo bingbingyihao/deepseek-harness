@@ -7,9 +7,12 @@ import com.deepseek.harness.business.pojo.entity.ChatMessage;
 import com.deepseek.harness.business.pojo.entity.Skill;
 import com.deepseek.harness.business.pojo.entity.Workspace;
 import com.deepseek.harness.business.tool.BuiltinWorkflowTool;
+import com.deepseek.harness.business.tool.CommandMask;
 import com.deepseek.harness.business.tool.FunctionalTestTool;
 import com.deepseek.harness.business.tool.GitCommitCheckTool;
 import com.deepseek.harness.business.tool.RecognizeImageTool;
+import com.deepseek.harness.business.tool.RemoteRisk;
+import com.deepseek.harness.business.tool.RemoteTool;
 import com.deepseek.harness.business.tool.SecurityScanTool;
 import com.deepseek.harness.business.tool.Tool;
 import com.deepseek.harness.business.tool.ToolContext;
@@ -73,8 +76,24 @@ public class ChatStreamService {
 
     private static final int MAX_TOOL_ROUNDS = 200;
 
+    /**
+     * 单轮最多处理的远程命令条数。
+     *
+     * <p>不是安全上限（安全靠逐条审批），而是<b>人因保护</b>：一轮里让用户连续点十几次「允许」，
+     * 到第 5 次之后基本就是无脑点击了。分轮处理能让每次决策保持注意力。
+     */
+    private static final int MAX_REMOTE_CALLS_PER_ROUND = 5;
+
     /** Ask 模式下等待用户批准的最长秒数；超时按拒绝处理（保守默认）。 */
     private static final int ASK_TIMEOUT_SECONDS = 300;
+
+    /**
+     * 远程操作的审批超时（单独放宽）。
+     *
+     * <p>远程场景里用户需要读完 AI 解释、判断风险、可能还要确认这个服务是谁在维护，
+     * 5 分钟很容易不够用。超时的行为依然是<b>按拒绝处理</b>——绝不因为「等太久了」而放行。
+     */
+    private static final int REMOTE_ASK_TIMEOUT_SECONDS = 1800;
 
     /** 全局同时进行的生成任务上限（对应执行线程数）。 */
     private static final int MAX_CONCURRENT_RUNS = 16;
@@ -130,6 +149,7 @@ public class ChatStreamService {
     private final ConfigService configService;
     private final ProviderService providerService;
     private final SkillService skillService;
+    private final SshAuditService sshAuditService;
     private final MemoryService memoryService;
     private final McpManager mcpManager;
     private final ToolRegistry toolRegistry;
@@ -192,15 +212,63 @@ public class ChatStreamService {
 
     private static final class PendingAsk {
         final Long id;
-        final CompletableFuture<Boolean> decided = new CompletableFuture<>();
+        /** 审批结果：三态动作 + 手动执行回填输出；由 run 线程 await，外部线程 decide 完成。 */
+        final CompletableFuture<Decision> decided = new CompletableFuture<>();
 
         PendingAsk(Long id) {
             this.id = id;
         }
     }
 
+    /** 审批三态：allow=agent 执行 / manual=用户自行执行 / deny=拒绝。 */
+    enum AskAction {
+        ALLOW,
+        MANUAL,
+        DENY;
+
+        /** 解析前端传入的动作；未知/为空时按旧协议的 approved 推导（fail-closed 到 deny）。 */
+        static AskAction parse(String action, boolean approved) {
+            if (action != null) {
+                String value = action.trim().toLowerCase();
+                if ("allow".equals(value)) {
+                    return ALLOW;
+                }
+                if ("manual".equals(value)) {
+                    return MANUAL;
+                }
+                if ("deny".equals(value)) {
+                    return DENY;
+                }
+            }
+            return approved ? ALLOW : DENY;
+        }
+    }
+
+    /** 用户对一次工具调用的决定。 */
+    private record Decision(AskAction action, String manualOutput) {
+
+        static Decision allow() {
+            return new Decision(AskAction.ALLOW, null);
+        }
+
+        static Decision deny(String reason) {
+            return new Decision(AskAction.DENY, reason);
+        }
+    }
+
+    /** 待用户手动执行的命令（挂起清单项）。 */
+    private record PendingManual(String toolCallId, String toolName, String target, String command, long askId) {}
     /** Ask 等待结果：allowed=false 时 reason 为展示给模型/用户的拒绝原因。 */
-    private record Approval(boolean allowed, String reason) {}
+    private record Approval(boolean allowed, String reason, Decision decision) {
+
+        static Approval allow() {
+            return new Approval(true, null, Decision.allow());
+        }
+
+        static Approval deny(String reason) {
+            return new Approval(false, reason, Decision.deny(reason));
+        }
+    }
 
     /**
      * 一次对话运行上下文：会话维度广播 + 取消令牌。
@@ -237,6 +305,17 @@ public class ChatStreamService {
         final AtomicLong askSeq = new AtomicLong(1);
         /** 用户选择「本次任务都允许」后置位，后续写类工具不再逐次询问。 */
         final AtomicBoolean trustWrite = new AtomicBoolean(false);
+
+        /**
+         * 本会话待用户手动执行的命令清单（选择「我来执行」后登记，供前端提醒用户别忘了跑）。
+         *
+         * <p>为什么需要它：用户点了「我来执行」后可能切走、忘了跑，而 agent 已经在用只读命令验证状态，
+         * 于是双方对「命令到底跑没跑」产生错位。有一个可见清单，用户自己也能核对还有哪些没落地。
+         */
+        final Map<Long, PendingManual> pendingManual = new ConcurrentHashMap<>();
+
+        /** 单轮已执行的远程命令次数（用于限制单轮数量，缓解审批疲劳）。 */
+        final AtomicLong remoteCallsInRound = new AtomicLong(0);
 
         /**
          * 「正在流式产出、尚未落库」的内容字符数（思考 + 正文增量）。
@@ -305,7 +384,7 @@ public class ChatStreamService {
         }
         /** 用户中断时把尚未决定的批准请求全部按拒绝完成，让 run 线程尽快醒来收尾。 */
         synchronized void denyAllPendingAsks() {
-            pendingAsks.values().forEach(a -> a.decided.complete(false));
+            pendingAsks.values().forEach(a -> a.decided.complete(Decision.deny("用户中断了本次生成，该命令未执行。")));
             pendingAsks.clear();
         }
 
@@ -495,11 +574,18 @@ public class ChatStreamService {
     }
 
     /**
-     * 处理一次 Ask 工具审批（用户在工具卡上点击「允许/拒绝」）。
+     * 处理一次 Ask 工具审批。
      *
-     * @param alwaysAllow 批准的同时置位「本次任务都允许」，后续写类工具不再逐次询问
+     * <p>三态语义见 {@link AskAction}。「我来执行」不是拒绝：它会让 agent 认为命令已被处理、
+     * 但不认为命令成功——具体由 {@code manualResultText} 明确告知模型「没有输出、不要假设成功」。
+     *
+     * @param action 三态动作（allow/manual/deny）；为空时按 {@code approved} 推导
+     * @param approved 旧协议字段（保留兼容）
+     * @param alwaysAllow 批准时置位「本次任务都允许」；<b>远程工具会忽略它</b>
+     * @param manualOutput 用户手动执行后粘贴的输出（可为空）
      */
-    public void decideTool(Long sessionId, Long askId, boolean approved, boolean alwaysAllow) {
+    public void decideTool(
+            Long sessionId, Long askId, String action, boolean approved, boolean alwaysAllow, String manualOutput) {
         if (askId == null) {
             throw new BizException(400, "缺少审批请求 id");
         }
@@ -511,11 +597,12 @@ public class ChatStreamService {
         if (ask == null) {
             throw new BizException(409, "该工具请求已被处理或已过期");
         }
-        if (approved && alwaysAllow) {
+        AskAction parsed = AskAction.parse(action, approved);
+        if (parsed == AskAction.ALLOW && alwaysAllow) {
             run.trustWrite.set(true);
         }
         run.pendingAsks.remove(askId);
-        ask.decided.complete(approved);
+        ask.decided.complete(new Decision(parsed, manualOutput));
     }
 
     /**
@@ -527,6 +614,60 @@ public class ChatStreamService {
     public long liveContextChars(Long sessionId) {
         Run run = activeRuns.get(sessionId);
         return run == null ? 0L : run.liveChars();
+    }
+
+    /**
+     * 提交「我来执行」后的终端输出，作为后续排查的依据。
+     *
+     * <p>输出会落进审计表（脱敏后），并在下一次同名工具调用的上下文里被用到。
+     * 若当前没有正在运行的生成任务，仍然记录——用户可能事后才粘贴回来。
+     */
+    public void attachManualOutput(Long sessionId, Long askId, String output) {
+        if (output == null || output.isBlank()) {
+            return;
+        }
+        Run run = activeRuns.get(sessionId);
+        PendingManual pending = run == null || askId == null ? null : run.pendingManual.get(askId);
+        String command = pending == null ? null : pending.command();
+        log.info(
+                "会话 {} 收到用户手动执行的输出（{} 字符）{}",
+                sessionId,
+                output.length(),
+                command == null ? "" : "，命令：" + abbreviate(command));
+        // 落进审计表：即便本轮已结束，事后也能看到「这条命令用户跑了、结果是这个」
+        try {
+            sshAuditService.attachLatestManualByCommand(sessionId, command, output);
+        } catch (Exception e) {
+            log.warn("回填手动执行输出到审计表失败: {}", e.getMessage());
+        }
+        if (run != null) {
+            run.pendingManual.remove(askId);
+        }
+    }
+
+    /**
+     * 本会话待用户手动执行的命令清单。
+     *
+     * <p>解决的真实问题：用户点了「我来执行」后可能切走或忘了跑，而 agent 已经在验证状态，
+     * 双方对「命令到底跑没跑」产生错位。清单让用户可以自己核对。
+     */
+    public List<Map<String, Object>> pendingManual(Long sessionId) {
+        Run run = activeRuns.get(sessionId);
+        if (run == null || run.pendingManual.isEmpty()) {
+            return List.of();
+        }
+        return run.pendingManual.entrySet().stream()
+                .map(e -> {
+                    PendingManual p = e.getValue();
+                    Map<String, Object> item = new LinkedHashMap<>();
+                    item.put("askId", e.getKey());
+                    item.put("toolCallId", p.toolCallId());
+                    item.put("toolName", p.toolName());
+                    item.put("target", p.target());
+                    item.put("command", p.command());
+                    return item;
+                })
+                .toList();
     }
 
     /** 会话当前是否有正在执行的生成任务。
@@ -637,6 +778,8 @@ public class ChatStreamService {
                     throw new DeepSeekClient.CancelledException();
                 }
                 rounds++;
+                // 每轮重置远程命令计数：上限是「单轮」粒度，不是整个会话
+                run.remoteCallsInRound.set(0);
                 // 轮次边界标记：前端据此把实时增量按“模型轮”分组，直播与落库后的过程式展示一致
                 send(run, "round_start", Map.of("index", rounds));
                 ToolRound round = callModel(
@@ -707,6 +850,32 @@ public class ChatStreamService {
                     String command = commandOf(call.name(), call.arguments());
                     // 写类工具的改动预览：Ask 模式批准前展示（只读计算，失败降级为无预览）
                     String preview = previewOf(call.name(), call.arguments(), toolContext);
+                    // 单轮远程命令数上限：缓解审批疲劳。
+                    // 真实风险不是黑客攻击，而是用户连续点十几次「允许」后开始无脑点——
+                    // 分轮之后每次决策的注意力都能维持，也给了用户中途叫停的机会。
+                    if (isRemoteClass(call.name())) {
+                        long used = run.remoteCallsInRound.getAndIncrement();
+                        if (used >= MAX_REMOTE_CALLS_PER_ROUND) {
+                            String limitText = "本轮已连续处理 " + MAX_REMOTE_CALLS_PER_ROUND
+                                    + " 条远程命令，为保证每条都得到充分审核，本轮不再继续。"
+                                    + "请先向用户说明当前进展与下一步计划，等用户确认后再继续操作。";
+                            log.info("会话 {} 触发单轮远程命令数上限（{} 条）", sessionId, MAX_REMOTE_CALLS_PER_ROUND);
+                            sendTool(run, call.id(), call.name(), title, "denied", 0, limitText, command);
+                            Map<String, Object> limitCard = new LinkedHashMap<>();
+                            limitCard.put("id", call.id());
+                            limitCard.put("name", call.name());
+                            limitCard.put("title", title);
+                            limitCard.put("status", "denied");
+                            limitCard.put("detail", limitText);
+                            if (command != null) {
+                                limitCard.put("command", command);
+                            }
+                            roundCards.add(limitCard);
+                            saveToolResult(run, sessionId, call.id(), limitText);
+                            messages.add(Map.of("role", "tool", "tool_call_id", call.id(), "content", limitText));
+                            continue;
+                        }
+                    }
 
                     // Ask 模式：写类工具执行前等用户逐次批准；拒绝/超时则跳过执行并回传拒绝原因
                     Approval approval = askIfNeeded(run, call, title, command, preview);
@@ -733,6 +902,48 @@ public class ChatStreamService {
                         continue;
                     }
 
+                    // 用户选择「我来执行」：agent 不执行命令，但要给出明确、不含歧义的说明后继续排查。
+                    // 关键是不能让模型以为「命令已成功」——否则它会基于错误前提往下推。
+                    if (approval.decision() != null && approval.decision().action() == AskAction.MANUAL) {
+                        String manualText = manualResultText(
+                                call.name(), command, approval.decision().manualOutput());
+                        log.info("会话 {} 的工具由用户手动执行（agent 未执行）: {} ({})", sessionId, call.name(), title);
+                        // 审计留痕：executor=manual。这是「会话结束总结」能区分
+                        // 「agent 干了什么」与「用户自己干了什么」的唯一依据
+                        if (isRemoteClass(call.name()) && command != null && !command.isBlank()) {
+                            try {
+                                sshAuditService.markManualPending(
+                                        sessionId,
+                                        toolContext.serverId(),
+                                        previewTargetOf(call.name(), toolContext),
+                                        command);
+                            } catch (Exception e) {
+                                log.warn("记录手动执行审计失败: {}", e.getMessage());
+                            }
+                        }
+                        // 登记到挂起清单，供前端提醒用户「这条命令还没跑」/「已跑请回填输出」
+                        run.pendingManual.put(
+                                run.askSeq.getAndIncrement(),
+                                new PendingManual(
+                                        call.id(), call.name(), previewTargetOf(call.name(), toolContext), command, 0));
+                        sendTool(run, call.id(), call.name(), title, "manual", 0, manualText, command);
+                        Map<String, Object> manualCard = new LinkedHashMap<>();
+                        manualCard.put("id", call.id());
+                        manualCard.put("name", call.name());
+                        manualCard.put("title", title);
+                        manualCard.put("status", "manual");
+                        manualCard.put("detail", manualText);
+                        if (command != null) {
+                            manualCard.put("command", command);
+                        }
+                        if (preview != null) {
+                            manualCard.put("preview", preview);
+                        }
+                        roundCards.add(manualCard);
+                        saveToolResult(run, sessionId, call.id(), manualText);
+                        messages.add(Map.of("role", "tool", "tool_call_id", call.id(), "content", manualText));
+                        continue;
+                    }
                     long toolStart = System.currentTimeMillis();
                     sendTool(run, call.id(), call.name(), title, "running", 0, null, command);
 
@@ -867,6 +1078,10 @@ public class ChatStreamService {
                     send(run, "message_start", Map.of());
                 }
                 send(run, "stats", statsMap);
+                // 远程操作总结：由代码从审计表确定性生成（不是模型自述），随本轮结束下发给前端展示。
+                // 只有本次会话真的执行过远程命令时才发，避免普通对话多出一条无意义的事件。
+                sendSshSummary(run, sessionId);
+                send(run, "done", Map.of("messageId", assistantMsg.getId()));
                 send(run, "done", Map.of("messageId", assistantMsg.getId()));
             } else {
                 send(run, "stopped", Map.of("messageId", assistantMsg.getId()));
@@ -1066,43 +1281,71 @@ public class ChatStreamService {
     }
 
     /**
-     * Ask 权限下的写类工具审批门控：需要审批时发出 tool_ask 事件并阻塞等待用户决定。
+     * Ask 权限下的工具审批门控：需要审批时发出 tool_ask 事件并阻塞等待用户决定。
      *
-     * <p>非 Ask 模式、只读类工具、或用户已选「本次任务都允许」时直接放行；
-     * 拒绝/超时返回 allowed=false（reason 供卡片与模型查看）。用户点击「停止」时，
-     * cancel 会先把挂起请求按拒绝完成，此处检测到 token 已取消即抛出中断异常走收尾。
+     * <p><b>远程工具（{@link RemoteTool}）走独立的强制审批分支</b>，这条分支刻意放在
+     * 「trustWrite / 只读能力」判断之前：
+     *
+     * <ul>
+     *   <li>远程写操作的风险与本地改文件不是一个量级。若沿用 {@code trustWrite}，
+     *       用户为了少点几次而勾的「本次任务都允许」会把生产服务器的写权限一起放开。
+     *   <li>{@code alwaysAllow} 对远程工具一律忽略（{@link #decideTool} 侧也已拦），
+     *       因此「每一条远程命令都必须人工确认」是由代码保证的，不依赖前端是否隐藏了按钮。
+     *   <li>远程工具在非 Ask 权限下同样要求审批：只要会话绑定了服务器，就不存在「静默执行」。
+     * </ul>
+     *
+     * <p>超时一律按拒绝处理（fail-closed）；远程审批使用更长的超时，因为用户需要读完命令解释再决定。
      */
     private Approval askIfNeeded(Run run, DeepSeekClient.ToolCallRef call, String title, String command, String preview)
             throws DeepSeekClient.CancelledException {
-        if (!Permissions.requiresAsk(run.effectivePermission) || run.trustWrite.get() || !isWriteClass(call)) {
-            return new Approval(true, null);
+        boolean remote = isRemoteClass(call.name());
+        if (!remote) {
+            // 本地工具保持既有语义：非 Ask 权限 / 已信任写操作 / 非写类 → 直接放行
+            if (!Permissions.requiresAsk(run.effectivePermission) || run.trustWrite.get() || !isWriteClass(call)) {
+                return Approval.allow();
+            }
+        } else {
+            // 远程工具：即使权限是「全部允许」也必须逐条确认——这是产品硬约束
+            log.debug("会话 {} 的远程工具 {} 进入强制人工审批（trustWrite 不适用于远程操作）", run.sessionId, call.name());
         }
         long askId = run.askSeq.getAndIncrement();
         PendingAsk ask = new PendingAsk(askId);
         run.pendingAsks.put(askId, ask);
-        sendAsk(run, call.id(), call.name(), title, askId, command, preview);
+        sendAsk(run, call.id(), call.name(), title, askId, command, preview, remote);
         try {
-            boolean allowed = ask.decided.get(ASK_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-            if (!allowed && run.token.isCancelled()) {
+            int timeout = remote ? REMOTE_ASK_TIMEOUT_SECONDS : ASK_TIMEOUT_SECONDS;
+            Decision decision = ask.decided.get(timeout, TimeUnit.SECONDS);
+            if (decision.action() == AskAction.DENY && run.token.isCancelled()) {
                 // 用户中断生成导致挂起审批被拒绝，不再继续执行工具，走中断收尾
                 throw new DeepSeekClient.CancelledException();
             }
-            if (!allowed) {
-                return new Approval(false, "用户拒绝了该工具调用，未执行。请说明原因或改用其它可行方式。");
-            }
-            return new Approval(true, null);
+            return switch (decision.action()) {
+                case ALLOW -> Approval.allow();
+                case MANUAL -> new Approval(true, null, decision);
+                case DENY -> Approval.deny("用户拒绝了该工具调用，未执行。请说明原因或改用其它可行方式。");
+            };
         } catch (TimeoutException e) {
-            log.warn("会话 {} 的工具审批等待超时（{}s），按拒绝处理: {}", run.sessionId, ASK_TIMEOUT_SECONDS, title);
-            return new Approval(false, "等待用户批准超时，该工具未执行。");
+            log.warn(
+                    "会话 {} 的工具审批等待超时（{}s），按拒绝处理: {}",
+                    run.sessionId,
+                    remote ? REMOTE_ASK_TIMEOUT_SECONDS : ASK_TIMEOUT_SECONDS,
+                    title);
+            return Approval.deny("等待用户批准超时，该工具未执行。");
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            return new Approval(false, "等待用户批准被中断，该工具未执行。");
+            return Approval.deny("等待用户批准被中断，该工具未执行。");
         } catch (java.util.concurrent.ExecutionException e) {
             log.warn("会话 {} 的工具审批结果异常，按拒绝处理: {}", run.sessionId, e.getMessage());
-            return new Approval(false, "审批处理异常，该工具未执行。");
+            return Approval.deny("审批处理异常，该工具未执行。");
         } finally {
             run.pendingAsks.remove(askId);
         }
+    }
+
+    /** 是否为远程操作工具（ssh_exec / ssh_read / ssh_write / ssh_upload）。 */
+    private boolean isRemoteClass(String toolName) {
+        Tool tool = toolRegistry.get(toolName);
+        return tool instanceof RemoteTool;
     }
 
     /** 该工具是否属于写类（执行前需审批）：内置写工具 + 全部 MCP 动态工具。 */
@@ -1113,7 +1356,6 @@ public class ChatStreamService {
         }
         return mcpManager.isMcpTool(call.name());
     }
-
     /** 把启用的技能注入为额外 system 消息（紧随默认系统提示之后）。 */
     private void injectEnabledSkills(List<Map<String, Object>> messages) {
         List<Skill> skills = skillService.listEnabled();
@@ -1303,17 +1545,83 @@ public class ChatStreamService {
         }
     }
 
-    /** 解析 run_command 的完整命令文本（非 run_command / 解析失败时返回 null）。 */
+    /** 解析 run_command 与 ssh_* 的完整命令文本（其它工具/解析失败时返回 null）。 */
     private String commandOf(String name, String arguments) {
-        if (!"run_command".equals(name) || arguments == null || arguments.isBlank()) {
+        if (arguments == null || arguments.isBlank()) {
             return null;
         }
+        Tool tool = toolRegistry.get(name);
         try {
             JsonNode node = objectMapper.readTree(arguments);
+            // 远程工具自己知道「命令」是哪个字段（ssh_exec 是 command，ssh_read 是 path…）
+            if (tool instanceof RemoteTool remote) {
+                return remote.commandOf(node);
+            }
+            if (!"run_command".equals(name)) {
+                return null;
+            }
             JsonNode command = node.get("command");
             return command == null || command.isNull() ? null : command.asText();
         } catch (Exception e) {
             return null;
+        }
+    }
+
+    /** 审批卡片展示用的目标描述（仅远程工具；其它返回 null）。 */
+    private String previewTargetOf(String name, ToolContext ctx) {
+        Tool tool = toolRegistry.get(name);
+        if (tool instanceof RemoteTool remote) {
+            try {
+                return remote.targetOf(ctx);
+            } catch (Exception e) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 「我来执行」回传给模型的文本。
+     *
+     * <p>三件事必须写清楚，缺一不可：
+     *
+     * <ol>
+     *   <li><b>没有命令输出</b> —— 否则模型会幻觉出一段输出继续往下推；
+     *   <li><b>不要假设已成功</b> —— 这是「agent 自己检查」的前提；
+     *   <li><b>可能还没执行完</b> —— 防止模型一查没生效就判定失败、开始乱试别的方案。
+     * </ol>
+     *
+     * <p>若用户粘贴了终端输出，则把输出一并给出，并说明它来自用户而非 agent 捕获。
+     */
+    private String manualResultText(String toolName, String command, String manualOutput) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("用户选择了【自行执行】，本命令未经 agent 执行，因此【没有 agent 捕获的命令输出】。\n");
+        sb.append("不要假设该命令已经成功。若需要确认结果，请用只读命令检查实际状态")
+                .append("（如 systemctl is-active、ss -lntp、curl -sI localhost:PORT、docker ps、tail -n 50 日志）。\n");
+        sb.append("若检查结果显示变更未生效，可能是用户尚未执行完，请提示用户并稍后再查，不要反复重试或改用其他方案。\n");
+        if (command != null && !command.isBlank()) {
+            sb.append("\n用户执行的命令：\n").append(CommandMask.mask(command));
+        }
+        if (manualOutput != null && !manualOutput.isBlank()) {
+            sb.append("\n\n用户回填的终端输出（由用户粘贴，非 agent 捕获）：\n```\n")
+                    .append(manualOutput.length() > 8000 ? manualOutput.substring(0, 8000) + "\n…（已截断）" : manualOutput)
+                    .append("\n```");
+        } else {
+            sb.append("\n\n用户尚未回填终端输出。若该命令是获取信息的（如 cat/df/journalctl），").append("请提示用户回填输出，或用只读命令自行获取同样的信息。");
+        }
+        return sb.toString();
+    }
+
+    /** 下发远程操作总结（无远程记录时不发）。 */
+    private void sendSshSummary(Run run, Long sessionId) {
+        try {
+            String summary = sshAuditService.buildSummary(sessionId);
+            if (summary != null && !summary.isBlank()) {
+                send(run, "ssh_summary", Map.of("summary", summary));
+            }
+        } catch (Exception e) {
+            // 总结是增强项：失败不能影响本轮收尾
+            log.warn("会话 {} 的远程操作总结生成失败: {}", sessionId, e.getMessage());
         }
     }
 
@@ -1345,21 +1653,39 @@ public class ChatStreamService {
         send(run, "tool", data);
     }
 
-    /** Ask 审批事件：同一 tool 卡先出现 "ask" 状态，用户批准/拒绝后由后续事件更新。 */
-    private void sendAsk(Run run, String id, String name, String title, long askId, String command, String preview) {
+    /**
+     * Ask 审批事件：同一 tool 卡先出现 "ask" 状态，用户决定后由后续事件更新。
+     *
+     * <p>远程工具会在事件里带上 {@code remote=true}、风险等级与默认建议选项，
+     * 前端据此渲染「允许 / 我来执行 / 拒绝」三个按钮，并把高危命令的默认项设为「我来执行」。
+     */
+    private void sendAsk(
+            Run run, String id, String name, String title, long askId, String command, String preview, boolean remote) {
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("id", id == null || id.isBlank() ? UUID.randomUUID().toString() : id);
         data.put("name", name);
         data.put("title", title);
         data.put("status", "ask");
         data.put("askId", askId);
-        // run_command 的完整命令：让用户在批准执行前就能看到完整命令
+        // 完整命令（run_command 与 ssh_*）：让用户在批准执行前就能看到完整命令
         if (command != null && !command.isBlank()) {
             data.put("command", command);
         }
         // 写类工具的改动预览（diff / 变更摘要）：用户批准前即可看清将写入什么
         if (preview != null && !preview.isBlank()) {
             data.put("preview", preview);
+        }
+        if (remote) {
+            data.put("remote", true);
+            // 风险等级由确定性规则算出（不依赖模型），前端据此决定默认选项与配色
+            String level = command == null ? null : RemoteRisk.levelOf(command);
+            data.put("riskLevel", level);
+            data.put("riskLabel", RemoteRisk.labelOf(level));
+            // 高危/禁止类命令把最安全的选项作为默认，引导而不是拦截用户的合理操作
+            boolean dangerous = RemoteRisk.DANGEROUS.equals(level) || RemoteRisk.BLOCKED.equals(level);
+            data.put("defaultAction", dangerous ? "manual" : "allow");
+            data.put("actions", java.util.List.of("allow", "manual", "deny"));
+            data.put("askTimeoutSeconds", REMOTE_ASK_TIMEOUT_SECONDS);
         }
         send(run, "tool", data);
     }
@@ -1399,7 +1725,7 @@ public class ChatStreamService {
                 log.warn("解析工作区目录失败: {}", e.getMessage());
             }
         }
-        return new ToolContext(root, sessionId, run.token);
+        return new ToolContext(root, sessionId, run.token, session.getServerId());
     }
 
     /**

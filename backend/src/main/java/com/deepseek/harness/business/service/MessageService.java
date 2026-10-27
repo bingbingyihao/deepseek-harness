@@ -74,6 +74,8 @@ public class MessageService {
     private final ObjectMapper objectMapper;
     private final ProviderService providerService;
     private final MessageColumnLimits columnLimits;
+    private final SessionService sessionService;
+    private final RemoteServerService remoteServerService;
 
     /** 落库重试次数与首次退避毫秒数：只针对瞬时故障（死锁/连接重置），确定性故障立即降级。 */
     private static final int DB_RETRY_ATTEMPTS = 3;
@@ -232,6 +234,45 @@ public class MessageService {
         return messageMapper.selectList(query);
     }
     /**
+     * 远程操作纪律提示：仅当会话绑定了服务器时注入。
+     *
+     * <p>为什么放在这里而不是做一条「技能」：技能是用户可编辑的提示词，而这段是<b>配合工具能力的安全约定</b>，
+     * 必须随能力一起生效、不需要用户手工配置。用户想追加自己的运维约定，仍可用技能（技能注入在其后）。
+     *
+     * <p>内容刻意只讲纪律不讲能力清单（能力由工具 description 承担），避免重复占用上下文。
+     */
+    private String remotePromptOf(Long sessionId) {
+        try {
+            Long serverId = sessionService.serverIdOf(sessionId);
+            if (serverId == null) {
+                return null;
+            }
+            String serverName;
+            try {
+                serverName = remoteServerService.nameOf(serverId);
+            } catch (Exception e) {
+                serverName = "已绑定服务器";
+            }
+            return "你当前绑定的操作目标是远程服务器「" + serverName + "」，可通过 ssh_exec / ssh_read / ssh_write / ssh_upload 操作它。\n"
+                    + "工作纪律（务必遵守）：\n"
+                    + "1. 先观察再动手：不确定环境时先用只读命令探测（uname -a、df -h、free -m、systemctl status X、docker ps、ss -lntp、tail -n 50 日志）。\n"
+                    + "2. 每一步只做一件小事，动作前先说明你要做什么、为什么。\n"
+                    + "3. 改配置前先备份（ssh_write 默认会备份）；改完要 reload/restart 对应服务，并用只读命令验证结果。\n"
+                    + "4. 命令必须非交互：禁止 vi/top/less 等交互程序；apt 需加 -y 与 DEBIAN_FRONTEND=noninteractive。\n"
+                    + "5. 长任务（编译、下载）用 nohup 后台运行后再查询，不要在前台等到超时。\n"
+                    + "6. 每条命令都需要用户人工确认。用户可以选「我来执行」自己跑——此时你拿不到输出，"
+                    + "不要假设该命令已成功，必须用只读命令自行核实实际状态；若未生效，可能是用户还没执行完，不要反复重试。\n"
+                    + "7. 同一操作连续失败两次就停下，说明卡点与建议，不要死循环换着法子重试。\n"
+                    + "8. 涉及删数据、改防火墙、动 SSH 配置等高风险操作时，先说明风险，并优先建议用户自己执行。\n"
+                    + "9. 本轮结束时，系统会依据审计记录自动生成「执行了哪些命令、影响了什么」的总结，你无需自行罗列命令清单；"
+                    + "请专注于说明结论、仍未解决的问题与建议的下一步。";
+        } catch (Exception e) {
+            // 提示注入失败不应阻断对话
+            return null;
+        }
+    }
+
+    /**
      * 组装模型调用所需的消息列表（OpenAI 格式）。
      *
      * <p>包含系统提示与按 token 估算预算截取的最新历史（已含本次新写入的用户消息）。
@@ -253,6 +294,11 @@ public class MessageService {
         messages.add(Map.of("role", "system", "content", BUILTIN_PROMPT));
         // 大内容写入约定：与内置能力清单同属「工具使用规范」，紧随其后注入
         messages.add(Map.of("role", "system", "content", LARGE_CONTENT_PROMPT));
+        // 远程操作纪律：只在会话绑定了服务器时才注入，避免无关对话被这段规则占额度
+        String remotePrompt = remotePromptOf(sessionId);
+        if (remotePrompt != null) {
+            messages.add(Map.of("role", "system", "content", remotePrompt));
+        }
 
         // 最近一次压缩点之后才是模型可见的历史；压缩摘要以 system 提示注入，原文不再发送
         int summaryIdx = lastSummaryIndex(history);

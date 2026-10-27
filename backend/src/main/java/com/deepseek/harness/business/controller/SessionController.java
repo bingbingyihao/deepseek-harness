@@ -1,5 +1,6 @@
 package com.deepseek.harness.business.controller;
 
+import com.deepseek.harness.business.pojo.dto.BindServerDTO;
 import com.deepseek.harness.business.pojo.dto.BindWorkspaceDTO;
 import com.deepseek.harness.business.pojo.dto.CreateSessionDTO;
 import com.deepseek.harness.business.pojo.dto.RenameSessionDTO;
@@ -80,6 +81,17 @@ public class SessionController {
     @PatchMapping("/{id}/permission")
     public ApiResult<SessionVO> setPermission(@PathVariable Long id, @RequestBody SessionPermissionDTO dto) {
         return ApiResult.ok(sessionService.setPermission(id, dto.getPermission()));
+    }
+
+    /**
+     * 绑定/解绑会话操作的远程服务器（serverId 传 null 表示解绑）。
+     *
+     * <p>服务器身份由用户在此显式指定，<b>不由模型通过工具参数决定</b>：否则工作区文件里的
+     * 恶意指令可诱导模型把命令发往任意一台已配置的机器。
+     */
+    @PostMapping("/{id}/server")
+    public ApiResult<SessionVO> bindServer(@PathVariable Long id, @RequestBody BindServerDTO dto) {
+        return ApiResult.ok(sessionService.bindServer(id, dto.getServerId()));
     }
 
     /** 删除会话及其全部消息。 */
