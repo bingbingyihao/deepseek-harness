@@ -99,6 +99,14 @@ public class ChatStreamService {
     private static final int MAX_CONCURRENT_RUNS = 16;
 
     /**
+     * 单次任务允许追加的补充说明条数上限。
+     *
+     * <p>补充说明会插进模型上下文并影响后续决策，无限追加既会让上下文迅速膨胀，
+     * 也容易变成「边跑边改需求」导致任务永远收敛不了。上限之外明确拒绝，让用户开新一轮。
+     */
+    private static final int MAX_SUPPLEMENTS_PER_RUN = 5;
+
+    /**
      * SSE 心跳间隔（秒）：长时间无业务事件时周期性下发 heartbeat 事件。
      *
      * <p>取值需明显小于常见中间层（网关 / Nginx / 企业代理）的空闲回收阈值（多为 60s），
@@ -326,6 +334,19 @@ public class ChatStreamService {
 
         /** 单轮已执行的远程命令次数（用于限制单轮数量，缓解审批疲劳）。 */
         final AtomicLong remoteCallsInRound = new AtomicLong(0);
+
+        /**
+         * 用户在任务执行过程中追加的补充说明（待注入模型上下文）。
+         *
+         * <p>为什么用队列而不是直接改 messages：模型一旦开始流式输出，本次请求的输入就已经固定了，
+         * 中途改 messages 对正在进行的这次调用毫无作用。补充内容只能在<b>轮次边界</b>（两次模型调用之间）
+         * 注入，才不会破坏 tool_calls 与 tool 结果的配对关系。
+         */
+        final java.util.concurrent.ConcurrentLinkedQueue<String> pendingSupplements =
+                new java.util.concurrent.ConcurrentLinkedQueue<>();
+
+        /** 已接受的补充说明条数（用于限制单次任务的补充次数，避免无限追加）。 */
+        final AtomicLong supplementCount = new AtomicLong(0);
 
         /**
          * 「正在流式产出、尚未落库」的内容字符数（思考 + 正文增量）。
@@ -566,6 +587,34 @@ public class ChatStreamService {
     }
 
     /**
+     * 把待注入的补充说明写进模型上下文（仅在轮次边界调用）。
+     *
+     * <p>注入形式是一条 {@code role=user} 消息，并明确标注「这是用户在你执行过程中的补充」。
+     * 之所以不直接拼原文：模型需要知道这条消息是<b>中途追加</b>的，应当据此调整后续动作，
+     * 而不是把它当成新的独立任务从头再来一遍。
+     */
+    private void injectSupplements(Run run, List<Map<String, Object>> messages) {
+        List<String> batch = new ArrayList<>();
+        String item;
+        while ((item = run.pendingSupplements.poll()) != null) {
+            batch.add(item);
+        }
+        if (batch.isEmpty()) {
+            return;
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("【用户在你执行过程中的补充说明】\n");
+        sb.append("这不是新任务，请把下面的要求合并进当前正在做的事，").append("并据此调整后续步骤；已经完成的部分不要重做。\n\n");
+        for (int i = 0; i < batch.size(); i++) {
+            sb.append(i + 1).append(". ").append(batch.get(i)).append("\n");
+        }
+        messages.add(Map.of("role", "user", "content", sb.toString()));
+        log.info("会话 {} 已向模型注入 {} 条补充说明", run.sessionId, batch.size());
+        // 通知前端：补充内容已被 agent 接收（用户据此确认自己那句没白说）
+        send(run, "supplement_applied", Map.of("count", batch.size()));
+    }
+
+    /**
      * 中断指定会话当前正在执行的生成任务。
      *
      * @return 是否存在可中断的任务
@@ -625,6 +674,45 @@ public class ChatStreamService {
         Run run = activeRuns.get(sessionId);
         return run == null ? 0L : run.liveChars();
     }
+
+    /**
+     * 生成过程中追加用户补充说明：立刻落库为一条 user 消息，并在下一个轮次边界注入模型上下文。
+     *
+     * <p>为什么不中断再重发：现实中用户经常是「看着 agent 跑偏，想补一句」——
+     * 让它停下来、丢掉已经跑完的探测结果、再重新组织一句话，代价远大于收益。
+     * 这里改成「把补充内容挂到后续轮次」，agent 在下一轮就能看到并调整方向。
+     *
+     * <p>边界条件：本方法只做入队 + 落库，<b>不改动正在进行的这次模型调用</b>——
+     * 中途改 messages 会影响 tool_calls/tool 的配对，直接把整轮请求弄坏。
+     *
+     * @return 实际入队的补充条数（0 表示无任务在跑，由调用方决定是否提示用户）
+     */
+    public int supplement(Long sessionId, String content) {
+        if (content == null || content.isBlank()) {
+            throw new BizException(400, "补充内容不能为空");
+        }
+        String text = content.trim();
+        if (text.length() > MAX_SUPPLEMENT_CHARS) {
+            throw new BizException(400, "补充内容过长（上限 " + MAX_SUPPLEMENT_CHARS + " 字符）");
+        }
+        Run run = activeRuns.get(sessionId);
+        if (run == null) {
+            return 0;
+        }
+        long used = run.supplementCount.get();
+        if (used >= MAX_SUPPLEMENTS_PER_RUN) {
+            throw new BizException(429, "本次任务已追加 " + MAX_SUPPLEMENTS_PER_RUN + " 条补充说明，请等本轮结束或直接开新对话");
+        }
+        run.supplementCount.incrementAndGet();
+        run.pendingSupplements.add(text);
+        // 落库：用户能在界面上看到自己补了什么，刷新后也还在（顺序即真实发生顺序）
+        messageService.save(sessionId, "user", text, null, null, null, null, null, null, null);
+        log.info("会话 {} 收到补充说明（第 {} 条，{} 字符），将在下一轮注入", sessionId, used + 1, text.length());
+        return 1;
+    }
+
+    /** 补充说明的字符上限（一次补充不应变成一篇新需求）。 */
+    private static final int MAX_SUPPLEMENT_CHARS = 4000;
 
     /**
      * 提交「我来执行」后的终端输出，作为后续排查的依据。
@@ -792,6 +880,10 @@ public class ChatStreamService {
                 run.remoteCallsInRound.set(0);
                 // 轮次边界标记：前端据此把实时增量按“模型轮”分组，直播与落库后的过程式展示一致
                 send(run, "round_start", Map.of("index", rounds));
+                // 用户在上一轮执行期间追加的补充说明：在这里注入最安全——
+                // 此时上一轮的 tool_calls 与 tool 结果已成对写进 messages，插入一条 user 消息
+                // 不会破坏配对关系；模型在本次调用就能看到并调整方向。
+                injectSupplements(run, messages);
                 ToolRound round = callModel(
                         run,
                         endpoint,

@@ -10,6 +10,7 @@ import com.deepseek.harness.business.pojo.entity.ChatSession;
 import com.deepseek.harness.business.pojo.entity.Workspace;
 import com.deepseek.harness.business.pojo.vo.SessionVO;
 import com.deepseek.harness.common.BizException;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
@@ -29,6 +30,7 @@ public class SessionService {
     private final WorkspaceMapper workspaceMapper;
     private final WorkspaceService workspaceService;
     private final RemoteServerService remoteServerService;
+    private final TempSessionService tempSessionService;
 
     /**
      * 懒加载引用：SessionService ↔ ChatStreamService 存在构造环，用 ObjectProvider 打破；
@@ -74,6 +76,34 @@ public class SessionService {
         session.setCreatedAt(LocalDateTime.now());
         session.setUpdatedAt(LocalDateTime.now());
         sessionMapper.insert(session);
+        return toVO(session);
+    }
+
+    /**
+     * 新建临时会话：在配置的父目录下按会话 uuid 建一个独立子目录作为工作区。
+     *
+     * <p>与普通会话的区别只有「工作区从哪来」：这里不用用户选文件夹，而是自动开一个临时目录。
+     * 目录名即会话 uuid，因此不会互相干扰；删除会话时该目录会一并清理
+     * （仅限位于临时父目录之内的路径，用户自己的项目目录绝不受影响）。
+     */
+    public SessionVO createTemp(String title) {
+        String uuid = UUID.randomUUID().toString();
+        Path workDir = tempSessionService.createWorkDir(uuid);
+        ChatSession session = new ChatSession();
+        session.setUuid(uuid);
+        session.setTitle(title == null ? "" : title.trim());
+        session.setWorkspaceId(resolveWorkspaceId(workDir.toString()));
+        LocalDateTime now = LocalDateTime.now();
+        session.setCreatedAt(now);
+        session.setUpdatedAt(now);
+        try {
+            sessionMapper.insert(session);
+        } catch (RuntimeException e) {
+            // 落库失败则回滚刚建的目录，避免留下无主目录
+            tempSessionService.deleteWorkDir(uuid);
+            throw e;
+        }
+        log.info("已创建临时会话 {}，工作目录 {}", session.getId(), workDir);
         return toVO(session);
     }
 
@@ -250,15 +280,46 @@ public class SessionService {
      * 删除会话及其全部消息。
      *
      * <p>工作区跟随会话：若该会话所属工作区不再有任何会话，则一并删除该工作区记录。
+     *
+     * <p>临时会话额外清理磁盘目录：判据是「该工作区路径位于临时会话父目录之内」。
+     * 这一步刻意做成路径判定而不是「是否临时会话」的标记字段——标记可能因版本升级/数据迁移
+     * 出现偏差，而路径判定错一次就是删掉用户的项目目录，代价不可接受。
      */
     public void delete(Long id) {
         ChatSession session = require(id);
         Long workspaceId = session.getWorkspaceId();
+        String workspacePath = workspacePathOf(workspaceId);
         stopGenerationIfRunning(id);
         sessionMapper.deleteById(id);
         messageMapper.delete(new LambdaQueryWrapper<ChatMessage>().eq(ChatMessage::getSessionId, id));
         if (workspaceId != null) {
-            cleanupWorkspaceIfOrphan(workspaceId);
+            boolean removed = cleanupWorkspaceIfOrphan(workspaceId);
+            // 仅当工作区确实被删除（没有其它会话共用）且位于临时父目录内，才连文件一起清
+            if (removed && tempSessionService.isTempPath(workspacePath)) {
+                tempSessionService.deleteWorkDir(fileNameOf(workspacePath));
+            }
+        }
+    }
+
+    /** 取工作区路径（工作区不存在时返回 null）。 */
+    private String workspacePathOf(Long workspaceId) {
+        if (workspaceId == null) {
+            return null;
+        }
+        Workspace workspace = workspaceMapper.selectById(workspaceId);
+        return workspace == null ? null : workspace.getPath();
+    }
+
+    /** 取路径的最后一段（临时目录名即会话 uuid）。 */
+    private String fileNameOf(String path) {
+        if (path == null || path.isBlank()) {
+            return null;
+        }
+        try {
+            Path fileName = Path.of(path).getFileName();
+            return fileName == null ? null : fileName.toString();
+        } catch (Exception e) {
+            return null;
         }
     }
 
@@ -296,13 +357,19 @@ public class SessionService {
         sessionMapper.updateById(session);
     }
 
-    /** 工作区没有任何会话时删除该工作区（工作区由会话承载）。 */
-    private void cleanupWorkspaceIfOrphan(Long workspaceId) {
+    /**
+     * 工作区没有任何会话时删除该工作区（工作区由会话承载）。
+     *
+     * @return 是否真的删除了工作区（调用方据此决定要不要连带清理磁盘目录）
+     */
+    private boolean cleanupWorkspaceIfOrphan(Long workspaceId) {
         Long remain = sessionMapper.selectCount(
                 new LambdaQueryWrapper<ChatSession>().eq(ChatSession::getWorkspaceId, workspaceId));
         if (remain == 0) {
             workspaceMapper.deleteById(workspaceId);
+            return true;
         }
+        return false;
     }
 
     public ChatSession require(Long id) {

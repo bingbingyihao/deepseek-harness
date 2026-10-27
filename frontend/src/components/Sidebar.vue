@@ -22,6 +22,7 @@ const props = defineProps({
 const emit = defineEmits([
   'select',
   'new-session',
+  'new-temp-session',
   'new-workspace-session',
   'export-workspace',
   'delete',
@@ -209,6 +210,14 @@ async function onDeleteSelected() {
         </button>
         <button class="icon-btn new-session" title="新建会话" @click="emit('new-session')">
           <AppIcon name="plus" :size="18" />
+        </button>
+        <!-- 临时会话：不开文件夹、直接在自动创建的临时目录里对话，删除会话时目录一并清理 -->
+        <button
+          class="icon-btn new-session"
+          title="新建临时会话（自动创建临时目录，不占用项目文件夹）"
+          @click="emit('new-temp-session')"
+        >
+          <AppIcon name="sparkles" :size="17" />
         </button>
         <!-- 移动端抽屉：多一个显式关闭入口（点遮罩、选中会话也会自动收起） -->
         <button

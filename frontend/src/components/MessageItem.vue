@@ -49,7 +49,7 @@ const hasRows = computed(
   () =>
     Array.isArray(props.message.rows) &&
     props.message.rows.some(
-      (r) => (r.think && r.think.length) || r.text || (r.tools && r.tools.length)
+      (r) => r.supplement || (r.think && r.think.length) || r.text || (r.tools && r.tools.length)
     )
 )
 const lastRowIndex = computed(() =>
@@ -218,6 +218,17 @@ async function onCopyMessage() {
       <!-- ===== 直播/续播：按轮次过程行实时渲染（与落库后的过程式消息一致） ===== -->
       <template v-if="hasRows">
         <div v-for="(row, ri) in message.rows" :key="ri" class="live-round">
+          <!-- 用户在生成过程中插入的补充说明：按插入位置就地展示，不落到列表末尾 -->
+          <div v-if="row.supplement" class="live-supplement">
+            <div class="user-bubble">
+              <span class="user-avatar"><AppIcon name="user" :size="15" /></span>
+              <div class="user-content">{{ row.supplement.content }}</div>
+            </div>
+            <div class="msg-meta">
+              <span class="msg-role">你（补充）</span>
+              <span class="msg-time">{{ row.supplement.time }}</span>
+            </div>
+          </div>
           <ThinkingChunk
             v-if="row.think && row.think.length"
             :lines="row.think"
@@ -523,6 +534,23 @@ async function onCopyMessage() {
   margin-top: 2px;
 }
 
+/*
+ * 生成过程中插入的补充说明：视觉上沿用用户气泡（它就是用户说的话），
+ * 但整体靠右对齐并留出上间距，让它在助手的连续输出中间「断开」一下，
+ * 用户一眼就能看出「这句是我中途补的」。
+ */
+.live-supplement {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  margin: 10px 0;
+}
+
+.live-supplement .user-bubble {
+  /* 补充是插话，比正式提问矮一点、弱一点，避免抢主线 */
+  opacity: 0.96;
+}
+
 .user-content {
   padding: 9px 14px;
   border-radius: var(--dsw-radius-lg);
@@ -531,6 +559,11 @@ async function onCopyMessage() {
   font-size: 14px;
   line-height: 1.65;
   color: var(--dsw-text-1);
+  /* pre-wrap：保留用户输入里的换行与连续空格（普通 div 会把它们折叠成一个空格，
+     用户写的多行提问会挤成一整段）；同时保留自动折行，长段落不会撑出横向滚动。 */
+  white-space: pre-wrap;
+  /* 不带连字符的超长串（URL、哈希、base64）强制断行，避免撑破气泡 */
+  overflow-wrap: anywhere;
   word-break: break-word;
 }
 

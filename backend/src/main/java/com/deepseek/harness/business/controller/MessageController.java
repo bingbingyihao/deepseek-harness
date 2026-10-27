@@ -2,6 +2,7 @@ package com.deepseek.harness.business.controller;
 
 import com.deepseek.harness.business.pojo.dto.ExplainCommandDTO;
 import com.deepseek.harness.business.pojo.dto.SendMessageDTO;
+import com.deepseek.harness.business.pojo.dto.SupplementDTO;
 import com.deepseek.harness.business.pojo.dto.ToolDecisionDTO;
 import com.deepseek.harness.business.pojo.vo.ItemsVO;
 import com.deepseek.harness.business.pojo.vo.MessageVO;
@@ -102,6 +103,21 @@ public class MessageController {
         // refresh=true 时跳过进程内 LRU 缓存，用于「重新解释」或换模型后重问
         String explanation = commandExplainService.explain(dto.getCommand(), Boolean.TRUE.equals(dto.getRefresh()));
         return ApiResult.ok(explanation);
+    }
+
+    /**
+     * 生成过程中追加补充说明（不必先中断再重发）。
+     *
+     * <p>内容会落库为一条 user 消息，并在下一个轮次边界注入模型上下文；
+     * agent 在下一轮即可看到并调整方向，已完成的部分不必重做。
+     *
+     * <p>无进行中的生成任务时返回 {@code applied=0}，由前端提示用户改为正常发送。
+     */
+    @PostMapping("/supplement")
+    public ApiResult<Map<String, Object>> supplement(@PathVariable Long sessionId, @RequestBody SupplementDTO dto) {
+        sessionService.require(sessionId);
+        int applied = chatStreamService.supplement(sessionId, dto.getContent());
+        return ApiResult.ok(Map.of("applied", applied, "running", chatStreamService.isRunning(sessionId)));
     }
 
     /**

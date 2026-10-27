@@ -32,7 +32,15 @@ const props = defineProps({
   // 移动端当前打开的底部抽屉（''/'actions'/'status'/'composer'）：由父组件持有，保证互斥
   sheet: { type: String, default: '' },
 })
-const emit = defineEmits(['send', 'stop', 'pick-folder', 'handoff', 'compress', 'update:sheet'])
+const emit = defineEmits([
+  'send',
+  'stop',
+  'supplement',
+  'pick-folder',
+  'handoff',
+  'compress',
+  'update:sheet',
+])
 
 const input = ref('')
 const attachments = ref([])
@@ -106,6 +114,15 @@ const contextNearFull = computed(() => contextPct.value >= CONTEXT_HANDOFF_PCT)
 const showHandoffTip = computed(
   () => contextNearFull.value && !!props.sessionId && handoffDismissedFor.value !== props.sessionId
 )
+
+// ---------- 生成中追加补充说明 ----------
+/**
+ * 是否可追加补充：正在生成、且有输入内容（没有附件的场景——补充是纯文字）。
+ *
+ * <p>只在生成中可用：空闲时「发消息」就是正常新对话，不该走补充这条路
+ * （补充不新开一轮，语义完全不同）。
+ */
+const canSupplement = computed(() => props.sending && !!input.value.trim())
 
 // ---------- 手动压缩上下文：不等 80%，只要上下文里还有对话内容就能压缩 ----------
 /** 是否可压缩：有会话、未在生成/压缩中（含其它会话在压缩），且当前上下文里有内容。 */
@@ -222,6 +239,11 @@ function handleKeydown(e) {
   if (e.key !== 'Enter' || e.shiftKey) return
   if (!enterSends.value) return // 移动端默认：回车留给换行
   e.preventDefault()
+  // 生成中回车 = 追加补充说明（用户此时最自然的动作就是「补一句」）
+  if (props.sending) {
+    supplement()
+    return
+  }
   send()
 }
 
@@ -239,6 +261,20 @@ function send() {
   // 发送后清空本轮附件（上传中/失败的可继续处理）
   attachments.value = attachments.value.filter((a) => a.status !== 'done')
   emit('send', parts.join('\n'))
+}
+
+/**
+ * 生成中追加补充说明：不中断本轮，agent 会在下一个轮次看到。
+ *
+ * <p>补完立即清空输入框——用户的心理预期是「这句话已经交给它了」，
+ * 留在框里会让人以为没发出去、于是再点一次。
+ */
+function supplement() {
+  if (!props.sending) return
+  const text = input.value.trim()
+  if (!text) return
+  input.value = ''
+  emit('supplement', text)
 }
 
 /** 生成中点击按钮 = 停止当前生成；空闲时点击 = 发送。 */
@@ -520,6 +556,17 @@ function formatSize(bytes) {
               </span>
               <span class="context-mini-pct">{{ contextPct }}%</span>
             </span>
+            <!-- 生成中：把输入框里的内容作为补充说明交给 agent（不中断本轮） -->
+            <button
+              v-if="sending"
+              class="supplement-btn"
+              :class="{ disabled: !canSupplement }"
+              :disabled="!canSupplement"
+              title="追加补充说明：不中断本轮，agent 会在下一步看到"
+              @click="supplement"
+            >
+              <AppIcon name="sparkles" :size="15" />
+            </button>
             <button
               class="send-btn"
               :class="sending ? 'send-stop-active' : { disabled: !canSend }"
@@ -591,6 +638,18 @@ function formatSize(bytes) {
               <span class="compress-btn-text">{{ compressing ? '压缩中…' : '压缩' }}</span>
             </button>
 
+            <!-- 生成中：把输入框里的内容作为补充说明交给 agent（不中断本轮） -->
+            <button
+              v-if="sending"
+              class="supplement-btn"
+              :class="{ disabled: !canSupplement }"
+              :disabled="!canSupplement"
+              title="追加补充说明：不中断本轮，agent 会在下一步看到"
+              @click="supplement"
+            >
+              <AppIcon name="sparkles" :size="15" />
+              <span class="supplement-btn-text">补充</span>
+            </button>
             <button
               class="send-btn"
               :class="sending ? 'send-stop-active' : { disabled: !canSend }"
@@ -1164,6 +1223,40 @@ a.attachment-name:hover {
   color: var(--dsw-text-3);
   box-shadow: none;
   cursor: default;
+}
+
+/* ============================================================
+   生成中的「补充」按钮
+   ------------------------------------------------------------
+   放在停止按钮左侧：两者语义相反（补充=继续做，停止=别做了），
+   并排展示让用户一眼看清当前有这两个选择，而不是只有「停」。
+   ============================================================ */
+.supplement-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 10px;
+  background: var(--dsw-bg-surface-2);
+  color: var(--dsw-accent-hover);
+  border: 1px solid var(--dsw-border-strong);
+  font-size: 12.5px;
+  transition: all 0.15s;
+  flex-shrink: 0;
+}
+
+.supplement-btn:hover:not(.disabled) {
+  background: var(--dsw-accent-soft);
+  border-color: var(--dsw-accent);
+}
+
+/* 输入框为空时置灰：补充「空内容」没有意义，置灰比点了报错更直接 */
+.supplement-btn.disabled {
+  color: var(--dsw-text-3);
+  cursor: default;
+  opacity: 0.6;
 }
 
 /* 生成中：按钮变为醒目的“停止”态，可点击中断 */

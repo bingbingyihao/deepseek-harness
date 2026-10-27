@@ -45,6 +45,9 @@ export const api = {
   // 新建会话：path 为工作区文件夹绝对路径，后端按路径复用/自动创建工作区
   createSession: (path, title = '') =>
     request('/sessions', { method: 'POST', body: JSON.stringify({ title, path }) }),
+  // 新建临时会话：后端在配置的父目录下按会话 uuid 建独立子目录（无需用户选文件夹）
+  createTempSession: (title = '') =>
+    request('/sessions/temp', { method: 'POST', body: JSON.stringify({ title }) }),
   getSession: (id) => request(`/sessions/${id}`),
   getSessionByUuid: (uuid) => request(`/sessions/by-uuid/${encodeURIComponent(uuid)}`),
   // 重命名会话
@@ -80,6 +83,13 @@ export const api = {
     request(`/sessions/${id}/messages/tool-decisions`, {
       method: 'POST',
       body: JSON.stringify({ askId, action, alwaysAllow, manualOutput }),
+    }),
+  // 生成过程中追加补充说明（不中断本轮，在下一个轮次边界注入模型上下文）
+  // 返回 { applied, running }：applied=0 且 running=false 表示当前没有在跑的任务
+  supplement: (id, content) =>
+    request(`/sessions/${id}/messages/supplement`, {
+      method: 'POST',
+      body: JSON.stringify({ content }),
     }),
   // 「我来执行」后回填终端输出（信息获取类命令拿不到输出时 agent 无法继续分析）
   submitManualOutput: (id, askId, manualOutput) =>

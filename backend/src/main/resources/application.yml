@@ -68,6 +68,9 @@ harness:
     - ::1
   command-env-allow-keys:
     - JAVA_HOME
+  # 临时会话的父目录：新建临时会话时在其下按会话 uuid 建子目录（删除会话时一并清理）。
+  # 留空则用 ${harness.data-dir}/temp_dir；可用环境变量 HARNESS_TEMP_SESSION_DIR 覆盖。
+  temp-session-dir: ${HARNESS_TEMP_SESSION_DIR:}
 
 logging:
   level:

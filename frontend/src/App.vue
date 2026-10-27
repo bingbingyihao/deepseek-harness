@@ -1028,6 +1028,31 @@ function onNewSession() {
   resetToEmpty()
 }
 
+/**
+ * 新建临时会话：后端在配置的父目录下按会话 uuid 建一个独立子目录，直接进入该会话。
+ *
+ * <p>省掉「先选文件夹」这一步：临时会话的产物随处可弃，删除会话时目录会被一并清理
+ * （仅限位于临时父目录内的路径，不会波及用户自己的项目目录）。
+ */
+async function onNewTempSession() {
+  closeNav()
+  if (sending.value) {
+    showMessage('当前会话正在生成，请先停止或等待完成', 'error')
+    return
+  }
+  let session
+  try {
+    session = await api.createTempSession()
+  } catch (e) {
+    console.warn('createTempSession failed:', e)
+    showMessage(`新建临时会话失败：${e.message}`, 'error')
+    return
+  }
+  await openSession(session)
+  await Promise.all([refreshSessions(), refreshWorkspaces()])
+  showMessage('已创建临时会话，产物在临时目录中，删除会话时会一并清理')
+}
+
 /** 在某工作区下快捷新建会话：复用该工作区已绑定的目录直接创建并打开，无需再次选择文件夹。 */
 async function onNewWorkspaceSession(ws) {
   closeNav()
@@ -1338,6 +1363,10 @@ async function onSend(text) {
           pushStreamText(assistant, d.text)
           scheduleContextRefresh()
         },
+        // 补充说明已被 agent 接收（在后端轮次边界注入，前端只需提示）
+        supplement_applied: (d) => {
+          if (d?.count) showMessage(`agent 已收到你的补充（${d.count} 条），正在调整后续步骤`)
+        },
         // 远程操作总结：由后端从审计表确定性生成（不是模型自述），挂到本轮消息上展示
         ssh_summary: (d) => {
           if (d?.summary) assistant.sshSummary = d.summary
@@ -1479,6 +1508,83 @@ async function onManualOutput({ askId, manualOutput }) {
   }
 }
 
+/** 找到正在直播的助手消息（末尾回溯：列表里可能有多条助手消息）。 */
+function streamingAssistant() {
+  for (let i = messageList.value.length - 1; i >= 0; i--) {
+    const m = messageList.value[i]
+    if (m.role === 'assistant' && m.streaming) return m
+  }
+  return null
+}
+
+/** 过程行是否为空（刚开轮次时会有占位行，插入补充前要清掉，避免留下空行）。 */
+function isEmptyStreamRow(row) {
+  if (!row) return true
+  return (
+    !row.supplement &&
+    !(row.think && row.think.length) &&
+    !row.text &&
+    !(row.tools && row.tools.length)
+  )
+}
+
+/**
+ * 把补充内容插进当前直播中的助手回复「当时那个位置」，而不是追加到消息列表末尾。
+ *
+ * <p>为什么不能 push 到 messageList：助手占位消息本身就是列表最后一条，
+ * 往后 push 只会让它跑到整轮回复的下方，而流式正文继续在它上方增长，
+ * 于是补充一直停在最底部、看起来与上下文脱节；刷新后后端按 id 落库的顺序
+ * 又是「提问 → 过程 → 补充 → 后续过程」，前后不一致。
+ *
+ * <p>这里的做法与落库后的真实顺序对齐：收束当前过程行，把一个补充行插进去，
+ * 之后的流式增量自然落在新行里，也就排在补充之后了。
+ */
+function insertLiveSupplement(content) {
+  const target = streamingAssistant()
+  if (!target) {
+    // 没有直播中的回复（例如后台续播尚未建立占位）：退化为一条独立消息
+    messageList.value.push({ id: `u-${Date.now()}`, role: 'user', time: hhmm(), content })
+    autoFollow.value = true
+    scrollToBottom()
+    return
+  }
+  if (!Array.isArray(target.rows)) target.rows = []
+  // 丢掉末尾尚未产出内容的空行，避免补充上方留一段空白
+  while (target.rows.length && isEmptyStreamRow(target.rows[target.rows.length - 1])) {
+    target.rows.pop()
+  }
+  // 收束当前行：后续增量会开新行，从而排在补充之后
+  const last = target.rows[target.rows.length - 1]
+  if (last) last.closed = true
+  target.rows.push(reactive({ closed: true, supplement: { content, time: hhmm() } }))
+  autoFollow.value = true
+  scrollToBottom()
+}
+
+/**
+ * 生成过程中追加补充说明：不中断本轮，后端会在下一个轮次边界注入模型上下文。
+ *
+ * <p>补完立刻插到当前回复的位置里，用户能看到自己说了什么、也能确认没白说；
+ * 若当前没有在跑的任务，提示用户直接正常发送即可。
+ */
+async function onSupplement(text) {
+  const sid = sessionId.value
+  const content = String(text || '').trim()
+  if (!sid || !content) return
+  try {
+    const res = await api.supplement(sid, content)
+    if (res?.applied) {
+      insertLiveSupplement(content)
+      showMessage('已补充，agent 会在下一步看到')
+    } else {
+      showMessage('当前没有正在执行的任务，请直接发送', 'error')
+    }
+  } catch (e) {
+    console.warn('supplement failed:', e)
+    showMessage(e.message, 'error')
+  }
+}
+
 /** 工具卡「AI 解释命令」：基于当前会话让模型解释一条命令，返回解释文本。 */
 /**
  * 会话绑定服务器变更后刷新会话信息（服务器名要显示在顶栏）。
@@ -1582,6 +1688,7 @@ onBeforeUnmount(() => {
       :is-mobile="isMobile"
       @select="onSelectSession"
       @new-session="onNewSession"
+      @new-temp-session="onNewTempSession"
       @new-workspace-session="onNewWorkspaceSession"
       @export-workspace="onOpenExport"
       @delete="onDeleteSession"
@@ -1697,6 +1804,7 @@ onBeforeUnmount(() => {
         @update:sheet="sheet = $event"
         @send="onSend"
         @stop="onStop"
+        @supplement="onSupplement"
         @pick-folder="onOpenPicker"
         @handoff="onHandoff"
         @compress="onCompress"

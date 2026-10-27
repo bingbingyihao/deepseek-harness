@@ -78,4 +78,13 @@ public class HarnessProperties {
      * （见 {@code CryptoService}）。该值变更会导致已保存的服务器密码无法解密。
      */
     private String cryptoKey = "";
+
+    /**
+     * 临时会话的父目录：新建「临时会话」时会在其下以会话 uuid 建一个子目录作为工作区。
+     *
+     * <p>留空时取 {@code ${harness.data-dir}/temp_dir}（未配置 data-dir 则为
+     * {@code ${user.home}/.deepseek-harness/temp_dir}）。
+     * 这类会话的产物是临时的，可随时删除，不污染用户自己的项目目录。
+     */
+    private String tempSessionDir = "";
 }

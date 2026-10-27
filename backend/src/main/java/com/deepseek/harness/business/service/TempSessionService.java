@@ -1,0 +1,146 @@
+package com.deepseek.harness.business.service;
+
+import com.deepseek.harness.business.config.HarnessProperties;
+import com.deepseek.harness.common.BizException;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Comparator;
+import java.util.stream.Stream;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.stereotype.Service;
+import org.springframework.util.StringUtils;
+
+/**
+ * 临时会话的目录管理：每次开临时会话，在配置的父目录下按会话 uuid 建一个独立子目录作为工作区。
+ *
+ * <p>为什么需要它：本工具的很多对话只是「问一句、跑个命令看结果」，不值得让用户先挑一个文件夹。
+ * 但如果随手用当前目录或系统临时目录，产物会散落在各处、互相干扰，也可能污染用户自己的项目。
+ * 因此固定一套结构：
+ *
+ * <pre>
+ *   {父目录}/                  ← harness.temp-session-dir，默认 {数据目录}/temp_dir
+ *     ├── {会话uuid-1}/        ← 一个临时会话一个目录，互不可见
+ *     ├── {会话uuid-2}/
+ *     └── ...
+ * </pre>
+ *
+ * <p>安全性：目录名只由后端生成的 UUID 拼接，<b>不接受任何外部输入</b>，因此不存在
+ * 路径穿越问题；创建前仍会用规范化后的路径校验一次，确保最终落点确实在父目录之内。
+ */
+@Slf4j
+@Service
+@RequiredArgsConstructor
+public class TempSessionService {
+
+    /** 默认父目录名（位于数据目录之下）。 */
+    private static final String DEFAULT_DIR_NAME = "temp_dir";
+
+    /** 数据目录未配置时的兜底根目录（与 CryptoService 的密钥文件位置保持一致）。 */
+    private static final String DEFAULT_DATA_DIR = ".deepseek-harness";
+
+    private final HarnessProperties props;
+
+    /**
+     * 临时会话的父目录（绝对路径，不保证已存在）。
+     *
+     * <p>优先取 {@code harness.temp-session-dir}；未配置时落到数据目录下的 {@code temp_dir}。
+     */
+    public Path parentDir() {
+        String configured = props.getTempSessionDir();
+        Path base;
+        if (StringUtils.hasText(configured)) {
+            base = Path.of(configured.trim());
+        } else {
+            String dataDir = props.getDataDir();
+            Path root = StringUtils.hasText(dataDir)
+                    ? Path.of(dataDir.trim())
+                    : Path.of(System.getProperty("user.home"), DEFAULT_DATA_DIR);
+            base = root.resolve(DEFAULT_DIR_NAME);
+        }
+        return base.toAbsolutePath().normalize();
+    }
+
+    /**
+     * 为临时会话创建独立工作目录并返回其绝对路径。
+     *
+     * @param sessionUuid 后端生成的会话 uuid（唯一入参，且必须是合法 UUID）
+     * @return 新建目录的绝对路径
+     */
+    public Path createWorkDir(String sessionUuid) {
+        String uuid = requireUuid(sessionUuid);
+        Path parent = parentDir();
+        Path target = parent.resolve(uuid).normalize();
+        // 双保险：即便 uuid 校验被将来改坏，也不允许落点逃出父目录
+        if (!target.startsWith(parent)) {
+            throw new BizException(400, "临时会话目录越界，已拒绝创建");
+        }
+        try {
+            Files.createDirectories(target);
+        } catch (IOException e) {
+            throw new BizException(
+                    500, "创建临时会话目录失败(" + target + "): " + e.getMessage() + "；可在配置中指定 harness.temp-session-dir");
+        }
+        log.info("已为临时会话 {} 创建工作目录 {}", uuid, target);
+        return target;
+    }
+
+    /** 删除临时会话的工作目录（递归）。目录不存在视为成功。 */
+    public void deleteWorkDir(String sessionUuid) {
+        if (!StringUtils.hasText(sessionUuid)) {
+            return;
+        }
+        Path parent = parentDir();
+        Path target = parent.resolve(sessionUuid.trim()).normalize();
+        if (!target.startsWith(parent) || target.equals(parent)) {
+            log.warn("拒绝删除越界的临时目录: {}", target);
+            return;
+        }
+        if (!Files.exists(target)) {
+            return;
+        }
+        try (Stream<Path> walk = Files.walk(target)) {
+            walk.sorted(Comparator.reverseOrder()).forEach(p -> {
+                try {
+                    Files.deleteIfExists(p);
+                } catch (IOException e) {
+                    log.warn("删除临时文件失败 {}: {}", p, e.getMessage());
+                }
+            });
+            log.info("已清理临时会话目录 {}", target);
+        } catch (IOException e) {
+            log.warn("清理临时会话目录失败 {}: {}", target, e.getMessage());
+        }
+    }
+
+    /**
+     * 判断某个工作区路径是否位于临时会话父目录之内。
+     *
+     * <p>用于区分「临时会话」与「用户自己的项目会话」：删除会话时，只有临时目录才连文件一起删，
+     * 用户的项目目录绝不能被连带清理。
+     */
+    public boolean isTempPath(String path) {
+        if (!StringUtils.hasText(path)) {
+            return false;
+        }
+        try {
+            Path candidate = Path.of(path.trim()).toAbsolutePath().normalize();
+            return candidate.startsWith(parentDir());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** 校验会话 uuid：只接受 UUID 形态，避免任何形式的路径拼接注入。 */
+    private String requireUuid(String value) {
+        if (!StringUtils.hasText(value)) {
+            throw new BizException(400, "缺少会话标识，无法创建临时目录");
+        }
+        String uuid = value.trim();
+        if (!uuid.matches("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")) {
+            throw new BizException(400, "会话标识格式非法，拒绝用于目录名");
+        }
+        return uuid;
+    }
+}

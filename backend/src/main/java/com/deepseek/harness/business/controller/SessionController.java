@@ -43,6 +43,17 @@ public class SessionController {
         return ApiResult.ok(sessionService.create(dto.getTitle(), dto.getPath()));
     }
 
+    /**
+     * 新建临时会话：不需要用户选文件夹，后端在配置的父目录下按会话 uuid 建独立子目录。
+     *
+     * <p>父目录取 {@code harness.temp-session-dir}，默认 {@code {数据目录}/temp_dir}。
+     * 删除该会话时其目录会被一并清理（判据是路径位于临时父目录内，不会波及用户项目目录）。
+     */
+    @PostMapping("/temp")
+    public ApiResult<SessionVO> createTemp(@RequestBody(required = false) CreateSessionDTO dto) {
+        return ApiResult.ok(sessionService.createTemp(dto == null ? null : dto.getTitle()));
+    }
+
     /** 会话详情。 */
     @GetMapping("/{id}")
     public ApiResult<SessionVO> get(@PathVariable Long id) {
