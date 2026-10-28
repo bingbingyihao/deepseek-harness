@@ -86,13 +86,30 @@ public class TempSessionService {
         return target;
     }
 
-    /** 删除临时会话的工作目录（递归）。目录不存在视为成功。 */
+    /**
+     * 删除临时会话的工作目录（递归）。目录不存在视为成功。
+     *
+     * <p><b>目录名必须与 {@link #createWorkDir} 同源校验</b>：删除的入参并非直接来自 UUID，
+     * 而是由调用方从 {@code workspace.path} 取最后一段（见 {@code SessionService#delete}），
+     * 而该路径可由用户通过 {@code POST /api/v1/workspaces} 指定为任意值。若此处只做
+     * {@code startsWith(parent)} 校验，一个名为 {@code ..} 的条目会被 {@code normalize()}
+     * 解析成父目录的上级目录——它仍以 parent 开头、校验通过，随后被 {@code Files.walk}
+     * 递归删除。因此这里必须与创建路径用同一把尺子：只接受 UUID 形态的目录名。
+     */
     public void deleteWorkDir(String sessionUuid) {
         if (!StringUtils.hasText(sessionUuid)) {
             return;
         }
+        String uuid;
+        try {
+            uuid = requireUuid(sessionUuid);
+        } catch (BizException e) {
+            // 非 UUID 的目录名不是本服务创建的临时目录，一律不碰（fail-closed）
+            log.warn("拒绝对非临时目录执行递归删除（目录名不是会话 UUID）: {}", sessionUuid);
+            return;
+        }
         Path parent = parentDir();
-        Path target = parent.resolve(sessionUuid.trim()).normalize();
+        Path target = parent.resolve(uuid).normalize();
         if (!target.startsWith(parent) || target.equals(parent)) {
             log.warn("拒绝删除越界的临时目录: {}", target);
             return;

@@ -4,7 +4,14 @@ import com.fasterxml.jackson.databind.JsonNode;
 import java.util.Map;
 import org.springframework.stereotype.Component;
 
-/** 写操作工具：查看由 run_command(background=true) 启动的后台进程的运行状态与最新日志。 */
+/**
+ * 只读工具：查看由 run_command(background=true) 启动的后台进程的运行状态与最新日志。
+ *
+ * <p>能力类别为 {@code CAP_READ} 而非 {@code CAP_WRITE}：本工具只读取内存中的进程登记与输出缓冲，
+ * 不改变任何状态。若把它归为写类，「只读」权限下连轮询日志都做不到——用户只能被迫把会话整体升到
+ * {@code 自动（Ask）} 才能看一眼 dev server 有没有起来，反而扩大了写工具的暴露面。
+ * 真正会改变状态的是 {@link ProcessStopTool}，它仍保持 {@code CAP_WRITE}。
+ */
 @Component
 public class ProcessStatusTool implements Tool {
 
@@ -28,7 +35,7 @@ public class ProcessStatusTool implements Tool {
 
     @Override
     public String capability() {
-        return ToolRegistry.CAP_WRITE;
+        return ToolRegistry.CAP_READ;
     }
 
     @Override

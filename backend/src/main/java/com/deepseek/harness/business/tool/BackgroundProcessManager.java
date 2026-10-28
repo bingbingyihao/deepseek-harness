@@ -62,6 +62,13 @@ public class BackgroundProcessManager {
         private final ByteArrayOutputStream log = new ByteArrayOutputStream();
         private volatile boolean running = true;
         private volatile int exitCode = -1;
+        /**
+         * 进程退出时刻（毫秒）；运行中为 0。
+         *
+         * <p>清理必须以「退出时刻」而非「启动时刻」为基准：用 startMillis 判断会让刚退出但
+         * 启动已久的进程被立刻清掉，同时让登记永远不会因为「退出后已过很久」而释放。
+         */
+        private volatile long exitMillis = 0;
 
         private Entry(Process process, String command, String root) {
             this.process = process;
@@ -95,6 +102,11 @@ public class BackgroundProcessManager {
             return (System.currentTimeMillis() - startMillis) / 1000;
         }
 
+        /** 进程退出时刻（毫秒）；仍在运行时返回 0。 */
+        public long exitMillis() {
+            return exitMillis;
+        }
+
         synchronized void append(byte[] data, int len) {
             log.write(data, 0, len);
             if (log.size() > MAX_LOG_BYTES) {
@@ -109,8 +121,9 @@ public class BackgroundProcessManager {
         }
 
         void exited(int code) {
-            running = false;
             exitCode = code;
+            exitMillis = System.currentTimeMillis();
+            running = false;
         }
     }
 
@@ -147,11 +160,19 @@ public class BackgroundProcessManager {
         return root.toAbsolutePath().normalize().toString().equals(entry.root()) ? entry : null;
     }
 
-    /** 列出某工作区下的全部后台进程（按 pid 升序）。 */
+    /**
+     * 列出某工作区下的全部后台进程（按 pid 升序）。
+     *
+     * <p>查询入口顺带清理一次已退出的过期登记：{@code purgeExitedEntries} 若只挂在
+     * {@code start()} 上，用户在「跑完一批进程就不再启动」的常见场景下永远等不到清理，
+     * 已退出的登记（每个最多 64KB 输出缓冲）会一直占着 {@link #MAX_PER_WORKSPACE} 名额。
+     * 查询是天然的低频时机，放在这里清理既及时又不额外开销。
+     */
     public List<Entry> list(Path root) {
         if (root == null) {
             return List.of();
         }
+        purgeExitedEntries();
         String base = root.toAbsolutePath().normalize().toString();
         List<Entry> out = new ArrayList<>();
         for (Entry e : byPid.values()) {
@@ -190,12 +211,18 @@ public class BackgroundProcessManager {
         }
         byPid.clear();
     }
-
-    /** 清理已退出且登记超时的进程，释放其输出缓冲。 */
-    private void purgeExitedEntries() {
+    /**
+     * 清理已退出且登记超时的进程，释放其输出缓冲。
+     *
+     * <p>以 {@code exitMillis}（真正退出时刻）为基准，而不是 {@code startMillis}：
+     * 后者衡量的是「这个进程启动了多久」，与「退出后保留了多久」无关——用它判断会
+     * 让启动时间早、刚退出的进程立刻被清掉（用户查不到退出码），又让退出已久、
+     * 启动也久的登记长期占着名额。
+     */
+    public void purgeExitedEntries() {
         long cutoff = System.currentTimeMillis() - EXITED_KEEP_MS;
         for (Entry entry : new ArrayList<>(byPid.values())) {
-            if (!entry.running() && entry.startMillis < cutoff) {
+            if (!entry.running() && entry.exitMillis() > 0 && entry.exitMillis() < cutoff) {
                 byPid.remove(entry.pid());
             }
         }

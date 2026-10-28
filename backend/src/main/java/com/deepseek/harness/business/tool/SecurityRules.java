@@ -149,8 +149,13 @@ final class SecurityRules {
                     "SQL 语句疑似由字符串拼接而成（SQL 注入风险）",
                     "改用参数化查询 / 预编译语句（PreparedStatement、MyBatis #{}、? 占位符）",
                     Set.of("java", "kt", "js", "jsx", "ts", "tsx", "py", "go", "php", "cs", "rb", "sql"),
+                    // 第二段要求「拼接变量」出现在 SQL 语境中
+                    // 而不是「只要出现 + id / + name 就算注入」：后者会把
+                    // `throw new BizException(404, "记录不存在: " + id)` 这类中文业务异常消息
+                    // 全部误报成 SQL 注入，噪音大到让真实问题被淹没。
                     "(?i)([\"']\\s*(select|insert|update|delete|replace)\\b[^\"';]{0,200}[\"']\\s*\\+)"
-                            + "|(\\+\\s*(id|name|user|keyword|input|param|req|account|uid|order|sort|table|column)\\w*)"
+                            + "|((?i:select|where|insert\\s+into|update|delete\\s+from|order\\s+by|group\\s+by|limit)"
+                            + "\\s[^\\n]{0,120}\\+\\s*\\w)"
                             + "|(?i)(f[\"']\\s*(select|insert|update|delete)\\b[^\"']*\\{)"),
             rule(
                     "SEC004",

@@ -74,6 +74,36 @@ class SecurityRulesTest {
         assertHits("SEC016", "SELECT * FROM t WHERE a = 1 OR 1=1");
     }
 
+    /**
+     * SEC003 的降噪回归：拼接中文业务异常消息不是 SQL 注入。
+     *
+     * <p>早期规则把「{@code + id / + name / + user}」这类拼接无条件视为注入，
+     * 于是 {@code throw new BizException(404, "记录不存在: " + id)} 这类极常见的写法
+     * 全部被报成高危——本仓库自扫时这一类占了全部 SEC003 命中，真实问题反而被淹没。
+     * 现在要求拼接变量必须出现在 SQL 语境（SELECT/WHERE/INSERT 等同现）里才算命中。
+     */
+    @Test
+    void 中文业务异常消息拼接不应报为SQL注入() {
+        assertNoHits("throw new BizException(404, \"记录不存在: \" + id);");
+        assertNoHits("throw new BizException(400, \"缺少参数: \" + name);");
+        assertNoHits("return ToolResult.error(\"未知的工具: \" + name);");
+        assertNoHits("sb.append(\"已完成 \" + count + \" 处编辑，涉及 \" + files + \" 个文件\");");
+        assertNoHits("log.warn(\"会话 {} 越权调用: {}\", sessionId, name);");
+    }
+
+    /** 收紧后仍必须抓得住真正的 SQL 拼接（不能把规则改废）。 */
+    @Test
+    void 真实的SQL语境拼接仍可识别() {
+        // 字面量 SQL 后直接接拼接
+        assertHits("SEC003", "String sql = \"SELECT * FROM users WHERE id = \" + userId;");
+        // SQL 关键字与拼接变量同时出现在一个表达式里
+        assertHits("SEC003", "String q = \"select name from t where id = \" + id;");
+        assertHits("SEC003", "String q = \"WHERE status = \" + status;");
+        assertHits("SEC003", "String q = \"order by \" + sort;");
+        // Python f-string
+        assertHits("SEC003", "q = f\"SELECT * FROM t WHERE name = {name}\"");
+    }
+
     @Test
     void 不安全反序列化与关闭传输校验可识别() {
         assertHits("SEC005", "ObjectInputStream ois = new ObjectInputStream(input);");

@@ -84,8 +84,19 @@ public class ImageRecognitionService {
     private final DeepSeekProperties props;
     private final HarnessProperties harnessProperties;
 
-    private final HttpClient httpClient =
-            HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
+    /**
+     * 下载远程图片/访问识别端点用的 HTTP 客户端。
+     *
+     * <p><b>{@code followRedirects(NEVER)} 是 SSRF 防护的一部分，不可改动</b>：
+     * 请求前用 {@link PublicHostGuard#assertPublicHost} 校验的是「首个 URL 的主机」，
+     * 若允许跟随重定向，一个公网域名只要返回 302 指向 {@code http://169.254.169.254/}
+     * 就能绕过那次校验拿回内网内容。校验与真实连接本就是两次 DNS 解析（存在固有时间窗），
+     * 因此更不能额外打开重定向这条绕行通道。
+     */
+    private final HttpClient httpClient = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(15))
+            .followRedirects(HttpClient.Redirect.NEVER)
+            .build();
 
     /** 一次图片识别使用的端点与限额（由配置解析得到）。 */
     public record Endpoint(
