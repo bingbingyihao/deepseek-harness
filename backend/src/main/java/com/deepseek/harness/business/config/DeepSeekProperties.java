@@ -19,9 +19,18 @@ public class DeepSeekProperties {
     /** 默认对话模型。 */
     private String model = "deepseek-v4-flash";
 
-    /** 整体请求超时（秒）：只约束「请求发出 → 收到响应头」这一段。 */
-    private int timeoutSeconds = 300;
-
+    /**
+     * 「请求发出 → 收到响应头」的单次等待超时（秒）。
+     *
+     * <p>语义要点：OpenAI 兼容的流式接口在<b>受理请求后立刻</b>回响应头，正文随后才逐片流出，
+     * 所以这个超时约束的<b>不是</b>模型生成多久（那是 {@link #idleTimeoutSeconds} 的事），
+     * 而是「上游有没有受理这次请求」。等待响应头超时几乎总是死连接/中间层挂住，
+     * 而非模型在慢慢思考——故不宜设得过大，否则一次故障要白等好几分钟。
+     *
+     * <p>超时后会自动重连重试（见 {@code DeepSeekClient} 的 {@code HEADER_TIMEOUT_MAX_RETRIES}），
+     * 且该阶段累计等待受总预算约束，最坏情况不会把一次对话拖成十几分钟。
+     */
+    private int timeoutSeconds = 120;
     /**
      * 读取阶段的空闲超时（秒）：两片流式数据之间超过该时长仍无任何数据，判定上游挂死并中断本轮。
      *

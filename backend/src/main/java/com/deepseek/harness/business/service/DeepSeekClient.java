@@ -47,6 +47,23 @@ public class DeepSeekClient {
     private static final long RETRY_MAX_DELAY_MS = 20_000L;
 
     /**
+     * 「等待响应头超时」的最大重试次数（不含首次）。
+     *
+     * <p>这类超时的成因绝大多数是死连接（连接池里已被网关静默半关闭，或中间层挂住），
+     * 而不是模型真的算了很久——此时上游根本没收到可用请求，换一条连接重试通常立即成功，
+     * 故值得重试；但次数必须有界，不能让用户在一次失败上反复等待。
+     */
+    private static final int HEADER_TIMEOUT_MAX_RETRIES = 2;
+
+    /**
+     * 「等待响应头」阶段的总耗时预算（毫秒）：该阶段累计等待超过此预算即放弃重试。
+     *
+     * <p>它约束最坏情况下的用户等待：即便 {@code deepseek.timeout-seconds} 被调得很大，
+     * 也不会出现「重试次数 × 单次超时」把一次对话拖成十几分钟。
+     */
+    private static final long HEADER_WAIT_BUDGET_MS = 300_000L;
+
+    /**
      * 模型调用专用的 HttpClient。
      *
      * <p>空闲连接保活时间由 JVM 启动参数 {@code -Djdk.httpclient.keepalive.timeout=15} 配置
@@ -166,6 +183,7 @@ public class DeepSeekClient {
      * @param onDelta 每个增量回调（思考 / 正文）
      * @param onToolCall 流结束后每个工具调用回调（参数已累积完整）
      * @param onUsage 最终 usage 回调（可能为 null）
+     * @param onNotice 面向用户的非致命提示回调（如「正在重试」）；可为 null
      * @param token 取消令牌；为 null 表示不可取消。用户中断时调用 {@link CancelToken#cancel()}，
      *     阻塞读取会抛 {@link CancelledException}
      * @return 本次流式调用的收尾结论（finish_reason / 是否收到 [DONE]），供调用方区分
@@ -178,6 +196,7 @@ public class DeepSeekClient {
             Consumer<Delta> onDelta,
             Consumer<ToolCallRef> onToolCall,
             Consumer<Map<String, Object>> onUsage,
+            Consumer<String> onNotice,
             CancelToken token) {
         if (endpoint.apiKey() == null || endpoint.apiKey().isBlank()) {
             throw new BizException(500, "未配置 API Key：请在右上角「设置-模型」中配置，或设置环境变量 DEEPSEEK_API_KEY");
@@ -218,11 +237,18 @@ public class DeepSeekClient {
         // （429 限流、5xx 服务端错误）都做有限次退避重试。
         // 安全性：重试只发生在「尚未开始消费响应流」时（连接未建立，或状态码非 200），
         // 此时模型不可能已产出增量、更不会执行工具，重放不会重复计费或造成重复副作用。
+        //
+        // 「等待响应头超时」同样重试：OpenAI 兼容接口一旦受理请求就会立刻回 200 响应头，
+        // 正文再逐片流出；响应头在超时时间内都没到，说明请求根本没被正常受理（连接池里的
+        // 死连接被网关半关闭、或中间层挂住），而不是模型在慢慢算。这类超时几乎必然
+        // 「零产出」，换一条连接重连通常立刻成功——此前直接判失败，用户看到的就是莫名中断。
         HttpResponse<InputStream> response = null;
         IOException lastIo = null;
         String lastErrorBody = null;
-        int lastStatus = 0;
-        for (int attempt = 1; attempt <= MAX_ATTEMPTS && response == null; attempt++) {
+        int ioAttempts = 0; // 连接类失败已重试次数（与原 MAX_ATTEMPTS 语义一致）
+        int headerTimeouts = 0; // 等待响应头超时已重试次数
+        long headerPhaseStart = System.currentTimeMillis();
+        while (response == null) {
             if (token != null && token.isCancelled()) {
                 throw new CancelledException();
             }
@@ -234,19 +260,19 @@ public class DeepSeekClient {
                     response = attemptResponse;
                     break;
                 }
-                lastStatus = status;
                 lastErrorBody = readErrorBody(attemptResponse.body());
-                if (!isRetryableStatus(status) || attempt == MAX_ATTEMPTS) {
+                if (!isRetryableStatus(status) || ioAttempts >= MAX_ATTEMPTS - 1) {
                     log.error("模型 API 调用失败: url={}, status={}, body={}", endpoint.baseUrl(), status, lastErrorBody);
                     throw new BizException(502, upstreamErrorMessage(status, lastErrorBody));
                 }
+                ioAttempts++;
                 long waitMs = retryDelayMs(
-                        attempt,
+                        ioAttempts,
                         attemptResponse.headers().firstValue("Retry-After").orElse(null));
                 log.warn(
                         "模型 API 返回可重试状态 {}（第 {} 次尝试），{}ms 后重试: url={}, body={}",
                         status,
-                        attempt,
+                        ioAttempts,
                         waitMs,
                         endpoint.baseUrl(),
                         abbreviate(lastErrorBody));
@@ -254,26 +280,53 @@ public class DeepSeekClient {
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new BizException(502, "请求被中断");
+            } catch (java.net.http.HttpTimeoutException e) {
+                // 等待响应头超时：按「请求未被受理」处理并有限重试（见上文的判据说明）
+                lastIo = e;
+                headerTimeouts++;
+                long elapsed = System.currentTimeMillis() - headerPhaseStart;
+                boolean budgetLeft = elapsed + endpoint.timeoutSeconds() * 1000L <= HEADER_WAIT_BUDGET_MS;
+                if (headerTimeouts > HEADER_TIMEOUT_MAX_RETRIES || !budgetLeft) {
+                    log.error(
+                            "等待模型响应头超时（单次 {}s，已重试 {} 次，累计 {}ms）: url={}",
+                            endpoint.timeoutSeconds(),
+                            headerTimeouts - 1,
+                            elapsed,
+                            endpoint.baseUrl());
+                    throw new BizException(
+                            502,
+                            "等待模型响应超时（" + endpoint.timeoutSeconds() + "s，已重试 " + (headerTimeouts - 1)
+                                    + " 次）：上游始终未开始响应，请稍后重试或检查网络/模型配置");
+                }
+                long waitMs = retryDelayMs(headerTimeouts, null);
+                log.warn(
+                        "等待模型响应头超时（{}s，第 {} 次），{}ms 后重连重试: url={}",
+                        endpoint.timeoutSeconds(),
+                        headerTimeouts,
+                        waitMs,
+                        endpoint.baseUrl());
+                notifyRetry(onNotice, "等待模型响应超时，正在重试（第 " + headerTimeouts + " 次）…");
+                sleepBeforeRetry(waitMs, token);
             } catch (IOException e) {
                 lastIo = e;
-                if (e instanceof java.net.http.HttpTimeoutException) {
-                    // 响应头等待超时：请求可能【已经发出并被上游处理】。此时重试有重复计费/重复生成的
-                    // 风险（此前把这类超时与「连接未建立」同等对待，一并重试了一次，判据不成立）。
-                    log.error("等待模型响应头超时（{}s）: url={}", endpoint.timeoutSeconds(), endpoint.baseUrl());
-                    throw new BizException(502, "等待模型响应超时（" + endpoint.timeoutSeconds() + "s）：上游未在超时时间内开始响应，请稍后重试");
-                }
-                if (attempt == MAX_ATTEMPTS) {
+                if (ioAttempts >= MAX_ATTEMPTS - 1) {
                     break;
                 }
-                long waitMs = retryDelayMs(attempt, null);
-                log.warn("连接模型 API 失败（{}，第 {} 次尝试），{}ms 后重试: {}", endpoint.baseUrl(), attempt, waitMs, e.getMessage());
+                ioAttempts++;
+                long waitMs = retryDelayMs(ioAttempts, null);
+                log.warn(
+                        "连接模型 API 失败（{}，第 {} 次尝试），{}ms 后重试: {}",
+                        endpoint.baseUrl(),
+                        ioAttempts,
+                        waitMs,
+                        e.getMessage());
                 sleepBeforeRetry(waitMs, token);
             }
         }
         if (response == null) {
-            if (lastStatus != 0) {
-                throw new BizException(502, upstreamErrorMessage(lastStatus, lastErrorBody));
-            }
+            // 连接类失败重试耗尽：用最后一次的真实原因收尾，避免带着 null 继续往下走
+            log.error(
+                    "连接模型 API 失败且重试耗尽: url={}, 原因={}", endpoint.baseUrl(), lastIo == null ? "未知" : lastIo.getMessage());
             throw new BizException(
                     502, "连接模型 API 失败（" + endpoint.baseUrl() + "）: " + (lastIo == null ? "未知错误" : lastIo.getMessage()));
         }
@@ -300,6 +353,34 @@ public class DeepSeekClient {
             log.warn("模型流未收到任何结束信号即被关闭（[DONE] 与 finish_reason 均缺失），判定为断流: url={}", endpoint.baseUrl());
         }
         return outcome;
+    }
+
+    /**
+     * 兼容旧调用方的重载：不接收面向用户的提示回调（无「正在重试」提示）。
+     *
+     * <p>保留它是为了让「解释命令 / 上下文压缩」这类轻量内部调用不必关心提示通道。
+     */
+    public StreamOutcome streamChat(
+            Endpoint endpoint,
+            List<Map<String, Object>> messages,
+            List<Map<String, Object>> tools,
+            Consumer<Delta> onDelta,
+            Consumer<ToolCallRef> onToolCall,
+            Consumer<Map<String, Object>> onUsage,
+            CancelToken token) {
+        return streamChat(endpoint, messages, tools, onDelta, onToolCall, onUsage, null, token);
+    }
+
+    /** 安全地发出一条提示：回调自身异常不得影响重试主流程。 */
+    private void notifyRetry(Consumer<String> onNotice, String message) {
+        if (onNotice == null) {
+            return;
+        }
+        try {
+            onNotice.accept(message);
+        } catch (RuntimeException e) {
+            log.debug("下发重试提示失败: {}", e.getMessage());
+        }
     }
 
     /**

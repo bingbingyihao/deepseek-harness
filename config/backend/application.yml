@@ -26,7 +26,7 @@ deepseek:
   base-url: ${DEEPSEEK_BASE_URL:https://api.deepseek.com}
   api-key: ${DEEPSEEK_API_KEY:}
   model: ${DEEPSEEK_MODEL:deepseek-v4-flash}
-  timeout-seconds: 300
+  timeout-seconds: 120
   idle-timeout-seconds: 120
   thinking-enabled: true
 

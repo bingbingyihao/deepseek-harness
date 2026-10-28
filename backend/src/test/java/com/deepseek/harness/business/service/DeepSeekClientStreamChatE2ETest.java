@@ -32,7 +32,12 @@ import org.junit.jupiter.api.Test;
 class DeepSeekClientStreamChatE2ETest {
 
     private HttpServer server;
+
+    /** 个别用例额外起的服务器（如「首个请求挂住」），统一在 tearDown 释放。 */
+    private HttpServer extraServer;
+
     private String baseUrl;
+
     private final AtomicInteger requestCount = new AtomicInteger();
 
     /** 按请求次数返回不同响应：用于验证重试行为。 */
@@ -69,10 +74,49 @@ class DeepSeekClientStreamChatE2ETest {
         baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
     }
 
+    /**
+     * 首个请求故意不回响应头、后续请求正常响应。
+     *
+     * <p>用于验证「等待响应头超时 → 自动重连重试」：默认执行器是串行派发，被拖住的请求会挡住
+     * 后续请求，故换成线程池，保证重连的第二个请求能被独立处理。
+     */
+    private String startFirstRequestHangingServer(int hangRequests, String normalBody) throws Exception {
+        HttpServer hanging = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        hanging.setExecutor(java.util.concurrent.Executors.newCachedThreadPool());
+        extraServer = hanging;
+        AtomicInteger seen = new AtomicInteger();
+        hanging.createContext("/chat/completions", exchange -> {
+            int call = seen.getAndIncrement();
+            if (call < hangRequests) {
+                // 第一次请求：只挂住，不发响应头也不关闭（模拟死连接/中间层挂住）
+                try {
+                    Thread.sleep(5_000);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                exchange.close();
+                return;
+            }
+            byte[] payload = normalBody.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "text/event-stream");
+            exchange.sendResponseHeaders(200, payload.length);
+            try (OutputStream out = exchange.getResponseBody()) {
+                out.write(payload);
+            }
+            exchange.close();
+        });
+        hanging.start();
+        return "http://127.0.0.1:" + hanging.getAddress().getPort();
+    }
+
     @AfterEach
     void tearDown() {
         if (server != null) {
             server.stop(0);
+        }
+        if (extraServer != null) {
+            extraServer.stop(0);
+            extraServer = null;
         }
     }
 
@@ -219,5 +263,43 @@ class DeepSeekClientStreamChatE2ETest {
                 hanging.stop(0);
             }
         }
+    }
+
+    /**
+     * 等待响应头超时后应自动重连重试，而不是直接把本轮判死。
+     *
+     * <p>现实成因：连接池里的死连接被网关静默半关闭，请求发出去后既没有响应头、也没有 RST，
+     * 只有等到 {@code HttpRequest.timeout} 才报错。此时上游根本没受理请求（不会有任何 token
+     * 产出、不会计费），换一条连接重连通常立刻成功——此前这里直接抛错，用户看到的就是「莫名中断」。
+     */
+    @Test
+    void 等待响应头超时后重连重试可成功() throws Exception {
+        String normalBody = "data: {\"choices\":[{\"delta\":{\"content\":\"重连成功\"}}]}\n\n"
+                + "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+                + "data: [DONE]\n\n";
+        String hangUrl = startFirstRequestHangingServer(1, normalBody);
+        // 单次等响应头 1s：第一个请求必然超时，第二个请求应立即成功
+        DeepSeekClient.Endpoint ep = new DeepSeekClient.Endpoint(hangUrl, "k", "m", false, 1, 60);
+        StringBuilder text = new StringBuilder();
+        List<String> notices = new ArrayList<>();
+
+        DeepSeekClient.StreamOutcome outcome = new DeepSeekClient(new ObjectMapper())
+                .streamChat(
+                        ep,
+                        List.of(Map.of("role", "user", "content", "hi")),
+                        List.of(),
+                        delta -> {
+                            if (delta.content() != null) {
+                                text.append(delta.content());
+                            }
+                        },
+                        call -> {},
+                        null,
+                        notices::add,
+                        null);
+
+        assertEquals("重连成功", text.toString(), "重连后的响应应被正常读取");
+        assertFalse(outcome.interrupted(), "重连成功的一轮不应判定为断流");
+        assertFalse(notices.isEmpty(), "重试时应向用户下发提示，避免界面看起来像卡住");
     }
 }

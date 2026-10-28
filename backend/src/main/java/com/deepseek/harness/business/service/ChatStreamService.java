@@ -1331,6 +1331,8 @@ public class ChatStreamService {
                 },
                 calls::add,
                 usage::set,
+                // 重试提示：等待响应头超时后会自动重连重试，必须让用户看到「不是卡住了」
+                notice -> send(run, "notice", Map.of("message", notice)),
                 run.token);
 
         if (outcome.interrupted()) {
