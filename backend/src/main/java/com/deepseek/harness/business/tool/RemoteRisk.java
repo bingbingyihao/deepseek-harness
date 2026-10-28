@@ -198,15 +198,85 @@ public final class RemoteRisk {
             "chown -R",
             "crontab -r");
 
-    /** 正则形式的禁止规则（不可绕过，只能由用户手动执行）。 */
+    /**
+     * 正则形式的禁止规则（不可绕过，只能由用户手动执行）。
+     *
+     * <p>{@code rm -rf /} 的终止符要覆盖引号、分号、管道等常见收尾：命令可能被包在
+     * {@code awk 'BEGIN{system("rm -rf /")}'} 这类程序体里，仅匹配「空白或结尾」会漏判。
+     */
     private static final List<Pattern> BLOCKED_PATTERNS = List.of(
-            Pattern.compile("rm\\s+(-[a-zA-Z]*[rf][a-zA-Z]*\\s+)+/(\\s|$|\\*)", Pattern.CASE_INSENSITIVE),
+            Pattern.compile(
+                    "rm\\s+(-[a-zA-Z]*[rf][a-zA-Z]*\\s+)+/(\\s|$|\\*|\"|'|;|&|\\||\\)|`)", Pattern.CASE_INSENSITIVE),
             Pattern.compile("\\bmkfs(\\.\\w+)?\\b", Pattern.CASE_INSENSITIVE),
             Pattern.compile("\\bdd\\b[^\\n]*\\bof=/dev/(sd|nvme|hd|vd)", Pattern.CASE_INSENSITIVE),
             Pattern.compile(">\\s*/dev/(sd|nvme|hd|vd)", Pattern.CASE_INSENSITIVE),
             Pattern.compile(":\\(\\)\\s*\\{", Pattern.CASE_INSENSITIVE),
             Pattern.compile("\\bchmod\\s+-R\\s+0?777\\s+/", Pattern.CASE_INSENSITIVE),
             Pattern.compile("\\bgit\\s+push\\b[^\\n]*--force", Pattern.CASE_INSENSITIVE));
+    /**
+     * 只读命令的「参数级写意图」标记：首词虽属只读白名单，但这些参数本身就是写 / 删 / 起子进程操作。
+     *
+     * <p>为什么必须单独列：早期的写意图检查只看重定向、{@code tee} 与动词表，而
+     * {@code find -delete}、{@code sed -i}、{@code crontab -r}、{@code git reset --hard}
+     * 这类命令的破坏力<b>全在参数里</b>，首词却是白名单里的「只读命令」，于是整条被判成只读。
+     * 后果是「只读自动」策略下它们被直接放到绑定服务器上执行，且审批卡片还标着「只读」。
+     */
+    private static final List<String> READ_ARG_WRITE_FLAGS = List.of(
+            // find：删除 / 执行任意命令 / 就地改写输出
+            " -delete",
+            " -exec",
+            " -execdir",
+            " -ok",
+            " -okdir",
+            " -fprint",
+            " -fprintf",
+            " -fls",
+            // sed / awk：就地改写、程序体内任意语句（含 system() 起子进程）
+            "sed -i",
+            "sed --in-place",
+            " --in-place",
+            "awk -i",
+            // crontab / git：定时任务与历史改写
+            "crontab -r",
+            "crontab -e",
+            " reset --hard",
+            " reset --soft",
+            " reset --keep",
+            " push ",
+            " push",
+            " checkout --",
+            " clean -",
+            "filter-branch",
+            " update-ref -d",
+            // docker / kubectl / systemd：子命令里带删除、清理、屏蔽
+            " prune",
+            " rmi ",
+            " volume rm",
+            " system prune",
+            " scale --replicas=0",
+            " mask ",
+            " unmask ",
+            // 各类客户端自带写能力：-e / --eval / -c 可执行任意语句或代码
+            "mysql -e",
+            "mysql --execute",
+            "psql -c",
+            "psql --command",
+            "redis-cli flushall",
+            "redis-cli flushdb",
+            "redis-cli shutdown",
+            "flushall",
+            "flushdb",
+            "python3 -c",
+            "python -c",
+            "node -e",
+            "node --eval",
+            // 程序体内起子进程：awk/sed 的 system()/exec()、PHP 的 shell_exec 等，
+            // 破坏力同样全在参数里，首词（awk/sed）却都在只读白名单
+            "system(",
+            "exec(",
+            "popen(",
+            "passthru(",
+            "shell_exec");
 
     /** 是否命中禁止规则（命中则任何审批选项都不执行）。 */
     public static boolean isBlocked(String command) {
@@ -241,6 +311,12 @@ public final class RemoteRisk {
     public static String levelOf(String command) {
         if (command == null || command.isBlank()) {
             return READ;
+        }
+        // 禁止规则先于拆段判定整条命令：拆段只按 ; && || | & 与换行切分，
+        // 而 find -exec rm {} \; 这类命令的破坏性藏在同一个「段」里，
+        // 若只逐段判级，段内的禁止模式仍会命中，但下面这行确保它不会被只读意图提前短路。
+        if (isBlocked(command)) {
+            return BLOCKED;
         }
         int worst = 0;
         for (String segment : splitSegments(command)) {
@@ -287,6 +363,10 @@ public final class RemoteRisk {
         if (BLOCKED_PATTERNS.stream().anyMatch(p -> p.matcher(segment).find())) {
             return BLOCKED;
         }
+        // 删除类参数即使首词只读也要按高危：find -delete / -exec rm 与直接 rm 的后果等价
+        if (isMassDeleteIntent(s)) {
+            return DANGEROUS;
+        }
         // 只读意图：命令本身只读且不带写标记 → 无论参数里出现什么路径都只是「看」
         if (isReadOnlyIntent(s)) {
             return READ;
@@ -307,11 +387,42 @@ public final class RemoteRisk {
         if (CHANGE_KEYWORDS.stream().anyMatch(k -> s.contains(k.toLowerCase()))) {
             return CHANGE;
         }
-        String first = firstWord(segment);
-        return READ_COMMANDS.contains(first) ? READ : CHANGE;
+        // 首词虽在只读表，但上面已排除「只读意图」（说明带写标记，如 git push / docker prune）：
+        // 这种情况不能回落成 READ——那正是历史漏判的最终出口，保守按 CHANGE 处理。
+        return CHANGE;
     }
 
-    /** 是否只是「看」：首词属于只读命令表，且不出现任何写意图标记。 */
+    /**
+     * 是否为「批量删除意图」：首词只读但参数在删文件（find -delete / -exec rm / -ok rm）。
+     *
+     * <p>独立成方法并被提到只读判断之前，是因为删除的后果不可逆：
+     * {@code find /data -delete} 与 {@code rm -rf /data} 等价，不应因为首词是 find 就降级。
+     */
+    private static boolean isMassDeleteIntent(String lowerSegment) {
+        if (lowerSegment.contains(" -delete")) {
+            return true;
+        }
+        boolean execLike = lowerSegment.contains(" -exec")
+                || lowerSegment.contains(" -execdir")
+                || lowerSegment.contains(" -ok")
+                || lowerSegment.contains(" -okdir");
+        if (!execLike) {
+            return false;
+        }
+        // -exec 不一定是删除（如 -exec ls {} \;），只在命令体里出现删除类操作时升级
+        return lowerSegment.contains("rm ")
+                || lowerSegment.contains("rmdir")
+                || lowerSegment.contains("shred")
+                || lowerSegment.contains("truncate")
+                || lowerSegment.contains("dd ");
+    }
+    /**
+     * 是否只是「看」：首词属于只读命令表，且不出现任何写意图标记。
+     *
+     * <p>三层判定缺一不可：重定向、{@code tee}、以及**参数级写标记**。
+     * 最后一项是历史漏判的根因——{@code find -delete} / {@code sed -i} / {@code crontab -r}
+     * 的首词都是只读命令，破坏力全在参数里（见 {@link #READ_ARG_WRITE_FLAGS}）。
+     */
     private static boolean isReadOnlyIntent(String lowerSegment) {
         if (!READ_COMMANDS.contains(firstWord(lowerSegment))) {
             return false;
@@ -321,6 +432,10 @@ public final class RemoteRisk {
             return false;
         }
         if (lowerSegment.contains(" tee ") || lowerSegment.startsWith("tee ")) {
+            return false;
+        }
+        // 参数级写意图：首词虽只读，但参数在删文件 / 就地改写 / 起子进程 / 改历史
+        if (READ_ARG_WRITE_FLAGS.stream().anyMatch(lowerSegment::contains)) {
             return false;
         }
         // 出现任一变更动作词即认为有写意图（如 systemctl restart / docker run / apt install）

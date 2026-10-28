@@ -6,10 +6,11 @@ spring:
   application:
     name: deepseek-harness-server
   datasource:
-    url: jdbc:mysql://localhost:3306/deepseek_harness
+    # 数据库连接支持环境变量覆盖：默认值仅用于本机开发，避免口令被硬编码带进生产。
+    url: jdbc:mysql://${DB_HOST:localhost}:${DB_PORT:3306}/deepseek_harness
     driver-class-name: com.mysql.cj.jdbc.Driver
-    username: root
-    password: 123456
+    username: ${DB_USERNAME:root}
+    password: ${DB_PASSWORD:123456}
   jackson:
     date-format: yyyy-MM-dd HH:mm:ss
     time-zone: Asia/Shanghai

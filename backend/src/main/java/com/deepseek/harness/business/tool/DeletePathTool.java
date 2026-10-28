@@ -3,6 +3,7 @@ package com.deepseek.harness.business.tool;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -70,10 +71,11 @@ public class DeletePathTool implements Tool {
             if (target.equals(root)) {
                 return ToolResult.error("不允许删除工作区根目录");
             }
-            if (!Files.exists(target)) {
+            if (!Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
                 return ToolResult.error("路径不存在: " + rel);
             }
-            if (Files.isDirectory(target)) {
+            // NOFOLLOW：若 target 本身是指向目录的符号链接，只删链接本身，绝不进入其目标目录
+            if (Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(target)) {
                 List<Path> children = listChildren(target);
                 if (!children.isEmpty() && !recursive) {
                     return ToolResult.error("目录非空（" + children.size() + " 个直接子项），如确认删除请设置 recursive=true: " + rel);
@@ -88,6 +90,11 @@ public class DeletePathTool implements Tool {
                     return ToolResult.error("删除目录未完全成功（可能被占用），已删除 " + count[0] + " 个条目的部分内容: " + rel);
                 }
                 return ToolResult.ok("已递归删除目录：" + rel + "（共 " + count[0] + " 个条目）");
+            }
+            if (Files.isSymbolicLink(target)) {
+                // 符号链接只删链接本体，目标（可能在工作区之外）不受影响
+                Files.delete(target);
+                return ToolResult.ok("已删除符号链接：" + rel + "（链接指向的目标未受影响）");
             }
             Files.delete(target);
             return ToolResult.ok("已删除文件：" + rel);
@@ -104,10 +111,13 @@ public class DeletePathTool implements Tool {
                     && args.get("recursive") != null
                     && args.get("recursive").asBoolean(false);
             Path target = ctx.resolve(rel);
-            if (!Files.exists(target)) {
+            if (!Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
                 return "删除：" + rel + "（路径不存在，执行会被拒绝）";
             }
-            if (Files.isDirectory(target)) {
+            if (Files.isSymbolicLink(target)) {
+                return "删除符号链接：" + rel + "（只删链接本体，链接指向的目标不受影响）";
+            }
+            if (Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS)) {
                 int children = listChildren(target).size();
                 return "删除目录：" + rel + "（直接子项 " + children + " 个"
                         + (children > 0 && !recursive ? "，未设置 recursive 会被拒绝" : "，将连同子项一并删除") + "）";
@@ -133,6 +143,11 @@ public class DeletePathTool implements Tool {
      * 自底向上递归删除（先删子项再删目录），返回是否全部成功。
      *
      * <p>不用 {@code Files.walk} 的流式删除，是为了在部分失败时停下并如实汇报已删除数量。
+     *
+     * <p><b>符号链接必须按 NOFOLLOW 判定</b>：{@code Files.isDirectory(child)} 默认跟随链接，
+     * 于是「工作区/dir/link → 工作区外目录」会让递归进入链接目标，把工作区之外的**真实文件**删掉
+     * （{@link ToolContext#resolve} 的逃逸防护只校验传入路径本身，覆盖不到目录内部嵌套的链接）。
+     * 用 NOFOLLOW 后，符号链接被当作普通条目删除——删的是链接本身，链接目标毫发无损。
      */
     private static boolean deleteRecursively(Path dir, int[] count) throws IOException {
         if (count[0] >= MAX_ENTRIES) {
@@ -145,7 +160,8 @@ public class DeletePathTool implements Tool {
             if (count[0] >= MAX_ENTRIES) {
                 return false;
             }
-            if (Files.isDirectory(child)) {
+            // NOFOLLOW_LINKS：符号链接一律不进递归，只删链接本身
+            if (Files.isDirectory(child, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(child)) {
                 if (!deleteRecursively(child, count)) {
                     return false;
                 }

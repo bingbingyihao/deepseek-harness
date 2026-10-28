@@ -2,6 +2,7 @@ package com.deepseek.harness.business.tool;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
@@ -116,6 +117,54 @@ class RemoteRiskTest {
         assertEquals(RemoteRisk.READ, RemoteRisk.levelOf("tail -n 100 /etc/passwd"));
         // 但只看 + 重定向就不再只读
         assertEquals(RemoteRisk.DANGEROUS, RemoteRisk.levelOf("cat /etc/passwd > /tmp/x"));
+    }
+
+    @Test
+    @DisplayName("只读命令的参数带写操作时不能判为只读——它们的破坏力全在参数里")
+    void readCommandWithWriteArgsIsNotRead() {
+        // find：-delete / -exec 是删除与任意命令执行
+        assertNotEquals(RemoteRisk.READ, RemoteRisk.levelOf("find /data -name '*.log' -delete"));
+        assertNotEquals(RemoteRisk.READ, RemoteRisk.levelOf("find /var/log -exec rm {} \\;"));
+        // sed：-i 就地改写
+        assertNotEquals(RemoteRisk.READ, RemoteRisk.levelOf("sed -i 's/a/b/' /opt/app/conf.yml"));
+        assertNotEquals(RemoteRisk.READ, RemoteRisk.levelOf("sed -i.bak 's/80/8080/' /etc/nginx/nginx.conf"));
+        // 定时任务清空
+        assertEquals(RemoteRisk.DANGEROUS, RemoteRisk.levelOf("crontab -r"));
+        // git 历史改写与推送
+        assertNotEquals(RemoteRisk.READ, RemoteRisk.levelOf("git reset --hard HEAD~5"));
+        assertNotEquals(RemoteRisk.READ, RemoteRisk.levelOf("git push origin master"));
+        // 数据库/缓存客户端自带写能力
+        assertNotEquals(RemoteRisk.READ, RemoteRisk.levelOf("mysql -e 'DROP DATABASE prod'"));
+        assertEquals(RemoteRisk.DANGEROUS, RemoteRisk.levelOf("redis-cli flushall"));
+        // systemd / docker 的子命令里带屏蔽与清理
+        assertEquals(RemoteRisk.DANGEROUS, RemoteRisk.levelOf("systemctl mask nginx"));
+        assertNotEquals(RemoteRisk.READ, RemoteRisk.levelOf("docker container prune -f"));
+        // 解释器 -c / -e 可执行任意代码
+        assertNotEquals(RemoteRisk.READ, RemoteRisk.levelOf("python3 -c \"import shutil;shutil.rmtree('/data')\""));
+    }
+
+    @Test
+    @DisplayName("真正的只读命令仍判为只读——修正不能把审批噪音放大")
+    void plainReadCommandsStayRead() {
+        assertEquals(RemoteRisk.READ, RemoteRisk.levelOf("ls -la /var/log"));
+        assertEquals(RemoteRisk.READ, RemoteRisk.levelOf("find /data -name '*.log'"));
+        assertEquals(RemoteRisk.READ, RemoteRisk.levelOf("docker ps"));
+        assertEquals(RemoteRisk.READ, RemoteRisk.levelOf("docker logs --tail 100 app"));
+        assertEquals(RemoteRisk.READ, RemoteRisk.levelOf("systemctl status nginx"));
+        assertEquals(RemoteRisk.READ, RemoteRisk.levelOf("git log --oneline -20"));
+        assertEquals(RemoteRisk.READ, RemoteRisk.levelOf("git status"));
+        assertEquals(RemoteRisk.READ, RemoteRisk.levelOf("ps aux"));
+        assertEquals(RemoteRisk.READ, RemoteRisk.levelOf("tail -n 200 /var/log/nginx/error.log"));
+        assertEquals(RemoteRisk.READ, RemoteRisk.levelOf("cat /etc/nginx/nginx.conf"));
+    }
+
+    @Test
+    @DisplayName("禁止规则优先于只读意图：夹在只读命令参数里的毁灭性操作也拦得住")
+    void blockedWinsOverReadOnlyIntent() {
+        // awk 的 system() 里跑 rm -rf /：首词 awk 在只读表，若不先做禁止判定就会被短路成只读
+        assertEquals(RemoteRisk.BLOCKED, RemoteRisk.levelOf("awk 'BEGIN{system(\"rm -rf /\")}'"));
+        // find -delete 是删除操作，但不属于「禁止规则」，应判为高危而非只读
+        assertEquals(RemoteRisk.DANGEROUS, RemoteRisk.levelOf("find /data -delete -name x"));
     }
 
     @Test

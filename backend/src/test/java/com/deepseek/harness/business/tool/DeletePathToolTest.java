@@ -2,8 +2,8 @@ package com.deepseek.harness.business.tool;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -77,24 +77,56 @@ class DeletePathToolTest {
                 .execute(ctx(tempDir), json("{\"path\":\"nope.txt\"}"))
                 .ok());
     }
-
+    /**
+     * 回归：目录内部的符号链接指向工作区之外时，递归删除不得进入链接目标。
+     *
+     * <p>此前 {@code Files.isDirectory(child)} 默认跟随链接，导致工作区外的真实文件被删除。
+     */
     @Test
-    void 预览提示递归风险() throws Exception {
-        Path dir = Files.createDirectory(tempDir.resolve("full"));
-        Files.writeString(dir.resolve("inner.txt"), "x", StandardCharsets.UTF_8);
-        String preview = deleteTool.preview(ctx(tempDir), json("{\"path\":\"full\"}"));
-        assertNotNull(preview);
-        assertTrue(preview.contains("会被拒绝"), preview);
+    void 递归删除不跟随目录内的符号链接() throws Exception {
+        Path outside = Files.createDirectory(tempDir.resolve("outside"));
+        Path victim = Files.writeString(outside.resolve("victim.txt"), "important", StandardCharsets.UTF_8);
+        Path workspace = Files.createDirectory(tempDir.resolve("ws"));
+        Path dir = Files.createDirectory(workspace.resolve("dir"));
+        Files.writeString(dir.resolve("own.txt"), "x", StandardCharsets.UTF_8);
+        assumeTrue(tryCreateSymlink(dir.resolve("link"), outside), "当前环境不支持创建符号链接");
+
+        ToolResult result = deleteTool.execute(ctx(workspace), json("{\"path\":\"dir\",\"recursive\":true}"));
+
+        assertTrue(result.ok(), result.content());
+        assertFalse(Files.exists(dir), "工作区内的目标目录应被删除");
+        assertTrue(Files.exists(victim), "工作区外的文件绝不能被删除");
+        assertTrue(Files.exists(outside), "工作区外的目录绝不能被删除");
     }
 
+    /**
+     * 传入路径本身是指向目录的符号链接时，只删链接本体，不进入目标目录。
+     *
+     * <p>链接指向工作区**内**的目录（指向工作区外的链接已被 {@link ToolContext#resolve}
+     * 的逃逸防护在更外层拒绝，见 ToolContextTest），因此这里验证的是「不误删链接目标」。
+     */
     @Test
-    void 重命名文件() throws Exception {
-        Path file = tempDir.resolve("old.txt");
-        Files.writeString(file, "content", StandardCharsets.UTF_8);
-        ToolResult result = moveTool.execute(ctx(tempDir), json("{\"from\":\"old.txt\",\"to\":\"new.txt\"}"));
+    void 删除指向目录的符号链接只删链接本身() throws Exception {
+        Path workspace = Files.createDirectory(tempDir.resolve("ws"));
+        Path realDir = Files.createDirectory(workspace.resolve("real"));
+        Path keep = Files.writeString(realDir.resolve("keep.txt"), "important", StandardCharsets.UTF_8);
+        Path link = workspace.resolve("link");
+        assumeTrue(tryCreateSymlink(link, realDir), "当前环境不支持创建符号链接");
+        ToolResult result = deleteTool.execute(ctx(workspace), json("{\"path\":\"link\",\"recursive\":true}"));
+
         assertTrue(result.ok(), result.content());
-        assertFalse(Files.exists(file));
-        assertEquals("content", Files.readString(tempDir.resolve("new.txt"), StandardCharsets.UTF_8));
+        assertFalse(Files.exists(link, java.nio.file.LinkOption.NOFOLLOW_LINKS), "链接本体应被删除");
+        assertTrue(Files.exists(keep), "链接指向的目录内容绝不能被删除");
+    }
+
+    /** 创建符号链接；平台不支持（如未开启开发者模式的 Windows）时返回 false。 */
+    private static boolean tryCreateSymlink(Path link, Path target) {
+        try {
+            Files.createSymbolicLink(link, target);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     @Test

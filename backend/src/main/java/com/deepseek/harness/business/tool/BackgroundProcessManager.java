@@ -240,7 +240,13 @@ public class BackgroundProcessManager {
         return sb.toString();
     }
 
-    /** 终止进程树：Windows 用 taskkill /T /F 连同子进程一并结束，避免端口/句柄残留。 */
+    /**
+     * 终止进程树：Windows 用 taskkill /T /F 连同子进程一并结束，Unix 递归终止全部后代。
+     *
+     * <p>Unix 侧必须显式遍历 {@link ProcessHandle#descendants()}：只 destroy 父进程时，
+     * {@code sh -c "npm run dev"} 派生的 node 之类子进程会变成孤儿继续跑，
+     * 端口与句柄不会释放，下次启动直接 EADDRINUSE。
+     */
     public static void killTree(long pid) {
         if (isWindows()) {
             try {
@@ -251,7 +257,28 @@ public class BackgroundProcessManager {
             } catch (IOException | InterruptedException ignored) {
                 // 进程可能已自行退出
             }
+            return;
         }
+        ProcessHandle.of(pid).ifPresent(handle -> {
+            // 先取快照再逐个终止：descendants() 是流，边终止边遍历结果不确定
+            List<ProcessHandle> tree = handle.descendants().toList();
+            tree.forEach(ProcessHandle::destroy);
+            handle.destroy();
+            // 宽限期后强杀仍然存活者
+            try {
+                Thread.sleep(500);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            for (ProcessHandle child : tree) {
+                if (child.isAlive()) {
+                    child.destroyForcibly();
+                }
+            }
+            if (handle.isAlive()) {
+                handle.destroyForcibly();
+            }
+        });
     }
 
     public static boolean isWindows() {
