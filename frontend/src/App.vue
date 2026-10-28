@@ -87,6 +87,9 @@ const exportTarget = ref(null)
 const exportOpen = ref(false)
 // 会话统计弹窗（顶栏 gauge 入口）：汇总当前会话已落库的各轮 stats；上下文占用由弹窗自行拉取
 const statsOpen = ref(false)
+// 正在创建临时会话（含后端建目录的往返）：只用于防连点重入——每次点击都会新建一个
+// 临时目录与会话记录，连点两次就会留下一个没人用的空会话。与当前会话是否在生成无关。
+const creatingTemp = ref(false)
 // 正在压缩上下文的会话 id（null = 当前没有压缩任务在跑）：压缩状态必须按会话归属，
 // 否则一个会话在压缩时，切到其它会话也会显示「压缩中…」
 const compressingSessionId = ref(null)
@@ -1033,24 +1036,32 @@ function onNewSession() {
  *
  * <p>省掉「先选文件夹」这一步：临时会话的产物随处可弃，删除会话时目录会被一并清理
  * （仅限位于临时父目录内的路径，不会波及用户自己的项目目录）。
+ *
+ * <p>不因「当前会话正在生成」而拦截：新旧会话是彼此独立的实体，建会话 + 切过去走的仍是
+ * {@link openSession}——它只断开本端对该会话 SSE 的读取（后端生成任务继续跑完并落库，
+ * 切回时经 resume/轮询续上），与「侧栏点选另一个会话」是同一条路径。此前这里单独加了
+ * sending 判断，反而比切会话还严格：正在生成时连新开临时会话都做不了。
  */
 async function onNewTempSession() {
   closeNav()
-  if (sending.value) {
-    showMessage('当前会话正在生成，请先停止或等待完成', 'error')
-    return
-  }
-  let session
+  // 只防连点重入（每次点击都会真的新建一个临时目录和会话），与生成状态无关
+  if (creatingTemp.value) return
+  creatingTemp.value = true
   try {
-    session = await api.createTempSession()
-  } catch (e) {
-    console.warn('createTempSession failed:', e)
-    showMessage(`新建临时会话失败：${e.message}`, 'error')
-    return
+    let session
+    try {
+      session = await api.createTempSession()
+    } catch (e) {
+      console.warn('createTempSession failed:', e)
+      showMessage(`新建临时会话失败：${e.message}`, 'error')
+      return
+    }
+    await openSession(session)
+    await Promise.all([refreshSessions(), refreshWorkspaces()])
+    showMessage('已创建临时会话，产物在临时目录中，删除会话时会一并清理')
+  } finally {
+    creatingTemp.value = false
   }
-  await openSession(session)
-  await Promise.all([refreshSessions(), refreshWorkspaces()])
-  showMessage('已创建临时会话，产物在临时目录中，删除会话时会一并清理')
 }
 
 /** 在某工作区下快捷新建会话：复用该工作区已绑定的目录直接创建并打开，无需再次选择文件夹。 */
