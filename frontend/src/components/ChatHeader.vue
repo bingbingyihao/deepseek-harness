@@ -58,6 +58,15 @@ const menuLabels = {
   thinking: '推理等级',
 }
 
+/**
+ * 服务器分组在状态抽屉里的特殊 key。
+ *
+ * <p>它不是 pills 里的一项（数据来自 api.getServers，选项是动态的），
+ * 但要和模型/预设/权限/推理等级放在同一个「分组列表 → 选项列表」两层结构里，
+ * 因此用这个哨兵值区分「当前展开的是普通 pill 还是服务器」。
+ */
+const SERVER_GROUP = '__server__'
+
 // 移动端两个抽屉的开合：直接读写父组件下发的 sheet（而不是各留一份本地状态），
 // 这样「顶栏更多」与「输入区工具」两条抽屉天然互斥，不会同时展开。
 const actionsOpen = computed({
@@ -113,19 +122,41 @@ const serverList = ref([])
 const serverMenuOpen = ref(false)
 // 绑定标签文本：未绑定则提示「选择服务器」，否则显示服务器名
 const serverLabel = computed(() => props.sessionServerName || '选择服务器')
+// 已绑定时的简短展示值（移动端抽屉右侧显示当前绑定了谁）
+const serverValue = computed(() => props.sessionServerName || '未绑定')
+
+/** 拉取可选服务器清单（桌面下拉与移动端抽屉共用；失败只告警，不打断界面）。 */
+async function loadServerList() {
+  try {
+    serverList.value = await api.getServers()
+  } catch (e) {
+    console.warn('load servers failed:', e)
+  }
+}
 
 async function toggleServerMenu() {
   if (!props.sessionId) return
   const next = !serverMenuOpen.value
   serverMenuOpen.value = next
   openMenu.value = null
-  if (next) {
-    try {
-      serverList.value = await api.getServers()
-    } catch (e) {
-      console.warn('load servers failed:', e)
-    }
-  }
+  if (next) await loadServerList()
+}
+
+/**
+ * 移动端：在「状态与设置」抽屉里展开服务器分组。
+ *
+ * <p>进入分组时按需拉取清单（而不是打开抽屉就拉）：多数用户只是来调模型/权限，
+ * 没必要为一次设置操作多发一个请求。
+ */
+async function openServerGroup() {
+  openStateGroup.value = SERVER_GROUP
+  if (!serverList.value.length) await loadServerList()
+}
+
+/** 移动端抽屉里选中服务器：复用与桌面下拉相同的绑定逻辑。 */
+async function chooseServerInSheet(id) {
+  await chooseServer(id)
+  openStateGroup.value = null // 选完退回分组列表，便于继续调其它项
 }
 
 /**
@@ -488,11 +519,14 @@ function emitAction(name, payload) {
       </button>
     </BottomSheet>
 
-    <!-- ===== 移动端「状态」抽屉：模型 / 预设 / 权限 / 推理等级 =====
-         两层结构：先看四个分组的当前值，点开某一组再选具体选项（避免四个长列表堆在一起） -->
+    <!-- ===== 移动端「状态」抽屉：模型 / 预设 / 权限 / 推理等级 + 远程服务器 =====
+         两层结构：先看各分组的当前值，点开某一组再选具体选项（避免所有长列表堆在一起）。
+         「远程服务器」=== 桌面端那个 pill 的移动端等价入口：桌面端状态区在 ≤768px 不渲染，
+         若不放进这里，手机上就完全没有「选择服务器」的入口。 -->
     <BottomSheet v-if="isMobile" v-model="statusOpen" title="状态与设置">
       <template v-if="pills">
         <template v-if="!openStateGroup">
+          <p class="sheet-group-title">会话状态</p>
           <button
             v-for="key in menuKeys"
             :key="key"
@@ -504,6 +538,58 @@ function emitAction(name, payload) {
             <span class="sheet-item-value">{{ pills[key].label }}</span>
             <AppIcon name="chevron-right" :size="14" class="sheet-item-arrow" />
           </button>
+
+          <!-- 远程服务器：决定 ssh_* 命令作用在哪台机器上（仅会话内可选） -->
+          <template v-if="sessionId">
+            <p class="sheet-group-title">远程服务器</p>
+            <button class="sheet-item" @click="openServerGroup">
+              <AppIcon name="terminal" :size="17" />
+              <span class="sheet-item-label">操作目标</span>
+              <span class="sheet-item-value" :class="{ 'is-bound': !!sessionServerId }">
+                {{ serverValue }}
+              </span>
+              <AppIcon name="chevron-right" :size="14" class="sheet-item-arrow" />
+            </button>
+          </template>
+        </template>
+
+        <!-- 服务器分组：解绑 + 可选服务器列表（与桌面下拉同一份数据、同一套绑定逻辑） -->
+        <template v-else-if="openStateGroup === SERVER_GROUP">
+          <button class="sheet-back" @click="openStateGroup = null">
+            <AppIcon name="arrow-left" :size="15" />
+            操作目标
+          </button>
+          <button v-if="sessionServerId" class="sheet-item" @click="chooseServerInSheet(null)">
+            <AppIcon name="x" :size="16" />
+            <span class="sheet-item-label">解绑（不使用远程服务器）</span>
+          </button>
+          <div v-if="!serverList.length" class="sheet-tip">
+            还没有配置服务器，请到「设置 - 服务器」添加。
+          </div>
+          <button
+            v-for="s in serverList"
+            :key="s.id"
+            class="sheet-item"
+            :class="{ selected: sessionServerId === s.id }"
+            :disabled="!s.enabled"
+            @click="chooseServerInSheet(s.id)"
+          >
+            <span class="sheet-item-label">
+              {{ s.name }}
+              <em v-if="!s.enabled" class="server-off">已停用</em>
+              <em v-else-if="!s.hostKeyVerified" class="server-warn">指纹待确认</em>
+            </span>
+            <AppIcon
+              v-if="sessionServerId === s.id"
+              name="check"
+              :size="15"
+              class="sheet-item-check"
+            />
+          </button>
+          <p class="sheet-tip">
+            AI 的远程命令只作用于这台服务器。
+            <template v-if="sessionServerId">更换目标会立即生效，下一条命令即打到新机器。</template>
+          </p>
         </template>
 
         <template v-else>
@@ -528,6 +614,8 @@ function emitAction(name, payload) {
           </button>
           <p v-if="openStateGroup === 'permission'" class="sheet-tip">
             权限将覆盖到当前会话；未设置时跟随全局配置。
+            <strong>此项只影响本地工具</strong>，服务器命令的审批在「设置 - 服务器 -
+            命令执行策略」里单独配置。
           </p>
         </template>
       </template>
@@ -680,6 +768,12 @@ function emitAction(name, payload) {
   color: #b8860b;
 }
 
+/* 移动端抽屉里已绑定服务器时的当前值高亮（与桌面 pill 的绑定态保持一致） */
+.sheet-item-value.is-bound {
+  color: var(--dsw-accent-hover);
+  font-weight: 500;
+}
+
 /* 设置页：服务器指纹展示（等宽字体便于逐字核对） */
 .fingerprint {
   font-family: var(--dsw-font-mono, monospace);
@@ -759,6 +853,15 @@ function emitAction(name, payload) {
   width: 100%;
   max-width: none;
   font-size: 16px; /* iOS 聚焦不放大 */
+}
+
+/* 抽屉内的分组小标题（如「会话状态」「远程服务器」），把不相关设置分开 */
+.sheet-group-title {
+  padding: 8px 12px 2px;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--dsw-text-3);
 }
 
 /* ===== 抽屉内的列表项外观统一放在 theme.css 的「底部抽屉内的通用列表样式」区，

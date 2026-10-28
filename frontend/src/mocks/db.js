@@ -349,18 +349,21 @@ export const config = {
   preset: '标准',
   permission: '自动（Ask）',
   thinking: '深度思考',
+  // 服务器命令执行策略：与会话权限相互独立（默认最保守的逐条确认）
+  remotePolicy: '逐条确认',
   options: {
     models: ['deepseek-v4.1', 'deepseek-r1', 'deepseek-v3.2'],
     presets: ['标准', 'PTC', '极简', '创造'],
     permissions: ['自动（Ask）', '只读', '全部允许', '禁止'],
     thinking: ['快速', '标准', '深度思考'],
+    remotePolicies: ['逐条确认', '只读自动', '统一允许'],
   },
 }
 
 export const getConfig = () => config
 
 export const updateConfig = (patch) => {
-  const keys = ['model', 'preset', 'permission', 'thinking']
+  const keys = ['model', 'preset', 'permission', 'thinking', 'remotePolicy']
   for (const k of keys) {
     if (patch[k] !== undefined) config[k] = patch[k]
   }

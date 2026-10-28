@@ -13,4 +13,7 @@ public class UpdateConfigDTO {
     private String permission;
 
     private String thinking;
+
+    /** 服务器命令执行审批策略（合法取值见 RemotePolicies）；null 表示不修改。 */
+    private String remotePolicy;
 }

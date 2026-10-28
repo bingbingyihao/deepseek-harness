@@ -29,6 +29,9 @@ const isRemote = computed(
 // 风险等级（后端用确定性规则算出，不依赖模型；缺省按只读处理）
 const riskLevel = computed(() => props.tool.riskLevel || 'read')
 const riskLabel = computed(() => props.tool.riskLabel || '只读')
+// 后端随 ask 事件下发的当前策略：让审批卡能解释「为什么这条还在问我」，
+// 并指出去哪里改成统一允许（否则用户只会觉得「怎么又要点一次」）。
+const remotePolicy = computed(() => props.tool.remotePolicy || '逐条确认')
 // 「我来执行」后展开的输出回填框
 const manualOpen = ref(false)
 const manualText = ref('')
@@ -239,7 +242,13 @@ function submitManualOutput() {
         本次任务都允许
       </label>
       <p v-else class="ask-remote-tip">
-        远程操作必须逐条确认，不提供「都允许」。
+        <template v-if="remotePolicy === '只读自动'">
+          当前策略「只读自动」：只读命令已自动放行，变更与高危仍需你确认。
+        </template>
+        <template v-else>
+          当前策略「逐条确认」：远程命令逐条询问，不提供「本次任务都允许」。
+        </template>
+        可在「设置 - 服务器 - 命令执行策略」调整。
         <template v-if="riskLevel === 'dangerous' || riskLevel === 'blocked'">
           该命令风险较高，建议选「我来执行」自行核对后运行。
         </template>

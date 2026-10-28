@@ -12,6 +12,26 @@ const emit = defineEmits(['update:modelValue'])
 
 const tab = ref('model')
 
+/**
+ * 设置页的页签定义。
+ *
+ * <p>从模板内联数组提到这里，是为了让「弹窗标题」也能显示当前页名：
+ * 手机上页签换行成两行后，标题里带上页名能让人一眼确认自己在哪一页，
+ * 不必再去两行页签里找高亮项。
+ */
+const TABS = [
+  { key: 'model', label: '模型', icon: 'sparkles' },
+  { key: 'mcp', label: 'MCP', icon: 'box-package' },
+  { key: 'skill', label: 'Skill', icon: 'book-open' },
+  { key: 'server', label: '服务器', icon: 'terminal' },
+  { key: 'memory', label: '记忆', icon: 'brain' },
+  { key: 'vision', label: '图片识别', icon: 'image' },
+  { key: 'storage', label: '对象存储', icon: 'archive' },
+]
+
+/** 当前页签的中文名（找不到时留空，不显示多余的面包屑）。 */
+const currentTabLabel = computed(() => TABS.find((t) => t.key === tab.value)?.label || '')
+
 // ---------- 模型提供商 ----------
 const providers = ref([])
 const presets = ref([])
@@ -45,6 +65,82 @@ const serverSaving = ref(false)
 const pendingFingerprint = ref(null)
 // 正在做连接测试（探测指纹）的服务器 id：用于按钮 loading 态
 const testingServerId = ref(null)
+
+// ---------- 服务器命令执行策略（与会话权限相互独立） ----------
+//
+// 为什么单独一项：会话权限管的是「本地工具能不能用」，而远程命令的风险面完全不同。
+// 用户希望「只读命令别老问我」，却不希望本地改文件的一次「允许」顺带放开生产服务器。
+// 默认「逐条确认」：放宽必须是用户在设置里的显式动作，而不是开箱即用的行为。
+const remotePolicy = ref('')
+const remotePolicySaving = ref(false)
+
+/**
+ * 三种策略的说明文案。
+ *
+ * <p>description 解释「会发生什么」，warning 只在可能放宽时出现——
+ * 让用户在按下按钮前就看到代价，而不是事后从「怎么没人问我了」里体会。
+ */
+const REMOTE_POLICY_OPTIONS = [
+  {
+    value: '逐条确认',
+    label: '逐条确认（推荐）',
+    description: '每一条远程命令都要你点「允许 / 我来执行 / 拒绝」。',
+    warning: '',
+  },
+  {
+    value: '只读自动',
+    label: '只读自动',
+    description:
+      '只看不改的命令（ls / cat / df / systemctl status…）直接执行，变更与高危仍逐条确认。',
+    warning: '省掉大部分审批噪音，但 AI 读到的内容你不再逐条过目。',
+  },
+  {
+    value: '统一允许',
+    label: '统一允许',
+    description: '除禁止规则命中的命令外一律直接执行，不再询问。',
+    warning: '生产服务器上的变更将无人把关；建议只在测试机上使用。',
+  },
+]
+
+/** 当前策略对应的说明（找不到时按最保守的「逐条确认」展示）。 */
+const currentRemotePolicy = computed(
+  () =>
+    REMOTE_POLICY_OPTIONS.find((o) => o.value === remotePolicy.value) || REMOTE_POLICY_OPTIONS[0]
+)
+
+/** 读取命令执行策略（与 servers 一起在打开设置时拉取）。 */
+async function loadRemotePolicy() {
+  try {
+    const cfg = await api.getConfig()
+    remotePolicy.value = cfg.remotePolicy || '逐条确认'
+  } catch (e) {
+    // 读取失败不打断设置页：按最保守值展示，用户保存时后端还会再校验一次
+    remotePolicy.value = '逐条确认'
+    console.warn('load remote policy failed:', e)
+  }
+}
+
+/**
+ * 切换命令执行策略并立即保存。
+ *
+ * <p>不做「先选后点保存」：这一项只有三个取值，用户点下去就是他的决定；
+ * 多一步保存反而让人不确定「到底生效了没」。失败时回滚选中项并提示原因。
+ */
+async function chooseRemotePolicy(value) {
+  if (remotePolicySaving.value || value === remotePolicy.value) return
+  const prev = remotePolicy.value
+  remotePolicy.value = value
+  remotePolicySaving.value = true
+  try {
+    await api.updateConfig({ remotePolicy: value })
+    showMessage('命令执行策略已更新为「' + value + '」')
+  } catch (e) {
+    remotePolicy.value = prev
+    showMessage(e.message, 'error')
+  } finally {
+    remotePolicySaving.value = false
+  }
+}
 
 function emptyServerForm() {
   return {
@@ -243,6 +339,7 @@ watch(
       loadMcp(),
       loadSkills(),
       loadServers(),
+      loadRemotePolicy(),
       loadStorage(),
       loadVision(),
       loadMemories(),
@@ -979,30 +1076,28 @@ const headersFieldPlaceholder = computed(() =>
       <div v-if="show" class="set-mask" @click.self="close">
         <div class="set-card">
           <div class="set-head">
-            <h2 class="set-title">设置</h2>
+            <h2 class="set-title">
+              设置
+              <span class="set-title-sub">{{ currentTabLabel }}</span>
+            </h2>
             <button class="set-close" title="关闭" @click="close">
               <AppIcon name="x" :size="16" />
             </button>
           </div>
 
-          <!-- 页签 -->
-          <div class="set-tabs">
+          <!-- 页签：移动端不横向滚动（那样会藏住右半边页签），改为可换行网格 -->
+          <div class="set-tabs" role="tablist">
             <button
-              v-for="t in [
-                { key: 'model', label: '模型' },
-                { key: 'mcp', label: 'MCP' },
-                { key: 'skill', label: 'Skill' },
-                { key: 'server', label: '服务器' },
-                { key: 'memory', label: '记忆' },
-                { key: 'vision', label: '图片识别' },
-                { key: 'storage', label: '对象存储' },
-              ]"
+              v-for="t in TABS"
               :key="t.key"
               class="set-tab"
               :class="{ active: tab === t.key }"
+              role="tab"
+              :aria-selected="tab === t.key"
               @click="tab = t.key"
             >
-              {{ t.label }}
+              <AppIcon :name="t.icon" :size="14" class="set-tab-icon" />
+              <span class="set-tab-text">{{ t.label }}</span>
             </button>
           </div>
 
@@ -1418,6 +1513,49 @@ const headersFieldPlaceholder = computed(() =>
               </template>
 
               <template v-else>
+                <!-- 命令执行策略：与会话权限独立的全局开关，放在列表之前（先定规则再看机器） -->
+                <div class="policy-card">
+                  <div class="policy-head">
+                    <AppIcon name="shield" :size="15" />
+                    <div class="policy-head-text">
+                      <h3>命令执行策略</h3>
+                      <p class="policy-sub">
+                        决定服务器命令是否需要你逐条确认。<strong>与会话权限相互独立</strong>：
+                        调这里不会放开本地文件写入，反之亦然。
+                      </p>
+                    </div>
+                  </div>
+
+                  <div class="policy-options">
+                    <button
+                      v-for="opt in REMOTE_POLICY_OPTIONS"
+                      :key="opt.value"
+                      class="policy-option"
+                      :class="{ active: remotePolicy === opt.value }"
+                      :disabled="remotePolicySaving"
+                      @click="chooseRemotePolicy(opt.value)"
+                    >
+                      <span class="policy-radio" :class="{ on: remotePolicy === opt.value }"></span>
+                      <span class="policy-text">
+                        <span class="policy-label">{{ opt.label }}</span>
+                        <span class="policy-desc">{{ opt.description }}</span>
+                        <span v-if="opt.warning" class="policy-warning">
+                          <AppIcon name="zap" :size="11" />
+                          {{ opt.warning }}
+                        </span>
+                      </span>
+                    </button>
+                  </div>
+
+                  <p class="policy-foot">
+                    无论选哪一种，<strong>命中禁止规则的命令永远不会被执行</strong> （如 rm -rf
+                    /、mkfs、dd 写裸设备），主机指纹校验也照旧生效。 当前：<em>{{
+                      currentRemotePolicy.label
+                    }}</em>
+                    <span v-if="remotePolicySaving">（保存中…）</span>
+                  </p>
+                </div>
+
                 <div class="panel-head">
                   <h3>服务器（{{ servers.length }}）</h3>
                   <button class="btn primary sm" @click="serverForm = emptyServerForm()">
@@ -1920,9 +2058,30 @@ const headersFieldPlaceholder = computed(() =>
 }
 
 .set-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
   font-size: 15px;
   font-weight: 600;
   color: var(--dsw-text-1);
+}
+
+/* 标题里的当前页名：窄屏下页签换行后，靠它确认「我在哪一页」 */
+.set-title-sub {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--dsw-text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 页名与标题之间用斜杠分隔，形成「设置 / 服务器」的层级感 */
+.set-title-sub::before {
+  content: '/';
+  margin-right: 6px;
+  color: var(--dsw-border-strong);
 }
 
 .set-close {
@@ -1940,23 +2099,56 @@ const headersFieldPlaceholder = computed(() =>
   color: var(--dsw-text-1);
 }
 
+/* 桌面端：一行下划线页签（带图标，便于扫视）；页签多时整体可横向滚动 */
 .set-tabs {
   display: flex;
-  gap: 4px;
+  gap: 2px;
   padding: 8px 18px 0;
   border-bottom: 1px solid var(--dsw-border);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.set-tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .set-tab {
-  padding: 8px 14px 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  padding: 8px 12px 10px;
   font-size: 13.5px;
   color: var(--dsw-text-2);
   border-bottom: 2px solid transparent;
-  transition: all 0.13s;
+  white-space: nowrap;
+  transition:
+    color 0.13s,
+    border-color 0.13s,
+    background 0.13s;
 }
+
+.set-tab:hover {
+  color: var(--dsw-text-1);
+}
+
+.set-tab .set-tab-icon {
+  color: var(--dsw-text-3);
+  transition: color 0.13s;
+}
+
+.set-tab:hover .set-tab-icon {
+  color: var(--dsw-text-2);
+}
+
 .set-tab.active {
   color: var(--dsw-accent-hover);
   border-bottom-color: var(--dsw-accent-hover);
+}
+
+.set-tab.active .set-tab-icon {
+  color: var(--dsw-accent-hover);
 }
 
 .set-body {
@@ -1979,6 +2171,7 @@ const headersFieldPlaceholder = computed(() =>
   gap: 10px;
 }
 .panel-head h3 {
+  white-space: nowrap;
   font-size: 14px;
   font-weight: 600;
   color: var(--dsw-text-1);
@@ -2385,79 +2578,477 @@ textarea.mono {
   white-space: pre-wrap;
   word-break: break-word;
 }
+/* ============================================================
+   命令执行策略卡片（设置-服务器）
+   ------------------------------------------------------------
+   三个选项需要「一眼看出差别 + 清楚放宽的代价」，因此用整块可点的单选卡片，
+   而不是下拉框：下拉框会把 three-of-three 的对比关系藏起来，
+   而这里最关键的信息恰恰是「另外两个选项更宽松/更严格」。
+   ============================================================ */
+.policy-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--dsw-border);
+  border-radius: 10px;
+  background: var(--dsw-bg-surface-2);
+}
+
+.policy-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.policy-head > svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--dsw-accent-hover);
+}
+
+.policy-head-text {
+  min-width: 0;
+}
+
+.policy-head-text h3 {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--dsw-text-1);
+}
+
+.policy-sub {
+  margin-top: 3px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--dsw-text-3);
+}
+
+.policy-sub strong,
+.policy-foot strong {
+  color: var(--dsw-text-2);
+  font-weight: 600;
+}
+
+.policy-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.policy-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  width: 100%;
+  padding: 9px 10px;
+  border: 1px solid var(--dsw-border);
+  border-radius: 8px;
+  background: var(--dsw-bg-input);
+  text-align: left;
+  transition:
+    border-color 0.13s,
+    background 0.13s;
+}
+
+.policy-option:hover:not(:disabled) {
+  border-color: var(--dsw-border-accent);
+}
+
+.policy-option:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.policy-option.active {
+  border-color: var(--dsw-accent-hover);
+  background: var(--dsw-accent-softer);
+}
+
+/* 单选圆点：比原生 radio 更容易在深色背景上看清选中态 */
+.policy-radio {
+  flex-shrink: 0;
+  width: 15px;
+  height: 15px;
+  margin-top: 1px;
+  border: 1.5px solid var(--dsw-border-strong);
+  border-radius: 50%;
+  position: relative;
+  transition:
+    border-color 0.13s,
+    background 0.13s;
+}
+
+.policy-radio.on {
+  border-color: var(--dsw-accent-hover);
+}
+
+.policy-radio.on::after {
+  content: '';
+  position: absolute;
+  inset: 3px;
+  border-radius: 50%;
+  background: var(--dsw-accent-hover);
+}
+
+.policy-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.policy-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--dsw-text-1);
+}
+
+.policy-desc {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--dsw-text-3);
+}
+
+/* 放宽的代价：用琥珀色而非红色——它是需要留意，不是错误 */
+.policy-warning {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 2px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--dsw-amber, #b8860b);
+}
+
+.policy-warning > svg {
+  flex-shrink: 0;
+}
+
+.policy-foot {
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--dsw-text-3);
+}
+
+.policy-foot em {
+  font-style: normal;
+  color: var(--dsw-accent-hover);
+  font-weight: 600;
+}
+
 /* 服务器指纹待确认提示：等宽字体便于逐字核对，醒目但不刺眼 */
 .fingerprint.fp-pending {
   color: #b8860b;
 }
+/* ============================================================
+   移动端设置页：控件尺度统一
+   ------------------------------------------------------------
+   手机上最容易失控的是「每个控件各长一点」：输入框加内边距、按钮加
+   min-height、行卡片按钮加边框……单看都合理，叠起来就成了
+   「有的特别高、有的特别宽」的拼凑感。
 
-/* ============================================================ 窄屏适配（断点与 src/utils/device.js
-保持一致） ------------------------------------------------------------
-设置面板字段密集，是手机上最容易被「两列挤压 + 页签裁切」破坏的界面： ·
-≤768px：弹窗改为贴底满宽（顶部圆角），表单两列压成一列； · 页签过多会超出屏宽，改为横向滚动（保留
-.active 高亮可见）； · 输入框字号 16px：iOS 聚焦时不会自动放大页面。
-============================================================ */
+   因此这里不逐条打补丁，而是先定一套尺度，再让所有控件对齐它：
+     · 主控件（输入框 / 下拉框）  高度 40px
+     · 文字按钮（行卡片操作）      高度 36px
+     · 小按钮（+ 添加）            高度 32px
+     · 纵向节奏（字段 / 表单间距） 8px
+   16px 的字号是刻意保留的：iOS 聚焦时小于 16px 会自动放大页面。
+   ============================================================ */
 @media (max-width: 768px) {
   .set-mask {
     padding: 0;
     align-items: flex-end;
   }
+
   .set-card {
     width: 100%;
+    /* 留出顶部空隙：让人仍能感知「下面还有对话」，键盘弹出时也不会顶满整屏 */
     max-height: 90dvh;
     border-radius: 16px 16px 0 0;
     border-bottom: none;
     padding-bottom: env(safe-area-inset-bottom, 0px);
   }
+
   .set-head {
-    padding: 12px 14px;
-  } /* 关闭按钮：触控目标加高 */
+    padding: 10px 14px;
+    gap: 10px;
+  }
+
+  .set-title {
+    font-size: 15px;
+  }
+
+  /* 关闭按钮：36px 已足够好点，再大只会把标题栏撑高 */
   .set-close {
     width: 36px;
     height: 36px;
-  }
-  .set-tabs {
-    overflow-x: auto;
-    overflow-y: hidden;
-    -webkit-overflow-scrolling: touch;
-    padding: 6px 10px 0;
-    scrollbar-width: none;
-  }
-  .set-tabs::-webkit-scrollbar {
-    display: none;
-  }
-  .set-tab {
     flex-shrink: 0;
-    padding: 9px 12px 11px;
   }
+
+  /* 页签：4 列网格让 7 个页签一次看全（不做横向滚动，否则右半边页签会被藏掉）。
+     高度收到 44px —— 这是舒适触控的下限，再高就只是白白吃掉内容区。 */
+  .set-tabs {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 5px;
+    padding: 8px 12px 10px;
+    overflow: visible;
+    border-bottom: 1px solid var(--dsw-border);
+  }
+
+  .set-tab {
+    flex-direction: column;
+    justify-content: center;
+    gap: 2px;
+    min-height: 44px;
+    padding: 4px 3px;
+    border-bottom: none;
+    border: 1px solid var(--dsw-border);
+    border-radius: var(--dsw-radius-sm);
+    background: var(--dsw-bg-surface-2);
+    font-size: 11.5px;
+    white-space: normal;
+    text-align: center;
+    line-height: 1.2;
+  }
+
+  /* 触屏没有 hover：改为「按下即高亮」的即时反馈 */
+  .set-tab:active {
+    background: var(--dsw-bg-hover);
+  }
+
+  .set-tab.active {
+    border-color: var(--dsw-accent-hover);
+    background: var(--dsw-accent-softer);
+    color: var(--dsw-accent-hover);
+  }
+
+  .set-tab .set-tab-icon {
+    width: 14px;
+    height: 14px;
+  }
+
+  .set-tab .set-tab-text {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
   .set-body {
-    padding: 12px 14px 16px;
-  } /*
-两列表单压成一列：手机上双列会把 label 与输入框挤到不可读 */
+    padding: 12px 14px 14px;
+  }
+
+  .set-panel {
+    gap: 8px;
+  }
+
+  /* 两列表单压成一列：手机上双列会把 label 与输入框挤到不可读 */
   .form-grid {
     grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+    margin-top: 4px;
   }
+
   .field.span2 {
     grid-column: auto;
   }
+
+  .field {
+    gap: 5px;
+  }
+
+  /* 输入框 / 下拉框：固定 40px 高。
+     字号必须保持 16px（iOS 聚焦小于 16px 会放大整页），
+     所以靠「收紧内边距」把高度压回 40px，而不是缩字号。 */
   .field input,
-  .field select,
+  .field select {
+    height: 40px;
+    padding: 0 10px;
+    font-size: 16px;
+    border-radius: 8px;
+  }
+
+  /* 下拉框：全局把 appearance 置为 none，于是系统箭头也没了，
+     看起来和普通文本框一样、根本不知道能点。这里补一个不依赖系统的箭头。 */
+  .field select {
+    padding-right: 30px;
+    background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238a919c' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 10px center;
+    background-size: 12px 12px;
+  }
+
+  /* 多行输入框：跟着 16px 字号走，但别用桌面那个 120px 固定高度（手机上太占屏） */
   .field textarea {
-    font-size: 16px; /* 防 iOS 聚焦放大 */
-  } /* 行卡片：操作按钮换行，避免与标题挤在一行溢出 */
+    padding: 8px 10px;
+    font-size: 16px;
+    line-height: 1.5;
+    border-radius: 8px;
+  }
+
+  /* 等宽控件（JSON / URL / 路径）：高度收短，但字号必须回到 16px。
+     · 低于 16px 会让 iOS 聚焦时放大整页（点一下输入框界面就跳）；
+     · 选择器要和桌面规则 `.field .mono` 同特异度，否则 12px 会赢 ——
+       这是「明明写了 16px 却不生效」的典型原因。 */
+  .field .mono,
+  .field input.mono,
+  .field textarea.mono,
+  input.mono,
+  textarea.mono {
+    font-size: 16px;
+  }
+
+  /* 等宽多行框（JSON / 路径）：桌面是 120px，手机上太高 ——
+     内容通常只有 [] 或 {} 这类短值，120px 会留下一大片空白，
+     把表单拉长到必须滚动才能看见底部按钮。收短到 64px（约 2 行半）。
+     不用 :placeholder-shown 做「空时更矮」：MCP 的 args/env 默认值是
+     [] / {}，属于有值状态，那个选择器根本不成立。 */
+  textarea.mono {
+    height: 64px;
+    line-height: 1.5;
+  }
+
+  /* 行卡片：内容与操作分两行 */
   .row-card {
     flex-wrap: wrap;
+    align-items: stretch;
+    gap: 8px;
+    padding: 10px 12px;
   }
-  .row-actions {
+
+  .row-main {
     width: 100%;
-    justify-content: flex-end;
-    flex-wrap: wrap;
-  } /* 底部按钮整行铺开，方便拇指点击 */
-  .form-actions {
-    flex-wrap: wrap;
   }
-  .form-actions .btn {
+
+  /* 行卡片里的操作按钮：横向排开、平分整行，放不下才换行。
+     刻意不用「2 列网格 + 每个按钮加边框」——那会把 4 个短词撑成
+     两行大白盒子，既高又空。 */
+  .row-card .row-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    width: 100%;
+  }
+
+  .row-card .row-actions .text-btn {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 36px;
+    padding: 6px 10px;
+    border: 1px solid var(--dsw-border);
+    border-radius: var(--dsw-radius-sm);
+    text-align: center;
+  }
+
+  .row-card .row-actions .text-btn:active {
+    background: var(--dsw-bg-hover);
+  }
+
+  /* 标题行：标题占满左侧，按钮收紧不换行 */
+  .panel-head {
+    gap: 8px;
+  }
+
+  .panel-head h3 {
     flex: 1;
-    min-height: 42px;
+    min-width: 0;
+    font-size: 13.5px;
+    white-space: normal;
+  }
+
+  .panel-head .btn,
+  .panel-head .text-btn {
+    flex-shrink: 0;
+  }
+
+  /* 标题行里也会放一组操作（如记忆页的「清空全部 / + 添加」）：
+     这里只需横排且不换行，不套用行卡片那套「平分整行」的规则 */
+  .panel-head .row-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: auto;
+    flex-shrink: 0;
+  }
+
+  .panel-head .row-actions .text-btn {
+    min-height: 32px;
+    padding: 4px 8px;
+    border: none;
+    border-radius: var(--dsw-radius-sm);
+  }
+
+  .panel-head .btn.sm {
+    height: 32px;
+    padding: 0 12px;
+  }
+
+  /* 底部操作区：独占一行并加上分隔线。
+     没有分隔线时，最后一个字段（如「启用」开关）和「保存/取消」会落在同一
+     水平带上，左边一个孤立开关、右边两个按钮，看不出「字段到此结束」。
+     · 宽度回到内容所需（原来 flex:1 会把两个两字按钮拉成各半屏宽的大色块）
+     · 高度与输入框对齐（40px），整列控件才是同一套尺度 */
+  .form-actions {
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 14px;
+    padding-top: 12px;
+    /* 用 border-strong 而不是 border：后者在深色下只有 0.07 透明度，
+       几乎看不见，操作区就会显得「像表单的最后一行」而不是独立区域 */
+    border-top: 1px solid var(--dsw-border-strong);
+  }
+
+  .form-actions .btn {
+    flex: 0 0 auto;
+    min-width: 88px;
+    height: 40px;
+    padding: 0 18px;
+  }
+
+  /* 策略选项：44px 是舒适触控的下限；原来 52px 三个叠起来过于臃肿 */
+  .policy-card {
+    padding: 10px;
+    gap: 8px;
+  }
+
+  .policy-option {
+    min-height: 44px;
+    padding: 8px 10px;
+  }
+
+  .policy-option:active:not(:disabled) {
+    background: var(--dsw-bg-hover);
+  }
+
+  .policy-label {
+    font-size: 13px;
+  }
+
+  .policy-desc {
+    font-size: 12px;
+  }
+
+  /* 开关：略微加大便于点按，但不必撑到 40px 宽 */
+  .switch {
+    width: 38px;
+    height: 22px;
+  }
+
+  .switch::after {
+    width: 16px;
+    height: 16px;
+  }
+
+  .switch.on::after {
+    left: 18px;
+  }
+
+  /* 说明文字：窄屏行宽有限，行高略收以降低整块高度 */
+  .panel-tip {
+    line-height: 1.6;
+    padding: 8px 10px;
   }
 }
 </style>

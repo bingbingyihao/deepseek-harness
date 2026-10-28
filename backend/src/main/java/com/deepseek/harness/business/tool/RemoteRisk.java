@@ -247,6 +247,7 @@ public final class RemoteRisk {
             worst = Math.max(worst, rank(levelOfSegment(segment)));
         }
         return switch (worst) {
+            case 4 -> BLOCKED;
             case 3 -> DANGEROUS;
             case 2 -> CHANGE;
             default -> READ;

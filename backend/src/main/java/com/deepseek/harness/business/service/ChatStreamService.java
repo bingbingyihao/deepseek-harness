@@ -1,6 +1,7 @@
 package com.deepseek.harness.business.service;
 
 import com.deepseek.harness.business.config.Permissions;
+import com.deepseek.harness.business.config.RemotePolicies;
 import com.deepseek.harness.business.dao.MessageColumnLimits;
 import com.deepseek.harness.business.mcp.McpManager;
 import com.deepseek.harness.business.pojo.entity.ChatMessage;
@@ -77,12 +78,20 @@ public class ChatStreamService {
     private static final int MAX_TOOL_ROUNDS = 200;
 
     /**
-     * 单轮最多处理的远程命令条数。
+     * 单轮最多处理的远程命令条数（逐条确认 / 只读自动策略下）。
      *
-     * <p>不是安全上限（安全靠逐条审批），而是<b>人因保护</b>：一轮里让用户连续点十几次「允许」，
+     * <p>不是安全上限（安全靠审批与禁止规则），而是<b>人因保护</b>：一轮里让用户连续点十几次「允许」，
      * 到第 5 次之后基本就是无脑点击了。分轮处理能让每次决策保持注意力。
      */
     private static final int MAX_REMOTE_CALLS_PER_ROUND = 5;
+
+    /**
+     * 「统一允许」策略下的单轮远程命令上限（放宽但仍有界）。
+     *
+     * <p>此时没有人需要点「允许」，上面那条人因保护就失去了意义；但完全不设上限会让
+     * 「模型在错误方向上连发几十条命令」无人察觉，故保留一个较高的硬上限作为安全阀。
+     */
+    private static final int MAX_REMOTE_CALLS_PER_ROUND_AUTO = 30;
 
     /** Ask 模式下等待用户批准的最长秒数；超时按拒绝处理（保守默认）。 */
     private static final int ASK_TIMEOUT_SECONDS = 300;
@@ -312,6 +321,14 @@ public class ChatStreamService {
         final DeepSeekClient.CancelToken token = new DeepSeekClient.CancelToken();
         /** 本次运行生效的权限（会话级覆盖全局，缺省取全局配置；见 effectivePermission）。 */
         volatile String effectivePermission;
+
+        /**
+         * 本次运行生效的服务器命令审批策略（见 {@link RemotePolicies}）。
+         *
+         * <p>与 {@link #effectivePermission} 一样在开局即固定：否则用户在生成过程中改了策略，
+         * 同一个任务里前一条命令走「逐条确认」、后一条走「统一允许」，事后复盘会看不懂。
+         */
+        volatile String remotePolicy = RemotePolicies.ASK_EACH;
 
         private final AtomicBoolean completed = new AtomicBoolean(false);
         private final List<Client> clients = new ArrayList<>();
@@ -813,6 +830,8 @@ public class ChatStreamService {
         injectMemories(messages);
         // 本次运行生效的权限在开局即固定：会话级覆盖全局，避免运行中全局被改造成前后不一致
         run.effectivePermission = effectivePermission(sessionId);
+        // 服务器命令审批策略与权限一样在开局固定（同样读全局配置，不受会话覆盖影响）
+        run.remotePolicy = resolveRemotePolicy();
         Set<String> capabilities = Permissions.capabilitiesFor(run.effectivePermission);
         List<Map<String, Object>> toolDefs = new ArrayList<>(toolRegistry.definitions(capabilities));
         // 图片识别工具（recognize_image）属于只读能力，但只在「设置-图片识别」已启用且配置完整时
@@ -955,13 +974,17 @@ public class ChatStreamService {
                     // 单轮远程命令数上限：缓解审批疲劳。
                     // 真实风险不是黑客攻击，而是用户连续点十几次「允许」后开始无脑点——
                     // 分轮之后每次决策的注意力都能维持，也给了用户中途叫停的机会。
+                    // 策略为「统一允许」时没人需要点按钮，人因保护失去意义，改用更高的安全阀上限。
                     if (isRemoteClass(call.name())) {
+                        int roundLimit = RemotePolicies.ALLOW_ALL.equals(run.remotePolicy)
+                                ? MAX_REMOTE_CALLS_PER_ROUND_AUTO
+                                : MAX_REMOTE_CALLS_PER_ROUND;
                         long used = run.remoteCallsInRound.getAndIncrement();
-                        if (used >= MAX_REMOTE_CALLS_PER_ROUND) {
-                            String limitText = "本轮已连续处理 " + MAX_REMOTE_CALLS_PER_ROUND
+                        if (used >= roundLimit) {
+                            String limitText = "本轮已连续处理 " + roundLimit
                                     + " 条远程命令，为保证每条都得到充分审核，本轮不再继续。"
                                     + "请先向用户说明当前进展与下一步计划，等用户确认后再继续操作。";
-                            log.info("会话 {} 触发单轮远程命令数上限（{} 条）", sessionId, MAX_REMOTE_CALLS_PER_ROUND);
+                            log.info("会话 {} 触发单轮远程命令数上限（{} 条）", sessionId, roundLimit);
                             sendTool(run, call.id(), call.name(), title, "denied", 0, limitText, command);
                             Map<String, Object> limitCard = new LinkedHashMap<>();
                             limitCard.put("id", call.id());
@@ -1410,17 +1433,21 @@ public class ChatStreamService {
     }
 
     /**
-     * Ask 权限下的工具审批门控：需要审批时发出 tool_ask 事件并阻塞等待用户决定。
+     * 工具审批门控：需要审批时发出 tool_ask 事件并阻塞等待用户决定。
      *
-     * <p><b>远程工具（{@link RemoteTool}）走独立的强制审批分支</b>，这条分支刻意放在
-     * 「trustWrite / 只读能力」判断之前：
+     * <p>本地工具（写类）保持既有语义：Ask 权限下逐次审批，勾了「本次任务都允许」后走 {@code trustWrite}。
+     *
+     * <p><b>远程工具（{@link RemoteTool}）走独立分支</b>，其是否免于确认由「服务器命令执行」策略
+     * （{@link RemotePolicies}）决定，<b>与会话权限、{@code trustWrite} 都无关</b>：
      *
      * <ul>
-     *   <li>远程写操作的风险与本地改文件不是一个量级。若沿用 {@code trustWrite}，
-     *       用户为了少点几次而勾的「本次任务都允许」会把生产服务器的写权限一起放开。
-     *   <li>{@code alwaysAllow} 对远程工具一律忽略（{@link #decideTool} 侧也已拦），
-     *       因此「每一条远程命令都必须人工确认」是由代码保证的，不依赖前端是否隐藏了按钮。
-     *   <li>远程工具在非 Ask 权限下同样要求审批：只要会话绑定了服务器，就不存在「静默执行」。
+     *   <li>不能沿用 {@code trustWrite}：用户为了少点几次本地写入而勾的「本次任务都允许」，
+     *       不该顺带把生产服务器的写权限一起放开。
+     *   <li>{@code alwaysAllow} 对远程工具依旧一律忽略（{@link #decideTool} 侧也已拦）。
+     *   <li>策略默认是最保守的「逐条确认」；用户想省事就在设置里改成「只读自动」或「统一允许」，
+     *       那是显式的、可回退的决定，而不是开箱即用的默认行为。
+     *   <li>无论策略如何，禁止规则（{@link RemoteRisk#isBlocked}）仍在工具层硬拦截、
+     *       主机指纹校验仍在 SSH 层强校验——放宽的只是审批噪音，不是安全边界。
      * </ul>
      *
      * <p>超时一律按拒绝处理（fail-closed）；远程审批使用更长的超时，因为用户需要读完命令解释再决定。
@@ -1433,9 +1460,18 @@ public class ChatStreamService {
             if (!Permissions.requiresAsk(run.effectivePermission) || run.trustWrite.get() || !isWriteClass(call)) {
                 return Approval.allow();
             }
+        } else if (!remoteNeedsAsk(run, command)) {
+            // 远程工具：按独立的「服务器命令执行」策略判断是否免于逐条确认
+            // （统一允许 / 只读自动下的只读命令会走到这里）。禁止规则仍由工具层硬拦截。
+            log.info(
+                    "会话 {} 的远程工具 {} 按策略「{}」直接执行（风险={}）",
+                    run.sessionId,
+                    call.name(),
+                    run.remotePolicy,
+                    command == null ? RemoteRisk.READ : RemoteRisk.levelOf(command));
+            return Approval.allow();
         } else {
-            // 远程工具：即使权限是「全部允许」也必须逐条确认——这是产品硬约束
-            log.debug("会话 {} 的远程工具 {} 进入强制人工审批（trustWrite 不适用于远程操作）", run.sessionId, call.name());
+            log.debug("会话 {} 的远程工具 {} 需要人工确认（策略={}）", run.sessionId, call.name(), run.remotePolicy);
         }
         long askId = run.askSeq.getAndIncrement();
         PendingAsk ask = new PendingAsk(askId);
@@ -1475,6 +1511,20 @@ public class ChatStreamService {
     private boolean isRemoteClass(String toolName) {
         Tool tool = toolRegistry.get(toolName);
         return tool instanceof RemoteTool;
+    }
+
+    /**
+     * 该远程命令在当前策略下是否仍需人工确认。
+     *
+     * <p>风险等级由 {@link RemoteRisk#levelOf} 用确定性规则算出（不经模型），
+     * 因此模型无法通过改写命令描述来「自证自己只读」。
+     *
+     * <p>包内可见（而非 private）以便同包单测直接驱动这段门控逻辑
+     * （见 ChatStreamServiceRemotePolicyTest）。
+     */
+    boolean remoteNeedsAsk(Run run, String command) {
+        String level = command == null || command.isBlank() ? RemoteRisk.READ : RemoteRisk.levelOf(command);
+        return RemotePolicies.requiresAsk(run.remotePolicy, level);
     }
 
     /** 该工具是否属于写类（执行前需审批）：内置写工具 + 全部 MCP 动态工具。 */
@@ -1836,6 +1886,8 @@ public class ChatStreamService {
             data.put("defaultAction", dangerous ? "manual" : "allow");
             data.put("actions", java.util.List.of("allow", "manual", "deny"));
             data.put("askTimeoutSeconds", REMOTE_ASK_TIMEOUT_SECONDS);
+            // 当前策略随事件下发：前端据此说明「为什么这条还在问」以及去哪里改成统一允许
+            data.put("remotePolicy", run.remotePolicy);
         }
         send(run, "tool", data);
     }
@@ -1896,6 +1948,21 @@ public class ChatStreamService {
         } catch (Exception e) {
             log.warn("解析会话 {} 生效权限失败，按禁止处理: {}", sessionId, e.getMessage());
             return Permissions.FORBIDDEN;
+        }
+    }
+
+    /**
+     * 解析本次运行的服务器命令审批策略；读取失败时按最保守的「逐条确认」处理。
+     *
+     * <p>为什么不让异常冒泡：这是「要不要多问用户一句」的配置，
+     * 读不到就退回逐条确认即可（方向是更严），不该因此让整轮对话起不来。
+     */
+    private String resolveRemotePolicy() {
+        try {
+            return RemotePolicies.normalize(configService.remotePolicy());
+        } catch (Exception e) {
+            log.warn("解析服务器命令审批策略失败，按最保守的「{}」处理: {}", RemotePolicies.ASK_EACH, e.getMessage());
+            return RemotePolicies.ASK_EACH;
         }
     }
 

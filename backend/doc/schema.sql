@@ -221,6 +221,22 @@ CREATE TABLE IF NOT EXISTS ssh_audit_log (
     KEY idx_session (session_id, id)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='远程命令审计表';
 
+-- 远程命令审批策略表（设置-服务器：全局单行配置）
+--
+-- 为什么独立成表而不并入 app_config：app_config 是「已存在」的表，给它加列意味着
+-- 没执行迁移语句的旧库会在 SQL 层直接报错，而 app_config 正是对话顶栏（模型/权限等 pill）
+-- 的数据源，读失败会让整个对话界面不可用。独立成表天然向后兼容：表不存在时应用按
+-- 最保守的「逐条确认」工作，不阻断任何既有功能。
+--
+-- mode 取值：逐条确认（默认）/ 只读自动 / 统一允许。
+-- 注意：放宽的只是「要不要多问用户一句」；命中禁止规则的命令与主机指纹校验不受任何策略影响。
+CREATE TABLE IF NOT EXISTS remote_policy (
+    id         BIGINT      NOT NULL AUTO_INCREMENT COMMENT '主键',
+    mode       VARCHAR(32) NOT NULL DEFAULT '逐条确认' COMMENT '策略：逐条确认 / 只读自动 / 统一允许',
+    updated_at DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='远程命令审批策略表';
+
 -- =============================================================
 -- 迁移语句（仅历史库需要执行；新建库由上面的 CREATE TABLE 直接建好）
 -- =============================================================
@@ -230,6 +246,16 @@ CREATE TABLE IF NOT EXISTS ssh_audit_log (
 --     ADD COLUMN server_id BIGINT NULL COMMENT '会话绑定的远程服务器 id（remote_server.id）'
 --         AFTER permission,
 --     ADD KEY idx_server_id (server_id);
+
+-- 历史库补表：服务器命令执行统一配置（远程命令审批策略）
+-- 幂等：CREATE TABLE IF NOT EXISTS，重复执行无副作用。不执行时应用按最保守的「逐条确认」工作。
+-- CREATE TABLE IF NOT EXISTS remote_policy (
+--     id         BIGINT      NOT NULL AUTO_INCREMENT COMMENT '主键',
+--     mode       VARCHAR(32) NOT NULL DEFAULT '逐条确认' COMMENT '策略：逐条确认 / 只读自动 / 统一允许',
+--     updated_at DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+--     PRIMARY KEY (id)
+-- ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='远程命令审批策略表';
+
 -- =============================================================
 -- 迁移语句（仅历史库需要执行；新建库由上面的 CREATE TABLE 直接建好）
 -- =============================================================
