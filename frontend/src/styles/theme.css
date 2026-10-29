@@ -440,6 +440,25 @@ textarea {
   background: transparent;
 }
 
+/* ---- LaTeX 公式（KaTeX）----
+   块级公式（$$…$$）在窄屏常比消息列宽：与表格同样处理为「自身横向滚动」，
+   否则要么撑破整条消息、要么右侧被裁掉看不全。行内公式不参与滚动，随文字换行。 */
+.md .katex-display {
+  max-width: 100%;
+  margin: 0.8em 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  /* 触屏横向滑动更顺，且不把内容吸附到边缘 */
+  -webkit-overflow-scrolling: touch;
+}
+
+/* 公式解析失败时 KaTeX 输出 .katex-error（原始 TeX 文本）：用告警色提示「这里没渲染成功」，
+   但保持可读、不遮挡其余内容（流式输出中半个公式属正常中间态） */
+.md .katex-error {
+  color: var(--dsw-red);
+  font-family: var(--dsw-font-mono);
+}
+
 /* ============================================================
    会话内查找命中高亮（Ctrl+F）
    ------------------------------------------------------------

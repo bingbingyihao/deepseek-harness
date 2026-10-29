@@ -1,6 +1,8 @@
 import { marked } from 'marked'
 import hljs from 'highlight.js'
 import DOMPurify from 'dompurify'
+import markedKatex from 'marked-katex-extension'
+import 'katex/dist/katex.min.css'
 
 // 渲染器：自定义代码块（带语言标签 + 复制按钮）
 // 注意：marked v14 中 renderer.code 接收的是 Token 对象
@@ -41,11 +43,50 @@ marked.use({
   breaks: true,
 })
 
+/**
+ * LaTeX 公式支持（`$…$` 行内 / `$$…$$` 块级）。
+ *
+ * 三个选项各自的必要性：
+ * - throwOnError: false —— 流式输出过程中必然出现「半个公式」，此刻解析失败若抛错会让整条消息
+ *   渲染中断；关掉后 KaTeX 把该公式以红色原文降级展示，其余内容照常显示。
+ * - strict: false —— 宽松模式，容忍 Unicode 字符等模型常见写法，否则一条含中文的公式会刷满警告。
+ * - nonStandard: true —— 标准规则要求 `$` 前后有空格，但模型普遍写成「设$x=1$时」这种紧贴
+ *   中文的形式；不开这个选项，大量公式会原样露出美元符号而不被渲染。
+ *
+ * 必须在 marked.use(renderer…) 之后注册：KaTeX 是独立的 tokenizer 扩展，与自定义
+ * code/html 渲染器互不冲突；代码块内的 `$` 不会被误判为公式（block 规则在 code 之后匹配）。
+ */
+marked.use(
+  markedKatex({
+    throwOnError: false,
+    strict: false,
+    nonStandard: true,
+    // 同时输出 HTML 与 MathML：后者供读屏软件朗读，且便于复制为公式文本
+    output: 'htmlAndMathml',
+  })
+)
+
 export function renderMarkdown(text) {
   const html = marked.parse(text || '')
   // 第一道防线：DOMPurify 白名单清洗（剥离 script / on* 事件 / javascript: 链接等）。
-  // 显式禁止 style 属性，防止 AI 内容注入 position:fixed 遮罩、样式钓鱼等 CSS 干扰
-  const clean = DOMPurify.sanitize(html, { FORBID_ATTR: ['style'] })
+  // 显式禁止 style 属性，防止 AI 内容注入 position:fixed 遮罩、样式钓鱼等 CSS 干扰。
+  //
+  // 公式相关的放行项（缺一不可，否则公式会排版残缺或丢失语义）：
+  // - USE_PROFILES 的 mathMl：KaTeX 的 output 为 htmlAndMathml 时会输出 <math>/<mrow>/<mi> 等
+  //   MathML 标签，DOMPurify 默认白名单里没有这一类，会把整棵 MathML 子树删干净；
+  // - ADD_TAGS annotation/semantics：MathML 里承载「公式原始 TeX 源码」的节点，供读屏软件朗读、
+  //   复制公式时还原为 LaTeX。DOMPurify 的 mathMl profile 不含它们，需显式放行
+  //   （已实测：annotation 内只保留转义后的文本，脚本/事件属性一并不留）；
+  // - ADD_ATTR mathvariant：KaTeX 在 <mi>/<mn> 上用该属性标记数学字母变体（如斜体变量）；
+  //   encoding 则是 annotation 声明内容类型的属性。
+  // 安全性不变：KaTeX 输出纯结构标签、不含脚本，annotation 内的尖括号会被转义成文本；
+  // style 属性仍然被禁止（KaTeX 不用内联样式，公式排版全部依赖 katex.min.css 里的类）。
+  const clean = DOMPurify.sanitize(html, {
+    FORBID_ATTR: ['style'],
+    ADD_ATTR: ['mathvariant', 'encoding'],
+    ADD_TAGS: ['annotation', 'semantics'],
+    USE_PROFILES: { html: true, mathMl: true },
+  })
   // 第二道防线：DOM 级链接协议白名单 + 外链打开方式，防止 DOMPurify 升级后行为变化造成回归
   if (typeof document === 'undefined') return clean
   const host = document.createElement('div')
