@@ -1382,6 +1382,14 @@ async function onSend(text) {
         ssh_summary: (d) => {
           if (d?.summary) assistant.sshSummary = d.summary
         },
+        // 非致命提示（后端 notice 事件）：如「等待响应超时，正在重试」「输出达到长度上限」
+        // 「已达到最大工具轮次」「某条记录未能落库」等。
+        // 必须在这里处理：续播路径早已注册了它，而发送路径漏了——后端的提示一直发、
+        // 前端却无人接收，于是重试、截断、轮次耗尽这些情况在界面上完全静默，
+        // 用户只看到「生成莫名其妙停了」，正是最难排查的那种观感。
+        notice: (d) => {
+          if (d?.message) pushStreamText(assistant, `\n\n> ${d.message}`)
+        },
         done: () => {
           settledBy = 'done'
           assistant.streaming = false

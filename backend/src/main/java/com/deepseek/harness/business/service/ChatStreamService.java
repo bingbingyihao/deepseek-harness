@@ -48,13 +48,14 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 /**
  * 对话流式服务：调用 DeepSeek 真实模型，支持内置工具调用循环。
  *
- * <p>单轮用户消息内最多执行 {@link #MAX_TOOL_ROUNDS} 次模型调用：模型请求工具 → 执行并回传结果 →
+ * <p>单轮用户消息内最多执行 {@link #maxToolRounds} 次模型调用：模型请求工具 → 执行并回传结果 →
  * 再调用模型，直到模型直接给出正文。SSE 事件：reasoning_start → reasoning_step ×N →
  * tool ×N（running → done）→ message_start → message_delta ×N → stats → done；
  * 用户主动中断时以 stopped 结束。
@@ -75,7 +76,26 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 @Slf4j
 public class ChatStreamService {
 
-    private static final int MAX_TOOL_ROUNDS = 200;
+    /**
+     * 单轮用户消息内允许的最大模型调用次数（轮次 = 模型请求 → 工具执行 → 再请求 的循环次数）。
+     *
+     * <p>为什么要有上限：模型可能陷在「调工具 → 结果不满意 → 再调」的循环里出不来。
+     * 没有上限时这轮对话会一直跑下去，用户既等不到结果、也不知道它在干什么。
+     *
+     * <p>取值权衡：太小会误伤正常的长任务（重构一个模块动辄几十次工具调用），
+     * 太大则一旦模型跑偏就要等很久才停。默认 5000 是「基本不可能被正常任务碰到、
+     * 但又能在模型死循环时兜住」的量级；如需收紧可配置 {@code harness.max-tool-rounds}。
+     *
+     * <p>用 {@code @Value} 注入而非 static 常量：既便于现场按需调整，也不会改变
+     * {@code @RequiredArgsConstructor} 生成的构造签名（单测直接 new 出实例时取默认值）。
+     */
+    @Value("${harness.max-tool-rounds:5000}")
+    private int maxToolRounds = 5000;
+
+    /** 实际生效的轮次上限：配置成 0/负数属于误配，回退到默认 5000 而不是「一轮都不跑」。 */
+    private int effectiveMaxToolRounds() {
+        return maxToolRounds > 0 ? maxToolRounds : 5000;
+    }
 
     /**
      * 单轮最多处理的远程命令条数（逐条确认 / 只读自动策略下）。
@@ -889,8 +909,9 @@ public class ChatStreamService {
         String failureMessage = null;
 
         try {
-            // 工具调用循环：模型要求工具时执行并回传，最多 MAX_TOOL_ROUNDS 轮
-            while (rounds < MAX_TOOL_ROUNDS) {
+            // 工具调用循环：模型要求工具时执行并回传，最多 maxRounds 轮
+            int maxRounds = effectiveMaxToolRounds();
+            while (rounds < maxRounds) {
                 if (run.token.isCancelled()) {
                     throw new DeepSeekClient.CancelledException();
                 }
@@ -1147,9 +1168,13 @@ public class ChatStreamService {
                 }
             }
 
-            if (rounds >= MAX_TOOL_ROUNDS && !anyToolDone) {
-                // 极端情况：多轮全是工具调用仍未收敛
-                finalContent = "";
+            // 轮次耗尽：模型始终没有收敛到「直接给正文」。这里必须明确告知用户——
+            // 否则界面只看到本轮以 done 结束却没有任何内容，观感就是「莫名中断」。
+            if (rounds >= maxRounds) {
+                String limitNotice =
+                        "已达到本轮最大工具调用轮次（" + maxRounds + " 轮）仍未得出结论，已停止继续调用工具。可回复「继续」让模型接着做，" + "或把任务拆成更小的步骤。";
+                log.warn("会话 {} 达到最大工具轮次 {} 仍未收敛，强制收尾", sessionId, maxRounds);
+                notifyNotice(run, limitNotice);
             }
 
             // 收尾思考（若有未结束的思考流）
@@ -2257,6 +2282,16 @@ public class ChatStreamService {
 
     /** 落库降级时给用户的一条非致命提示（不改变本轮成功/失败状态）。 */
     private void notifyDbDegrade(Run run, String message) {
+        send(run, "notice", Map.of("message", message));
+    }
+
+    /**
+     * 通用的非致命提示：下发 notice 事件，前端以引用块形式追加在正文末尾。
+     *
+     * <p>与 {@link #notifyDbDegrade} 的区别只在语义：那个专门说明「落库降级」，
+     * 这个用于其它需要告知用户、但不改变本轮成败的情况（如达到工具轮次上限）。
+     */
+    private void notifyNotice(Run run, String message) {
         send(run, "notice", Map.of("message", message));
     }
 

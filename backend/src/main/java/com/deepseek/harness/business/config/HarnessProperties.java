@@ -87,4 +87,14 @@ public class HarnessProperties {
      * 这类会话的产物是临时的，可随时删除，不污染用户自己的项目目录。
      */
     private String tempSessionDir = "";
+
+    /**
+     * 单轮用户消息内允许的最大模型调用轮次（对应 {@code harness.max-tool-rounds}）。
+     *
+     * <p>它是「模型陷在工具循环里出不来」的兜底阀门，而非功能上限：正常任务几十轮内必然收敛。
+     * 达到上限时本轮会正常收尾并提示用户，不再无限跑下去。
+     *
+     * <p>取值需为正数；配置为 0 或负数时回退到 5000（见 {@code ChatStreamService}）。
+     */
+    private int maxToolRounds = 5000;
 }
