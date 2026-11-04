@@ -26,5 +26,17 @@ public class ConfigVO {
      */
     private String remotePolicy;
 
+    /**
+     * GMSSH 的访问地址（形如 {@code http://127.0.0.1:8081}）。
+     *
+     * <p><b>空串表示未部署 GMSSH，前端据此隐藏入口按钮</b>——这比在前端硬编码一个跳转地址
+     * 更可靠：地址取决于部署在哪台机器、映射到哪个端口，只有部署方知道；前端拿到空值就
+     * 不渲染按钮，用户不会点到一个必然打不开的链接。
+     *
+     * <p>值来自环境变量 {@code HARNESS_GMSSH_URL}（见 HarnessProperties#gmsshUrl）；
+     * Docker 部署时由 compose 按 GMSSH_PORT 拼好。
+     */
+    private String gmsshUrl;
+
     private Map<String, List<String>> options;
 }

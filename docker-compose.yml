@@ -1,10 +1,11 @@
 # ============================================================================
 # DeepSeek Harness —— Docker 一键部署编排
 #
-# 三个服务：
+# 四个服务（第四个可选，见文件内 gmssh 段的 profiles 说明）：
 #   mysql       MySQL 8.0（首次启动自动建库建表，数据落卷）
 #   backend     Spring Boot 后端（容器内 8080，不对外暴露）
 #   frontend    Nginx：托管前端静态资源 + 反代 /api（对外唯一入口，默认 8080）
+#   gmssh       GMSSH 私有部署（Web 版 SSH 桌面，绕开 Nginx 直连使用）
 #
 # 基础镜像统一走国内镜像站（默认 DaoCloud 公共镜像 docker.m.daocloud.io/library），
 # 换源只需改 .env 里的 DOCKERHUB_MIRROR，不用动本文件。
@@ -13,6 +14,10 @@
 #   cp .env.example .env    # 填入 DEEPSEEK_API_KEY 与数据库口令（Windows 用 copy）
 #   docker compose up -d --build
 #   浏览器打开 http://localhost:8080
+#
+# 带 GMSSH 一起起：
+#   docker compose --profile gmssh up -d --build
+#   浏览器打开 http://localhost:8081
 #
 # 停止：docker compose down            保留数据卷
 #      docker compose down -v         连数据一起删（慎用）
@@ -105,6 +110,13 @@ services:
       # 工作区根目录：容器内只能看到挂载进来的目录，宿主机项目目录经下面 volumes 映射
       HARNESS_TEMP_SESSION_DIR: /data/temp_dir
       JAVA_OPTS: ${JAVA_OPTS:--Xms256m -Xmx1g -Djdk.httpclient.keepalive.timeout=15 -Dfile.encoding=UTF-8 -Duser.timezone=Asia/Shanghai}
+      # GMSSH 跳转地址：留空则前端不显示「打开 GMSSH」入口。
+      # 启用 GMSSH 时在 .env 里填它（与 gmssh 服务的端口映射保持一致）：
+      #   本机访问         HARNESS_GMSSH_URL=http://127.0.0.1:8081
+      #   从别的机器访问   HARNESS_GMSSH_URL=http://<服务器IP>:8081
+      # 刻意不默认填 8081：没跑 gmssh 的用户会看到一个必然打不开的按钮，
+      # 不如让「有没有这个入口」由部署方明确决定。
+      HARNESS_GMSSH_URL: ${HARNESS_GMSSH_URL:-}
     volumes:
       # 主密钥与临时会话目录：必须持久化，否则容器重建后已存的服务器密码全部失效
       - backend-data:/data
@@ -162,6 +174,58 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # --------------------------------------------------------------------------
+  # GMSSH：可选的 Web 版 SSH 桌面（官方私有部署包）
+  #
+  # 为什么是「独立容器 + 独立端口」而不是挂到前面那台 Nginx 的子路径：
+  # GMSSH 的 www/index.html 里资源全是 /assets/、/appcenter/ 这类绝对路径，
+  # 反代到 /gmssh/ 会整站 404，而它没有可配置的 base 路径。所以只能另开端口，
+  # 由主前端的「打开 GMSSH」按钮做整页跳转。
+  #
+  # profiles: ["gmssh"] —— 默认不启动，避免没用到的人白拉 40MB 包、白占一个端口。
+  # 要一起起：docker compose --profile gmssh up -d --build
+  # --------------------------------------------------------------------------
+  gmssh:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.gmssh
+      args:
+        DOCKERHUB_MIRROR: ${DOCKERHUB_MIRROR:-docker.m.daocloud.io/library}
+        GMSSH_VERSION: ${GMSSH_VERSION:-0.0.22}
+        # ARM 机器（Oracle ARM / 树莓派等）在 .env 里设 GMSSH_ARCH=arm
+        GMSSH_ARCH: ${GMSSH_ARCH:-x86}
+        # 留空则由 Dockerfile 按版本+架构拼官方地址；要指定具体包就在这里填完整 URL
+        GMSSH_PKG_URL: ${GMSSH_PKG_URL:-}
+        # 下载加速前缀，默认 ghfast.top。这不是「可选优化」：
+        # 容器内直连 raw.githubusercontent.com 实测只有 ~200KB/s，40MB 包拉不完就断，
+        # 而且容器默认没有 IPv6 出口，DNS 解析出的 IPv6 地址会直接连不上。
+        # 注意这里用 :- 而不是 -：.env 里写成 `GMSSH_PKG_PROXY=`（空）时也回落到加速源，
+        # 否则空值会覆盖掉 Dockerfile 的默认值，构建又回到连不上的状态。
+        GMSSH_PKG_PROXY: ${GMSSH_PKG_PROXY:-https://ghfast.top/}
+    image: local/gmssh:${GMSSH_VERSION:-0.0.22}
+    container_name: ${COMPOSE_PROJECT_NAME:-deepseek-harness}-gmssh
+    restart: unless-stopped
+    profiles: ["gmssh"]
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      # 容器内固定 80，由下面 ports 映射到宿主机，避免和 config.json 默认值打架
+      GMSSH_HTTP_PORT: "80"
+      # 授权码（官方 config.json 的 authCode 字段），留空则不启用
+      GMSSH_AUTH_CODE: ${GMSSH_AUTH_CODE:-}
+    ports:
+      # 指向 GMSSH 是「能登录服务器」的能力，暴露面比主前端更大：
+      # 保留 127.0.0.1 默认值，需要远程用时改 HOST_BIND_IP 并在 GMSSH 里设强口令。
+      - "${HOST_BIND_IP:-127.0.0.1}:${GMSSH_PORT:-8081}:80"
+    volumes:
+      # 配置与会话凭据：容器重建后已添加的服务器、登录状态不丢。
+      # 一旦删掉这个卷，等于把所有已保存的服务器连接信息清空。
+      - gmssh-data:/app/config
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
 volumes:
   # 数据库数据：down 后仍保留，直到 docker compose down -v
   mysql-data:
@@ -169,3 +233,6 @@ volumes:
   # 后端数据目录：凭证加密主密钥 .secret.key 与临时会话
   backend-data:
     name: ${COMPOSE_PROJECT_NAME:-deepseek-harness}-backend-data
+  # GMSSH 配置与凭据
+  gmssh-data:
+    name: ${COMPOSE_PROJECT_NAME:-deepseek-harness}-gmssh-data

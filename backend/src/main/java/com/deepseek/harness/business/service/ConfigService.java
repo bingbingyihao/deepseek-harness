@@ -1,6 +1,7 @@
 package com.deepseek.harness.business.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.deepseek.harness.business.config.HarnessProperties;
 import com.deepseek.harness.business.config.Permissions;
 import com.deepseek.harness.business.config.RemotePolicies;
 import com.deepseek.harness.business.dao.ConfigMapper;
@@ -26,6 +27,7 @@ public class ConfigService {
 
     private final ConfigMapper configMapper;
     private final RemotePolicyMapper remotePolicyMapper;
+    private final HarnessProperties harnessProperties;
 
     /**
      * 配置项的可选值（当前为代码常量，后续可改造为配置表）。
@@ -47,8 +49,24 @@ public class ConfigService {
 
     public ConfigVO get() {
         AppConfig cfg = current();
+        // gmsshUrl 为空表示未部署 GMSSH：前端据此隐藏「打开 GMSSH」入口，
+        // 而不是渲染一个必然打不开的链接。
+        // 末尾 trim：环境变量写成 `HARNESS_GMSSH_URL=http://x:8081 `（多一个空格）很常见，
+        // 而前端会把它原样交给 window.open，带空格的地址直接打不开。
         return new ConfigVO(
-                cfg.getModel(), cfg.getPreset(), cfg.getPermission(), cfg.getThinking(), remotePolicy(), OPTIONS);
+                cfg.getModel(),
+                cfg.getPreset(),
+                cfg.getPermission(),
+                cfg.getThinking(),
+                remotePolicy(),
+                gmsshUrl(),
+                OPTIONS);
+    }
+
+    /** GMSSH 跳转地址（去空白）；未配置时返回空串。 */
+    private String gmsshUrl() {
+        String url = harnessProperties.getGmsshUrl();
+        return url == null ? "" : url.trim();
     }
 
     public ConfigVO update(UpdateConfigDTO dto) {

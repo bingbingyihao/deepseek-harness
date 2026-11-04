@@ -81,6 +81,153 @@ docker compose up -d --build backend       # 只重建后端
 docker compose build --no-cache frontend   # 前端完全重建（换 npm 源后可用）
 ```
 
+## 附带 GMSSH（浏览器里连服务器）
+
+[GMSSH](https://github.com/GMSSH/GMSSH) 是官方开源的 SSH 桌面：在浏览器里就能连服务器做终端、文件管理、资源监控、AI 运维，相当于一个「Web 版 Xshell + WinSCP + 监控面板」。
+
+本项目的做法是：**把它当成独立容器跑起来，然后在主界面留一个跳转入口**。
+
+### 为什么不合并成一个端口
+
+试过把它反代到主前端 Nginx 的 `/gmssh/` 子路径，但 GMSSH 的 `www/index.html` 里资源全是 `/assets/`、`/appcenter/` 这类**绝对路径**，挂到子路径下整站 404，而它没有可配置的 base 路径。所以只能同源不同端口，用按钮整页跳转。
+
+### 启动
+
+```bash
+# 只启主应用（不装 GMSSH，行为和以前完全一样）
+docker compose up -d --build
+
+# 带上 GMSSH 一起
+docker compose --profile gmssh up -d --build
+```
+
+GMSSH 默认映射到宿主机 `8081`。启动后**两个地方会出现入口**：
+
+- 对话页顶栏的服务器图标按钮
+- 「设置 → 服务器」里的「GMSSH 服务器桌面」卡片
+
+### 让按钮显示出来
+
+入口是否显示由 `.env` 里的 `HARNESS_GMSSH_URL` 决定，**留空就不显示**（避免给出一个点了必然打不开的按钮）：
+
+```ini
+# 本机访问
+HARNESS_GMSSH_URL=http://127.0.0.1:8081
+# 从别的机器访问（换成服务器实际 IP 或域名）
+# HARNESS_GMSSH_URL=http://192.168.1.10:8081
+```
+
+改完重建后端让它生效：
+
+```bash
+docker compose up -d --force-recreate backend
+```
+
+### 相关变量
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `GMSSH_PORT` | `8081` | 宿主机映射端口 |
+| `GMSSH_VERSION` | `0.0.22` | 离线包版本，也是镜像 tag |
+| `GMSSH_PKG_URL` | 官方 GitHub x86 包 | ARM 机器改成 `.../arm/gm_arm.0.0.22.tar.gz` |
+| `GMSSH_PKG_PROXY` | 空 | 下载加速前缀，如 `https://ghfast.top/` |
+| `GMSSH_AUTH_CODE` | 空 | 官方 `authCode` 授权码，留空不启用 |
+| `HARNESS_GMSSH_URL` | 空 | 主界面跳转地址；空 = 不显示入口 |
+
+### 安全提醒
+
+GMSSH 能登录服务器，暴露面比主前端更大：
+
+- 默认只绑定 `127.0.0.1`，和主前端同一个 `HOST_BIND_IP`
+- 要对局域网/公网开放时，先在 GMSSH 里设强口令，并考虑在它前面加一层 HTTPS
+- 它与本项目的「AI 远程命令」是**两条独立通道**：AI 的命令仍受「命令执行策略」审批，你在 GMSSH 里的操作则完全自主
+
+### 常见问题
+
+**构建时报 `Connection refused` / `download timed out`**
+
+现象（`docker compose --profile gmssh up -d --build` 的输出）：
+
+```
+Connecting to raw.githubusercontent.com (185.199.111.133:443)
+wget: can't connect to remote host (185.199.111.133): Connection refused
+```
+
+这是**构建容器出网**的问题，不是包地址写错了。有两个独立原因，都已被 Dockerfile 处理：
+
+1. **容器没有 IPv6 出口**。容器内 DNS 会优先解析出 GitHub 的 IPv6 地址（`2606:50c0:8001::154`），
+   而 Docker 默认 bridge 网络不通 IPv6，于是直接拒连——**哪怕宿主机自己能上 IPv6**。
+   现在用 `curl -4` 强制 IPv4。
+2. **raw 直连太慢**。实测容器内直连 `raw.githubusercontent.com` 只有 ~200KB/s，
+   40MB 的包 60 秒只下到 13MB 就断。现在默认走 `https://ghfast.top/` 前缀（实测 5.4MB/s、7 秒完成）。
+
+**不需要改 `.env`**：`GMSSH_PKG_PROXY` 留空或写成空值都会自动回落到加速源。
+想换源就在 `.env` 里指定，例如：
+
+```ini
+GMSSH_PKG_PROXY=https://ghfast.top/
+# 或直接给完整地址
+GMSSH_PKG_URL=https://your-mirror.example.com/gm_x86.0.0.22.tar.gz
+```
+
+验证容器内到该源的连通性（把 URL 换成你要用的）：
+
+```bash
+docker run --rm docker.m.daocloud.io/library/alpine:3.20 sh -c \
+  "apk add --no-cache curl ca-certificates >/dev/null; \
+   curl -4 -sI -o /dev/null -w '%{http_code} %{time_total}s\n' https://ghfast.top/https://raw.githubusercontent.com/GMSSH/GMSSH/main/README.md"
+```
+
+**ARM 机器（如 Oracle ARM、树莓派）**：默认包是 x86 的，会报 `exec format error`。最简单是在 `.env` 里改架构：
+
+```ini
+GMSSH_ARCH=arm
+```
+
+也可以直接指定完整地址（自己换了镜像时用这种）：
+
+```ini
+GMSSH_PKG_URL=https://raw.githubusercontent.com/GMSSH/GMSSH/main/private-release/0.0.22/arm/gm_arm.0.0.22.tar.gz
+```
+
+**按钮不显示**：确认 `HARNESS_GMSSH_URL` 有值，并且重建过 backend。
+
+**端口通但页面 404（最常见的坑）**
+
+`8081` 能连上、容器也 `Up`，但打开就是 404 ——这**不是**端口、反代或防火墙问题，而是前端资源目录缺失。
+
+GMSSH 官方包顶层有**两套**完整前端，靠 `config.json` 的 `versionType` 选择：
+
+| 目录 | index.html 里的资源前缀 | 访问路径 |
+| --- | --- | --- |
+| `www/` | `/web/assets/...` | `/web/` |
+| `new_www/` | `/newweb/assets/...` | `/newweb/` |
+
+`versionType=2` 用的是新版，所以 `GET /` 会 **无条件 301 跳到 `/newweb`**。这个跳转与目录是否存在无关：`new_www/` 一旦缺失，浏览器跟随后就落在 404（此时 `/web/` 仍是 200，容易误判成“只有根路径坏了”）。
+
+> 本项目的 `Dockerfile.gmssh` 早期版本曾为省体积删掉 `new_www/`，正好踩中这个坑，现已修正并在构建时加了目录存在性断言。
+
+自查命令：
+
+```bash
+# 容器内两套目录是否都在
+docker compose exec gmssh ls /app/gs
+
+# 期望：/ -> 301、/newweb/ -> 200、/web/ -> 200
+docker compose exec gmssh wget -S -O /dev/null http://127.0.0.1/newweb/ 2>&1 | head -5
+```
+
+若 `/newweb/` 是 404，重建镜像即可（不要自己删包内目录）：
+
+```bash
+docker compose --profile gmssh build --no-cache gmssh
+docker compose --profile gmssh up -d --force-recreate gmssh
+```
+
+**没有 Docker 的 Linux 服务器**：用 `sudo bash bash/install_gmssh.sh -p 8081` 直接装成 systemd 服务。
+
+**Windows**：官方只有桌面客户端和在线 Web 版，没有服务端二进制。用 `.\scripts\install-gmssh.ps1` 选择下载客户端，或用 Docker Desktop 跑容器版。
+
 ## 访问控制与安全
 
 项目后端自带三层校验（见 `LocalAccessFilter`）：
@@ -129,9 +276,12 @@ HARNESS_TOKEN=<openssl rand -hex 32 生成的随机串>
 | --- | --- | --- |
 | `deepseek-harness-mysql-data` | `/var/lib/mysql` | 数据库全部数据 |
 | `deepseek-harness-backend-data` | `/data` | 凭证加密主密钥 `.secret.key`、临时会话目录 |
+| `deepseek-harness-gmssh-data` | `/app/config` | GMSSH 配置与已保存的服务器连接凭据 |
 | 宿主机 `WORKSPACE_HOST_DIR` | `/workspace` | 模型读写文件、执行命令的范围 |
 
 > `backend-data` 卷很关键：里面是服务器密码的加密主密钥。**不挂卷时容器重建，已保存的 SSH 服务器密码全部无法解密。**
+>
+> `gmssh-data` 同理：删掉它等于把 GMSSH 里配置过的服务器与凭据全部清空。
 
 备份：
 
@@ -238,10 +388,14 @@ proxy_read_timeout 3600s;
 docker/
 ├── Dockerfile.backend           后端两阶段构建（maven → JRE）
 ├── Dockerfile.frontend          前端两阶段构建（node → nginx）
+├── Dockerfile.gmssh             GMSSH 镜像（官方离线包 → alpine 运行）
+├── gmssh-entrypoint.sh          GMSSH 容器入口：改端口后前台起服务
 └── nginx/
     └── default.conf.template    站点 + 反代 + SSE 配置模板
-docker-compose.yml               三服务编排
+docker-compose.yml               三服务编排（可加 --profile gmssh 启用第四个）
 .env.example                     环境变量模板
+bash/install_gmssh.sh            无 Docker 的 Linux：装成 systemd 服务
+scripts/install-gmssh.ps1        Windows：桌面客户端 / Docker 两种方式引导
 ```
 
 镜像里的配置与项目原有实现保持一致，几个容易踩的点已经在 `Dockerfile` 注释里写明：

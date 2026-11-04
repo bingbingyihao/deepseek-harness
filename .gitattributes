@@ -15,3 +15,7 @@ docker-compose.yml   text eol=lf
 **/.dockerignore     text eol=lf
 .env.example         text eol=lf
 .gitattributes       text eol=lf
+# GMSSH 安装脚本按文档用 `sudo bash bash/install_gmssh.sh` 直接执行，
+# 带 CRLF 会报 $'\r': command not found。既有 bash/*.sh 是 CRLF 且靠 dos2unix 兜底，
+# 这里只约束新增的这个脚本，不改动既有文件的习惯。
+bash/install_gmssh.sh text eol=lf

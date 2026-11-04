@@ -15,6 +15,7 @@
 - **设置中心**：多模型提供商切换、MCP Server、技能（Skill）、全局记忆、S3 兼容对象存储、图片识别端点，密钥只标记「已配置」不回传明文
 - **全局记忆**：跨会话记住你的使用习惯（包管理器、代码风格、提交规范），经你批准后写入、随对话自动参考；设置页可查看/编辑/停用/删除
 - **三种形态**：开发模式（Vite + Spring Boot）、服务器部署（Nginx 反代 / Docker Compose）、Windows 桌面安装包（Electron + 内置后端 jar，复用本机 JDK 与 MySQL）
+- **可选 GMSSH**：一键把 [GMSSH](https://github.com/GMSSH/GMSSH)（浏览器里的 SSH 桌面）作为独立服务跑起来，界面留跳转入口；不启用则完全不影响现有功能
 
 ## 技术栈
 
@@ -31,12 +32,12 @@
 backend/    Spring Boot 后端（业务、工具、SSE 网关）；doc/schema.sql 为建表脚本
 frontend/   Vue 3 前端（对话界面、设置中心、文件编辑器）
 desktop/    Electron 桌面壳（启动本地后端 + 反代 + 窗口/引导页）
-docker/     Docker 部署（后端/前端镜像定义、Nginx 站点与反代模板）
+docker/     Docker 部署（后端/前端/GMSSH 镜像定义、Nginx 站点与反代模板）
 config/     部署用配置与初始化脚本
-bash/       Linux 部署脚本（安装、启动、停止、Nginx、维护模式）
-scripts/    Windows 一键脚本（启动开发环境、打包桌面版、代码格式化）
+bash/       Linux 部署脚本（安装、启动、停止、Nginx、维护模式、GMSSH）
+scripts/    Windows 一键脚本（启动开发环境、打包桌面版、GMSSH、代码格式化）
 docs/       API 文档与部署文档
-docker-compose.yml  Docker 一键编排（MySQL + 后端 + 前端/网关）
+docker-compose.yml  Docker 一键编排（MySQL + 后端 + 前端/网关，可选 + GMSSH）
 ```
 
 ## 快速开始
@@ -147,6 +148,33 @@ dos2unix *.sh && ./start_backend.sh      # 启动后端（Java 17 环境自动�
 ./nginx_mod.sh                           # 写入 Nginx 配置（含 SSE 免缓冲）
 ./stop.sh                                # 停止服务
 ```
+
+### 可选：附带 GMSSH（在浏览器里连服务器）
+
+[GMSSH](https://github.com/GMSSH/GMSSH) 是官方开源的 SSH 桌面，能在浏览器里连服务器做终端、文件管理、资源监控、AI 运维。本项目把当成**独立服务**接入，不改动主应用架构：
+
+```bash
+# Docker：加一个 profile 即可，映射到 8081
+docker compose --profile gmssh up -d --build
+
+# 无 Docker 的 Linux：装成 systemd 服务
+sudo bash bash/install_gmssh.sh -p 8081
+```
+
+然后在 `.env` 里告诉主应用它在哪，界面就会出现入口：
+
+```ini
+HARNESS_GMSSH_URL=http://127.0.0.1:8081
+docker compose up -d --force-recreate backend   # 让后端读到新值
+```
+
+入口出现在两个位置：**对话页顶栏的服务器图标**（桌面端）／「更多」抽屉里的「打开 GMSSH」（移动端），以及**设置 → 服务器**页里的 GMSSH 卡片。`HARNESS_GMSSH_URL` 留空则入口整体隐藏。
+
+> 它必须独立端口，不能挂在主前端的 `/gmssh/` 子路径下 —— GMSSH 前端资源的引用前缀是硬编码的绝对路径（新版 `/newweb/`、旧版 `/web/`），挂子路径会整站 404。
+>
+> 访问根路径 `/` 会被 301 跳到 `/newweb`，这是 GMSSH 自己的行为（由 `config.json` 的 `versionType` 决定）。所以**不要**为了省体积删掉离线包里的 `new_www/` 目录，否则端口通、容器 Up，但页面 404。详见 [docs/docker-deploy.md](docs/docker-deploy.md) 的「端口通但页面 404」。
+>
+> Windows 只有桌面客户端和在线 Web 版（没有服务端二进制），用 `.\scripts\install-gmssh.ps1` 选择方式。
 
 > SSE 流式输出依赖反向代理关闭响应缓冲（`proxy_buffering off` + `gzip off`），`nginx_mod.sh` 已配置好；若自行改写 Nginx 配置，注意保留该 location 段。Docker 方案的等价配置在 `docker/nginx/default.conf.template`。
 

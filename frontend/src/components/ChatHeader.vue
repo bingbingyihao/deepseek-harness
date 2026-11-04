@@ -94,6 +94,8 @@ function syncPermissionPill() {
 async function loadConfig() {
   const cfg = await api.getConfig()
   globalPermission.value = cfg.permission || ''
+  // GMSSH 入口：后端返回空串表示没部署，此时不渲染按钮（见 ConfigVO#gmsshUrl）
+  gmsshUrl.value = cfg.gmsshUrl || ''
   pills.value = {
     model: { label: cfg.model, icon: 'sparkles', options: cfg.options.models },
     preset: { label: cfg.preset, icon: 'box-package', options: cfg.options.presets },
@@ -104,6 +106,19 @@ async function loadConfig() {
     },
     thinking: { label: cfg.thinking, icon: 'brain', options: cfg.options.thinking },
   }
+}
+
+// ---------- GMSSH 入口（独立的 Web 版 SSH 桌面） ----------
+//
+// 为什么是整页跳转而不是内嵌 iframe：GMSSH 有自己的登录态与完整桌面交互，
+// 挤在小窗格里基本没法用，而且它的响应头可能带 X-Frame-Options 直接拒掉内嵌。
+// 地址由后端下发（HARNESS_GMSSH_URL），为空表示未部署，入口整体隐藏。
+const gmsshUrl = ref('')
+
+/** 新标签页打开 GMSSH（noopener 防止新页面通过 window.opener 反向操作本页面）。 */
+function openGmssh() {
+  if (!gmsshUrl.value) return
+  window.open(gmsshUrl.value, '_blank', 'noopener')
 }
 
 // 会话切换/覆盖变化后同步权限 pill 的展示
@@ -406,6 +421,15 @@ function emitAction(name, payload) {
         >
           <AppIcon name="trash" />
         </button>
+        <!-- GMSSH：独立的 Web 版 SSH 桌面，新标签页打开；未部署时（gmsshUrl 为空）不渲染 -->
+        <button
+          v-if="gmsshUrl"
+          class="icon-btn"
+          :title="`打开 GMSSH（${gmsshUrl}）`"
+          @click="openGmssh"
+        >
+          <AppIcon name="server" />
+        </button>
         <button class="icon-btn" title="设置" @click="emit('open-settings')">
           <AppIcon name="settings" />
         </button>
@@ -492,6 +516,12 @@ function emitAction(name, payload) {
         <AppIcon name="file-code" :size="17" />
         <span class="sheet-item-label">文件编辑器</span>
         <span class="sheet-item-note">新标签页</span>
+      </button>
+      <!-- GMSSH：与桌面端顶栏同一个入口，未部署时（gmsshUrl 为空）不渲染 -->
+      <button v-if="gmsshUrl" class="sheet-item" @click="openGmssh">
+        <AppIcon name="server" :size="17" />
+        <span class="sheet-item-label">打开 GMSSH</span>
+        <span class="sheet-item-note">服务器桌面</span>
       </button>
       <button class="sheet-item" :disabled="!workspacePath" @click="emitAction('export-workspace')">
         <AppIcon name="download" :size="17" />

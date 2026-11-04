@@ -97,4 +97,16 @@ public class HarnessProperties {
      * <p>取值需为正数；配置为 0 或负数时回退到 5000（见 {@code ChatStreamService}）。
      */
     private int maxToolRounds = 5000;
+
+    /**
+     * GMSSH 的访问地址（环境变量 {@code HARNESS_GMSSH_URL}），形如 {@code http://127.0.0.1:8081}。
+     *
+     * <p>留空表示<b>没有部署 GMSSH</b>，前端不显示「打开 GMSSH」入口。这是一个纯跳转地址：
+     * 后端不代理它、也不探测它的可达性——GMSSH 是独立进程，前端只做一次整页跳转。
+     *
+     * <p>为什么不把它反向代理到本项目 Nginx 的 {@code /gmssh/} 子路径：GMSSH 的
+     * {@code www/index.html} 资源引用全是 {@code /assets/}、{@code /appcenter/} 这类绝对
+     * 路径，挂到子路径下会整站 404，而它本身没有可配置的 base 路径。
+     */
+    private String gmsshUrl = "";
 }

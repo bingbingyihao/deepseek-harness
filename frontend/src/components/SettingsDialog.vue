@@ -168,6 +168,30 @@ async function loadServers() {
   }
 }
 
+// ---------- GMSSH（独立部署的 Web 版 SSH 桌面） ----------
+//
+// 这里只做「发现 + 跳转」：地址来自后端（HARNESS_GMSSH_URL），为空说明没部署。
+// 不在设置页做开关：它的启停属于部署侧的事（docker compose --profile gmssh），
+// 前端放个假开关只会让人以为点了就会生效。
+const gmsshUrl = ref('')
+
+async function loadGmssh() {
+  try {
+    const cfg = await api.getConfig()
+    gmsshUrl.value = cfg.gmsshUrl || ''
+  } catch (e) {
+    // 读不到就当没部署，隐藏入口即可；不打断设置页其它内容
+    gmsshUrl.value = ''
+    console.warn('load gmssh url failed:', e)
+  }
+}
+
+/** 新标签页打开 GMSSH。 */
+function openGmssh() {
+  if (!gmsshUrl.value) return
+  window.open(gmsshUrl.value, '_blank', 'noopener')
+}
+
 function editServer(row) {
   serverForm.value = {
     ...emptyServerForm(),
@@ -343,6 +367,7 @@ watch(
       loadStorage(),
       loadVision(),
       loadMemories(),
+      loadGmssh(),
     ])
   }
 )
@@ -1513,6 +1538,32 @@ const headersFieldPlaceholder = computed(() =>
               </template>
 
               <template v-else>
+                <!-- GMSSH 入口：独立部署的 Web 版 SSH 桌面（终端 / 文件 / 监控 / AI 运维）。
+                     地址来自后端 HARNESS_GMSSH_URL，为空表示没部署 —— 此时整块不渲染，
+                     免得给出一个点了打不开的按钮。启停属于部署侧（compose --profile gmssh），
+                     前端不放假开关。 -->
+                <div v-if="gmsshUrl" class="policy-card gmssh-card">
+                  <div class="policy-head">
+                    <AppIcon name="server" :size="15" />
+                    <div class="policy-head-text">
+                      <h3>GMSSH 服务器桌面</h3>
+                      <p class="policy-sub">
+                        已在本次部署中启用。用它连服务器做终端、文件管理、资源监控等图形化操作，
+                        与上面的「AI 远程命令」是两条独立通道：<strong
+                          >AI 的命令仍受上面的策略审批</strong
+                        >，你在 GMSSH 里的操作则完全由你自己掌握。
+                      </p>
+                    </div>
+                  </div>
+                  <div class="gmssh-actions">
+                    <button class="btn primary sm" @click="openGmssh">
+                      <AppIcon name="external-link" :size="14" />
+                      打开 GMSSH
+                    </button>
+                    <code class="gmssh-url">{{ gmsshUrl }}</code>
+                  </div>
+                </div>
+
                 <!-- 命令执行策略：与会话权限独立的全局开关，放在列表之前（先定规则再看机器） -->
                 <div class="policy-card">
                   <div class="policy-head">
@@ -2628,6 +2679,29 @@ textarea.mono {
 .policy-foot strong {
   color: var(--dsw-text-2);
   font-weight: 600;
+}
+
+/* GMSSH 卡片：与策略卡同一外观，只在底部多一行「打开 + 地址」 */
+.gmssh-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+/* 让按钮里的图标与文字垂直居中对齐 */
+.gmssh-actions .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+/* 地址只是给人核对用的（比如确认跳的是 8081 而不是别的端口），可换行、可选中 */
+.gmssh-url {
+  font-family: var(--dsw-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11.5px;
+  color: var(--dsw-text-3);
+  word-break: break-all;
 }
 
 .policy-options {

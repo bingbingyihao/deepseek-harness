@@ -83,6 +83,10 @@ harness:
   # 单轮用户消息内允许的最大模型调用轮次（见 ChatStreamService.maxToolRounds）。
   # 兜住「模型陷在工具循环里出不来」的情况；正常任务几十轮即收敛，故默认给足。
   max-tool-rounds: ${HARNESS_MAX_TOOL_ROUNDS:5000}
+  # GMSSH 访问地址：留空表示未部署，前端不显示「打开 GMSSH」入口。
+  # Docker 部署时由 compose 注入（形如 http://127.0.0.1:8081），见 docker-compose.yml 的 gmssh 段。
+  # 说明：这里只用于前端展示跳转，后端不代理、也不探测它的可达性。
+  gmssh-url: ${HARNESS_GMSSH_URL:}
 
 logging:
   level:

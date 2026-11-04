@@ -1,0 +1,117 @@
+# ============================================================================
+# GMSSH 镜像：把官方离线私有部署包塞进一个独立容器
+#
+# GMSSH 官方（https://github.com/GMSSH/GMSSH 、https://www.gm.cn/private）
+# 只发布 Linux 离线包，形态是：Go 单体二进制 gs_main + www/ 前端资源 + config/config.json，
+# 由 deploy.sh 装成 systemd 服务（ExecStart=/app/gs/bin/gs_main http），默认监听 80。
+#
+# 容器里没有 systemd，所以这里**不走 deploy.sh**，而是直接照抄它做的事：
+#   1. 解包到 /app/gs（二进制所在目录即工作目录，gs_main 按相对路径找 ../www、../config）
+#   2. 用 GMSSH_HTTP_PORT 重写 config.json 的 http_port
+#   3. 前台 exec gs_main http（PID 1 就是业务进程，docker stop 能正常收到信号）
+#
+# 为什么必须独立容器 + 独立端口，而不是挂到主前端 Nginx 的 /gmssh/ 子路径：
+# GMSSH 前端资源的引用前缀是**硬编码的绝对路径**：旧版 www/ 用 /web/，
+# 新版 new_www/ 用 /newweb/（见两个目录下 index.html 的 script src）。
+# 挂到 /gmssh/ 子路径下这些绝对路径会全部打到主站点根，整站 404；
+# 而它没有可配置的 base 路径。所以只能同源不同端口，由主前端放一个外链按钮跳过去。
+#
+# 构建上下文是项目根目录（与 Dockerfile.frontend 一致）：
+#   docker build -f docker/Dockerfile.gmssh -t local/gmssh:latest .
+# ============================================================================
+
+ARG DOCKERHUB_MIRROR=docker.m.daocloud.io/library
+
+# ---------- 阶段一：解包并裁剪 ----------
+# 用 alpine 只为了拿 tar/gzip；离线包本身是静态 Go 程序，不依赖发行版的 glibc
+FROM ${DOCKERHUB_MIRROR}/alpine:3.20 AS unpack
+
+WORKDIR /pkg
+
+# GMSSH_PKG_URL：官方离线包下载地址（留空则按 GMSSH_VERSION + 架构拼官方地址；
+#   ARM 机器改 GMSSH_ARCH=arm）
+ARG GMSSH_VERSION=0.0.22
+ARG GMSSH_ARCH=x86
+ARG GMSSH_PKG_URL=
+# 下载加速前缀。**默认走 ghfast.top**，不是「可选优化」而是必须：
+#   实测（容器内，40MB 包）raw 直连 218KB/s、60s 只下到 13MB 就断；
+#   ghfast.top 4.8MB/s、8.6s 完成。直连在国内基本拉不下来。
+# 想直连官方就把 GMSSH_PKG_PROXY 显式设为空串。
+ARG GMSSH_PKG_PROXY=https://ghfast.top/
+
+# 说明：以下几步都在一个 RUN 里完成
+#   1. 装 ca-certificates + curl —— curl 而非 busybox wget：wget 无法约束协议族
+#   2. 下载并解包；compose 传空值时 build-arg 会覆盖 ARG 默认值，故用 :- 再兜一次默认值
+#
+# 为什么要 -4（强制 IPv4）：容器内 DNS 会优先返回 raw.githubusercontent.com 的 IPv6 地址
+#   （2606:50c0:8001::154），但 Docker 默认 bridge 网络没有 IPv6 出口，
+#   于是 busybox wget 连 IPv6 直接 "Connection refused"/超时——即使宿主机 IPv6 是通的。
+#   curl -4 强制走 IPv4 才稳定。
+# 为什么加重试：这些加速前缀偶尔会抖，重试 3 次比让用户重跑整条 build 更省事。
+#
+# ⚠ 绝对不要删 new_www/。官方包顶层有两套完整前端：
+#     www/      → index.html 里资源前缀是 /web/     （旧版）
+#     new_www/  → index.html 里资源前缀是 /newweb/  （新版）
+#   而 config.json 里 "versionType":"2" 选择的是新版，即访问 / 会跳到 /newweb/。
+#   删掉 new_www/ 后端口照样监听、进程照样活，但根路径直接 404 —— 这个坑踩过一次，
+#   现象是「8081 通但 404」，很容易误判成端口或反代问题。
+RUN set -eux; \
+    apk add --no-cache ca-certificates curl >/dev/null; \
+    pkg="${GMSSH_PKG_URL:-https://raw.githubusercontent.com/GMSSH/GMSSH/main/private-release/${GMSSH_VERSION}/${GMSSH_ARCH}/gm_${GMSSH_ARCH}.${GMSSH_VERSION}.tar.gz}"; \
+    url="${GMSSH_PKG_PROXY}${pkg}"; \
+    echo "downloading GMSSH package: $url"; \
+    ok=0; \
+    for i in 1 2 3; do \
+        if curl -4 -fL --connect-timeout 20 --max-time 600 --retry 2 \
+                -o gm.tar.gz "$url"; then ok=1; break; fi; \
+        echo "download attempt $i failed, retrying..." >&2; sleep 3; \
+    done; \
+    [ "$ok" = "1" ] || { echo "GMSSH 包下载失败：$url" >&2; \
+        echo "提示：可在 .env 设置 GMSSH_PKG_PROXY=https://ghfast.top/ 或换 GMSSH_PKG_URL" >&2; exit 1; }; \
+    tar -xzf gm.tar.gz; \
+    rm -f gm.tar.gz; \
+    test -f bin/gs_main || (echo "离线包里没有 bin/gs_main，检查 GMSSH_PKG_URL" >&2; exit 1); \
+    test -d www || (echo "离线包里没有 www/，前端资源缺失" >&2; exit 1); \
+    test -d new_www || (echo "离线包里没有 new_www/（versionType=2 用它），检查包是否完整" >&2; exit 1); \
+    chmod +x bin/gs_main
+
+# ---------- 阶段二：运行 ----------
+FROM ${DOCKERHUB_MIRROR}/alpine:3.20
+
+ENV TZ=Asia/Shanghai
+
+# 二进制是静态编译的 Go 程序，alpine 直接跑；只装一个 wget 给健康检查用
+RUN apk add --no-cache wget tzdata ca-certificates \
+    && ln -snf /usr/share/zoneinfo/$TZ /etc/localtime \
+    && echo $TZ > /etc/timezone
+
+# 目录布局严格对齐 deploy.sh：/app/gs/bin 下放可执行文件与 www，
+# /app/config 放 config.json，/app/gs/logs 放日志（deploy.sh 的既有约定）
+WORKDIR /app
+
+COPY --from=unpack /pkg /app/gs
+
+RUN mkdir -p /app/gs/logs \
+    && mv -f /app/gs/config /app/config \
+    && mkdir -p /app/config/mfa
+
+# 运行期可调参数（compose 注入）：
+#   GMSSH_HTTP_PORT  监听端口，默认 80（容器内保持 80，由 compose 映射到宿主机 8081）
+#   GMSSH_AUTH_CODE  授权码，官方 config.json 里的 authCode 字段；留空表示不启用
+ENV GMSSH_HTTP_PORT=80 \
+    GMSSH_AUTH_CODE=
+
+# 入口脚本：改端口 → 起服务。写成脚本而不是直接 CMD，是因为要先落 config.json 的改动。
+COPY docker/gmssh-entrypoint.sh /usr/local/bin/gmssh-entrypoint.sh
+RUN chmod +x /usr/local/bin/gmssh-entrypoint.sh
+
+EXPOSE 80
+
+# 健康检查直接探 /newweb/（新版前端首页）：
+#   / 会先返回 301 再跳 /newweb，虽然 wget 默认跟随跳转，但直接探终态路径
+#   能更早暴露「new_www/ 缺失」这类资源问题——否则 301 本身也算「通过」，
+#   容器显示 healthy 而页面却是 404，排查方向会被带偏。
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD wget -q -O /dev/null "http://127.0.0.1:${GMSSH_HTTP_PORT}/newweb/" || exit 1
+
+ENTRYPOINT ["/usr/local/bin/gmssh-entrypoint.sh"]
