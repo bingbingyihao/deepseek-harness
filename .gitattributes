@@ -1,0 +1,17 @@
+# ============================================================
+# Docker 部署相关文件强制 LF 行尾
+#
+# 必要性：Windows 上 core.autocrlf=true 时，仓库里的 LF 文件会在下次检出
+# 被转成 CRLF，而这几个文件带 CRLF 会真的出问题：
+#   1. Dockerfile：指令行尾的 \r 会让 RUN 解析异常，构建直接失败
+#   2. .env / .env.example：值末尾混入 \r，MySQL 口令变成 "xxx\r" 导致认证失败
+#   3. nginx 模板：配置里混入 \r 同样会解析出错
+#   4. docker-compose.yml：YAML 对行尾 \r 敏感，可能解析异常
+#
+# 只约束上述路径，不影响仓库其它文件的既有行尾习惯。
+# ============================================================
+docker/**            text eol=lf
+docker-compose.yml   text eol=lf
+**/.dockerignore     text eol=lf
+.env.example         text eol=lf
+.gitattributes       text eol=lf

@@ -1,0 +1,171 @@
+# ============================================================================
+# DeepSeek Harness —— Docker 一键部署编排
+#
+# 三个服务：
+#   mysql       MySQL 8.0（首次启动自动建库建表，数据落卷）
+#   backend     Spring Boot 后端（容器内 8080，不对外暴露）
+#   frontend    Nginx：托管前端静态资源 + 反代 /api（对外唯一入口，默认 8080）
+#
+# 基础镜像统一走国内镜像站（默认 DaoCloud 公共镜像 docker.m.daocloud.io/library），
+# 换源只需改 .env 里的 DOCKERHUB_MIRROR，不用动本文件。
+#
+# 用法（项目根目录）：
+#   cp .env.example .env    # 填入 DEEPSEEK_API_KEY 与数据库口令（Windows 用 copy）
+#   docker compose up -d --build
+#   浏览器打开 http://localhost:8080
+#
+# 停止：docker compose down            保留数据卷
+#      docker compose down -v         连数据一起删（慎用）
+# ============================================================================
+
+name: ${COMPOSE_PROJECT_NAME:-deepseek-harness}
+
+services:
+  # --------------------------------------------------------------------------
+  # MySQL：首次启动用 schema.sql 自动建表（/docker-entrypoint-initdb.d 只在该卷为空时执行）
+  # --------------------------------------------------------------------------
+  mysql:
+    image: ${DOCKERHUB_MIRROR:-docker.m.daocloud.io/library}/mysql:8.0
+    container_name: ${COMPOSE_PROJECT_NAME:-deepseek-harness}-mysql
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?必须在 .env 中设置 MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-deepseek_harness}
+    command:
+      # 中文内容与 emoji 需要 utf8mb4；关闭 DNS 反解以免容器网络下连接变慢
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --skip-name-resolve
+      # 大文本列（MEDIUMTEXT）与长对话场景，适当放宽单包上限
+      - --max-allowed-packet=64M
+    volumes:
+      - mysql-data:/var/lib/mysql
+      # 首次初始化执行：建库建表（幂等，CREATE TABLE IF NOT EXISTS）
+      - ./backend/doc/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      # 必须带口令探测：mysqld 启动初期会有一段「不提供服务但进程存活」的初始化窗口
+      test:
+        - "CMD-SHELL"
+        - "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 40s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # --------------------------------------------------------------------------
+  # 后端：Spring Boot，仅集群内可见（不映射端口，统一经 frontend 反代）
+  # --------------------------------------------------------------------------
+  backend:
+    build:
+      context: ./backend
+      dockerfile: ../docker/Dockerfile.backend
+      args:
+        DOCKERHUB_MIRROR: ${DOCKERHUB_MIRROR:-docker.m.daocloud.io/library}
+        MAVEN_MIRROR: ${MAVEN_MIRROR:-https://maven.aliyun.com/repository/public}
+        APT_MIRROR: ${APT_MIRROR:-https://mirrors.aliyun.com/ubuntu}
+    image: local/deepseek-harness-backend:${IMAGE_TAG:-latest}
+    container_name: ${COMPOSE_PROJECT_NAME:-deepseek-harness}-backend
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      # 容器内监听全部网卡，否则同网络里的 frontend 访问不到（项目默认 127.0.0.1）
+      HARNESS_ADDRESS: 0.0.0.0
+      # 数据源指向 compose 内的 mysql 服务名
+      DB_HOST: mysql
+      DB_PORT: "3306"
+      DB_USERNAME: ${DB_USERNAME:-root}
+      DB_PASSWORD: ${MYSQL_ROOT_PASSWORD:?必须在 .env 中设置 MYSQL_ROOT_PASSWORD}
+      # 建库（库不存在时自动创建）+ 建表（幂等）
+      SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/${MYSQL_DATABASE:-deepseek_harness}?createDatabaseIfNotExist=true&useUnicode=true&characterEncoding=utf8&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai
+      SPRING_SQL_INIT_MODE: always
+      SPRING_SQL_INIT_SCHEMA_LOCATIONS: classpath:schema.sql
+      # 模型接入（也可在设置中心里改）
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
+      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-v4-flash}
+      # 访问令牌：与 frontend 用同一个值，代理会统一注入 X-Harness-Token
+      HARNESS_TOKEN: ${HARNESS_TOKEN:-}
+      # 对外访问端口：用于拼出 CORS 白名单里的 http://localhost:<端口> 与 http://127.0.0.1:<端口>。
+      # 改了 FRONTEND_PORT 时这里会自动跟随，无需再手改 application.yml。
+      HARNESS_HTTP_PORT: ${FRONTEND_PORT:-8080}
+      # 凭证加密主密钥：不设则由应用在数据目录自动生成 .secret.key；
+      # 一旦设置，后续变更会导致已保存的服务器密码无法解密
+      HARNESS_SECRET_KEY: ${HARNESS_SECRET_KEY:-}
+      # 数据目录（主密钥、临时会话目录）—— 由卷持久化
+      DEEPSEEK_HARNESS_DATA_DIR: /data
+      # 工作区根目录：容器内只能看到挂载进来的目录，宿主机项目目录经下面 volumes 映射
+      HARNESS_TEMP_SESSION_DIR: /data/temp_dir
+      JAVA_OPTS: ${JAVA_OPTS:--Xms256m -Xmx1g -Djdk.httpclient.keepalive.timeout=15 -Dfile.encoding=UTF-8 -Duser.timezone=Asia/Shanghai}
+    volumes:
+      # 主密钥与临时会话目录：必须持久化，否则容器重建后已存的服务器密码全部失效
+      - backend-data:/data
+      # 工作区目录（模型读写文件、执行命令的范围）。
+      # 默认把宿主机 ./workspace 映射到容器内 /workspace；
+      # 想在容器里操作宿主机其它目录时，把下面这行换成 - /你的/项目目录:/workspace
+      - ${WORKSPACE_HOST_DIR:-./workspace}:/workspace
+    healthcheck:
+      # /api/v1/config 是现成的轻量 GET 接口；未启用令牌时可直接探活
+      test:
+        - "CMD-SHELL"
+        - "if [ -n \"$$HARNESS_TOKEN\" ]; then curl -fsS -H \"X-Harness-Token: $$HARNESS_TOKEN\" -o /dev/null http://127.0.0.1:8080/api/v1/config; else curl -fsS -o /dev/null http://127.0.0.1:8080/api/v1/config; fi"
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      # Spring Boot + MyBatis 初始化，给足启动时间
+      start_period: 90s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  # --------------------------------------------------------------------------
+  # 前端 + 网关：对外唯一入口
+  # --------------------------------------------------------------------------
+  frontend:
+    build:
+      # 前端镜像要同时取 frontend/ 源码与 docker/nginx/ 模板，故用项目根目录作上下文
+      context: .
+      dockerfile: docker/Dockerfile.frontend
+      args:
+        DOCKERHUB_MIRROR: ${DOCKERHUB_MIRROR:-docker.m.daocloud.io/library}
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmmirror.com}
+    image: local/deepseek-harness-frontend:${IMAGE_TAG:-latest}
+    container_name: ${COMPOSE_PROJECT_NAME:-deepseek-harness}-frontend
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      # compose 内用服务名互访，不要改成 127.0.0.1（那是容器自己）
+      BACKEND_UPSTREAM: http://backend:8080
+      # 与 backend 的 HARNESS_TOKEN 保持一致，代理会统一注入该请求头
+      HARNESS_TOKEN: ${HARNESS_TOKEN:-}
+      CLIENT_MAX_BODY_SIZE: ${CLIENT_MAX_BODY_SIZE:-512m}
+    ports:
+      # 默认只绑定本机；需要局域网/公网访问时改成 "8080:80"，
+      # 并务必先设置 HARNESS_TOKEN（否则等于把文件读写与命令执行接口对外开放）
+      - "${HOST_BIND_IP:-127.0.0.1}:${FRONTEND_PORT:-8080}:80"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  # 数据库数据：down 后仍保留，直到 docker compose down -v
+  mysql-data:
+    name: ${COMPOSE_PROJECT_NAME:-deepseek-harness}-mysql-data
+  # 后端数据目录：凭证加密主密钥 .secret.key 与临时会话
+  backend-data:
+    name: ${COMPOSE_PROJECT_NAME:-deepseek-harness}-backend-data

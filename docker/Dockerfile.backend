@@ -1,0 +1,94 @@
+# ============================================================================
+# DeepSeek Harness 后端镜像（Java 17 / Spring Boot 3.4 + MyBatis-Plus + MySQL）
+#
+# 两阶段构建：maven 编译打包 → JRE 运行时。
+# 所有基础镜像都从国内镜像站拉取（默认 docker.m.daocloud.io，DaoCloud 公共镜像），
+# 需要换源时用 --build-arg DOCKERHUB_MIRROR=... 覆盖，无需改本文件。
+#
+# 构建（在项目根目录执行）：
+#   docker build -f docker/Dockerfile.backend -t deepseek-harness-backend:latest ./backend
+# ============================================================================
+
+# Docker Hub 匿名拉取要访问 auth.docker.io，国内经常超时（表现为
+# "failed to fetch oauth token ... dial tcp ... connectex"）。
+# 这里默认走 DaoCloud 公共镜像 docker.m.daocloud.io/library；
+# 换源：--build-arg DOCKERHUB_MIRROR=docker.1ms.run/library（或 registry.cn-hangzhou.aliyuncs.com 等）
+ARG DOCKERHUB_MIRROR=docker.m.daocloud.io/library
+
+# ---------- 阶段一：编译 ----------
+FROM ${DOCKERHUB_MIRROR}/maven:3.9-eclipse-temurin-17 AS build
+
+# Maven 中央仓库国内直连很慢，默认走阿里云镜像（与 bash/install.sh 里 settings.xml 一致）。
+# 需要走官方仓库时：docker build --build-arg MAVEN_MIRROR= ...
+ARG MAVEN_MIRROR=https://maven.aliyun.com/repository/public
+
+WORKDIR /build
+
+# 配置 Maven 镜像：写在 settings.xml 的 <mirrors> 里，不改工程 POM
+RUN mkdir -p /root/.m2 \
+    && printf '%s\n' \
+        '<?xml version="1.0" encoding="UTF-8"?>' \
+        '<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0">' \
+        '  <mirrors>' \
+        '    <mirror>' \
+        '      <id>build-mirror</id>' \
+        '      <name>build time mirror</name>' \
+        "      <url>${MAVEN_MIRROR}</url>" \
+        '      <mirrorOf>central</mirrorOf>' \
+        '    </mirror>' \
+        '  </mirrors>' \
+        '</settings>' \
+        > /root/.m2/settings.xml
+
+# 先只拷 POM 预热依赖缓存：只改 Java 代码时不会重新下载整棵依赖树
+COPY pom.xml ./
+RUN mvn -B -q dependency:go-offline -DskipTests || true
+
+# 再拷源码与资源（pom 已配置把 doc/schema.sql 打进 classpath 根，供 spring.sql.init 建表）
+COPY src ./src
+COPY doc ./doc
+
+# -Dspotless.check.skip=true：容器内构建不改源码，也不希望因宿主机换行符差异让格式校验失败
+#   （本地仍可用 mvn spotless:check）；-DskipTests：单测在 CI/本地跑，镜像构建只出包
+RUN mvn -B clean package -DskipTests -Dspotless.check.skip=true
+
+# ---------- 阶段二：运行 ----------
+FROM ${DOCKERHUB_MIRROR}/eclipse-temurin:17-jre-jammy
+
+# HARNESS_ADDRESS=0.0.0.0：项目默认只监听 127.0.0.1，容器内必须改成全部网卡，
+#   否则容器外（含同 compose 网络里的 nginx）访问不到。
+# DEEPSEEK_HARNESS_DATA_DIR=/data：数据目录，存放凭证加密主密钥 .secret.key 与临时会话目录，
+#   由 compose 挂卷持久化；不挂卷时容器重建会导致已保存的服务器密码无法解密（见 CryptoService）。
+# JAVA_OPTS 里的 jdk.httpclient.keepalive.timeout：pom 只把该参数配在 mvn spring-boot:run 上，
+#   直接 java -jar 启动时必须在这里补上，否则模型网关回收空闲连接后复用会 Connection reset。
+ENV TZ=Asia/Shanghai \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    HARNESS_ADDRESS=0.0.0.0 \
+    DEEPSEEK_HARNESS_DATA_DIR=/data \
+    JAVA_OPTS="-Xms256m -Xmx512m -Djdk.httpclient.keepalive.timeout=15 -Dfile.encoding=UTF-8 -Duser.timezone=Asia/Shanghai"
+
+# curl 供 compose healthcheck 使用（jammy 自带 ca-certificates，访问模型 API 需要）。
+# apt 源换成阿里云：archive.ubuntu.com 在国内经常只有几十 KB/s，装两个包要等好几分钟。
+# 需要走官方源时：--build-arg APT_MIRROR=
+ARG APT_MIRROR=https://mirrors.aliyun.com/ubuntu
+RUN if [ -n "$APT_MIRROR" ]; then \
+        sed -i -E "s#https?://(archive|security)\.ubuntu\.com/ubuntu/?#${APT_MIRROR}/#g" \
+            /etc/apt/sources.list; \
+    fi \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends curl tzdata \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# 只拷可执行 jar，不带源码与本地仓库，压缩镜像体积
+COPY --from=build /build/target/deepseek-harness-server-*.jar /app/app.jar
+
+# 数据目录 + 临时会话目录（如需以非 root 跑，注意保持此目录可写）
+RUN mkdir -p /data /data/temp_dir
+
+EXPOSE 8080
+
+# sh -c 形式便于 JAVA_OPTS 展开；exec 让 java 成为 1 号进程，能正确收到 docker stop 的 SIGTERM
+ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar /app/app.jar"]

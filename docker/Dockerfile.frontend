@@ -1,0 +1,58 @@
+# ============================================================================
+# DeepSeek Harness 前端镜像（Vue 3 + Vite 构建 → Nginx 托管 + 反向代理）
+#
+# 这个镜像同时承担「静态站点」和「反向代理网关」两个角色：
+#   /            → 前端静态资源（history 路由回退 index.html）
+#   /api/v1/...  → 反代到 backend:8080，并统一注入 X-Harness-Token
+#
+# SSE 相关配置（proxy_buffering off / gzip off / 长 read timeout）对齐
+# 项目原有的 bash/nginx_mod.sh，保证流式输出行为不变。
+#
+# 注意：本文件的构建上下文是**项目根目录**（不是 frontend/），
+# 这样才能同时取到 frontend/ 源码与 docker/nginx/ 下的站点模板：
+#   docker build -f docker/Dockerfile.frontend -t deepseek-harness-frontend:latest .
+# ============================================================================
+
+ARG DOCKERHUB_MIRROR=docker.m.daocloud.io/library
+
+# ---------- 阶段一：构建前端 ----------
+FROM ${DOCKERHUB_MIRROR}/node:20-alpine AS build
+
+# npm 官方源国内很慢，默认走 npmmirror（与 bash/install.sh 里的 registry 一致）
+ARG NPM_REGISTRY=https://registry.npmmirror.com
+
+WORKDIR /build
+
+# 只拷 manifest 先装依赖，利用分层缓存：只改业务代码时不会重装 node_modules
+# 有 package-lock.json 时用 npm ci 保证依赖版本与本地一致
+COPY frontend/package.json frontend/package-lock.json* ./
+RUN npm config set registry "$NPM_REGISTRY" \
+    && if [ -f package-lock.json ]; then npm ci; else npm install; fi
+
+# 再拷前端源码与构建配置（.dockerignore 已排除 node_modules / dist）
+COPY frontend/ ./
+RUN npm run build
+
+# ---------- 阶段二：运行（Nginx） ----------
+FROM ${DOCKERHUB_MIRROR}/nginx:1.27-alpine
+
+ENV TZ=Asia/Shanghai
+
+# 前端构建产物
+COPY --from=build /build/dist /usr/share/nginx/html
+
+# 站点与反代配置：模板由 nginx 官方镜像的 entrypoint 在启动时用环境变量渲染
+# （/etc/nginx/templates/*.template → /etc/nginx/conf.d/*.conf）
+COPY docker/nginx/default.conf.template /etc/nginx/templates/default.conf.template
+
+# 后端地址（compose 内用服务名 backend）；HARNESS_TOKEN 与后端保持一致，留空则不注入请求头。
+# CLIENT_MAX_BODY_SIZE：客户端请求体上限，后端是单文件 200MB / 单请求 400MB，这里对齐并留余量。
+ENV BACKEND_UPSTREAM=http://backend:8080 \
+    HARNESS_TOKEN= \
+    CLIENT_MAX_BODY_SIZE=512m
+
+EXPOSE 80
+
+# alpine 自带 wget，用于容器健康检查
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD wget -q -O /dev/null http://127.0.0.1/healthz || exit 1

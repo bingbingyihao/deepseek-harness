@@ -1,0 +1,8 @@
+# 后端镜像构建上下文裁剪（context = ./backend）
+target/
+.git/
+.gitignore
+.idea/
+*.iml
+*.log
+logs/

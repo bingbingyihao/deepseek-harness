@@ -1,0 +1,9 @@
+# 前端镜像构建上下文裁剪（context = ./frontend）
+node_modules/
+dist/
+dist-ssr/
+.eslintcache
+.vite/
+*.log
+.git/
+.idea/

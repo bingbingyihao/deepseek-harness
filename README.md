@@ -14,7 +14,7 @@
 - **配套能力**：会话统计、重命名/清空、工作区导出 ZIP、Monaco 文件编辑器（多标签）、图片上传与识图（多模态）
 - **设置中心**：多模型提供商切换、MCP Server、技能（Skill）、全局记忆、S3 兼容对象存储、图片识别端点，密钥只标记「已配置」不回传明文
 - **全局记忆**：跨会话记住你的使用习惯（包管理器、代码风格、提交规范），经你批准后写入、随对话自动参考；设置页可查看/编辑/停用/删除
-- **三种形态**：开发模式（Vite + Spring Boot）、服务器部署（Nginx 反代）、Windows 桌面安装包（Electron + 内置后端 jar，复用本机 JDK 与 MySQL）
+- **三种形态**：开发模式（Vite + Spring Boot）、服务器部署（Nginx 反代 / Docker Compose）、Windows 桌面安装包（Electron + 内置后端 jar，复用本机 JDK 与 MySQL）
 
 ## 技术栈
 
@@ -23,7 +23,7 @@
 | 前端 | Vue 3 + Vite + Monaco Editor + marked/highlight.js（MSW 可选 mock） |
 | 后端 | Java 17 + Spring Boot 3.4 + MyBatis-Plus + MySQL |
 | 桌面 | Electron 33 + electron-builder（NSIS） |
-| 部署 | Nginx 反向代理（含 SSE 免缓冲配置） |
+| 部署 | Nginx 反向代理（含 SSE 免缓冲配置）/ Docker Compose |
 
 ## 目录结构
 
@@ -31,10 +31,12 @@
 backend/    Spring Boot 后端（业务、工具、SSE 网关）；doc/schema.sql 为建表脚本
 frontend/   Vue 3 前端（对话界面、设置中心、文件编辑器）
 desktop/    Electron 桌面壳（启动本地后端 + 反代 + 窗口/引导页）
+docker/     Docker 部署（后端/前端镜像定义、Nginx 站点与反代模板）
 config/     部署用配置与初始化脚本
 bash/       Linux 部署脚本（安装、启动、停止、Nginx、维护模式）
 scripts/    Windows 一键脚本（启动开发环境、打包桌面版、代码格式化）
-docs/       API 文档
+docs/       API 文档与部署文档
+docker-compose.yml  Docker 一键编排（MySQL + 后端 + 前端/网关）
 ```
 
 ## 快速开始
@@ -110,6 +112,33 @@ cd frontend && npm install && npm run dev
 
 ## Linux 服务器部署
 
+### 方式一：Docker Compose（推荐，一条命令）
+
+不需要在宿主机装 JDK/Maven/Node/MySQL/Nginx，基础镜像与依赖全部走国内源。
+
+```bash
+cp .env.example .env               # Windows: copy .env.example .env
+# 编辑 .env：至少填 MYSQL_ROOT_PASSWORD 与 DEEPSEEK_API_KEY
+docker compose up -d --build       # 首次构建约 5~15 分钟
+# 打开 http://localhost:8080
+```
+
+默认只绑定 `127.0.0.1`。要让局域网/公网访问，把 `.env` 里的 `HOST_BIND_IP` 改成 `0.0.0.0`，
+并**必须**同时设置 `HARNESS_TOKEN`（随机长字符串）。
+
+常用命令：
+
+```bash
+docker compose ps                    # 状态与健康检查
+docker compose logs -f backend       # 后端日志
+docker compose down                  # 停止（保留数据卷）
+docker compose down -v               # 停止并删数据（慎用）
+```
+
+完整说明（国内源清单、数据持久化与备份、工作区目录、常见问题）见 [docs/docker-deploy.md](docs/docker-deploy.md)。
+
+### 方式二：脚本直装
+
 ```bash
 cd bash
 # 参考 install.sh 安装 MySQL/JDK17/Node/nginx 并导入 schema.sql
@@ -119,7 +148,7 @@ dos2unix *.sh && ./start_backend.sh      # 启动后端（Java 17 环境自动�
 ./stop.sh                                # 停止服务
 ```
 
-> SSE 流式输出依赖反向代理关闭响应缓冲（`proxy_buffering off` + `gzip off`），`nginx_mod.sh` 已配置好；若自行改写 Nginx 配置，注意保留该 location 段。
+> SSE 流式输出依赖反向代理关闭响应缓冲（`proxy_buffering off` + `gzip off`），`nginx_mod.sh` 已配置好；若自行改写 Nginx 配置，注意保留该 location 段。Docker 方案的等价配置在 `docker/nginx/default.conf.template`。
 
 ## 内置工具
 
