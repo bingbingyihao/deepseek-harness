@@ -38,6 +38,12 @@ import {
 // 文件编辑器（含 monaco）体积较大：按需懒加载，仅在 /editor 新标签页中加载
 const FileEditor = defineAsyncComponent(() => import('./components/FileEditor.vue'))
 
+// 版本历史对话框同样依赖 monaco（DiffEditor）：懒加载，只有真正打开时才下载编辑器代码，
+// 不影响对话首屏体积与首次加载速度。
+const VersionHistoryDialog = defineAsyncComponent(
+  () => import('./components/VersionHistoryDialog.vue')
+)
+
 // ---------- 移动端（≤768px）：侧栏改为左侧抽屉，顶栏与输入区的次要操作收进底部抽屉 ----------
 // 以下状态纯 UI，不参与会话/生成流程；桌面端（isMobile=false）不渲染相关节点，行为与改动前一致。
 const isMobile = useIsMobile() // 抽屉式布局开关，断点与 theme.css 的媒体查询保持一致
@@ -81,10 +87,11 @@ let stopFallbackTimer = null
 const pickerOpen = ref(false) // 文件夹选择器（新会话选择工作区用）
 const pendingPath = ref('') // 已选但尚未绑定到会话的文件夹路径
 const settingsOpen = ref(false) // 设置弹窗（右上角设置按钮）
-// 工作区导出弹窗：记录要导出的工作区（null = 未打开）。导出是只读操作，
-// 不触碰会话/生成状态，因此独立于对话流程，不与 sending/resume 等状态互相影响
 const exportTarget = ref(null)
 const exportOpen = ref(false)
+// 版本历史弹窗（顶栏 history 入口）：查看每轮对话前后的文件变更快照。
+// 同样是纯只读展示，不触碰会话/生成状态，与导出弹窗互不影响。
+const versionOpen = ref(false)
 // 会话统计弹窗（顶栏 gauge 入口）：汇总当前会话已落库的各轮 stats；上下文占用由弹窗自行拉取
 const statsOpen = ref(false)
 // 正在创建临时会话（含后端建目录的往返）：只用于防连点重入——每次点击都会新建一个
@@ -1734,12 +1741,12 @@ onBeforeUnmount(() => {
         @server-changed="onServerChanged"
         @rename="(title) => sessionId && onRenameSession(sessionId, title)"
         @open-stats="statsOpen = true"
+        @open-version="versionOpen = true"
         @open-search="openSearch"
         @open-nav="navOpen = true"
       />
       <div class="chat-scroll">
         <div ref="listEl" class="message-list" @scroll.passive="onListScroll">
-          <!-- 有提问时给正文列留出右侧空间，避免右侧导航小点压住行尾文字 -->
           <div class="message-column" :class="{ 'has-rail': railItems.length }">
             <div v-if="loading" class="loading-hint">加载中…</div>
 
@@ -1836,12 +1843,17 @@ onBeforeUnmount(() => {
       :root="exportTarget?.path || ''"
       :name="exportTarget?.name || ''"
     />
-    <!-- 会话统计：汇总当前会话已落库的各轮 stats（消息列表直接下发，避免重复拉取） -->
     <SessionStatsDialog
       v-model="statsOpen"
       :session-id="sessionId"
       :title="headerTitle"
       :messages="messageList"
+    />
+    <!-- 版本历史：查看每轮对话前后的文件变更（懒加载，只有打开时才拉入 monaco DiffEditor） -->
+    <VersionHistoryDialog
+      v-model="versionOpen"
+      :workspace-path="currentWorkspace?.path || ''"
+      :name="currentWorkspace?.name || ''"
     />
   </div>
   <!-- 全局反馈层（确认弹窗 + 轻提示）：对话页与编辑器页共用 -->

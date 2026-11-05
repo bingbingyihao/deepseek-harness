@@ -622,6 +622,110 @@ X-Export-Bytes: 2941337
 前端交互：顶栏「导出工作区」按钮（未绑定工作区时置灰）或侧栏工作区分组头右侧的导出图标 →
 弹窗中选择范围与是否排除构建产物 → 点击「导出 ZIP」由浏览器接管下载与进度显示。
 
+### 对话版本管理（每轮对话后的文件变更快照）
+
+这组接口**全部只读**：快照的创建（`git init` / `git commit`）只由后端在对话轮次边界自行触发，
+接口层不提供「提交 / 回滚 / 改文件」的入口，避免把「看历史」顺手做成「能改用户项目」。
+
+#### 快照是怎么产生的
+
+- 一轮对话**开始**时（`ChatStreamService` 开局、拿到工作区路径之后）：若该工作区的版本仓库还不存在，
+  执行一次 `git init`；若仓库为空，先打一次**基线快照**（对话前长什么样）；
+- 一轮对话**结束**时（正常完成 / 用户中断 / 模型报错，统一在收尾 `finally` 里）：
+  工作区有变更就提交一次**对话快照**，标题形如 `对话快照 #12 · 修复登录接口`；
+  没有变更则不产生空提交。
+
+**仓库位置**：`{harness.version-control.dir}/{目录名}-{路径哈希}/.git`，采用
+`git --git-dir=<仓库> --work-tree=<工作区>` 的分离写法，**工作区里不会多出 `.git`**，
+用户自己的 git 仓库也不受影响（依赖与构建产物通过仓库内的 `info/exclude` 排除）。
+
+**失败不传染**：没装 git、目录不可写、变更文件数/单文件体积超限等情况只记一条 warn 日志并跳过本次快照，
+绝不抛出到对话链路。开关：`harness.version-control.enabled`（默认 `true`）。
+
+#### 获取状态
+
+`GET /api/v1/version/status?workspacePath=D:/code/my-project`
+
+```json
+{
+  "enabled": true,
+  "gitInstalled": true,
+  "installed": true,
+  "repoPath": "C:/Users/me/.deepseek-harness/version-control/my-project-3f2a1c9d8b7e6a50",
+  "commitCount": 12,
+  "dirtyFiles": 0,
+  "latest": { "hash": "...", "shortHash": "a1b2c3d", "time": "2026-01-02 10:30:00", "subject": "对话快照 #12 · 修复登录接口", "baseline": false, "sessionId": "12" }
+}
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `enabled` | 配置开关是否开启 |
+| `gitInstalled` | 本机是否检测到可用 git（未安装时前端提示先安装 git） |
+| `installed` | 该工作区是否已有快照仓库（**该接口不会创建仓库**） |
+| `dirtyFiles` | 尚未进入快照的改动文件数（用户手动改过、或上一轮异常未提交） |
+
+#### 快照列表
+
+`GET /api/v1/version/commits?workspacePath=D:/code/my-project&limit=50`
+
+```json
+{ "workspacePath": "D:/code/my-project", "count": 2, "commits": [ { "hash": "...", "shortHash": "a1b2c3d", "time": "...", "subject": "...", "message": "...", "baseline": false, "sessionId": "12" } ] }
+```
+
+新的在前；`limit` 缺省（0）取配置默认值，且不超过 `harness.version-control.max-commits`（默认 200）。
+
+#### 单个快照的变更文件
+
+`GET /api/v1/version/commit?workspacePath=D:/code/my-project&hash=<提交哈希>`
+
+```json
+{
+  "hash": "a1b2c3d...",
+  "fileCount": 2,
+  "files": [
+    { "path": "src/LoginService.java", "oldPath": null, "status": "M", "additions": 3, "deletions": 1, "binary": false },
+    { "path": "src/LoginResponse.java", "oldPath": null, "status": "A", "additions": 12, "deletions": 0, "binary": false }
+  ]
+}
+```
+
+`status`：`A` 新增 / `M` 修改 / `D` 删除 / `R` 重命名 / `C` 复制。
+
+#### 单个文件的「前后全文」
+
+`GET /api/v1/version/file-diff?workspacePath=D:/code/my-project&hash=<提交哈希>&path=src/LoginService.java`
+
+```json
+{
+  "path": "src/LoginService.java",
+  "status": "M",
+  "before": "class LoginService {\n  ...\n}\n",
+  "after": "class LoginService {\n  ...\n}\n",
+  "beforeEmpty": false,
+  "afterEmpty": false,
+  "binary": false,
+  "truncated": false,
+  "limit": 400000
+}
+```
+
+- 返回的是**整份文件的全文**（父提交 vs 本提交），由前端 diff 组件自行对齐展示，
+  而不是后端拼好的 unified diff —— 大段移动、多处小改的可读性更好；
+- 新增文件 `beforeEmpty=true`（`before` 为空串），删除文件 `afterEmpty=true`；
+- `binary=true` 时前后内容为空串（二进制不做文本对比）；
+- 超过 `harness.version-control.max-diff-chars`（默认 40 万字符）时截断并置 `truncated=true`。
+
+**参数校验**：`hash` 只接受 4~64 位十六进制（避免被拼成其他 git 参数）；
+`path` 必须是相对工作区的路径，拒绝绝对路径与任何 `..` 段。
+
+前端交互：顶栏「版本历史」按钮（未绑定工作区时置灰）/ 移动端「更多」抽屉同名入口 →
+弹窗左侧按天分组列出快照，右侧列出该快照的变更文件，选中文件后用 [v-code-diff](https://github.com/Shimada666/v-code-diff) 的 `CodeDiff` 组件
+**以整份文件前后对比**的方式展示（GitHub 风格明/暗主题、改动统计、上一处/下一处跳转，可切换「并排 / 单列」与「是否折叠未改动的行」）。
+
+> 实现注意：v-code-diff 内置的 highlight.js 只注册了 9 种语言
+> （xml/javascript/json/yaml/plaintext/python/java/bash/sql），传入未注册的语言它会**抛异常**
+> 并让整个弹窗白屏。因此前端做了「后缀 → 语言」的白名单映射，未知后缀一律退回 `plaintext`。
 ### 附件（S3 兼容对象存储）
 
 - `POST /api/v1/attachments` —— multipart 上传附件，返回 `{ name, key, url, publicUrl, size, contentType }`

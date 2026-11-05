@@ -28,10 +28,7 @@ const serverPillEl = ref(null)
 const openMenu = ref(null)
 const theme = ref(getTheme())
 
-// 触发的事件：open-editor（右上角打开文件编辑器新标签页）、open-settings（打开设置弹窗）、
-// export-workspace（导出当前工作区为 ZIP）、clear-messages（清空当前会话记录）、
-// rename（重命名当前会话，携带新标题）、open-stats（打开会话统计弹窗）、
-// open-search（打开会话内搜索，等价 Ctrl/Cmd+F）、
+// open-search（打开会话内搜索，等价 Ctrl/Cmd+F）、open-version（打开版本历史）、
 // open-nav（移动端：打开左侧会话抽屉）、update:sheet（移动端：切换底部抽屉）
 const emit = defineEmits([
   'open-editor',
@@ -41,6 +38,7 @@ const emit = defineEmits([
   'permission-changed',
   'rename',
   'open-stats',
+  'open-version',
   'open-search',
   'open-nav',
   'update:sheet',
@@ -398,6 +396,17 @@ function emitAction(name, payload) {
         >
           <AppIcon name="download" />
         </button>
+        <!-- 版本历史：每轮对话结束后的文件变更快照（后端本地 git 仓库，不在工作区里生成 .git） -->
+        <button
+          class="icon-btn"
+          :disabled="!workspacePath"
+          :title="
+            workspacePath ? '版本历史（查看每轮对话改了哪些文件）' : '选择文件夹后即可查看版本历史'
+          "
+          @click="emit('open-version')"
+        >
+          <AppIcon name="history" />
+        </button>
         <button
           class="icon-btn"
           :title="theme === 'dark' ? '切换到浅色主题' : '切换到深色主题'"
@@ -527,6 +536,11 @@ function emitAction(name, payload) {
         <AppIcon name="download" :size="17" />
         <span class="sheet-item-label">导出工作区</span>
         <span class="sheet-item-note">{{ workspacePath ? 'ZIP' : '需先选择文件夹' }}</span>
+      </button>
+      <button class="sheet-item" :disabled="!workspacePath" @click="emitAction('open-version')">
+        <AppIcon name="history" :size="17" />
+        <span class="sheet-item-label">版本历史</span>
+        <span class="sheet-item-note">{{ workspacePath ? '对话前后对比' : '需先选择文件夹' }}</span>
       </button>
       <button class="sheet-item" @click="toggleTheme">
         <AppIcon :name="theme === 'dark' ? 'moon' : 'sun'" :size="17" />

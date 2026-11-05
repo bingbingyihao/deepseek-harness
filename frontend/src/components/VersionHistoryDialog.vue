@@ -1,0 +1,937 @@
+<script setup>
+// 对话版本历史对话框：按「对话前后的文件变化」查看每一轮自动快照。
+//
+// 设计取舍：
+//   · 快照由后端在每轮对话结束时自动提交（本地独立 git 仓库，不污染工作区），
+//     因此这里全部是只读操作，不提供「回滚 / 提交 / 改文件」入口；
+//   · 文件差异用 v-code-diff 的 CodeDiff 组件展示**整份文件的前后内容**：
+//     它自带 GitHub 风格明暗双主题、改动统计、上一处/下一处跳转与未改动段的折叠，
+//     比通用编辑器更贴合「看一次提交改了什么」这个场景，体积也远小于 Monaco；
+//   · CodeDiff 用异步组件懒加载：只有真正打开这个弹窗时才会下载它的代码。
+import { ref, computed, watch, onBeforeUnmount, defineAsyncComponent } from 'vue'
+import AppIcon from './AppIcon.vue'
+import { api } from '../api/index.js'
+import { getTheme } from '../utils/theme.js'
+
+// v-code-diff 自带 46KB 样式（明/暗两套主题 + GitHub 配色），延迟到打开弹窗时才加载，
+// 不影响对话首屏；它内部已自动注入样式，无需再额外 import CSS。
+const CodeDiff = defineAsyncComponent(() => import('v-code-diff').then((m) => m.CodeDiff))
+
+/**
+ * v-code-diff 内置的 highlight.js 只注册了这 9 种语言。
+ *
+ * <p>必须做这层白名单：它的 `hljs.highlight(code, { language })` 在语言未注册时是**抛异常**的
+ * （实测 "Unknown language: go"），而本弹窗要展示任意后缀的文件。未知后缀一律退回 plaintext。
+ */
+const SUPPORTED_LANGS = new Set([
+  'xml',
+  'javascript',
+  'json',
+  'yaml',
+  'plaintext',
+  'python',
+  'java',
+  'bash',
+  'sql',
+])
+
+const props = defineProps({
+  modelValue: { type: Boolean, default: false },
+  // 要查看的工作区根目录（绝对路径）；为空表示当前会话还没绑定文件夹
+  workspacePath: { type: String, default: '' },
+  // 工作区名称（展示在头部）
+  name: { type: String, default: '' },
+})
+
+const emit = defineEmits(['update:modelValue'])
+
+function close() {
+  emit('update:modelValue', false)
+}
+
+// ---------- 状态 ----------
+const loading = ref(false)
+const statusError = ref('')
+const status = ref(null) // { enabled, gitInstalled, installed, commitCount, latest, dirtyFiles }
+const commits = ref([])
+const activeHash = ref('')
+const files = ref([])
+const filesLoading = ref(false)
+const filesError = ref('')
+const activePath = ref('')
+const diff = ref(null) // { path, status, before, after, binary, truncated }
+const diffLoading = ref(false)
+const diffError = ref('')
+
+// 展示选项：并排 / 单列；是否折叠未改动的行（v-code-diff 用 context 控制展开行数）
+const sideBySide = ref(true)
+const collapseUnchanged = ref(true)
+
+/** 头部一句话说明当前状态（无快照时用于替代空白列表）。 */
+const emptyHint = computed(() => {
+  const s = status.value
+  if (!s) return ''
+  if (!s.enabled) return '版本管理已在配置中关闭（harness.version-control.enabled=false）。'
+  if (!s.gitInstalled) {
+    return '未检测到 git。请先安装 git（Windows：https://git-scm.com/download/win，macOS：brew install git，Linux：apt install git），装好后重启服务即可。'
+  }
+  if (!s.installed) return '该工作区还没有快照。完成一轮会改动文件的对话后，这里会自动出现记录。'
+  return ''
+})
+
+/** 当前快照的日期分组标题（同一天的快照归到一组，便于快速定位）。 */
+const groupedCommits = computed(() => {
+  const groups = []
+  for (const c of commits.value) {
+    const day = String(c.time || '').slice(0, 10)
+    let group = groups[groups.length - 1]
+    if (!group || group.day !== day) {
+      group = { day, items: [] }
+      groups.push(group)
+    }
+    group.items.push(c)
+  }
+  return groups
+})
+
+const activeCommit = computed(() => commits.value.find((c) => c.hash === activeHash.value) || null)
+
+/** 文件状态字母 → 展示用文案与配色类名。 */
+function statusLabel(code) {
+  if (code === 'A') return '新增'
+  if (code === 'D') return '删除'
+  if (code === 'R') return '重命名'
+  if (code === 'C') return '复制'
+  return '修改'
+}
+
+function statusClass(code) {
+  if (code === 'A') return 'is-add'
+  if (code === 'D') return 'is-del'
+  return 'is-mod'
+}
+
+/** 只取末两段路径作为紧凑显示（完整路径放 title）。 */
+function shortPath(path) {
+  const parts = String(path || '').split('/')
+  return parts.length <= 2 ? path : `…/${parts.slice(-2).join('/')}`
+}
+
+/**
+ * 后缀 → CodeDiff 的 language。
+ *
+ * <p>只映射到 {@link SUPPORTED_LANGS} 里确实注册过的语言：
+ * 未注册的语言会让 highlight.js 抛 "Unknown language" 异常、整个弹窗白屏。
+ * 因此 go / rust / cpp / css / markdown 这类没有内置的语言一律退回 plaintext
+ * （不损失可读性，只是没有语法着色）。
+ */
+function langOf(path) {
+  const ext = String(path || '')
+    .split('.')
+    .pop()
+    .toLowerCase()
+  const map = {
+    js: 'javascript',
+    jsx: 'javascript',
+    mjs: 'javascript',
+    cjs: 'javascript',
+    json: 'json',
+    java: 'java',
+    py: 'python',
+    sh: 'bash',
+    bash: 'bash',
+    zsh: 'bash',
+    yml: 'yaml',
+    yaml: 'yaml',
+    xml: 'xml',
+    html: 'xml',
+    htm: 'xml',
+    vue: 'xml',
+    sql: 'sql',
+  }
+  const lang = map[ext] || 'plaintext'
+  return SUPPORTED_LANGS.has(lang) ? lang : 'plaintext'
+}
+
+/** CodeDiff 的 context：折叠时每处改动上下保留的行数（越大越不折叠）。 */
+const diffContext = computed(() => (collapseUnchanged.value ? 3 : 999999))
+
+/** 当前主题对应的 CodeDiff 主题名（它只接受 light / dark 两个值）。 */
+const diffTheme = computed(() => (getTheme() === 'light' ? 'light' : 'dark'))
+
+// ---------- 数据加载 ----------
+let loadSeq = 0
+
+/** 打开时加载状态 + 快照列表，并默认选中最近一条快照。 */
+async function loadAll() {
+  const seq = ++loadSeq
+  statusError.value = ''
+  filesError.value = ''
+  diffError.value = ''
+  commits.value = []
+  files.value = []
+  diff.value = null
+  activeHash.value = ''
+  activePath.value = ''
+
+  if (!props.workspacePath) {
+    status.value = null
+    return
+  }
+  loading.value = true
+  let firstHash = ''
+  try {
+    const st = await api.getVersionStatus(props.workspacePath)
+    if (seq !== loadSeq) return
+    status.value = st
+    if (st?.installed) {
+      const data = await api.getVersionCommits(props.workspacePath, 0)
+      if (seq !== loadSeq) return
+      commits.value = data?.commits || []
+      if (commits.value.length) {
+        // 默认选最新的「对话快照」而不是基线：用户最常看的是刚发生的这一轮
+        const firstTurn = commits.value.find((c) => !c.baseline)
+        firstHash = (firstTurn || commits.value[0]).hash
+      }
+    }
+  } catch (e) {
+    if (seq !== loadSeq) return
+    statusError.value = e?.message || '读取版本历史失败'
+  } finally {
+    if (seq === loadSeq) loading.value = false
+  }
+  // 整体 loading 已结束（两栏结构随之挂载），再选中快照并拉取第一个文件的 diff
+  if (firstHash && seq === loadSeq) {
+    await selectCommit(firstHash)
+  }
+}
+
+/** 选中一条快照：拉取变更文件清单，并默认打开第一个文件的 diff。 */
+async function selectCommit(hash) {
+  activeHash.value = hash
+  activePath.value = ''
+  files.value = []
+  diff.value = null
+  filesError.value = ''
+  diffError.value = ''
+  if (!hash || !props.workspacePath) return
+  const seq = ++fileSeq
+  filesLoading.value = true
+  try {
+    const detail = await api.getVersionCommit(props.workspacePath, hash)
+    if (seq !== fileSeq) return
+    files.value = detail?.files || []
+    filesLoading.value = false
+    if (seq === fileSeq && files.value.length) await selectFile(files.value[0].path)
+  } catch (e) {
+    if (seq !== fileSeq) return
+    filesError.value = e?.message || '读取变更文件失败'
+  } finally {
+    if (seq === fileSeq) filesLoading.value = false
+  }
+}
+
+let fileSeq = 0
+
+/** 选中一个文件：拉取前后全文，交给 CodeDiff 渲染。 */
+async function selectFile(path) {
+  activePath.value = path
+  const seq = ++diffSeq
+  diffLoading.value = true
+  try {
+    const data = await api.getVersionFileDiff(props.workspacePath, activeHash.value, path)
+    if (seq !== diffSeq) return
+    diff.value = data
+  } catch (e) {
+    if (seq !== diffSeq) return
+    diffError.value = e?.message || '读取文件内容失败'
+  } finally {
+    if (seq === diffSeq) diffLoading.value = false
+  }
+}
+
+let diffSeq = 0
+
+// 打开时加载；关闭时取消在途请求并清掉上一次的内容（不必清 status，下次打开会覆盖）
+watch(
+  () => props.modelValue,
+  (open) => {
+    if (open) {
+      loadAll()
+    } else {
+      loadSeq++
+      fileSeq++
+      diffSeq++
+      diff.value = null
+    }
+  },
+  // immediate：组件挂载时 modelValue 已经是 true 的情况（父组件先置位再渲染）也要加载，
+  // 否则弹窗会停在初始空态，看起来像是「没有任何快照」。
+  { immediate: true }
+)
+
+// 弹窗打开期间切换会话/工作区：跟随重新加载，避免展示上一个工作区的历史
+watch(
+  () => props.workspacePath,
+  () => {
+    if (props.modelValue) loadAll()
+  }
+)
+</script>
+
+<template>
+  <Teleport to="body">
+    <Transition name="modal">
+      <div v-if="modelValue" class="vc-mask" @click.self="close">
+        <div class="vc-card">
+          <div class="vc-header">
+            <span class="vc-title">
+              <AppIcon name="git-branch" :size="15" />
+              版本历史
+              <span v-if="status?.commitCount" class="vc-count"
+                >{{ status.commitCount }} 个快照</span
+              >
+            </span>
+            <div class="vc-header-actions">
+              <button class="vc-icon-btn" title="刷新" @click="loadAll">
+                <AppIcon name="refresh" :size="15" />
+              </button>
+              <button class="vc-icon-btn" title="关闭" @click="close">
+                <AppIcon name="x" :size="16" />
+              </button>
+            </div>
+          </div>
+
+          <div class="vc-root" :title="workspacePath">
+            <AppIcon name="folder" :size="13" class="vc-root-icon" />
+            <span class="vc-root-text">{{
+              workspacePath || '当前会话还没有绑定工作区文件夹'
+            }}</span>
+            <span v-if="status?.dirtyFiles" class="vc-dirty" title="工作区里还有尚未进入快照的改动">
+              {{ status.dirtyFiles }} 个未快照改动
+            </span>
+          </div>
+
+          <!-- 加载 / 出错 / 没有快照：给出明确原因，而不是空白列表 -->
+          <div v-if="loading" class="vc-empty">读取版本历史…</div>
+          <div v-else-if="statusError" class="vc-empty vc-error">{{ statusError }}</div>
+          <div v-else-if="!workspacePath" class="vc-empty">
+            当前会话还没有绑定工作区文件夹，无法查看版本历史。
+          </div>
+          <div v-else-if="emptyHint" class="vc-empty">
+            <AppIcon name="git-branch" :size="22" class="vc-empty-icon" />
+            <p>{{ emptyHint }}</p>
+          </div>
+
+          <div v-else class="vc-body">
+            <!-- 左：快照列表（按天分组） -->
+            <div class="vc-commits">
+              <template v-for="group in groupedCommits" :key="group.day">
+                <div class="vc-day">{{ group.day }}</div>
+                <button
+                  v-for="c in group.items"
+                  :key="c.hash"
+                  class="vc-commit"
+                  :class="{ active: c.hash === activeHash }"
+                  :title="c.message"
+                  @click="selectCommit(c.hash)"
+                >
+                  <span class="vc-commit-subject">{{ c.subject }}</span>
+                  <span class="vc-commit-meta">
+                    <span class="vc-hash">{{ c.shortHash }}</span>
+                    <span>{{ String(c.time).slice(11, 16) }}</span>
+                    <span v-if="c.baseline" class="vc-badge">基线</span>
+                  </span>
+                </button>
+              </template>
+            </div>
+
+            <div class="vc-detail">
+              <div v-if="filesLoading" class="vc-empty">读取变更文件…</div>
+              <div v-else-if="filesError" class="vc-empty vc-error">{{ filesError }}</div>
+              <div v-else-if="!files.length" class="vc-empty">这个快照没有文件变更。</div>
+              <template v-else>
+                <div class="vc-files">
+                  <button
+                    v-for="f in files"
+                    :key="f.path"
+                    class="vc-file"
+                    :class="{ active: f.path === activePath }"
+                    :title="f.path"
+                    @click="selectFile(f.path)"
+                  >
+                    <span class="vc-file-status" :class="statusClass(f.status)">
+                      {{ statusLabel(f.status) }}
+                    </span>
+                    <span class="vc-file-path">{{ shortPath(f.path) }}</span>
+                    <span class="vc-file-stat">
+                      <em v-if="f.additions" class="vc-add">+{{ f.additions }}</em>
+                      <em v-if="f.deletions" class="vc-del">-{{ f.deletions }}</em>
+                    </span>
+                  </button>
+                </div>
+
+                <div class="vc-diff-toolbar">
+                  <span class="vc-diff-path" :title="activePath">{{ activePath }}</span>
+                  <label class="vc-toggle">
+                    <input v-model="sideBySide" type="checkbox" />
+                    并排
+                  </label>
+                  <label class="vc-toggle">
+                    <input v-model="collapseUnchanged" type="checkbox" />
+                    折叠未改动
+                  </label>
+                </div>
+
+                <div class="vc-diff-wrap">
+                  <div v-if="diffLoading" class="vc-empty">读取文件内容…</div>
+                  <div v-else-if="diffError" class="vc-empty vc-error">{{ diffError }}</div>
+                  <div v-else-if="diff && diff.binary" class="vc-empty">
+                    该文件是二进制内容，无法做文本对比。
+                  </div>
+                  <template v-else-if="diff">
+                    <p v-if="diff.truncated" class="vc-truncated">
+                      文件内容较长，仅展示前 {{ diff.limit }} 个字符。
+                    </p>
+                    <!--
+                      v-code-diff 的 CodeDiff：整份文件前后对比。
+                      传 language 前已做白名单校验（见 langOf），未知后缀退回 plaintext——
+                      它内置的 highlight.js 对未注册语言是直接抛异常的。
+                    -->
+                    <div class="vc-diff-host">
+                      <CodeDiff
+                        :key="`${activeHash}:${diff.path}:${sideBySide}:${collapseUnchanged}`"
+                        :old-string="diff.before || ''"
+                        :new-string="diff.after || ''"
+                        :language="langOf(diff.path)"
+                        :filename="`改动前 · ${shortPath(diff.path)}`"
+                        :new-filename="`改动后 · ${shortPath(diff.path)}`"
+                        :output-format="sideBySide ? 'side-by-side' : 'line-by-line'"
+                        :context="diffContext"
+                        :theme="diffTheme"
+                      />
+                    </div>
+                  </template>
+                </div>
+              </template>
+            </div>
+          </div>
+
+          <div class="vc-footer">
+            <span class="vc-note">
+              快照由后端在每轮对话结束后自动提交，仓库位于数据目录（不会在工作区里生成 .git）。
+            </span>
+            <button class="vc-btn" @click="close">关闭</button>
+          </div>
+        </div>
+      </div>
+    </Transition>
+  </Teleport>
+</template>
+
+<style scoped>
+.vc-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(2px);
+}
+
+.vc-card {
+  display: flex;
+  flex-direction: column;
+  /* 加宽：diff 是弹窗的主体内容，并排视图下每侧都需要足够宽度才看得清改动。
+     上限跟着视口走（窄屏仍留 24px 边距），避免小屏上溢出屏幕。 */
+  width: min(1560px, calc(100vw - 48px));
+  height: min(900px, calc(100vh - 64px));
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-bg-surface-2);
+  border: 1px solid var(--dsw-border-strong);
+  box-shadow: var(--dsw-shadow-pop);
+  overflow: hidden;
+}
+
+.vc-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--dsw-border);
+}
+
+.vc-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--dsw-text-1);
+}
+
+.vc-count {
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--dsw-text-3);
+}
+
+.vc-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.vc-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: var(--dsw-radius-sm);
+  color: var(--dsw-text-3);
+  transition: all 0.13s;
+}
+
+.vc-icon-btn:hover {
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-1);
+}
+
+.vc-root {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 10px 16px 0;
+  padding: 6px 10px;
+  border: 1px solid var(--dsw-border);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-bg-surface);
+  color: var(--dsw-text-2);
+  font-family: var(--dsw-font-mono);
+  font-size: 11.5px;
+}
+
+.vc-root-icon {
+  color: var(--dsw-amber);
+  flex-shrink: 0;
+}
+
+.vc-root-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vc-dirty {
+  flex-shrink: 0;
+  color: var(--dsw-amber);
+  font-family: var(--dsw-font);
+}
+
+.vc-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  /* 快照列表固定窄栏，剩余空间全给 diff（弹窗加宽后这里能多出 ~500px） */
+  grid-template-columns: 300px minmax(0, 1fr);
+  gap: 1px;
+  margin-top: 10px;
+  background: var(--dsw-border);
+}
+
+.vc-commits {
+  overflow-y: auto;
+  background: var(--dsw-bg-surface-2);
+  padding: 4px 6px 10px;
+}
+
+.vc-day {
+  padding: 8px 8px 4px;
+  font-size: 11px;
+  color: var(--dsw-text-3);
+  letter-spacing: 0.02em;
+}
+
+.vc-commit {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: var(--dsw-radius-sm);
+  text-align: left;
+  transition: background 0.13s;
+}
+
+.vc-commit:hover {
+  background: var(--dsw-bg-hover);
+}
+
+.vc-commit.active {
+  background: var(--dsw-accent-soft);
+}
+
+.vc-commit-subject {
+  font-size: 12.5px;
+  color: var(--dsw-text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vc-commit.active .vc-commit-subject {
+  color: var(--dsw-accent-hover);
+  font-weight: 600;
+}
+
+.vc-commit-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--dsw-text-3);
+}
+
+.vc-hash {
+  font-family: var(--dsw-font-mono);
+}
+
+.vc-badge {
+  padding: 0 5px;
+  border-radius: var(--dsw-radius-pill);
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-3);
+}
+
+.vc-detail {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--dsw-bg-surface);
+}
+
+.vc-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--dsw-border);
+  max-height: 132px;
+  overflow-y: auto;
+}
+
+.vc-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 9px;
+  border: 1px solid var(--dsw-border-strong);
+  border-radius: var(--dsw-radius-pill);
+  font-size: 12px;
+  color: var(--dsw-text-2);
+  transition: all 0.13s;
+}
+
+.vc-file:hover {
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-1);
+}
+
+.vc-file.active {
+  border-color: var(--dsw-accent);
+  color: var(--dsw-accent-hover);
+  background: var(--dsw-accent-softer);
+}
+
+.vc-file-status {
+  font-size: 10.5px;
+  padding: 0 4px;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+
+.vc-file-status.is-add {
+  color: var(--dsw-green);
+  background: var(--dsw-green-soft);
+}
+
+.vc-file-status.is-del {
+  color: var(--dsw-red);
+  background: var(--dsw-red-soft);
+}
+
+.vc-file-status.is-mod {
+  color: var(--dsw-amber);
+  background: var(--dsw-amber-soft);
+}
+
+.vc-file-path {
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--dsw-font-mono);
+  font-size: 11.5px;
+}
+
+.vc-file-stat {
+  display: inline-flex;
+  gap: 5px;
+  flex-shrink: 0;
+  font-size: 11px;
+  font-style: normal;
+}
+
+.vc-add {
+  color: var(--dsw-green);
+  font-style: normal;
+}
+
+.vc-del {
+  color: var(--dsw-red);
+  font-style: normal;
+}
+
+.vc-diff-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--dsw-border);
+  font-size: 11.5px;
+  color: var(--dsw-text-3);
+}
+
+.vc-diff-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--dsw-font-mono);
+  color: var(--dsw-text-2);
+}
+
+.vc-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.vc-diff-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.vc-diff-host {
+  flex: 1;
+  min-height: 0;
+  /* CodeDiff 自己内部就是 overflow-y:auto 的滚动容器，这里只负责把它撑满剩余高度 */
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* 让 v-code-diff 的根节点填满可用高度并自行滚动（它默认带上下 16px 外边距与圆角，
+   在弹窗里会顶出多余的空白，这里抹平）。必须用 :deep()：该类名属于子组件内部。 */
+.vc-diff-host :deep(.code-diff-view) {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  border: none;
+  border-radius: 0;
+  /* 避免它默认的 overflow-y:auto 与 flex 高度算出双滚动条 */
+  max-height: none;
+}
+
+/* 并排视图下每侧都要够宽：路径/行号列不参与换行，代码本身按需横向滚动 */
+.vc-diff-host :deep(.code-diff-view .diff-table) {
+  width: 100%;
+  table-layout: fixed;
+}
+
+.vc-diff-host :deep(.code-diff-view .diff-table .blob-code .blob-code-inner) {
+  font-size: 12.5px;
+  line-height: 20px;
+}
+
+.vc-diff-host :deep(.code-diff-view .file-header) {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+}
+
+.vc-truncated {
+  margin: 0;
+  padding: 6px 12px;
+  font-size: 11.5px;
+  color: var(--dsw-amber);
+  background: var(--dsw-amber-soft);
+}
+
+.vc-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 36px 20px;
+  text-align: center;
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: var(--dsw-text-3);
+}
+
+.vc-empty-icon {
+  opacity: 0.55;
+}
+
+.vc-error {
+  color: var(--dsw-red);
+}
+
+.vc-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--dsw-border);
+}
+
+.vc-note {
+  font-size: 11.5px;
+  color: var(--dsw-text-3);
+  line-height: 1.5;
+}
+
+.vc-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 14px;
+  border-radius: var(--dsw-radius-sm);
+  font-size: 12.5px;
+  color: var(--dsw-text-2);
+  border: 1px solid var(--dsw-border-strong);
+  transition: all 0.15s;
+  flex-shrink: 0;
+}
+
+.vc-btn:hover {
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-1);
+}
+
+.modal-enter-active,
+.modal-leave-active {
+  transition: opacity 0.15s;
+}
+
+.modal-enter-active .vc-card,
+.modal-leave-active .vc-card {
+  transition: transform 0.15s;
+}
+
+.modal-enter-from,
+.modal-leave-to {
+  opacity: 0;
+}
+
+.modal-enter-from .vc-card,
+.modal-leave-to .vc-card {
+  transform: scale(0.97);
+}
+/* ============================================================
+   窄屏适配：版本历史弹窗
+   ------------------------------------------------------------
+   桌面是「快照列表 + diff」两栏，手机上横排会把 diff 挤到没法看，
+   这里改成上下堆叠：快照横向滚动 → 文件列表 → diff 占满剩余高度。
+   ============================================================ */
+@media (max-width: 768px) {
+  .vc-mask {
+    padding: 0;
+    align-items: flex-end;
+  }
+
+  .vc-card {
+    width: 100%;
+    height: 92dvh;
+    max-width: none;
+    border-radius: 16px 16px 0 0;
+    border-bottom: none;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  .vc-header {
+    padding: 12px 14px;
+  }
+
+  .vc-icon-btn {
+    width: 36px;
+    height: 36px;
+  }
+
+  .vc-root {
+    margin: 8px 12px 0;
+  }
+
+  .vc-body {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+    margin-top: 8px;
+  }
+
+  /* 快照列表改为横向滚动条：纵向空间留给 diff */
+  .vc-commits {
+    display: flex;
+    gap: 6px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding: 8px 10px;
+  }
+
+  .vc-day {
+    display: none;
+  }
+
+  .vc-commit {
+    flex: 0 0 auto;
+    max-width: 220px;
+    background: var(--dsw-bg-surface);
+    border: 1px solid var(--dsw-border-strong);
+  }
+
+  .vc-file {
+    min-height: 34px;
+  }
+
+  .vc-file-path {
+    max-width: 150px;
+  }
+
+  .vc-footer {
+    padding: 10px 12px;
+  }
+
+  .vc-note {
+    display: none;
+  }
+
+  .vc-btn {
+    min-height: 42px;
+    flex: 1;
+    justify-content: center;
+  }
+}
+</style>

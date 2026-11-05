@@ -5,6 +5,7 @@ import com.deepseek.harness.business.config.RemotePolicies;
 import com.deepseek.harness.business.dao.MessageColumnLimits;
 import com.deepseek.harness.business.mcp.McpManager;
 import com.deepseek.harness.business.pojo.entity.ChatMessage;
+import com.deepseek.harness.business.pojo.entity.ChatSession;
 import com.deepseek.harness.business.pojo.entity.Skill;
 import com.deepseek.harness.business.pojo.entity.Workspace;
 import com.deepseek.harness.business.tool.BuiltinWorkflowTool;
@@ -48,6 +49,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
@@ -194,6 +196,17 @@ public class ChatStreamService {
     private final ImageRecognitionService imageRecognitionService;
     private final ObjectMapper objectMapper;
     private final MessageColumnLimits columnLimits;
+
+    /**
+     * 对话级本地版本管理（旁路能力，可为 null）。
+     *
+     * <p><b>刻意用字段注入而不是构造注入</b>：本类由 {@code @RequiredArgsConstructor} 生成构造器，
+     * 且既有单测（如 {@code ChatStreamServiceMaxRoundsTest}）直接 {@code new} 出实例并传固定个数的 null。
+     * 加一个构造参数会让这些测试全部编译失败，而版本管理本来就是「有没有都能跑」的旁路能力，
+     * 因此用 {@code @Autowired(required = false)} 保住构造签名不变（为 null 时所有钩子直接跳过）。
+     */
+    @Autowired(required = false)
+    private VersionControlService versionControlService;
 
     /** 会话 → 当前活跃运行。保证同一会话并发安全（并发请求直接拒绝）。 */
     private final Map<Long, Run> activeRuns = new ConcurrentHashMap<>();
@@ -826,7 +839,46 @@ public class ChatStreamService {
             completeEmitter(run);
             activeRuns.remove(run.sessionId);
             runSlots.release();
+            // 对话级版本快照放在最后一步：此时会话已解除占用、SSE 也已收尾，
+            // 提交耗时（大仓库可能要几秒）不会让前端多等，也不会让用户紧接着发下一条时撞上 409。
+            // 该方法内部全程吞异常：版本管理失败绝不影响本轮对话的结果。
+            snapshotAfterTurn(run.sessionId);
         }
+    }
+
+    /**
+     * 一轮对话结束后打一次本地版本快照（工作区无变更时不产生提交）。
+     *
+     * <p>为什么放在 {@code handle} 的 finally 而不是正常收尾分支：用户中断、模型报错、落库失败
+     * 这些路径下文件很可能已经被改了一半——恰恰是最需要留档的时候。
+     *
+     * <p>整个方法自己兜住全部异常（包括解析会话/工作区时的 DB 异常），调用方无需关心。
+     */
+    private void snapshotAfterTurn(Long sessionId) {
+        VersionControlService service = this.versionControlService;
+        if (service == null || sessionId == null) {
+            return;
+        }
+        try {
+            ChatSession session = sessionService.require(sessionId);
+            String workspacePath = workspacePathOf(session);
+            if (workspacePath == null) {
+                return;
+            }
+            service.endTurn(sessionId, session.getTitle(), workspacePath);
+        } catch (Exception e) {
+            log.warn("会话 {} 的版本快照未能生成（不影响对话）: {}", sessionId, e.getMessage());
+        }
+    }
+
+    /** 取会话所属工作区的绝对路径；未绑定或不可用时返回 null。 */
+    private String workspacePathOf(ChatSession session) {
+        if (session == null || session.getWorkspaceId() == null) {
+            return null;
+        }
+        Workspace workspace = workspaceService.require(session.getWorkspaceId());
+        String path = workspace.getPath();
+        return path == null || path.isBlank() ? null : path;
     }
 
     /**
@@ -884,6 +936,11 @@ public class ChatStreamService {
         ToolContext toolContext = prepared.toolContext();
         List<Map<String, Object>> messages = prepared.messages();
         List<Map<String, Object>> toolDefs = prepared.toolDefs();
+
+        // 本轮对话开始：确保该工作区的本地版本仓库存在（首次即「初始时执行 git init」），
+        // 并在仓库为空时补一次基线快照——这样本轮的改动才有「改之前长什么样」可以对比。
+        // 该调用内部吞掉全部异常：没装 git / 目录不可写只会记一条日志，不影响本轮对话。
+        beginVersionTurn(sessionId, toolContext);
 
         // 跨轮次的展示状态（steps 为「当前轮」已产生的思考行，按轮收束后清空）
         StringBuilder reasoningBuf = new StringBuilder();
@@ -1400,6 +1457,24 @@ public class ChatStreamService {
         reasoning.put("summary", "思考 " + steps.size() + " 步");
         reasoning.put("steps", steps);
         return fitDbText(writeJson(reasoning));
+    }
+
+    /**
+     * 一轮对话开始前的版本管理准备（幂等、失败可忽略）。
+     *
+     * <p>放在 {@code prepare()} 成功之后：此时工作区已解析出来（{@code toolContext.root()}），
+     * 而准备阶段本身失败时不该留下任何仓库副作用。
+     */
+    private void beginVersionTurn(Long sessionId, ToolContext toolContext) {
+        VersionControlService service = this.versionControlService;
+        if (service == null || toolContext == null || toolContext.root() == null) {
+            return;
+        }
+        try {
+            service.beginTurn(sessionId, toolContext.root().toString());
+        } catch (Exception e) {
+            log.warn("会话 {} 的版本基线准备未能完成（不影响对话）: {}", sessionId, e.getMessage());
+        }
     }
 
     /**

@@ -12,6 +12,8 @@
 - **权限分级**：`禁止` / `只读` / `全部允许` / `自动（Ask）`；Ask 模式下写类操作弹出审批，并附改动预览
 - **上下文管理**：实时显示 token 占用，一键把历史压缩成摘要，长会话不爆窗口
 - **配套能力**：会话统计、重命名/清空、工作区导出 ZIP、Monaco 文件编辑器（多标签）、图片上传与识图（多模态）
+- **对话版本历史**：每轮对话结束后若工作区有文件变更，自动在本地打一次快照提交（独立仓库，不污染工作区），
+可回看「这一轮改了什么」并用 v-code-diff 查看每个文件的整份前后内容
 - **设置中心**：多模型提供商切换、MCP Server、技能（Skill）、全局记忆、S3 兼容对象存储、图片识别端点，密钥只标记「已配置」不回传明文
 - **全局记忆**：跨会话记住你的使用习惯（包管理器、代码风格、提交规范），经你批准后写入、随对话自动参考；设置页可查看/编辑/停用/删除
 - **三种形态**：开发模式（Vite + Spring Boot）、服务器部署（Nginx 反代 / Docker Compose）、Windows 桌面安装包（Electron + 内置后端 jar，复用本机 JDK 与 MySQL）
@@ -21,7 +23,7 @@
 
 | 层 | 技术 |
 | --- | --- |
-| 前端 | Vue 3 + Vite + Monaco Editor + marked/highlight.js（MSW 可选 mock） |
+| 前端 | Vue 3 + Vite + Monaco Editor + v-code-diff + marked/highlight.js（MSW 可选 mock） |
 | 后端 | Java 17 + Spring Boot 3.4 + MyBatis-Plus + MySQL |
 | 桌面 | Electron 33 + electron-builder（NSIS） |
 | 部署 | Nginx 反向代理（含 SSE 免缓冲配置）/ Docker Compose |
@@ -100,8 +102,28 @@ cd frontend && npm install && npm run dev
 | `HARNESS_TOKEN` | 本地访问令牌，设置后所有请求须带 `X-Harness-Token` |
 | `VITE_ENABLE_MOCK` | 前端启动时值为 `true` 则使用 mock 数据 |
 | `DEEPSEEK_HARNESS_DATA_DIR` | 桌面版数据目录（配置与后端日志）位置 |
+| `HARNESS_VERSION_CONTROL_ENABLED` | 是否启用对话级版本快照，默认 `true` |
+| `HARNESS_VERSION_CONTROL_DIR` | 版本仓库根目录，默认 `{数据目录}/version-control` |
+| `HARNESS_GIT_PATH` | git 可执行文件（默认 `git`；Windows 自动识别不到时填 `git.exe` 绝对路径） |
 
 `harness.*` 下的安全项（Host/Origin 白名单、`file-roots` 编辑器目录白名单、MCP 允许的命令与主机）见 `HarnessProperties` 注释。
+
+### 对话级版本管理（需要本机安装 git）
+
+每轮对话结束后，如果工作区里的文件有变更，后端会在**本地**打一次快照提交，
+前端点顶栏「版本历史」即可按「对话前后」查看每个文件的**整份内容差异**
+（[v-code-diff](https://github.com/Shimada666/v-code-diff)，GitHub 风格并排/单列对比）。
+
+- 仓库数据独立存放在 `harness.version-control.dir` 下（默认 `{数据目录}/version-control`），
+  采用 `git --git-dir=… --work-tree=…` 的分离写法，**不会在你的工作区里生成 `.git`**，
+  也不影响你项目自己的 git 仓库；
+- 一轮对话开始时会自动 `git init` 并打一次「基线快照」（对话前的样子），
+  之后每轮有变更才提交，没有变更不会产生空提交；
+- **没装 git 也能正常用**：只是没有版本历史（前端会提示「请先安装 git」），
+  任何一步失败都只记日志，绝不影响对话本身；
+- 安装 git：Windows 从 <https://git-scm.com/download/win> 安装；macOS `brew install git`；
+  Debian/Ubuntu `sudo apt install git`；CentOS `sudo yum install git`。装完重启服务即可。
+  Docker 部署的后端镜像已内置 git，无需额外操作。
 
 ## 桌面版
 

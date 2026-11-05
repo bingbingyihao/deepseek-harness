@@ -107,6 +107,11 @@ services:
       HARNESS_SECRET_KEY: ${HARNESS_SECRET_KEY:-}
       # 数据目录（主密钥、临时会话目录）—— 由卷持久化
       DEEPSEEK_HARNESS_DATA_DIR: /data
+      # 对话级版本管理（每轮对话后的文件变更快照）。
+      # 镜像已内置 git；仓库数据默认落在 /data/version-control（已随 backend-data 卷持久化）。
+      # 不想用就置为 false —— 不影响任何其他功能。
+      HARNESS_VERSION_CONTROL_ENABLED: ${HARNESS_VERSION_CONTROL_ENABLED:-true}
+      HARNESS_VERSION_CONTROL_DIR: ${HARNESS_VERSION_CONTROL_DIR:-}
       # 工作区根目录：容器内只能看到挂载进来的目录，宿主机项目目录经下面 volumes 映射
       HARNESS_TEMP_SESSION_DIR: /data/temp_dir
       JAVA_OPTS: ${JAVA_OPTS:--Xms256m -Xmx1g -Djdk.httpclient.keepalive.timeout=15 -Dfile.encoding=UTF-8 -Duser.timezone=Asia/Shanghai}

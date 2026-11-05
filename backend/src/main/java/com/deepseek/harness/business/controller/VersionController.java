@@ -1,0 +1,74 @@
+package com.deepseek.harness.business.controller;
+
+import com.deepseek.harness.business.service.VersionControlService;
+import com.deepseek.harness.common.ApiResult;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import lombok.RequiredArgsConstructor;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+
+/**
+ * 对话版本管理 REST API（只读）：查看某工作区在每轮对话前后的文件变更。
+ *
+ * <p>接口全部是<b>只读</b>：快照的创建（{@code git init} / {@code git commit}）只由后端在对话轮次
+ * 边界自行触发（见 {@code ChatStreamService} 与 {@link VersionControlService}），
+ * 这里不提供任何「提交 / 回滚 / 改文件」的入口——避免把「看历史」顺手做成「能改用户项目」。
+ *
+ * <p>路径边界与文件编辑器一致：{@code workspacePath} 由客户端指定，必须是本机已存在的目录，
+ * 默认不额外限制（面向「用户主动查看自己选的工作区」），如需收敛可用
+ * {@code harness.file-roots}；接口的安全边界由本地访问控制链（令牌 + Host/Origin 白名单 +
+ * 默认仅回环监听）承担。
+ */
+@RestController
+@RequestMapping("/api/v1/version")
+@RequiredArgsConstructor
+public class VersionController {
+
+    private final VersionControlService versionControlService;
+
+    /**
+     * 版本管理状态：是否启用、git 是否已安装、该工作区是否已有快照、快照数量与最近一次。
+     *
+     * <p>前端据此决定展示「请先安装 git」/「还没有快照」/ 正常列表。
+     * 该接口<b>不会</b>初始化仓库：只是打开看一眼，不应该在磁盘上创建任何东西。
+     */
+    @GetMapping("/status")
+    public ApiResult<Map<String, Object>> status(@RequestParam String workspacePath) {
+        return ApiResult.ok(versionControlService.status(workspacePath));
+    }
+
+    /** 快照列表（新的在前）。limit 缺省取配置默认值。 */
+    @GetMapping("/commits")
+    public ApiResult<Map<String, Object>> commits(
+            @RequestParam String workspacePath, @RequestParam(defaultValue = "0") int limit) {
+        List<Map<String, Object>> list = versionControlService.commits(workspacePath, limit);
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("workspacePath", workspacePath);
+        data.put("commits", list);
+        data.put("count", list.size());
+        return ApiResult.ok(data);
+    }
+
+    /** 单个快照的变更文件清单（新增 / 修改 / 删除 + 增删行数）。 */
+    @GetMapping("/commit")
+    public ApiResult<Map<String, Object>> commit(@RequestParam String workspacePath, @RequestParam String hash) {
+        return ApiResult.ok(versionControlService.commitDetail(workspacePath, hash));
+    }
+
+    /**
+     * 某个快照里单个文件的<b>前后全文内容</b>（前端用 diff 组件展示整份文件的变化）。
+     *
+     * <p>返回 {@code { path, status, before, after, binary, truncated, limit }}；
+     * 二进制文件与超长内容会通过 {@code binary} / {@code truncated} 标记出来，
+     * 而不是把几 MB 的内容直接塞进响应。
+     */
+    @GetMapping("/file-diff")
+    public ApiResult<Map<String, Object>> fileDiff(
+            @RequestParam String workspacePath, @RequestParam String hash, @RequestParam String path) {
+        return ApiResult.ok(versionControlService.fileDiff(workspacePath, hash, path));
+    }
+}

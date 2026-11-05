@@ -69,6 +69,9 @@ ENV TZ=Asia/Shanghai \
     JAVA_OPTS="-Xms256m -Xmx512m -Djdk.httpclient.keepalive.timeout=15 -Dfile.encoding=UTF-8 -Duser.timezone=Asia/Shanghai"
 
 # curl 供 compose healthcheck 使用（jammy 自带 ca-certificates，访问模型 API 需要）。
+# git 供「对话级版本管理」（harness.version-control）使用：每轮对话后在工作区打本地快照。
+#   不装也能跑（该功能会静默跳过并在前端提示「请先安装 git」），但容器里装上是零成本，
+#   否则 Docker 部署的用户会看到一个永远空白的版本历史面板。
 # apt 源换成阿里云：archive.ubuntu.com 在国内经常只有几十 KB/s，装两个包要等好几分钟。
 # 需要走官方源时：--build-arg APT_MIRROR=
 ARG APT_MIRROR=https://mirrors.aliyun.com/ubuntu
@@ -77,7 +80,7 @@ RUN if [ -n "$APT_MIRROR" ]; then \
             /etc/apt/sources.list; \
     fi \
     && apt-get update \
-    && apt-get install -y --no-install-recommends curl tzdata \
+    && apt-get install -y --no-install-recommends curl tzdata git \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

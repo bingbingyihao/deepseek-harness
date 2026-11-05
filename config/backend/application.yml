@@ -87,6 +87,22 @@ harness:
   # Docker 部署时由 compose 注入（形如 http://127.0.0.1:8081），见 docker-compose.yml 的 gmssh 段。
   # 说明：这里只用于前端展示跳转，后端不代理、也不探测它的可达性。
   gmssh-url: ${HARNESS_GMSSH_URL:}
+  # 对话级本地版本管理：每轮对话结束后若工作区有文件变更，就在本地打一次快照提交，
+  # 供前端按「对话前后」查看文件全文差异。
+  # 仓库数据全部落在下面的 dir 里（git-dir 与 work-tree 分离），工作区里不会多出 .git。
+  # 启用后需要本机已安装 git；未安装或任何一步失败都只记日志，绝不影响对话。
+  version-control:
+    enabled: ${HARNESS_VERSION_CONTROL_ENABLED:true}
+    # 留空则用 ${harness.data-dir}/version-control（未配 data-dir 时为 ~/.deepseek-harness/version-control）
+    dir: ${HARNESS_VERSION_CONTROL_DIR:}
+    auto-init: true
+    # git 可执行文件；Windows 下自动识别不到时可在这里写 git.exe 的绝对路径
+    git-executable: ${HARNESS_GIT_PATH:git}
+    timeout-seconds: 30
+    max-files: 2000
+    max-file-bytes: 5242880
+    max-diff-chars: 400000
+    max-commits: 200
 
 logging:
   level:

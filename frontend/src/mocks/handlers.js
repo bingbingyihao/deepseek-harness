@@ -5,6 +5,61 @@ import { generateReply } from './generator.js'
 
 const BASE = '/api/v1'
 
+// mock 用的版本快照数据（真实数据来自后端本地 git 仓库）
+const MOCK_COMMITS = [
+  {
+    hash: 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678',
+    shortHash: 'a1b2c3d',
+    time: '2026-01-02 10:30:00',
+    subject: '对话快照 #1 · 调整登录接口',
+    message: '对话快照 #1 · 调整登录接口',
+    baseline: false,
+    sessionId: '1',
+  },
+  {
+    hash: 'b2c3d4e5f60718293a4b5c6d7e8f901234567890',
+    shortHash: 'b2c3d4e',
+    time: '2026-01-02 09:12:00',
+    subject: '初始快照（对话前基线）',
+    message: '初始快照（对话前基线）',
+    baseline: true,
+    sessionId: null,
+  },
+]
+
+const MOCK_FILES = {
+  a1b2c3d4e5f60718293a4b5c6d7e8f9012345678: [
+    {
+      path: 'src/main/java/demo/LoginService.java',
+      status: 'M',
+      additions: 3,
+      deletions: 1,
+      binary: false,
+    },
+    {
+      path: 'src/main/java/demo/LoginResponse.java',
+      status: 'A',
+      additions: 12,
+      deletions: 0,
+      binary: false,
+    },
+  ],
+  b2c3d4e5f60718293a4b5c6d7e8f901234567890: [],
+}
+
+const MOCK_DIFF_BEFORE = {
+  'src/main/java/demo/LoginService.java':
+    'class LoginService {\n  boolean login(String u) {\n    return true;\n  }\n}\n',
+  'src/main/java/demo/LoginResponse.java': '',
+}
+
+const MOCK_DIFF_AFTER = {
+  'src/main/java/demo/LoginService.java':
+    'class LoginService {\n  boolean login(String u, String p) {\n    return u != null && p != null;\n  }\n}\n',
+  'src/main/java/demo/LoginResponse.java':
+    'class LoginResponse {\n  boolean ok;\n  String token;\n}\n',
+}
+
 const ok = (data) => HttpResponse.json({ code: 0, message: 'ok', data })
 const fail = (message, status = 404) =>
   HttpResponse.json({ code: status, message, data: null }, { status })
@@ -102,6 +157,66 @@ export const handlers = [
         'Content-Type': 'application/zip',
         'Content-Disposition': `attachment; filename="${name}.zip"`,
       },
+    })
+  }),
+
+  // ---------- 对话版本管理（只读，mock 数据仅用于前端调试） ----------
+  // 真实实现里这些快照由后端在每轮对话结束时自动 git commit 产生；
+  // mock 模式没有 git，这里返回一份固定的假数据，保证弹窗 UI 可以完整走通。
+  http.get(`${BASE}/version/status`, async ({ request }) => {
+    await delay(150)
+    const url = new URL(request.url)
+    const workspacePath = url.searchParams.get('workspacePath') || ''
+    if (!workspacePath) {
+      return ok({
+        enabled: true,
+        gitInstalled: true,
+        installed: false,
+        commitCount: 0,
+        latest: null,
+      })
+    }
+    return ok({
+      enabled: true,
+      gitInstalled: true,
+      installed: true,
+      repoPath: null,
+      commitCount: 2,
+      dirtyFiles: 0,
+      latest: MOCK_COMMITS[0],
+    })
+  }),
+
+  http.get(`${BASE}/version/commits`, async () => {
+    await delay(150)
+    return ok({ commits: MOCK_COMMITS, count: MOCK_COMMITS.length })
+  }),
+
+  http.get(`${BASE}/version/commit`, async ({ request }) => {
+    await delay(150)
+    const url = new URL(request.url)
+    const hash = url.searchParams.get('hash') || ''
+    const files = MOCK_FILES[hash] || []
+    return ok({ hash, files, fileCount: files.length })
+  }),
+
+  http.get(`${BASE}/version/file-diff`, async ({ request }) => {
+    await delay(150)
+    const url = new URL(request.url)
+    const hash = url.searchParams.get('hash') || ''
+    const p = url.searchParams.get('path') || ''
+    const diff = (MOCK_FILES[hash] || []).find((f) => f.path === p)
+    if (!diff) return fail('该快照里没有这个文件', 404)
+    return ok({
+      path: p,
+      status: diff.status,
+      before: MOCK_DIFF_BEFORE[p] ?? '',
+      after: MOCK_DIFF_AFTER[p] ?? '',
+      beforeEmpty: diff.status === 'A',
+      afterEmpty: diff.status === 'D',
+      binary: false,
+      truncated: false,
+      limit: 400000,
     })
   }),
 

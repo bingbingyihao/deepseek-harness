@@ -143,6 +143,27 @@ export const api = {
     `${BASE}/files/export?root=${encodeURIComponent(root)}` +
     `${dir ? `&dir=${encodeURIComponent(dir)}` : ''}&excludeNoise=${excludeNoise ? 'true' : 'false'}`,
 
+  // ---- 对话版本管理（只读）：每轮对话结束后由后端自动打的本地 git 快照 ----
+  // 状态：是否启用 / git 是否已安装 / 该工作区快照数量与最近一次
+  getVersionStatus: (workspacePath) =>
+    request(`/version/status?workspacePath=${encodeURIComponent(workspacePath)}`),
+  // 快照列表（新的在前）
+  getVersionCommits: (workspacePath, limit = 0) =>
+    request(
+      `/version/commits?workspacePath=${encodeURIComponent(workspacePath)}&limit=${encodeURIComponent(limit)}`
+    ),
+  // 单个快照的变更文件清单
+  getVersionCommit: (workspacePath, hash) =>
+    request(
+      `/version/commit?workspacePath=${encodeURIComponent(workspacePath)}&hash=${encodeURIComponent(hash)}`
+    ),
+  // 某个快照里单文件的「前后全文内容」（前端用 diff 组件展示整体变化）
+  getVersionFileDiff: (workspacePath, hash, path) =>
+    request(
+      `/version/file-diff?workspacePath=${encodeURIComponent(workspacePath)}` +
+        `&hash=${encodeURIComponent(hash)}&path=${encodeURIComponent(path)}`
+    ),
+
   // ---- 设置-模型提供商 ----
   getProviders: () => request('/settings/providers'),
   getProviderPresets: () => request('/settings/providers/presets'),
