@@ -59,10 +59,22 @@ public class VersionControlProperties {
     /**
      * 单次快照允许的最大变更文件数。
      *
-     * <p>不是安全上限而是「别把一次对话变成几万个文件的全量提交」的兜底：
-     * 超过时放弃本次快照并记日志，用户仍可手动触发。0 或负数表示不限制。
+     * <p>它不是安全上限，而是防止「一次对话把几万个文件塞进历史」的兜底：未排除的大型目录
+     * （用户自定义规则改错、或项目里有本配置还没覆盖的产物目录）一旦入库，既会把历史撑大，
+     * 也会让「本轮改了什么」淹没在无关文件里。
+     *
+     * <p>超过上限时<b>不再放弃本次快照</b>，而是降级为「只保留最可能是源码的文件，其余跳过」
+     * （见 {@link #degradeOnMaxFiles}）：放弃快照会让用户完全看不到这一轮的改动，
+     * 降级至少留下了最有价值的那部分。0 或负数表示不限制。
      */
     private int maxFiles = 2000;
+
+    /**
+     * 变更文件数超过 {@link #maxFiles} 时，是否降级（true，默认）还是直接放弃本次快照（false）。
+     *
+     * <p>默认降级：宁可给一个「部分快照 + 明确警告」，也不要让这一轮在版本历史里彻底消失。
+     */
+    private boolean degradeOnMaxFiles = true;
 
     /**
      * 单个文件的大小上限（字节）。
@@ -74,27 +86,70 @@ public class VersionControlProperties {
     private long maxFileBytes = 5L * 1024 * 1024;
 
     /**
-     * 写入仓库 {@code info/exclude} 的排除模式（glob，相对工作区根目录）。
+     * 写入仓库 {@code info/exclude} 的排除模式（glob，相对工作区根目录；每行一条）。
      *
-     * <p>刻意排除依赖与构建产物：它们数量巨大、每轮都在变，一旦进版本库，
-     * 「本轮对话改了什么」就会被淹没在几万个无关文件里。
+     * <p>为什么必须排除：这些目录数量巨大（node_modules 动辄几万个文件）、每轮都在变，
+     * 一旦进版本库，既会迅速撑大仓库体积，也会让「本轮对话改了什么」淹没在几万个无关文件里。
+     *
+     * <p>写法说明：目录用 {@code 名字/} 表示匹配任意层级——git 的 exclude 与 .gitignore 同规则，
+     * 不含斜杠的名字匹配任意深度，因此 {@code node_modules/} 对 {@code frontend/node_modules} 同样生效。
+     *
+     * <p>扩充时请保持按语言/工具分组的注释，便于用户按需增删。
      */
     private List<String> excludes = List.of(
+            // ---- JS / TS 生态 ----
             "node_modules/",
-            "target/",
+            "bower_components/",
+            ".pnpm-store/",
+            ".yarn/cache/",
+            ".yarn/unplugged/",
+            ".next/",
+            ".nuxt/",
+            ".svelte-kit/",
+            ".angular/",
+            ".turbo/",
+            ".parcel-cache/",
+            ".cache/",
             "dist/",
             "build/",
             "out/",
+            // ---- Java / Kotlin ----
+            "target/",
+            ".gradle/",
+            ".m2/",
+            "bin/",
+            "obj/",
+            "*.class",
+            // ---- Python ----
             "__pycache__/",
             ".venv/",
             "venv/",
-            ".gradle/",
+            ".tox/",
+            ".mypy_cache/",
+            ".ruff_cache/",
+            ".pytest_cache/",
+            "htmlcov/",
+            "coverage/",
+            "*.egg-info/",
+            // ---- Go / Rust / PHP / Ruby ----
+            "vendor/",
+            "_build/",
+            "deps/",
+            "elm-stuff/",
+            ".bundle/",
+            // ---- Apple / Terraform 等重型产物目录 ----
+            "Pods/",
+            "DerivedData/",
+            ".terraform/",
+            // ---- 编辑器与 IDE ----
             ".idea/",
             ".vscode/",
-            "coverage/",
-            ".pytest_cache/",
-            ".next/",
-            ".nuxt/",
+            ".history/",
+            // ---- 日志与临时文件 ----
+            "logs/",
+            "tmp/",
+            "*.log",
+            // ---- 系统垃圾 ----
             ".DS_Store",
             "Thumbs.db");
 

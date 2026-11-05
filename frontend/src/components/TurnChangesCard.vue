@@ -39,6 +39,20 @@ const summary = computed(() => {
   return parts.join(' ')
 })
 
+/**
+ * 本轮是否有文件被跳过（超大文件 / 变更过多时的降级裁剪）。
+ *
+ * <p>必须明确提示：否则用户会以为「本轮真的只改了这么多」，而实际差异被略过了。
+ */
+const skipped = computed(() => Number(props.commit?.skipped) || 0)
+
+/** 跳过原因的提示文案（区分超大与过多两种情况太细，这里统一提示并指向版本历史）。 */
+const skippedHint = computed(() =>
+  skipped.value
+    ? `另有 ${skipped.value} 个文件未记录（内容过大或本轮改动过多，已按源码优先裁剪）`
+    : ''
+)
+
 /** 文件状态字母 → 展示用文案与配色类名（与版本历史弹窗保持一致）。 */
 function statusLabel(code) {
   if (code === 'A') return '新增'
@@ -108,6 +122,12 @@ function openHistory(path = '') {
         <AppIcon name="arrow-right" :size="12" />
       </button>
     </div>
+
+    <!-- 降级提示：本轮有一部分文件没进快照，必须在收起状态下也可见 -->
+    <p v-if="skippedHint" class="vc-turn-warn">
+      <AppIcon name="shield" :size="12" />
+      <span>{{ skippedHint }}</span>
+    </p>
 
     <div v-if="expanded" class="vc-turn-files">
       <div v-if="loading" class="vc-turn-hint">读取变更文件…</div>
@@ -194,6 +214,18 @@ function openHistory(path = '') {
 
 .vc-turn-open:hover {
   background: var(--dsw-accent-soft);
+}
+
+/* 降级警告：琥珀色，弱化但不至于看不见 */
+.vc-turn-warn {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  margin: 0;
+  padding: 0 10px 6px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--dsw-amber);
 }
 
 .vc-turn-files {

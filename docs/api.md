@@ -664,6 +664,10 @@ X-Export-Bytes: 2941337
 | `gitInstalled` | 本机是否检测到可用 git（未安装时前端提示先安装 git） |
 | `installed` | 该工作区是否已有快照仓库（**该接口不会创建仓库**） |
 | `dirtyFiles` | 尚未进入快照的改动文件数（用户手动改过、或上一轮异常未提交） |
+| `repoBytes` | 版本仓库（`.git` 目录）当前占用字节数，前端显示为「12.3 MB」并提供清理入口 |
+
+> `repoBytes` 存在的意义：排除规则只对**之后新加入**的文件生效，历史遗留的依赖/构建产物
+> 只能靠 `gc` 回收。把体积摆出来，用户才能判断「是否需要清理一次」。
 
 #### 快照列表
 
@@ -674,6 +678,27 @@ X-Export-Bytes: 2941337
 ```
 
 新的在前；`limit` 缺省（0）取配置默认值，且不超过 `harness.version-control.max-commits`（默认 200）。
+
+每条快照还带两个「完整性」字段：
+
+| 字段 | 说明 |
+| --- | --- |
+| `fileCount` | 本次快照实际记录的文件数（取自提交尾注 `Files:`） |
+| `skipped` | 因**超大**或**变更过多降级**而未记录的文件数；`null`/缺省表示未跳过 |
+
+`skipped > 0` 时前端会在聊天区明确提示「另有 N 个文件未记录」——
+否则用户会以为本轮真的只改了这么多，而实际差异被略过了。
+
+#### 超大文件与超限降级（行为说明）
+
+| 情况 | 行为 |
+| --- | --- |
+| 单个文件超过 `max-file-bytes`（默认 5MB） | **只剔除该文件**，其余照常提交，计入 `skipped` |
+| 变更文件数超过 `max-files`（默认 2000） | **降级**：按「源码 > 配置 > 其他 > 二进制」排序，只保留前 `max-files` 个，其余计入 `skipped` 并记 warn 日志 |
+| 同上但 `degrade-on-max-files=false` | 沿用旧行为：撤销暂存、放弃本次快照 |
+
+降级而不是放弃的理由：放弃会让这一轮在版本历史里彻底消失，用户完全看不到改动；
+降级至少留下了最有价值的那部分，并明确告知还有多少没记录。
 
 #### 单个快照的变更文件
 
@@ -776,6 +801,45 @@ X-Export-Bytes: 2941337
 > 实现注意：v-code-diff 内置的 highlight.js 只注册了 9 种语言
 > （xml/javascript/json/yaml/plaintext/python/java/bash/sql），传入未注册的语言它会**抛异常**
 > 并让整个弹窗白屏。因此前端做了「后缀 → 语言」的白名单映射，未知后缀一律退回 `plaintext`。
+#### 回收仓库空间
+
+`POST /api/v1/version/gc?workspacePath=D:/code/my-project`
+
+```json
+{ "beforeBytes": 52428800, "afterBytes": 1048576, "freedBytes": 51380224, "commitCount": 12 }
+```
+
+这是本组接口里**唯一有副作用**的一个：
+
+- 执行 `git reflog expire --expire=now --all` + `git gc --prune=now`，回收**不再被任何快照引用**的对象；
+- **不删除任何快照**，不触碰工作区，也不影响用户项目自己的 git 仓库；
+- 被回收的中间对象无法再找回（git gc 的固有行为），因此必须用户显式点击，绝不自动执行；
+- 已被快照引用的对象**不会**被回收（`freedBytes` 可能为 0），这是正确行为而非 bug；
+- 仓库正在提交快照时返回 409，稍后重试即可。
+
+#### 依赖目录排除规则（`harness.version-control.excludes`）
+
+写入仓库的 `info/exclude`（不是工作区的 `.gitignore`，因此不会往用户项目里多出文件）。
+git 的 exclude 与 `.gitignore` 同规则：不含斜杠的名字匹配**任意层级**，
+所以 `node_modules/` 对 `frontend/node_modules` 同样生效。
+
+默认已覆盖各语言常见目录：`node_modules/`、`bower_components/`、`.pnpm-store/`、
+`.yarn/cache/`、`target/`、`.gradle/`、`.m2/`、`bin/`、`obj/`、`__pycache__/`、`.venv/`、
+`venv/`、`.tox/`、`.mypy_cache/`、`.ruff_cache/`、`.pytest_cache/`、`htmlcov/`、`coverage/`、
+`vendor/`、`_build/`、`deps/`、`elm-stuff/`、`.bundle/`、`Pods/`、`DerivedData/`、
+`.terraform/`、`dist/`、`build/`、`out/`、`.next/`、`.nuxt/`、`.svelte-kit/`、`.angular/`、
+`.turbo/`、`.parcel-cache/`、`.cache/`、`.idea/`、`.vscode/`、`.history/`、`logs/`、`tmp/`、
+`*.log`、`*.class`、`*.egg-info/`、`.DS_Store`、`Thumbs.db` 等。
+
+**两个容易误解的点**：
+
+1. **被排除的文件不计入 `max-files`**。它们根本不进暂存区，因此不会把「变更文件数」顶爆；
+2. **规则收紧后会自动停止跟踪历史遗留文件**。每次快照前会执行
+   `git ls-files --cached --ignored --exclude-standard`，把「已被跟踪但命中排除规则」的文件
+   `rm --cached` 摘出索引（**只改索引，不删磁盘文件**）。这些「伪删除」不会出现在
+   「本轮改了什么」里，但会记录在提交尾注 `Untracked:` 中备查。
+   已被旧提交引用的对象仍需 `gc` 才能回收。
+
 ### 附件（S3 兼容对象存储）
 
 - `POST /api/v1/attachments` —— multipart 上传附件，返回 `{ name, key, url, publicUrl, size, contentType }`

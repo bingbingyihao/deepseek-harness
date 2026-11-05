@@ -216,6 +216,12 @@ export const handlers = [
     return ok({ commits, count: commits.length })
   }),
 
+  // 清理空间（mock 下没有真实仓库，返回 0 释放量即可让 UI 走通）
+  http.post(`${BASE}/version/gc`, async () => {
+    await delay(300)
+    return ok({ beforeBytes: 0, afterBytes: 0, freedBytes: 0, commitCount: MOCK_COMMITS.length })
+  }),
+
   http.get(`${BASE}/version/commit`, async ({ request }) => {
     await delay(150)
     const url = new URL(request.url)

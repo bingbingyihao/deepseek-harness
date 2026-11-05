@@ -168,6 +168,10 @@ export const api = {
         `&hash=${encodeURIComponent(hash)}&path=${encodeURIComponent(path)}` +
         (base ? `&base=${encodeURIComponent(base)}` : '')
     ),
+  // 回收版本仓库空间（reflog expire + gc）：排除规则只对新文件生效，
+  // 历史遗留的依赖/构建产物只能靠它回收。返回 { beforeBytes, afterBytes, freedBytes, commitCount }
+  gcVersion: (workspacePath) =>
+    request(`/version/gc?workspacePath=${encodeURIComponent(workspacePath)}`, { method: 'POST' }),
   // 某个会话产生过的对话快照（已排除基线）：每条带 fileCount / messageId，
   // 聊天区域据此在每轮回复下显示「本轮改动 N 个文件」，无需逐条再查文件清单
   getSessionCommits: (workspacePath, sessionId, limit = 0) =>

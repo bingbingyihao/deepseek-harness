@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Map;
 import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -105,5 +106,23 @@ public class VersionController {
             @RequestParam String path,
             @RequestParam(required = false) String base) {
         return ApiResult.ok(versionControlService.fileDiff(workspacePath, hash, path, base));
+    }
+
+    /**
+     * 回收版本仓库的磁盘空间（{@code reflog expire} + {@code gc --prune=now}）。
+     *
+     * <p>这是本组接口里<b>唯一有副作用</b>的一个，因此刻意与其它只读接口区分开：
+     *
+     * <ul>
+     *   <li>回收的是本地快照仓库里的不可达对象，<b>不触碰工作区</b>，也不影响用户自己的 git 仓库；
+     *   <li>代价是被清掉的历史快照无法再通过 reflog 找回，所以必须由用户显式点击触发，绝不自动执行；
+     *   <li>存在的意义：排除规则只对「新文件」生效，历史遗留的依赖/构建产物只能靠 gc 回收。
+     * </ul>
+     *
+     * @return { beforeBytes, afterBytes, freedBytes, commitCount }
+     */
+    @PostMapping("/gc")
+    public ApiResult<Map<String, Object>> gc(@RequestParam String workspacePath) {
+        return ApiResult.ok(versionControlService.gc(workspacePath));
     }
 }

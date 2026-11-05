@@ -10,8 +10,17 @@
 //   · CodeDiff 用异步组件懒加载：只有真正打开这个弹窗时才会下载它的代码。
 import { ref, computed, watch, onBeforeUnmount, defineAsyncComponent } from 'vue'
 import AppIcon from './AppIcon.vue'
+import ChangeFileTreeNode from './ChangeFileTreeNode.vue'
 import { api } from '../api/index.js'
 import { getTheme } from '../utils/theme.js'
+import { showMessage } from '../utils/message.js'
+import { confirmDialog } from '../utils/modal.js'
+import {
+  buildFileTree,
+  defaultExpandedPaths,
+  allDirPaths,
+  ancestorDirsOf,
+} from '../utils/fileTree.js'
 
 // v-code-diff 自带 46KB 样式（明/暗两套主题 + GitHub 配色），延迟到打开弹窗时才加载，
 // 不影响对话首屏；它内部已自动注入样式，无需再额外 import CSS。
@@ -293,6 +302,7 @@ async function selectCommit(hash, preferPath = '', resetBase = true) {
     const detail = await api.getVersionCommit(props.workspacePath, hash, baseParam.value)
     if (seq !== fileSeq) return
     files.value = detail?.files || []
+    rebuildTree()
     filesLoading.value = false
     // 指定的文件若不在本次变更清单里（例如换了基线之后），退回第一个文件
     const wanted = preferPath && files.value.some((f) => f.path === preferPath) ? preferPath : ''
@@ -309,9 +319,135 @@ async function selectCommit(hash, preferPath = '', resetBase = true) {
 
 let fileSeq = 0
 
+// ---------- 仓库体积与空间清理 ----------
+//
+// 为什么需要：排除规则只对「之后新加入」的文件生效。若某个依赖/构建目录在规则收紧前
+// 就已入库，它作为历史对象会一直占着磁盘（实测：即使把文件删掉再提交，对象库也不会变小）。
+// 只有 gc 能真正回收，因此这里给出体积并提供一个显式的清理入口，而不是偷偷自动清。
+
+/** 正在清理（防止连点重复执行 gc）。 */
+const gcBusy = ref(false)
+
+/** 把字节数格式化成易读的 MB/KB。 */
+function formatBytes(bytes) {
+  const n = Number(bytes) || 0
+  if (n <= 0) return '0 B'
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`
+  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`
+  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`
+}
+
+/**
+ * 清理版本仓库空间。
+ *
+ * <p>清理的只是「不再被任何快照引用」的旧对象，不会删掉快照本身、不碰工作区，
+ * 也不影响用户项目自己的 git 仓库。之所以要用户确认：清理后那些被回收的中间对象
+ * 无法再通过 reflog 找回（这是 git gc 的固有行为）。
+ */
+async function onGc() {
+  if (gcBusy.value || !props.workspacePath) return
+  const ok = await confirmDialog({
+    title: '清理版本仓库空间',
+    message:
+      '将回收不再被任何快照引用的旧对象（如曾经入库、现已排除的依赖目录）。\n\n' +
+      '· 不会删除任何快照，也不改动你的工作区；\n' +
+      '· 被回收的中间对象无法再找回（git gc 的固有行为）。\n\n' +
+      `当前占用约 ${formatBytes(status.value?.repoBytes)}，是否继续？`,
+    confirmText: '开始清理',
+  })
+  if (!ok) return
+  gcBusy.value = true
+  try {
+    const res = await api.gcVersion(props.workspacePath)
+    const freed = Number(res?.freedBytes) || 0
+    // 清理后重新拉状态，让体积显示立即更新
+    await loadAll()
+    showMessage(
+      freed > 0
+        ? `已释放 ${formatBytes(freed)}，当前占用 ${formatBytes(res?.afterBytes)}`
+        : '没有可回收的空间（快照仍引用着这些对象）'
+    )
+  } catch (e) {
+    showMessage(`清理失败：${e?.message || '未知错误'}`, 'error')
+  } finally {
+    gcBusy.value = false
+  }
+}
+
+// ---------- 变更文件树 ----------
+//
+// 平铺列表在「改了多个目录」时很难读：一长串路径既看不出模块归属，也会把
+// 真正的重点（哪个目录改得最多）淹没掉。这里改成树形，并支持逐个/全部展开折叠。
+
+/** 由 files 构建出的树（切换快照或对比基线时重建）。 */
+const tree = ref([])
+/** 树的统计信息：文件数、目录数（用于顶部的「N 个文件 · M 个目录」）。 */
+const treeStats = ref({ fileCount: 0, dirCount: 0, additions: 0, deletions: 0 })
+/** 当前展开的目录路径集合（Set；用 ref 包住，替换整个 Set 以触发更新）。 */
+const expandedDirs = ref(new Set())
+
+// 重新建树：files 变化后调用
+function rebuildTree() {
+  const built = buildFileTree(files.value)
+  tree.value = built.tree
+  treeStats.value = {
+    fileCount: built.fileCount,
+    dirCount: built.dirCount,
+    additions: built.additions,
+    deletions: built.deletions,
+  }
+  expandedDirs.value = defaultExpandedPaths(built.tree)
+}
+
+/** 是否已全部展开（用于把按钮文案在「全部展开/全部折叠」之间切换）。 */
+const allExpanded = computed(() => {
+  const all = allDirPaths(tree.value)
+  return all.length > 0 && all.every((p) => expandedDirs.value.has(p))
+})
+
+/**
+ * 展开/折叠某个目录。
+ *
+ * <p>替换整个 Set 而不是 mutate：Vue 对 Set 的变更不保证触发更新，
+ * 换成新实例最稳（目录数量不多，重建成本可忽略）。
+ */
+function toggleDir(path) {
+  const next = new Set(expandedDirs.value)
+  if (next.has(path)) next.delete(path)
+  else next.add(path)
+  expandedDirs.value = next
+}
+
+/** 全部展开 / 全部折叠。 */
+function toggleAllDirs() {
+  expandedDirs.value = allExpanded.value ? new Set() : new Set(allDirPaths(tree.value))
+}
+
+/**
+ * 打开某个文件时，自动展开它所在的沿途目录。
+ *
+ * <p>为什么需要：默认展开策略在文件很多时只展开第一层，
+ * 若选中的文件藏在深层目录里，diff 区已经切过去了、树里却看不到高亮的那一行。
+ */
+function revealFile(path) {
+  const dirs = ancestorDirsOf(tree.value, path)
+  if (!dirs.length) return
+  const next = new Set(expandedDirs.value)
+  let changed = false
+  for (const d of dirs) {
+    if (!next.has(d)) {
+      next.add(d)
+      changed = true
+    }
+  }
+  if (changed) expandedDirs.value = next
+}
+
 /** 选中一个文件：拉取前后全文，交给 CodeDiff 渲染。 */
 async function selectFile(path) {
   activePath.value = path
+  revealFile(path)
   const seq = ++diffSeq
   diffLoading.value = true
   diffError.value = ''
@@ -394,6 +530,27 @@ watch(
               >
             </span>
             <div class="vc-header-actions">
+              <!-- 仓库占用：排除规则只管新文件，历史遗留对象要靠 gc 回收，所以把体积摆出来 -->
+              <span
+                v-if="status?.repoBytes"
+                class="vc-size"
+                title="版本仓库当前占用（含历史遗留对象）。若明显偏大，可点右侧清理按钮回收。"
+              >
+                {{ formatBytes(status.repoBytes) }}
+              </span>
+              <button
+                v-if="status?.repoBytes"
+                class="vc-icon-btn"
+                :disabled="gcBusy"
+                title="清理历史遗留对象，回收磁盘空间（不会删除快照，也不改动工作区）"
+                @click="onGc"
+              >
+                <AppIcon
+                  :name="gcBusy ? 'refresh' : 'trash'"
+                  :size="15"
+                  :class="{ 'vc-spin': gcBusy }"
+                />
+              </button>
               <button class="vc-icon-btn" title="刷新" @click="loadAll">
                 <AppIcon name="refresh" :size="15" />
               </button>
@@ -511,24 +668,35 @@ watch(
                 }}
               </div>
               <template v-else>
-                <div class="vc-files">
+                <!--
+                  文件列表：树形目录结构（与文件编辑器同一套视觉与交互）。
+                  跨多个目录的改动在平铺列表里会变成一长串看不出归属的路径，
+                  树形后能直接看出「改了哪个模块」，折叠时也能看到该目录的规模。
+                -->
+                <div class="vc-tree-bar">
+                  <span class="vc-tree-summary">
+                    {{ treeStats.fileCount }} 个文件 · {{ treeStats.dirCount }} 个目录
+                  </span>
                   <button
-                    v-for="f in files"
-                    :key="f.path"
-                    class="vc-file"
-                    :class="{ active: f.path === activePath }"
-                    :title="f.path"
-                    @click="selectFile(f.path)"
+                    class="vc-tree-btn"
+                    :title="allExpanded ? '全部折叠' : '全部展开'"
+                    @click="toggleAllDirs"
                   >
-                    <span class="vc-file-status" :class="statusClass(f.status)">
-                      {{ statusLabel(f.status) }}
-                    </span>
-                    <span class="vc-file-path">{{ shortPath(f.path) }}</span>
-                    <span class="vc-file-stat">
-                      <em v-if="f.additions" class="vc-add">+{{ f.additions }}</em>
-                      <em v-if="f.deletions" class="vc-del">-{{ f.deletions }}</em>
-                    </span>
+                    <AppIcon :name="allExpanded ? 'chevrons-up' : 'chevron-down'" :size="12" />
+                    {{ allExpanded ? '全部折叠' : '全部展开' }}
                   </button>
+                </div>
+                <div class="vc-tree">
+                  <ChangeFileTreeNode
+                    v-for="node in tree"
+                    :key="node.path"
+                    :node="node"
+                    :depth="0"
+                    :active-path="activePath"
+                    :expanded="expandedDirs"
+                    @select-file="selectFile"
+                    @toggle-dir="toggleDir"
+                  />
                 </div>
 
                 <div class="vc-diff-toolbar">
@@ -661,6 +829,31 @@ watch(
 .vc-icon-btn:hover {
   background: var(--dsw-bg-hover);
   color: var(--dsw-text-1);
+}
+
+/* 仓库占用：低调的等宽小字，不抢视觉重点 */
+.vc-size {
+  margin-right: 2px;
+  padding: 0 6px;
+  border-radius: var(--dsw-radius-pill);
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-3);
+  font-family: var(--dsw-font-mono);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.vc-spin {
+  animation: vc-rotate 0.9s linear infinite;
+}
+
+@keyframes vc-rotate {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .vc-root {
@@ -874,87 +1067,48 @@ watch(
   background: var(--dsw-bg-surface);
 }
 
-.vc-files {
+/* ===== 变更文件树 ===== */
+.vc-tree-bar {
   display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  padding: 10px 12px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 12px;
   border-bottom: 1px solid var(--dsw-border);
-  max-height: 132px;
-  overflow-y: auto;
+  font-size: 11.5px;
+  color: var(--dsw-text-3);
 }
 
-.vc-file {
+.vc-tree-summary {
+  white-space: nowrap;
+}
+
+.vc-tree-btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  max-width: 100%;
-  padding: 4px 9px;
-  border: 1px solid var(--dsw-border-strong);
+  gap: 4px;
+  flex-shrink: 0;
+  padding: 2px 8px;
   border-radius: var(--dsw-radius-pill);
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--dsw-text-2);
-  transition: all 0.13s;
+  transition:
+    background 0.13s,
+    color 0.13s;
 }
 
-.vc-file:hover {
+.vc-tree-btn:hover {
   background: var(--dsw-bg-hover);
   color: var(--dsw-text-1);
 }
 
-.vc-file.active {
-  border-color: var(--dsw-accent);
-  color: var(--dsw-accent-hover);
-  background: var(--dsw-accent-softer);
-}
-
-.vc-file-status {
-  font-size: 10.5px;
-  padding: 0 4px;
-  border-radius: 4px;
-  flex-shrink: 0;
-}
-
-.vc-file-status.is-add {
-  color: var(--dsw-green);
-  background: var(--dsw-green-soft);
-}
-
-.vc-file-status.is-del {
-  color: var(--dsw-red);
-  background: var(--dsw-red-soft);
-}
-
-.vc-file-status.is-mod {
-  color: var(--dsw-amber);
-  background: var(--dsw-amber-soft);
-}
-
-.vc-file-path {
-  max-width: 260px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-family: var(--dsw-font-mono);
-  font-size: 11.5px;
-}
-
-.vc-file-stat {
-  display: inline-flex;
-  gap: 5px;
-  flex-shrink: 0;
-  font-size: 11px;
-  font-style: normal;
-}
-
-.vc-add {
-  color: var(--dsw-green);
-  font-style: normal;
-}
-
-.vc-del {
-  color: var(--dsw-red);
-  font-style: normal;
+/* 树本体：高度受限并自滚动，长清单不会把 diff 区挤没 */
+.vc-tree {
+  padding: 4px 0 6px;
+  border-bottom: 1px solid var(--dsw-border);
+  max-height: 220px;
+  overflow: auto;
+  background: var(--dsw-bg-surface);
 }
 
 .vc-diff-toolbar {
@@ -1171,12 +1325,9 @@ watch(
     border: 1px solid var(--dsw-border-strong);
   }
 
-  .vc-file {
-    min-height: 34px;
-  }
-
-  .vc-file-path {
-    max-width: 150px;
+  /* 移动端：树高度放宽一点（窄屏上下空间本来就紧，diff 区相应压缩） */
+  .vc-tree {
+    max-height: 180px;
   }
 
   .vc-footer {

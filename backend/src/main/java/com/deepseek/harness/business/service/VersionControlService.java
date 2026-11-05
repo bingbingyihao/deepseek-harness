@@ -16,10 +16,12 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -81,6 +83,24 @@ public class VersionControlService {
      * 而不是笼统挂在会话顶部。只靠 sessionId 无法区分同一会话里的多轮。
      */
     private static final String TRAILER_MESSAGE = "Message-Id:";
+
+    /**
+     * 提交信息里记录「本次降级跳过了几个文件」的尾注键名。
+     *
+     * <p>变更规模超过 {@code max-files} 时不再放弃快照，而是只提交一部分文件；
+     * 跳过的数量写在这里，前端据此提示「本轮改动过多，已只记录 N 个文件」，
+     * 让用户知道看到的不是全部，而不是以为改动真的只有这么点。
+     */
+    private static final String TRAILER_SKIPPED = "Skipped:";
+
+    /**
+     * 提交信息里记录「本次同时从索引里摘掉了几个已入库的排除文件」的尾注键名。
+     *
+     * <p>背景：{@code rm --cached} 在 git 看来是一次「删除」，会以 D 状态混进本次提交，
+     * 让「本轮改了什么」凭空多出几十上百条与对话无关的删除记录。这里把数量单独记下来，
+     * 文件清单接口再把这些「伪删除」剔除掉（见 {@link #commitDetail}）。
+     */
+    private static final String TRAILER_UNTRACKED = "Untracked:";
 
     private static final String SUBJECT_BASELINE = "初始快照（对话前基线）";
 
@@ -236,7 +256,89 @@ public class VersionControlService {
         out.put("latest", latest.isEmpty() ? null : latest.get(0));
         // 工作区当前是否还有未入快照的改动（用户手动改过、或上一轮异常未提交）
         out.put("dirtyFiles", dirtyCount(workspace));
+        // 仓库实际占用：排除规则只对「新文件」生效，历史遗留的大对象只能靠 gc 回收，
+        // 因此把体积暴露出来，让用户能判断「是否需要清理一次」
+        out.put("repoBytes", repoBytes(repo));
         return out;
+    }
+
+    /**
+     * 仓库体积（字节）：统计 {@code .git} 目录下全部文件大小。
+     *
+     * <p>只读，失败返回 0：体积只是展示信息，读不到不该让整个状态接口失败。
+     */
+    private long repoBytes(Path repo) {
+        return dirBytes(gitDir(repo));
+    }
+
+    /** 目录下全部普通文件的总字节数（目录不存在返回 0，读失败按 0 计）。 */
+    private long dirBytes(Path dir) {
+        if (dir == null || !Files.isDirectory(dir)) {
+            return 0;
+        }
+        try (var walk = Files.walk(dir)) {
+            return walk.filter(Files::isRegularFile)
+                    .mapToLong(p -> {
+                        try {
+                            return Files.size(p);
+                        } catch (IOException e) {
+                            return 0L;
+                        }
+                    })
+                    .sum();
+        } catch (IOException | RuntimeException e) {
+            return 0;
+        }
+    }
+
+    /**
+     * 回收仓库空间：先让 reflog 过期，再 {@code gc --prune=now} 清掉不可达对象。
+     *
+     * <p><b>为什么需要它</b>：排除规则（{@code info/exclude}）只影响「之后新加入」的文件。
+     * 若某个依赖/构建目录在规则收紧前就已入库，它作为历史对象会一直占着磁盘——
+     * 实测：即使把文件删掉再提交，对象库体积也不会下降。只有 gc 能真正回收。
+     *
+     * <p>安全性：这是纯本地快照仓库的操作，不触碰工作区与用户自己的 git 仓库。
+     * 代价是被回收的历史快照无法再通过 reflog 找回，因此由用户显式点击触发，不自动执行。
+     *
+     * @return { beforeBytes, afterBytes, freedBytes, commitCount }
+     */
+    public Map<String, Object> gc(String workspacePath) {
+        Path workspace = requireWorkspaceQuietly(workspacePath);
+        if (workspace == null) {
+            throw new BizException(404, "工作区目录不存在或不可访问");
+        }
+        Path repo = repoRoot(workspace);
+        if (!Files.isDirectory(gitDir(repo))) {
+            throw new BizException(404, "该工作区还没有版本快照");
+        }
+        ReentrantLock lock = lockOf(workspace);
+        if (!lock.tryLock()) {
+            throw new BizException(409, "该仓库正在提交快照，请稍后再试");
+        }
+        try {
+            // 只统计对象库（.git/objects）：reflog/logs 等中间文件在 gc 前后会增减，
+            // 把它们算进去会让「释放了多少」这个数字失真（甚至算出负数被夹成 0）
+            Path objects = gitDir(repo).resolve("objects");
+            long before = dirBytes(objects);
+            // 先让 reflog 过期：否则 reflog 仍引用旧对象，gc 会认为它们可达，等于白清
+            git(workspace, List.of("reflog", "expire", "--expire=now", "--all"));
+            GitResult r = git(workspace, List.of("gc", "--prune=now", "--quiet"));
+            if (!r.ok()) {
+                throw new BizException(500, "清理失败：" + r.text());
+            }
+            long after = dirBytes(objects);
+            long freed = Math.max(before - after, 0);
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("beforeBytes", before);
+            out.put("afterBytes", after);
+            out.put("freedBytes", freed);
+            out.put("commitCount", countCommits(workspace));
+            log.info("版本仓库已清理: {} → {} 字节（释放 {} 字节）: {}", before, after, freed, workspace);
+            return out;
+        } finally {
+            lock.unlock();
+        }
     }
 
     /**
@@ -285,6 +387,9 @@ public class VersionControlService {
             // 这样列表接口不必为每条快照再跑一次 git show——聊天区域的「本轮 N 个文件变更」
             // 提示才能一次请求拿到。旧提交没有该尾注时返回 null，由前端降级处理。
             item.put("fileCount", intTrailer(body, TRAILER_FILES));
+            // 降级跳过的文件数：>0 表示这条快照「不完整」，前端据此提示用户
+            // （否则用户会以为本轮真的只改了这么几个文件）
+            item.put("skipped", intTrailer(body, TRAILER_SKIPPED));
             item.put("message", body.isBlank() ? parts[3] : parts[3] + "\n\n" + body.strip());
             out.add(item);
         }
@@ -406,8 +511,26 @@ public class VersionControlService {
             file.put("binary", stat != null && stat[0] < 0 && stat[1] < 0);
             files.add(file);
         }
+        // 剔除「伪删除」：快照提交时可能顺手把已入库的依赖文件摘出了索引（rm --cached），
+        // 那在 git 看来是一次删除，会以 D 状态混进本次提交，让「本轮改了什么」凭空多出
+        // 几十上百条与对话无关的记录。它们不是本轮对话产生的改动，因此默认不展示。
+        //
+        // 只在「看某一轮改了什么」（未显式指定 base）时剔除：用户显式指定对比基线时
+        // （含 worktree / 另一条快照），D 是真实的差异，必须保留。
+        if (safeBase == null) {
+            // 只对可能被剔除的 D 记录做一次批量 check-ignore（而不是逐个文件起进程，
+            // 大仓库下逐条查询会把一次「打开版本历史」拖到几秒）
+            List<String> deleted = files.stream()
+                    .filter(f -> "D".equals(f.get("status")))
+                    .map(f -> String.valueOf(f.get("path")))
+                    .toList();
+            Set<String> excluded = ignoredUnder(workspace, deleted);
+            if (!excluded.isEmpty()) {
+                files.removeIf(f -> "D".equals(f.get("status")) && excluded.contains(String.valueOf(f.get("path"))));
+            }
+        }
         // 按路径排序：git 的输出顺序不保证稳定，固定顺序便于阅读与对比
-        files.sort(java.util.Comparator.comparing(f -> String.valueOf(f.get("path"))));
+        files.sort(Comparator.comparing(f -> String.valueOf(f.get("path"))));
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("hash", safeHash);
         out.put("base", baseArg);
@@ -524,8 +647,17 @@ public class VersionControlService {
     /**
      * 提交当前工作区状态的快照；无变更时不提交。
      *
-     * <p>流程：{@code add -A} → 检查变更文件数与单文件体积 → {@code commit}。
-     * 变更规模超出配置上限时撤销暂存并放弃本次快照（宁可没有快照，也不要一个几万文件的历史）。
+     * <p>流程：{@code add -A} → 摘掉被排除的历史文件 → 规模体检（超大文件 / 条数降级）→ {@code commit}。
+     *
+     * <p>两个刻意为之的设计：
+     * <ol>
+     *   <li><b>排除目录里的文件不参与任何统计</b>：{@code info/exclude} 只对「尚未被跟踪」的文件生效，
+     *       若某个依赖目录在规则生效前就入过库，它会继续出现在每次 {@code add -A} 的结果里，
+     *       既让变更文件数虚高（轻易顶到 max-files），也让仓库随依赖变动持续膨胀。因此这里把
+     *       「已被跟踪但命中排除规则」的文件从索引里摘掉（{@code rm --cached}，不动磁盘文件）。
+     *   <li><b>超过 max-files 时降级而不是放弃</b>：只保留最可能是源码的文件，跳过数量写进提交信息。
+     *       放弃快照会让用户完全看不到这一轮改了什么；降级至少留住了有价值的那部分。
+     * </ol>
      */
     private boolean commit(Path workspace, String subject, Long sessionId, Long messageId, String kind) {
         ReentrantLock lock = lockOf(workspace);
@@ -534,6 +666,10 @@ public class VersionControlService {
             return false;
         }
         try {
+            // 先把「已被跟踪但命中排除规则」的历史文件摘出索引，再 add：
+            // 顺序不能反——否则刚 add 进来的依赖文件又要被摘一遍，白做一次扫描
+            List<String> untracked = untrackExcluded(workspace);
+
             GitResult add = git(workspace, List.of("add", "-A", "--", "."));
             if (!add.ok()) {
                 log.warn("git add 失败，跳过本次快照: {}", add.text());
@@ -543,12 +679,50 @@ public class VersionControlService {
             if (staged.isEmpty()) {
                 return false;
             }
-            String reject = checkLimits(workspace, staged);
-            if (reject != null) {
-                log.warn("本次快照已放弃（{}）: {}", reject, workspace);
-                resetIndex(workspace);
-                return false;
+
+            // 规模体检 1：超大文件单独剔除（其余文件照常提交，不再因一个二进制包放弃整轮）
+            List<String> oversized = oversizedFiles(workspace, staged);
+            List<String> kept = new ArrayList<>(staged);
+            kept.removeAll(oversized);
+            int skipped = oversized.size();
+
+            // 规模体检 2：条数超限时降级，只保留最可能是源码的文件
+            List<String> degradedOut = List.of();
+            int maxFiles = props.getMaxFiles();
+            if (maxFiles > 0 && kept.size() > maxFiles) {
+                if (!props.isDegradeOnMaxFiles()) {
+                    log.warn(
+                            "本次快照已放弃：变更文件数 {} 超过上限 {}（置 harness.version-control.degrade-on-max-files=true 可改为降级）: {}",
+                            kept.size(),
+                            maxFiles,
+                            workspace);
+                    resetIndex(workspace);
+                    return false;
+                }
+                List<String> ordered = kept.stream().sorted(SOURCE_FIRST).toList();
+                degradedOut = new ArrayList<>(ordered.subList(maxFiles, ordered.size()));
+                kept = new ArrayList<>(ordered.subList(0, maxFiles));
+                skipped += degradedOut.size();
+                log.warn(
+                        "变更文件数 {} 超过上限 {}，已降级为只快照 {} 个最可能是源码的文件（跳过 {} 个）: {}",
+                        ordered.size(),
+                        maxFiles,
+                        kept.size(),
+                        skipped,
+                        workspace);
             }
+
+            // 被剔除的文件（超大 / 降级丢弃）退回未暂存，避免混进本次提交
+            List<String> rejected = new ArrayList<>(oversized);
+            rejected.addAll(degradedOut);
+            if (!rejected.isEmpty()) {
+                unstage(workspace, rejected);
+                staged = stagedFiles(workspace);
+                if (staged.isEmpty()) {
+                    return false;
+                }
+            }
+
             StringBuilder body = new StringBuilder();
             body.append(TRAILER_KIND).append(' ').append(kind).append('\n');
             if (sessionId != null) {
@@ -558,6 +732,15 @@ public class VersionControlService {
                 body.append(TRAILER_MESSAGE).append(' ').append(messageId).append('\n');
             }
             body.append(TRAILER_FILES).append(' ').append(staged.size()).append('\n');
+            if (skipped > 0) {
+                body.append(TRAILER_SKIPPED).append(' ').append(skipped).append('\n');
+            }
+            if (!untracked.isEmpty()) {
+                body.append(TRAILER_UNTRACKED)
+                        .append(' ')
+                        .append(untracked.size())
+                        .append('\n');
+            }
             GitResult commit = git(
                     workspace,
                     List.of(
@@ -580,30 +763,170 @@ public class VersionControlService {
         }
     }
 
-    /** 变更规模体检：文件数、单文件体积超限时返回拒绝原因，正常返回 null。 */
-    private String checkLimits(Path workspace, List<String> staged) {
-        int maxFiles = props.getMaxFiles();
-        if (maxFiles > 0 && staged.size() > maxFiles) {
-            return "变更文件数 " + staged.size() + " 超过上限 " + maxFiles + "（可调 harness.version-control.max-files）";
+    /**
+     * 源码优先级比较器：降级时用它决定「先保留谁」。
+     *
+     * <p>排序依据是<b>后缀</b>而不是路径深度：根目录的 pom.xml 与 src/Foo.java 同样重要，
+     * 而 node_modules 里的 .js 即便路径更浅也不该优先。先按后缀分级，同级别按路径排序，
+     * 保证同样的输入每次得到同样的结果（否则降级会时好时坏，很难排查）。
+     */
+    private static final Comparator<String> SOURCE_FIRST =
+            Comparator.comparingInt(VersionControlService::sourceRank).thenComparing(Comparator.naturalOrder());
+
+    /** 后缀优先级：数值越小越优先保留。 */
+    private static int sourceRank(String path) {
+        String ext = extensionOf(path);
+        if (SOURCE_EXTS.contains(ext)) {
+            return 0;
         }
-        long maxBytes = props.getMaxFileBytes();
-        if (maxBytes > 0) {
-            for (String relative : staged) {
-                try {
-                    Path file = workspace.resolve(relative).normalize();
-                    if (!file.startsWith(workspace) || !Files.isRegularFile(file)) {
-                        continue;
-                    }
-                    if (Files.size(file) > maxBytes) {
-                        return "文件 " + relative + " 超过单文件上限 " + maxBytes
-                                + " 字节（可调 harness.version-control.max-file-bytes）";
-                    }
-                } catch (IOException ignored) {
-                    // 读不到大小就放行：git 自己会处理
+        if (CONFIG_EXTS.contains(ext)) {
+            return 1;
+        }
+        if (BINARY_EXTS.contains(ext)) {
+            return 3;
+        }
+        return 2;
+    }
+
+    /** 取小写后缀（无后缀返回空串）。 */
+    private static String extensionOf(String path) {
+        int dot = path.lastIndexOf('.');
+        int slash = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+        return dot > slash + 1 ? path.substring(dot + 1).toLowerCase(Locale.ROOT) : "";
+    }
+
+    /** 常见源码后缀（降级时最优先保留）。 */
+    private static final Set<String> SOURCE_EXTS = Set.of(
+            "java", "kt", "kts", "scala", "groovy", "js", "jsx", "ts", "tsx", "mjs", "cjs", "vue", "svelte", "py", "go",
+            "rs", "rb", "php", "cs", "fs", "vb", "c", "h", "cc", "cpp", "cxx", "hpp", "hxx", "m", "mm", "swift", "sh",
+            "bash", "zsh", "ps1", "bat", "cmd", "sql", "graphql", "proto", "dart", "lua", "r", "jl", "ex", "exs", "erl",
+            "hs");
+
+    /** 配置/文档类后缀（第二优先）。 */
+    private static final Set<String> CONFIG_EXTS = Set.of(
+            "json",
+            "yaml",
+            "yml",
+            "toml",
+            "ini",
+            "conf",
+            "properties",
+            "env",
+            "xml",
+            "html",
+            "htm",
+            "css",
+            "scss",
+            "sass",
+            "less",
+            "md",
+            "txt",
+            "gradle",
+            "lock");
+
+    /** 明确的二进制/打包产物后缀（降级时最后保留）。 */
+    private static final Set<String> BINARY_EXTS = Set.of(
+            "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "pdf", "zip", "gz", "tgz", "tar", "jar", "war", "class",
+            "exe", "dll", "so", "dylib", "mp3", "mp4", "mov", "avi", "woff", "woff2", "ttf", "otf", "eot");
+
+    /**
+     * 从一批路径中挑出「当前命中排除规则」的那些（用于识别伪删除）。
+     *
+     * <p>用 git 自己判断（{@code check-ignore}）而不是在这里重写 glob 匹配：
+     * 排除规则支持 {@code *}、{@code **}、{@code !} 取反、目录尾斜杠等一整套语义，
+     * 自己实现必然与 git 不一致。
+     *
+     * <p>用 {@code --stdin -z} 一次问完：逐个文件起进程在大仓库下会把一次「打开版本历史」
+     * 拖成几秒，而这条路每次打开都会走。
+     */
+    private Set<String> ignoredUnder(Path workspace, List<String> paths) {
+        if (paths == null || paths.isEmpty()) {
+            return Set.of();
+        }
+        // 命令行长度有上限：分批，每批 200 条
+        Set<String> out = new java.util.HashSet<>();
+        for (int i = 0; i < paths.size(); i += 200) {
+            List<String> batch = paths.subList(i, Math.min(i + 200, paths.size()));
+            GitResult r = gitWithInput(
+                    workspace, List.of("check-ignore", "-z", "--stdin"), String.join("\u0000", batch) + "\u0000");
+            if (!r.ok() || r.text().isEmpty()) {
+                continue;
+            }
+            for (String item : r.text().split("\u0000")) {
+                if (!item.isBlank()) {
+                    out.add(item);
                 }
             }
         }
-        return null;
+        return out;
+    }
+
+    /**
+     * 停止跟踪「已被跟踪但命中排除规则」的文件（历史遗留的依赖/构建产物）。
+     *
+     * <p>用 {@code git ls-files --cached --ignored --exclude-standard} 让 git 自己判断命中：
+     * 排除规则支持 {@code *}、{@code **}、{@code !} 取反、目录尾斜杠等一整套语义，
+     * 自己写匹配必然与 git 不一致（典型表现是「规则看着写了却不生效」）。
+     *
+     * <p>{@code rm --cached} 只改索引：磁盘文件不动，用户项目不受影响。
+     * 历史提交里的旧对象不会因此消失（那需要 gc，见 {@link #gc}），但至少不再继续增长。
+     */
+    private List<String> untrackExcluded(Path workspace) {
+        GitResult tracked = git(workspace, List.of("ls-files", "-z", "--cached", "--ignored", "--exclude-standard"));
+        if (!tracked.ok() || tracked.text().isEmpty()) {
+            return List.of();
+        }
+        List<String> stale = new ArrayList<>();
+        for (String path : tracked.text().split("\u0000")) {
+            if (!path.isBlank()) {
+                stale.add(path);
+            }
+        }
+        if (stale.isEmpty()) {
+            return List.of();
+        }
+        // 分批：命令行长度有上限，几万个文件一次传会把进程参数撑爆
+        for (int i = 0; i < stale.size(); i += 200) {
+            List<String> batch = stale.subList(i, Math.min(i + 200, stale.size()));
+            List<String> args = new ArrayList<>(List.of("rm", "--cached", "--quiet", "--ignore-unmatch", "--"));
+            args.addAll(batch);
+            git(workspace, args);
+        }
+        log.info("已停止跟踪 {} 个命中排除规则的历史文件（依赖/构建产物等）: {}", stale.size(), workspace);
+        return stale;
+    }
+
+    /** 找出超过单文件体积上限的文件（这些单独剔除，其余文件照常提交）。 */
+    private List<String> oversizedFiles(Path workspace, List<String> staged) {
+        long maxBytes = props.getMaxFileBytes();
+        List<String> out = new ArrayList<>();
+        if (maxBytes <= 0) {
+            return out;
+        }
+        for (String relative : staged) {
+            try {
+                Path file = workspace.resolve(relative).normalize();
+                if (!file.startsWith(workspace) || !Files.isRegularFile(file)) {
+                    continue;
+                }
+                if (Files.size(file) > maxBytes) {
+                    out.add(relative);
+                }
+            } catch (IOException ignored) {
+                // 读不到大小就放行：git 自己会处理
+            }
+        }
+        return out;
+    }
+
+    /** 把指定路径退回未暂存状态（不影响磁盘文件）。 */
+    private void unstage(Path workspace, List<String> paths) {
+        for (int i = 0; i < paths.size(); i += 200) {
+            List<String> batch = paths.subList(i, Math.min(i + 200, paths.size()));
+            List<String> args = new ArrayList<>(List.of("reset", "--quiet", "--"));
+            args.addAll(batch);
+            git(workspace, args);
+        }
     }
 
     /** 撤销暂存区（放弃本次快照时用，保证下一次 add 不会带着上次的残留）。 */
@@ -791,7 +1114,21 @@ public class VersionControlService {
         return gitRaw(workspace, repoRoot(workspace), args);
     }
 
+    /**
+     * 同 {@link #git}，但把 {@code input} 写进子进程的标准输入。
+     *
+     * <p>专为 {@code check-ignore --stdin} 这类「一次问一批」的命令准备：
+     * 逐个文件起进程在大仓库下会把一次「打开版本历史」拖成几秒。
+     */
+    private GitResult gitWithInput(Path workspace, List<String> args, String input) {
+        return gitRaw(workspace, repoRoot(workspace), args, input);
+    }
+
     private GitResult gitRaw(Path workspace, Path repo, List<String> args) {
+        return gitRaw(workspace, repo, args, null);
+    }
+
+    private GitResult gitRaw(Path workspace, Path repo, List<String> args, String input) {
         List<String> cmd = new ArrayList<>();
         cmd.add(gitExecutable());
         // 关键：git-dir 与 work-tree 分离，工作区里不会出现 .git
@@ -819,7 +1156,7 @@ public class VersionControlService {
         env.put("LC_ALL", "C.UTF-8");
         env.put("LANG", "C.UTF-8");
         int timeout = props.getTimeoutSeconds() > 0 ? props.getTimeoutSeconds() : 30;
-        return exec(pb, timeout);
+        return exec(pb, timeout, input);
     }
 
     /**
@@ -829,9 +1166,23 @@ public class VersionControlService {
      * （父进程等它退出、它等父进程读管道），表现为「git 卡住直到超时」。
      */
     private GitResult exec(ProcessBuilder pb, int timeoutSeconds) {
+        return exec(pb, timeoutSeconds, null);
+    }
+
+    private GitResult exec(ProcessBuilder pb, int timeoutSeconds, String input) {
         Process process = null;
         try {
             process = pb.start();
+            // 有输入时先把内容写进 stdin 并关闭：不关闭的话 git 会一直等输入，
+            // 命令会挂到超时才返回（表现为「打开版本历史要等 30 秒」）
+            if (input != null) {
+                try (var os = process.getOutputStream()) {
+                    os.write(input.getBytes(StandardCharsets.UTF_8));
+                    os.flush();
+                } catch (IOException ignored) {
+                    // 进程提前退出（如参数不合法）会导致写失败，交给后面的退出码判断
+                }
+            }
             Drain drain = new Drain(process);
             drain.start();
             if (!process.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
