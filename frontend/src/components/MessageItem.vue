@@ -3,6 +3,7 @@ import { ref, computed } from 'vue'
 import AppIcon from './AppIcon.vue'
 import ToolCallCard from './ToolCallCard.vue'
 import ThinkingChunk from './ThinkingChunk.vue'
+import TurnChangesCard from './TurnChangesCard.vue'
 import { renderMarkdown, copyText } from '../utils/markdown.js'
 
 const props = defineProps({
@@ -14,7 +15,15 @@ const props = defineProps({
   anchorIndex: { type: Number, default: 0 },
   // 由右侧导航点击跳转过来时短暂描边一下，帮助在长列表里确认落点
   flash: { type: Boolean, default: false },
+  // 本轮的版本快照概要（可选）：{ hash, shortHash, time, fileCount, additions, deletions }
+  // 由父组件按 messageId 匹配后下发；为空表示这一轮没有文件变更（或版本管理未启用）
+  turnCommit: { type: Object, default: null },
+  // 惰性拉取该快照的变更文件清单（只在用户点开时调用）
+  loadTurnFiles: { type: Function, default: null },
 })
+
+// 打开完整版本历史并定位到本轮快照（由 App 统一管理弹窗）
+const emit = defineEmits(['open-version'])
 
 const copied = ref(false)
 const feedback = ref(null) // 'up' | 'down' | null
@@ -293,11 +302,19 @@ async function onCopyMessage() {
         </div>
       </template>
 
-      <!-- 已停止提示 -->
-      <div v-if="message.stopped" class="stopped-note">
-        <AppIcon name="stop" :size="12" />
-        <span>已停止生成</span>
-      </div>
+      <!--
+        本轮文件变更提示（版本快照）：紧跟在回复正文下方、交付文件之前。
+
+        位置刻意选在「这一轮回复的末尾」而不是会话顶部：用户看完这段回复，自然会想知道
+        「它到底动了哪些文件」，提示就在手边；点「查看变更」可打开完整 diff。
+        只在有快照（turnCommit）且确实有文件变更时渲染，普通问答不会多出任何东西。
+      -->
+      <TurnChangesCard
+        v-if="turnCommit && Number(turnCommit.fileCount) > 0"
+        :commit="turnCommit"
+        :load-files="loadTurnFiles || (() => Promise.resolve([]))"
+        @open="(payload) => emit('open-version', payload)"
+      />
 
       <!-- 交付文件 -->
       <div v-if="message.deliverables?.length" class="deliverables">

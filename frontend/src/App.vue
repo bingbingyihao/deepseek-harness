@@ -92,6 +92,9 @@ const exportOpen = ref(false)
 // 版本历史弹窗（顶栏 history 入口）：查看每轮对话前后的文件变更快照。
 // 同样是纯只读展示，不触碰会话/生成状态，与导出弹窗互不影响。
 const versionOpen = ref(false)
+// 打开弹窗时要定位到的目标：{ hash, path }（由聊天区域的「本轮改动」提示带入）。
+// 为空表示按默认规则选中最新一条快照的第一个文件。
+const versionFocus = ref(null)
 // 会话统计弹窗（顶栏 gauge 入口）：汇总当前会话已落库的各轮 stats；上下文占用由弹窗自行拉取
 const statsOpen = ref(false)
 // 正在创建临时会话（含后端建目录的往返）：只用于防连点重入——每次点击都会新建一个
@@ -597,6 +600,9 @@ async function loadMessages(id) {
     refreshContextNow()
     // 尝试续播该会话的后台生成任务（页面刷新/断线重连场景）
     startResume(id)
+    // 消息就绪后同步该会话的版本快照：让「本轮改动」提示与回复一起出现，
+    // 而不是等用户去点顶栏历史才发现有变更
+    refreshTurnCommits()
   } catch (e) {
     if (seq !== messageLoadSeq || id !== sessionId.value) return
     // 加载失败：清空并复位，避免残留上一会话的消息造成跨会话数据可见
@@ -608,6 +614,114 @@ async function loadMessages(id) {
     // 仅最新一次加载负责收起「加载中」提示，过期请求不得改写
     if (seq === messageLoadSeq) loading.value = false
   }
+}
+
+// ---------- 本轮文件变更：把版本快照按「助手消息 id」挂到对应回复下 ----------
+//
+// 为什么按消息 id 而不是按时间：同一会话可能有多轮、甚至一轮里多条过程行，
+// 只有消息 id 能精确表达「这条回复总共改了哪些文件」。快照提交时后端会把消息 id
+// 写进提交尾注（见 VersionControlService#endTurn），这里据此建立映射。
+//
+// 数据来源是 /version/session-commits：一次请求拿全该会话的快照（含 fileCount），
+// 不需要为每条快照再查一次文件清单——长会话下这点尤其重要。
+
+/** messageId → 快照概要（仅在当前会话内有效，切换会话时整体替换）。 */
+const turnCommits = ref(new Map())
+// 拉取序号：切会话/连续刷新时丢弃过期响应，避免把上一个会话的映射写进来
+let turnCommitsSeq = 0
+
+/**
+ * 拉取当前会话的版本快照并按消息 id 建索引。
+ *
+ * <p>全程静默失败：版本管理是旁路能力，没装 git、仓库未初始化、接口报错都不应
+ * 在对话界面留下任何痕迹（用户仍然可以点顶栏「版本历史」手动查看）。
+ */
+async function refreshTurnCommits() {
+  const sid = sessionId.value
+  const wsPath = currentWorkspace.value?.path || ''
+  if (!sid || !wsPath) {
+    turnCommits.value = new Map()
+    return
+  }
+  const seq = ++turnCommitsSeq
+  try {
+    const data = await api.getSessionCommits(wsPath, sid, 0)
+    if (seq !== turnCommitsSeq || sid !== sessionId.value) return
+    const map = new Map()
+    for (const c of data?.commits || []) {
+      // 只有带 messageId 的快照才能落到具体回复上；旧快照没有该尾注，直接跳过
+      if (c?.messageId == null) continue
+      map.set(String(c.messageId), c)
+    }
+    turnCommits.value = map
+  } catch (e) {
+    if (seq === turnCommitsSeq) turnCommits.value = new Map()
+    console.warn('getSessionCommits failed:', e)
+  }
+}
+
+// 轮次结束后等待快照的重试节奏（毫秒）。
+//
+// 为什么需要重试：后端为了不拖慢对话，是在 SSE 收尾之后才异步提交 git 快照的
+// （见 ChatStreamService#snapshotAfterTurn），因此前端收到 done 的瞬间快照通常还没落库。
+// 只查一次会让「本轮改动」提示在最该出现的时刻恰好不出现，过一会儿刷新才冒出来。
+const TURN_COMMIT_RETRY_DELAYS = [600, 1400, 2600]
+
+/**
+ * 轮次结束后刷新快照映射，直到出现「本轮新快照」或重试用尽。
+ *
+ * @param sid 归属会话：期间切走则立即停止，避免为旧会话反复打接口
+ * @param baseCount 本轮开始前该会话的快照条数（用于判断是否出现了新快照）
+ */
+async function refreshTurnCommitsAfterTurn(sid, baseCount) {
+  for (const delay of TURN_COMMIT_RETRY_DELAYS) {
+    await new Promise((resolve) => setTimeout(resolve, delay))
+    if (sid !== sessionId.value) return
+    await refreshTurnCommits()
+    if (sid !== sessionId.value) return
+    if (turnCommits.value.size > baseCount) return // 新快照已出现，无需继续等待
+  }
+}
+
+/**
+ * 某条消息对应的变更快照概要；没有则返回 null（模板据此不渲染提示）。
+ *
+ * <p>用 computed 不行——它是按 message.id 动态取值的，这里用普通函数即可，
+ * 通过 turnCommits 的响应式依赖触发重渲染。
+ */
+function turnCommitOf(message) {
+  if (!message?.id) return null
+  return turnCommits.value.get(String(message.id)) || null
+}
+
+/**
+ * 惰性拉取某条快照的变更文件清单（供聊天区域的变更提示卡展开时使用）。
+ *
+ * <p>只在用户点开时才调用：多数用户只看一眼「改了几个文件」，
+ * 没必要为每条历史回复都发一次请求。
+ */
+async function loadTurnFiles(commit) {
+  const wsPath = currentWorkspace.value?.path || ''
+  if (!wsPath || !commit?.hash) return []
+  const detail = await api.getVersionCommit(wsPath, commit.hash)
+  return detail?.files || []
+}
+
+function onOpenVersionFromMessage(payload) {
+  const hash = String(payload?.hash || '')
+  versionFocus.value = hash ? { hash, path: String(payload?.path || '') } : null
+  versionOpen.value = true
+}
+
+/**
+ * 顶栏「版本历史」入口：不带定位目标，由弹窗按默认规则选中最新一条对话快照。
+ *
+ * <p>必须先清掉 versionFocus：否则从某轮回复点开后再关闭、改点顶栏，
+ * 弹窗会仍然停在上一次定位的那条旧快照，看起来像「刷新没生效」。
+ */
+function onOpenVersionFromHeader() {
+  versionFocus.value = null
+  versionOpen.value = true
 }
 
 // ---------- 后台生成任务追踪：断线/刷新后的降级兜底（resume 续播不可用时轮询） ----------
@@ -893,6 +1007,9 @@ async function startResume(sid) {
       await syncMessagesToServer(sid)
       refreshContextNow() // 续播收尾：占用以后端落库的最终内容为准
       refreshSessions()
+      // 续播结束同样补一次快照同步：用户可能是刷新页面后回来接续的，
+      // 此时本轮快照刚提交不久，正好借这次机会挂到对应回复下
+      refreshTurnCommits()
       return
     }
     // 异常收尾（如被取消/断连）：稍等后端落库后与 DB 对齐，仍未落库则轮询兜底
@@ -1311,6 +1428,10 @@ async function onSend(text) {
   }
   const time = hhmm()
 
+  // 记录本轮开始前的快照条数：收尾时用它判断「是否出现了本轮的新快照」，
+  // 从而决定还要不要继续等（见 refreshTurnCommitsAfterTurn）
+  const commitsBeforeTurn = turnCommits.value.size
+
   // 每次提问默认开启自动跟随滚动
   autoFollow.value = true
   showJump.value = false
@@ -1443,6 +1564,10 @@ async function onSend(text) {
         await syncMessagesToServer(id)
       }
     }
+    // 本轮结束后把「改动了哪些文件」挂回这条回复：
+    // 后端快照在 SSE 收尾之后才异步提交，所以这里带重试（见 refreshTurnCommitsAfterTurn）。
+    // 不 await：提示晚一两秒出现即可，不能让用户等在这里。
+    if (!turnStopped.value) refreshTurnCommitsAfterTurn(id, commitsBeforeTurn)
   } catch (e) {
     assistant.streaming = false
     if (!turnStopped.value) {
@@ -1741,8 +1866,7 @@ onBeforeUnmount(() => {
         @server-changed="onServerChanged"
         @rename="(title) => sessionId && onRenameSession(sessionId, title)"
         @open-stats="statsOpen = true"
-        @open-version="versionOpen = true"
-        @open-search="openSearch"
+        @open-version="onOpenVersionFromHeader"
         @open-nav="navOpen = true"
       />
       <div class="chat-scroll">
@@ -1781,6 +1905,9 @@ onBeforeUnmount(() => {
                 :show-head="i === 0 || messageList[i - 1]?.role !== 'assistant'"
                 :anchor-index="anchorIndexMap.get(m.id) || 0"
                 :flash="flashAnchorId === m.id"
+                :turn-commit="turnCommitOf(m)"
+                :load-turn-files="() => loadTurnFiles(turnCommitOf(m))"
+                @open-version="onOpenVersionFromMessage"
               />
             </template>
           </div>
@@ -1849,11 +1976,14 @@ onBeforeUnmount(() => {
       :title="headerTitle"
       :messages="messageList"
     />
-    <!-- 版本历史：查看每轮对话前后的文件变更（懒加载，只有打开时才拉入 monaco DiffEditor） -->
+    <!-- 版本历史：查看每轮对话前后的文件变更（懒加载，只有打开时才拉入 diff 组件） -->
     <VersionHistoryDialog
       v-model="versionOpen"
       :workspace-path="currentWorkspace?.path || ''"
       :name="currentWorkspace?.name || ''"
+      :session-id="sessionId"
+      :focus="versionFocus"
+      @close="versionFocus = null"
     />
   </div>
   <!-- 全局反馈层（确认弹窗 + 轻提示）：对话页与编辑器页共用 -->

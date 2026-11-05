@@ -15,6 +15,9 @@ const MOCK_COMMITS = [
     message: '对话快照 #1 · 调整登录接口',
     baseline: false,
     sessionId: '1',
+    // messageId 对应 mock 消息里那条助手回复的 id，聊天区域的本轮改动提示据此挂载
+    messageId: null,
+    fileCount: 2,
   },
   {
     hash: 'b2c3d4e5f60718293a4b5c6d7e8f901234567890',
@@ -24,6 +27,8 @@ const MOCK_COMMITS = [
     message: '初始快照（对话前基线）',
     baseline: true,
     sessionId: null,
+    messageId: null,
+    fileCount: 0,
   },
 ]
 
@@ -58,6 +63,12 @@ const MOCK_DIFF_AFTER = {
     'class LoginService {\n  boolean login(String u, String p) {\n    return u != null && p != null;\n  }\n}\n',
   'src/main/java/demo/LoginResponse.java':
     'class LoginResponse {\n  boolean ok;\n  String token;\n}\n',
+}
+
+// 「与当前工作区对比」时「改后」那一侧的内容（模拟快照之后有人手工改过磁盘文件）
+const MOCK_DIFF_WORKTREE = {
+  'src/main/java/demo/LoginService.java':
+    'class LoginService {\n  // 手工补充的注释（快照之后改的）\n  boolean login(String u, String p) {\n    return u != null && p != null;\n  }\n}\n',
 }
 
 const ok = (data) => HttpResponse.json({ code: 0, message: 'ok', data })
@@ -192,6 +203,19 @@ export const handlers = [
     return ok({ commits: MOCK_COMMITS, count: MOCK_COMMITS.length })
   }),
 
+  // 某个会话的快照（已排除基线）：聊天区域用它显示本轮改动了几个文件。
+  // mock 模式下没有真实的 messageId 关联，默认返回空列表（等价于「无变更 / 没装 git」），
+  // 想看提示条效果时，把 MOCK_COMMITS 里某条的 messageId 填成 mock 消息 id 即可。
+  http.get(`${BASE}/version/session-commits`, async ({ request }) => {
+    await delay(150)
+    const url = new URL(request.url)
+    const sessionId = url.searchParams.get('sessionId') || ''
+    const commits = MOCK_COMMITS.filter(
+      (c) => !c.baseline && c.messageId != null && String(c.sessionId) === String(sessionId)
+    )
+    return ok({ commits, count: commits.length })
+  }),
+
   http.get(`${BASE}/version/commit`, async ({ request }) => {
     await delay(150)
     const url = new URL(request.url)
@@ -207,11 +231,15 @@ export const handlers = [
     const p = url.searchParams.get('path') || ''
     const diff = (MOCK_FILES[hash] || []).find((f) => f.path === p)
     if (!diff) return fail('该快照里没有这个文件', 404)
+    // base=worktree 时，「改后」那一侧应是磁盘上的当前内容，mock 里用另一份文本模拟
+    const againstWorktree = url.searchParams.get('base') === 'worktree'
     return ok({
       path: p,
       status: diff.status,
       before: MOCK_DIFF_BEFORE[p] ?? '',
-      after: MOCK_DIFF_AFTER[p] ?? '',
+      after: againstWorktree
+        ? (MOCK_DIFF_WORKTREE[p] ?? MOCK_DIFF_AFTER[p] ?? '')
+        : (MOCK_DIFF_AFTER[p] ?? ''),
       beforeEmpty: diff.status === 'A',
       afterEmpty: diff.status === 'D',
       binary: false,

@@ -399,12 +399,13 @@ public class ChatStreamService {
         final AtomicLong supplementCount = new AtomicLong(0);
 
         /**
-         * 「正在流式产出、尚未落库」的内容字符数（思考 + 正文增量）。
+         * 本轮最终回复落库后的消息 id（收尾落库时写入，失败或极早中断保持 null）。
          *
-         * <p>上下文占用只统计已落库消息，生成中的正文/思考要等落库才会计入；该字段让前端在对话
-         * 过程中也能看到占比实时增长（见 {@link ChatStreamService#liveContextChars}）。
-         * 每轮内容落库后立即清零，保证与库内统计不重复计入。
+         * <p>用途：轮次结束提交版本快照时，把它写进提交尾注，
+         * 前端就能把「本轮改动了 N 个文件」精确挂到产生改动的那条回复气泡下。
          */
+        volatile Long lastMessageId;
+
         private final AtomicLong liveChars = new AtomicLong();
 
         /** 累加当前轮已产出但尚未落库的内容字符数（run 线程写，其它线程读）。 */
@@ -842,7 +843,35 @@ public class ChatStreamService {
             // 对话级版本快照放在最后一步：此时会话已解除占用、SSE 也已收尾，
             // 提交耗时（大仓库可能要几秒）不会让前端多等，也不会让用户紧接着发下一条时撞上 409。
             // 该方法内部全程吞异常：版本管理失败绝不影响本轮对话的结果。
-            snapshotAfterTurn(run.sessionId);
+            snapshotAfterTurn(run.sessionId, run.lastMessageId);
+        }
+    }
+
+    /**
+     * 一轮对话结束后打一次本地版本快照（工作区无变更时不产生提交）。
+     *
+     * <p>为什么放在 {@code handle} 的 finally 而不是正常收尾分支：用户中断、模型报错、落库失败
+     * 这些路径下文件很可能已经被改了一半——恰恰是最需要留档的时候。
+     *
+     * <p>整个方法自己兜住全部异常（包括解析会话/工作区时的 DB 异常），调用方无需关心。
+     *
+     * @param messageId 本轮落库的助手消息 id（可能为 null，如落库失败或极早中断）：
+     *                  写进快照的提交尾注后，前端就能把「本轮改动了 N 个文件」精确挂到该回复下
+     */
+    private void snapshotAfterTurn(Long sessionId, Long messageId) {
+        VersionControlService service = this.versionControlService;
+        if (service == null || sessionId == null) {
+            return;
+        }
+        try {
+            ChatSession session = sessionService.require(sessionId);
+            String workspacePath = workspacePathOf(session);
+            if (workspacePath == null) {
+                return;
+            }
+            service.endTurn(sessionId, messageId, session.getTitle(), workspacePath);
+        } catch (Exception e) {
+            log.warn("会话 {} 的版本快照未能生成（不影响对话）: {}", sessionId, e.getMessage());
         }
     }
 
@@ -1298,6 +1327,10 @@ public class ChatStreamService {
                     null,
                     null,
                     null);
+
+            // 记录本轮回复的消息 id：版本快照的提交尾注要用它，
+            // 前端据此把「本轮改动了 N 个文件」挂到产生改动的那条回复下。
+            run.lastMessageId = assistantMsg.getId();
 
             // 最终回复（含已中断/失败时的部分内容）已落库：清零实时增量
             run.resetLiveChars();

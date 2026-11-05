@@ -153,15 +153,27 @@ export const api = {
       `/version/commits?workspacePath=${encodeURIComponent(workspacePath)}&limit=${encodeURIComponent(limit)}`
     ),
   // 单个快照的变更文件清单
-  getVersionCommit: (workspacePath, hash) =>
+  // base 可选：缺省=该快照的父提交；传另一条快照哈希=与任意历史版本对比；传 'worktree'=与当前工作区对比
+  getVersionCommit: (workspacePath, hash, base = '') =>
     request(
-      `/version/commit?workspacePath=${encodeURIComponent(workspacePath)}&hash=${encodeURIComponent(hash)}`
+      `/version/commit?workspacePath=${encodeURIComponent(workspacePath)}` +
+        `&hash=${encodeURIComponent(hash)}` +
+        (base ? `&base=${encodeURIComponent(base)}` : '')
     ),
   // 某个快照里单文件的「前后全文内容」（前端用 diff 组件展示整体变化）
-  getVersionFileDiff: (workspacePath, hash, path) =>
+  // base 可选：缺省=该快照的父提交；传另一条快照哈希=与任意历史版本对比；传 'worktree'=与当前工作区对比
+  getVersionFileDiff: (workspacePath, hash, path, base = '') =>
     request(
       `/version/file-diff?workspacePath=${encodeURIComponent(workspacePath)}` +
-        `&hash=${encodeURIComponent(hash)}&path=${encodeURIComponent(path)}`
+        `&hash=${encodeURIComponent(hash)}&path=${encodeURIComponent(path)}` +
+        (base ? `&base=${encodeURIComponent(base)}` : '')
+    ),
+  // 某个会话产生过的对话快照（已排除基线）：每条带 fileCount / messageId，
+  // 聊天区域据此在每轮回复下显示「本轮改动 N 个文件」，无需逐条再查文件清单
+  getSessionCommits: (workspacePath, sessionId, limit = 0) =>
+    request(
+      `/version/session-commits?workspacePath=${encodeURIComponent(workspacePath)}` +
+        `&sessionId=${encodeURIComponent(sessionId)}&limit=${encodeURIComponent(limit)}`
     ),
 
   // ---- 设置-模型提供商 ----

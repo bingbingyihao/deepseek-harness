@@ -71,8 +71,29 @@ public class VersionControlService {
 
     /** 基线提交（仓库初始化时的完整快照）与对话快照的区分标记。 */
     private static final String TRAILER_KIND = "Kind:";
+    /** 提交信息里记录「本次快照包含几个变更文件」的尾注键名（供列表接口直接读取）。 */
+    private static final String TRAILER_FILES = "Files:";
+
+    /**
+     * 提交信息里记录「这条快照对应哪条助手消息」的尾注键名。
+     *
+     * <p>为什么需要：前端要把「本轮改动了 N 个文件」精确挂到产生改动的那条回复气泡下，
+     * 而不是笼统挂在会话顶部。只靠 sessionId 无法区分同一会话里的多轮。
+     */
+    private static final String TRAILER_MESSAGE = "Message-Id:";
 
     private static final String SUBJECT_BASELINE = "初始快照（对话前基线）";
+
+    /**
+     * 「与当前工作区对比」的基线哨兵值。
+     *
+     * <p>用户在版本历史里除了看「某一轮改了什么」，还常想知道「这些快照之后工作区又改了什么」
+     * （手工改过、或上一轮快照失败）。用工作区本身作为对比目标即可，不需要额外提交。
+     */
+    static final String WORKTREE = "worktree";
+
+    /** git 的空树对象：根提交（无父）时用作对比基线，避免拼接出非法参数。 */
+    private static final String EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
     private final HarnessProperties harnessProperties;
 
@@ -109,7 +130,7 @@ public class VersionControlService {
             ensureRepo(workspace);
             // 仓库为空（首次）时补一次基线提交：让「第一轮对话改了什么」也有对比基准
             if (countCommits(workspace) == 0) {
-                commit(workspace, SUBJECT_BASELINE, sessionId, "baseline");
+                commit(workspace, SUBJECT_BASELINE, sessionId, null, "baseline");
             }
         } catch (Exception e) {
             log.warn("会话 {} 的版本管理基线准备失败（已跳过，不影响对话）: {}", sessionId, brief(e));
@@ -119,9 +140,23 @@ public class VersionControlService {
     /**
      * 一轮对话结束：工作区有变更就提交一次快照；没有变更则不产生空提交。
      *
+     * <p>不带助手消息 id 的重载（历史调用方与单测使用）：快照不会关联到具体的回复气泡。
+     *
      * @return 本次是否真的提交了（仅用于日志/测试断言，失败时为 false）
      */
     public boolean endTurn(Long sessionId, String sessionTitle, String workspacePath) {
+        return endTurn(sessionId, null, sessionTitle, workspacePath);
+    }
+
+    /**
+     * 一轮对话结束：工作区有变更就提交一次快照，并把快照关联到该轮的助手消息。
+     *
+     * @param sessionId 会话 id（写入提交尾注，供「按会话查快照」筛选）
+     * @param messageId 本轮落库的助手消息 id（可选）：前端据此把「N 个文件变更」的提示
+     *                  精确挂到产生改动的那条回复下，而不是笼统地挂在会话上
+     * @return 本次是否真的提交了（失败或无变更时为 false）
+     */
+    public boolean endTurn(Long sessionId, Long messageId, String sessionTitle, String workspacePath) {
         if (!props.isEnabled()) {
             return false;
         }
@@ -132,7 +167,7 @@ public class VersionControlService {
             }
             ensureRepo(workspace);
             String subject = turnSubject(sessionId, sessionTitle);
-            boolean committed = commit(workspace, subject, sessionId, "turn");
+            boolean committed = commit(workspace, subject, sessionId, messageId, "turn");
             if (committed) {
                 log.info("会话 {} 的对话快照已提交: {}", sessionId, subject);
             } else {
@@ -244,6 +279,12 @@ public class VersionControlService {
             String body = parts[4];
             item.put("baseline", SUBJECT_BASELINE.equals(parts[3]) || body.contains(TRAILER_KIND + " baseline"));
             item.put("sessionId", trailerValue(body, TRAILER_SESSION));
+            // 关联的助手消息 id：前端据此把「本轮改动了 N 个文件」挂到产生改动的那条回复下
+            item.put("messageId", longTrailer(body, TRAILER_MESSAGE));
+            // 变更文件数：直接取自提交正文里的 `Files: N` 尾注（见 commit(...)），
+            // 这样列表接口不必为每条快照再跑一次 git show——聊天区域的「本轮 N 个文件变更」
+            // 提示才能一次请求拿到。旧提交没有该尾注时返回 null，由前端降级处理。
+            item.put("fileCount", intTrailer(body, TRAILER_FILES));
             item.put("message", body.isBlank() ? parts[3] : parts[3] + "\n\n" + body.strip());
             out.add(item);
         }
@@ -251,12 +292,57 @@ public class VersionControlService {
     }
 
     /**
-     * 单个快照的详情：改了哪些文件、每个文件是新增/修改/删除、增删行数。
+     * 某个会话产生过的对话快照（新的在前），供聊天区域展示「本轮改动了哪些文件」。
+     *
+     * <p>刻意排除基线快照：它记录的是「对话前长什么样」，不属于任何一轮的产出，
+     * 若一并返回，首轮会被读成「本轮改了 N 个文件」。
+     *
+     * <p>只读且不初始化仓库：仓库不存在时安静返回空列表（前端据此不显示任何提示）。
+     *
+     * @param sessionId 会话 id（null 直接返回空列表）
+     * @param limit 最多返回条数，<=0 表示不再额外限制（仍受配置 max-commits 约束）
+     */
+    public List<Map<String, Object>> commitsBySession(String workspacePath, Long sessionId, int limit) {
+        if (sessionId == null) {
+            return List.of();
+        }
+        String target = String.valueOf(sessionId);
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Map<String, Object> commit : commits(workspacePath, 0)) {
+            if (Boolean.TRUE.equals(commit.get("baseline"))) {
+                continue;
+            }
+            if (!target.equals(String.valueOf(commit.get("sessionId")))) {
+                continue;
+            }
+            out.add(commit);
+            if (limit > 0 && out.size() >= limit) {
+                break;
+            }
+        }
+        return out;
+    }
+
+    /**
+     * 单个快照的详情：改了哪些文件、每个文件是新增/修改/删除、增删行数（与该提交的父提交对比）。
      *
      * @param hash 提交哈希（也接受短哈希）；校验为十六进制，避免拼出别的 git 参数
      */
     public Map<String, Object> commitDetail(String workspacePath, String hash) {
+        return commitDetail(workspacePath, hash, null);
+    }
+
+    /**
+     * 单个快照的详情，支持指定「对比基线」。
+     *
+     * @param hash 目标提交哈希（也接受短哈希）
+     * @param base 对比基线：null/空白 = 该提交的父提交（即「这一轮改了什么」）；
+     *             十六进制哈希 = 与任意历史快照对比（「从那次到现在改了什么」）；
+     *             {@code worktree} = 与当前工作区对比（「这些快照之后又改了什么」）
+     */
+    public Map<String, Object> commitDetail(String workspacePath, String hash, String base) {
         String safeHash = requireHash(hash);
+        String safeBase = requireBase(base);
         Path workspace = requireWorkspaceQuietly(workspacePath);
         if (workspace == null) {
             return Map.of();
@@ -265,8 +351,29 @@ public class VersionControlService {
         if (!Files.isDirectory(gitDir(repo))) {
             return Map.of();
         }
-        GitResult numstat = git(workspace, List.of("show", "--format=", "--numstat", "-z", safeHash));
-        GitResult nameStatus = git(workspace, List.of("show", "--format=", "--name-status", "-z", safeHash));
+        // 与工作区对比时：git diff <hash> 只有一侧参数，另一侧默认就是工作区；
+        // 此时绝不能把 "worktree" 本身传给 git（它不是合法对象，命令会直接失败）。
+        boolean againstWorktree = WORKTREE.equals(safeBase);
+        String baseArg = againstWorktree ? null : safeBase;
+        if (!againstWorktree && baseArg == null) {
+            baseArg = parentOf(workspace, safeHash);
+        }
+        List<String> diffArgs = new ArrayList<>(List.of("diff", "--numstat", "-z"));
+        List<String> statusArgs = new ArrayList<>(List.of("diff", "--name-status", "-z"));
+        if (againstWorktree) {
+            // git diff <hash>：从该快照到磁盘上的当前内容
+            diffArgs.add(safeHash);
+            statusArgs.add(safeHash);
+        } else {
+            // 根提交（无父）时用空树对比，等价于「这些文件相对空仓库都是新增」
+            String from = baseArg != null ? baseArg : EMPTY_TREE;
+            diffArgs.add(from);
+            statusArgs.add(from);
+            diffArgs.add(safeHash);
+            statusArgs.add(safeHash);
+        }
+        GitResult numstat = git(workspace, diffArgs);
+        GitResult nameStatus = git(workspace, statusArgs);
         Map<String, int[]> stats = parseNumstat(numstat.text());
         List<Map<String, Object>> files = new ArrayList<>();
         String raw = nameStatus.text();
@@ -303,8 +410,17 @@ public class VersionControlService {
         files.sort(java.util.Comparator.comparing(f -> String.valueOf(f.get("path"))));
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("hash", safeHash);
+        out.put("base", baseArg);
         out.put("files", files);
         out.put("fileCount", files.size());
+        int additions = 0;
+        int deletions = 0;
+        for (Map<String, Object> file : files) {
+            additions += (int) file.getOrDefault("additions", 0);
+            deletions += (int) file.getOrDefault("deletions", 0);
+        }
+        out.put("additions", additions);
+        out.put("deletions", deletions);
         return out;
     }
 
@@ -317,7 +433,18 @@ public class VersionControlService {
      * @return { path, status, before, after, truncated, binary }
      */
     public Map<String, Object> fileDiff(String workspacePath, String hash, String path) {
+        return fileDiff(workspacePath, hash, path, null);
+    }
+
+    /**
+     * 同 {@link #fileDiff(String, String, String)}，但可指定对比基线。
+     *
+     * @param base null/空白 = 该提交的父提交；十六进制哈希 = 任意历史快照；
+     *             {@code worktree} = 当前工作区（此时 {@code hash} 作为「改动前」那一侧）
+     */
+    public Map<String, Object> fileDiff(String workspacePath, String hash, String path, String base) {
         String safeHash = requireHash(hash);
+        String safeBase = requireBase(base);
         String relative = requireRelativePath(path);
         Path workspace = requireWorkspaceQuietly(workspacePath);
         Map<String, Object> out = new LinkedHashMap<>();
@@ -328,10 +455,15 @@ public class VersionControlService {
         if (!Files.isDirectory(gitDir(repoRoot(workspace)))) {
             throw new BizException(404, "该工作区还没有版本快照");
         }
-        String parent = parentOf(workspace, safeHash);
+        // 与工作区对比时：改前 = 指定快照（通常是最近一次），改后 = 磁盘上的当前内容
+        boolean againstWorktree = WORKTREE.equals(safeBase);
+        String baseHash = safeBase != null && !againstWorktree ? safeBase : parentOf(workspace, safeHash);
         // showFile 返回 null 表示该提交里没有这个文件（新增/删除的那一侧）
-        String before = parent == null ? null : showFile(workspace, parent, relative);
-        String after = showFile(workspace, safeHash, relative);
+        String before = againstWorktree
+                ? showFile(workspace, safeHash, relative)
+                : baseHash == null ? null : showFile(workspace, baseHash, relative);
+        String after =
+                againstWorktree ? readWorktreeFile(workspace, relative) : showFile(workspace, safeHash, relative);
         boolean binary = looksBinary(before) || looksBinary(after);
         int limit = props.getMaxDiffChars() > 0 ? props.getMaxDiffChars() : 400_000;
         boolean truncated = (before != null && before.length() > limit) || (after != null && after.length() > limit);
@@ -395,7 +527,7 @@ public class VersionControlService {
      * <p>流程：{@code add -A} → 检查变更文件数与单文件体积 → {@code commit}。
      * 变更规模超出配置上限时撤销暂存并放弃本次快照（宁可没有快照，也不要一个几万文件的历史）。
      */
-    private boolean commit(Path workspace, String subject, Long sessionId, String kind) {
+    private boolean commit(Path workspace, String subject, Long sessionId, Long messageId, String kind) {
         ReentrantLock lock = lockOf(workspace);
         if (!lock.tryLock()) {
             log.warn("版本仓库正被其它会话占用，跳过本次快照: {}", workspace);
@@ -422,7 +554,10 @@ public class VersionControlService {
             if (sessionId != null) {
                 body.append(TRAILER_SESSION).append(' ').append(sessionId).append('\n');
             }
-            body.append("Files: ").append(staged.size()).append('\n');
+            if (messageId != null) {
+                body.append(TRAILER_MESSAGE).append(' ').append(messageId).append('\n');
+            }
+            body.append(TRAILER_FILES).append(' ').append(staged.size()).append('\n');
             GitResult commit = git(
                     workspace,
                     List.of(
@@ -529,12 +664,34 @@ public class VersionControlService {
         return parts.length >= 2 ? parts[1] : null;
     }
 
-    /**
-     * 读取某提交中某个文件的完整内容；该提交里不存在此文件时返回 null（用于区分「空文件」与「不存在」）。
-     */
     private String showFile(Path workspace, String hash, String relative) {
         GitResult r = git(workspace, List.of("show", hash + ":" + relative));
         return r.ok() ? r.text() : null;
+    }
+
+    /**
+     * 读取工作区里某个文件的当前内容（「与当前工作区对比」时用）。
+     *
+     * <p>安全边界：路径必须仍在工作区之内（挡 {@code ..} 与绝对路径，{@link #requireRelativePath}
+     * 已做一层，这里再校验一次解析结果），且只读文本、限制体积——与其余 diff 接口的口径一致。
+     * 文件不存在时返回 null（表示「已删除」那一侧），读取失败同样返回 null 而不是抛异常。
+     */
+    private String readWorktreeFile(Path workspace, String relative) {
+        try {
+            Path file = workspace.resolve(relative).normalize();
+            if (!file.startsWith(workspace) || !Files.isRegularFile(file)) {
+                return null;
+            }
+            // 与 git show 的输出口径对齐：超过配置上限的文件不做对比，避免把大文件整个读进内存
+            long limitBytes = Math.max(props.getMaxFileBytes(), 0);
+            if (limitBytes > 0 && Files.size(file) > limitBytes) {
+                return null;
+            }
+            byte[] raw = Files.readAllBytes(file);
+            return new String(raw, StandardCharsets.UTF_8);
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
     }
 
     /** 把工作区路径映射到独立的仓库目录：{目录名}-{路径哈希前 16 位}。 */
@@ -835,6 +992,37 @@ public class VersionControlService {
         return null;
     }
 
+    /**
+     * 从提交正文里取整数尾注（如 {@code Files: 3}）；缺失或非法时返回 null。
+     *
+     * <p>返回 null 而不是 0：0 会被前端当作「本轮没有文件变更」而不给任何提示，
+     * 与「这条旧快照没记录文件数、需要另查」是两件事。
+     */
+    private Integer intTrailer(String body, String key) {
+        String value = trailerValue(body, key);
+        if (value == null) {
+            return null;
+        }
+        try {
+            return Integer.parseInt(value);
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    /** 从提交正文里取长整数尾注（如 {@code Message-Id: 1234}）；缺失或非法时返回 null。 */
+    private Long longTrailer(String body, String key) {
+        String value = trailerValue(body, key);
+        if (value == null) {
+            return null;
+        }
+        try {
+            return Long.parseLong(value);
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
     /** epoch 秒 → yyyy-MM-dd HH:mm:ss（与全局 Jackson 时间格式一致）。 */
     private String formatTime(String epochSeconds) {
         try {
@@ -914,6 +1102,26 @@ public class VersionControlService {
             if ("..".equals(segment)) {
                 throw new BizException(400, "文件路径不允许包含 .. : " + path);
             }
+        }
+        return value;
+    }
+
+    /**
+     * 对比基线校验：允许空（= 父提交）、{@link #WORKTREE} 或十六进制哈希。
+     *
+     * <p>与 {@link #requireHash} 一样必须白名单校验：这个值会被拼进 {@code git diff} 参数，
+     * 放任传入 {@code --output=/etc/passwd} 之类的内容就是命令注入面。
+     */
+    private String requireBase(String base) {
+        if (!StringUtils.hasText(base)) {
+            return null;
+        }
+        String value = base.trim();
+        if (WORKTREE.equalsIgnoreCase(value)) {
+            return WORKTREE;
+        }
+        if (!value.matches("[0-9a-fA-F]{4,64}")) {
+            throw new BizException(400, "非法的对比基线: " + base);
         }
         return value;
     }

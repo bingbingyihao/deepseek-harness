@@ -41,12 +41,18 @@ const props = defineProps({
   workspacePath: { type: String, default: '' },
   // 工作区名称（展示在头部）
   name: { type: String, default: '' },
+  // 当前会话 id：用于给快照列表标注「本会话」并支持只看当前会话
+  sessionId: { type: Number, default: null },
+  // 打开时要定位的目标：{ hash, path }（由聊天区域的「本轮改动」提示带入）
+  focus: { type: Object, default: null },
 })
 
-const emit = defineEmits(['update:modelValue'])
+const emit = defineEmits(['update:modelValue', 'close'])
 
 function close() {
   emit('update:modelValue', false)
+  // 通知父组件清理定位目标：否则下次从顶栏打开会仍然停在上一次定位的旧快照
+  emit('close')
 }
 
 // ---------- 状态 ----------
@@ -66,6 +72,38 @@ const diffError = ref('')
 // 展示选项：并排 / 单列；是否折叠未改动的行（v-code-diff 用 context 控制展开行数）
 const sideBySide = ref(true)
 const collapseUnchanged = ref(true)
+
+// ---------- 对比基线：支持「在任意两个版本之间对比」 ----------
+//
+// 为什么需要：用户看历史时常常不止想知道「这一轮改了什么」，还想知道
+// 「从上次那个版本到现在一共改了什么」「我手工改的和最近一次快照差在哪」。
+// 这里用一个选择器表达三种口径：
+//   · parent（默认）：与该快照的父提交比 = 这一轮改了什么；
+//   · worktree：与磁盘上的当前工作区比 = 快照之后又改了什么；
+//   · custom：与选定的另一条历史快照比 = 这两次之间改了什么。
+const baseMode = ref('parent')
+// custom 模式下选中的基线快照哈希
+const customBase = ref('')
+
+/** 真正传给后端的 base 参数（parent 模式传空，由后端取父提交）。 */
+const baseParam = computed(() => {
+  if (baseMode.value === 'worktree') return 'worktree'
+  if (baseMode.value === 'custom') return customBase.value || ''
+  return ''
+})
+
+/** 可作为基线的候选快照（排除当前正在看的那一条，自己跟自己比没有意义）。 */
+const baseCandidates = computed(() => commits.value.filter((c) => c.hash !== activeHash.value))
+
+/** 当前对比口径的一句话描述（展示在 diff 工具栏，避免看错对象）。 */
+const baseLabel = computed(() => {
+  if (baseMode.value === 'worktree') return '与当前工作区对比'
+  if (baseMode.value === 'custom') {
+    const hit = commits.value.find((c) => c.hash === customBase.value)
+    return hit ? `对比 ${hit.shortHash}（${String(hit.time || '').slice(5, 16)}）` : '对比指定版本'
+  }
+  return '与本轮改动前对比'
+})
 
 /** 头部一句话说明当前状态（无快照时用于替代空白列表）。 */
 const emptyHint = computed(() => {
@@ -95,6 +133,17 @@ const groupedCommits = computed(() => {
 })
 
 const activeCommit = computed(() => commits.value.find((c) => c.hash === activeHash.value) || null)
+
+/**
+ * 这条快照是否由当前会话产生。
+ *
+ * <p>同一工作区可能被多个会话共用（各自的历史混在一个仓库里），
+ * 标出「本会话」能让人一眼分清哪些是自己这轮对话改的。
+ */
+function isCurrentSessionCommit(commit) {
+  if (!props.sessionId || !commit || commit.baseline) return false
+  return String(commit.sessionId || '') === String(props.sessionId)
+}
 
 /** 文件状态字母 → 展示用文案与配色类名。 */
 function statusLabel(code) {
@@ -162,7 +211,13 @@ const diffTheme = computed(() => (getTheme() === 'light' ? 'light' : 'dark'))
 // ---------- 数据加载 ----------
 let loadSeq = 0
 
-/** 打开时加载状态 + 快照列表，并默认选中最近一条快照。 */
+/**
+ * 打开时加载状态 + 快照列表，并选中要展示的那条快照。
+ *
+ * <p>选中顺序：① focus.hash（用户从聊天区域的「本轮改动」点进来，要定位到那一轮）；
+ * ② 最新一条「对话快照」（用户最常看的是刚发生的这一轮）；③ 第一条。
+ * 定位目标不存在时（如该快照已被清理）自动退回最新一条，不报错。
+ */
 async function loadAll() {
   const seq = ++loadSeq
   statusError.value = ''
@@ -173,6 +228,8 @@ async function loadAll() {
   diff.value = null
   activeHash.value = ''
   activePath.value = ''
+  baseMode.value = 'parent'
+  customBase.value = ''
 
   if (!props.workspacePath) {
     status.value = null
@@ -180,6 +237,7 @@ async function loadAll() {
   }
   loading.value = true
   let firstHash = ''
+  let preferPath = ''
   try {
     const st = await api.getVersionStatus(props.workspacePath)
     if (seq !== loadSeq) return
@@ -189,9 +247,12 @@ async function loadAll() {
       if (seq !== loadSeq) return
       commits.value = data?.commits || []
       if (commits.value.length) {
-        // 默认选最新的「对话快照」而不是基线：用户最常看的是刚发生的这一轮
+        // 定位目标优先；找不到就退回「最新一条对话快照」
+        const focus = props.focus
+        const focused = focus?.hash ? commits.value.find((c) => c.hash === focus.hash) : null
         const firstTurn = commits.value.find((c) => !c.baseline)
-        firstHash = (firstTurn || commits.value[0]).hash
+        firstHash = (focused || firstTurn || commits.value[0]).hash
+        preferPath = focused ? String(focus?.path || '') : ''
       }
     }
   } catch (e) {
@@ -200,29 +261,44 @@ async function loadAll() {
   } finally {
     if (seq === loadSeq) loading.value = false
   }
-  // 整体 loading 已结束（两栏结构随之挂载），再选中快照并拉取第一个文件的 diff
+  // 整体 loading 已结束（两栏结构随之挂载），再选中快照并拉取文件的 diff
   if (firstHash && seq === loadSeq) {
-    await selectCommit(firstHash)
+    await selectCommit(firstHash, preferPath)
   }
 }
 
-/** 选中一条快照：拉取变更文件清单，并默认打开第一个文件的 diff。 */
-async function selectCommit(hash) {
+/**
+ * 选中一条快照：拉取变更文件清单，并默认打开第一个文件的 diff。
+ *
+ * @param hash 快照哈希
+ * @param preferPath 优先打开的文件（由聊天区域的变更提示点进来时指定）
+ * @param resetBase 是否把对比口径复位为「与本轮改动前对比」（切换快照时复位，
+ *                  同一条快照里换基线时不能复位，否则用户刚选的基线立刻被打回去）
+ */
+async function selectCommit(hash, preferPath = '', resetBase = true) {
   activeHash.value = hash
   activePath.value = ''
   files.value = []
   diff.value = null
   filesError.value = ''
   diffError.value = ''
+  if (resetBase) {
+    baseMode.value = 'parent'
+    customBase.value = ''
+  }
   if (!hash || !props.workspacePath) return
   const seq = ++fileSeq
   filesLoading.value = true
   try {
-    const detail = await api.getVersionCommit(props.workspacePath, hash)
+    const detail = await api.getVersionCommit(props.workspacePath, hash, baseParam.value)
     if (seq !== fileSeq) return
     files.value = detail?.files || []
     filesLoading.value = false
-    if (seq === fileSeq && files.value.length) await selectFile(files.value[0].path)
+    // 指定的文件若不在本次变更清单里（例如换了基线之后），退回第一个文件
+    const wanted = preferPath && files.value.some((f) => f.path === preferPath) ? preferPath : ''
+    if (seq === fileSeq && files.value.length) {
+      await selectFile(wanted || files.value[0].path)
+    }
   } catch (e) {
     if (seq !== fileSeq) return
     filesError.value = e?.message || '读取变更文件失败'
@@ -238,8 +314,14 @@ async function selectFile(path) {
   activePath.value = path
   const seq = ++diffSeq
   diffLoading.value = true
+  diffError.value = ''
   try {
-    const data = await api.getVersionFileDiff(props.workspacePath, activeHash.value, path)
+    const data = await api.getVersionFileDiff(
+      props.workspacePath,
+      activeHash.value,
+      path,
+      baseParam.value
+    )
     if (seq !== diffSeq) return
     diff.value = data
   } catch (e) {
@@ -251,6 +333,25 @@ async function selectFile(path) {
 }
 
 let diffSeq = 0
+
+/**
+ * 切换对比口径后重新拉取：文件清单与当前文件内容都要跟着变。
+ *
+ * <p>保留当前正在看的文件（若它在新口径下仍有变更），否则退回第一个——
+ * 用户选了新基线，通常是想「用同一个文件看两种对比」，而不是被弹回列表顶部。
+ */
+async function applyBaseChange() {
+  if (!activeHash.value) return
+  const keep = activePath.value
+  await selectCommit(activeHash.value, keep, false)
+}
+
+// 基线选择变化（custom 模式下还没选到具体快照时不触发，避免用空基线白跑一次）
+watch([baseMode, customBase], () => {
+  if (!props.modelValue) return
+  if (baseMode.value === 'custom' && !customBase.value) return
+  applyBaseChange()
+})
 
 // 打开时加载；关闭时取消在途请求并清掉上一次的内容（不必清 status，下次打开会覆盖）
 watch(
@@ -332,7 +433,10 @@ watch(
                   v-for="c in group.items"
                   :key="c.hash"
                   class="vc-commit"
-                  :class="{ active: c.hash === activeHash }"
+                  :class="{
+                    active: c.hash === activeHash,
+                    'is-current': isCurrentSessionCommit(c),
+                  }"
                   :title="c.message"
                   @click="selectCommit(c.hash)"
                 >
@@ -340,16 +444,72 @@ watch(
                   <span class="vc-commit-meta">
                     <span class="vc-hash">{{ c.shortHash }}</span>
                     <span>{{ String(c.time).slice(11, 16) }}</span>
+                    <span v-if="c.fileCount" class="vc-filecount">{{ c.fileCount }} 文件</span>
                     <span v-if="c.baseline" class="vc-badge">基线</span>
+                    <span v-else-if="isCurrentSessionCommit(c)" class="vc-badge is-current"
+                      >本会话</span
+                    >
                   </span>
                 </button>
               </template>
             </div>
 
             <div class="vc-detail">
+              <!-- 对比口径：决定「和谁比」，是「看历史」与「在指定版本上再调整」的关键开关 -->
+              <div class="vc-base-bar">
+                <span class="vc-base-label">对比</span>
+                <div class="vc-base-modes">
+                  <button
+                    class="vc-base-btn"
+                    :class="{ active: baseMode === 'parent' }"
+                    title="与这一轮改动之前对比：看这一轮到底改了什么"
+                    @click="baseMode = 'parent'"
+                  >
+                    上一版本
+                  </button>
+                  <button
+                    class="vc-base-btn"
+                    :class="{ active: baseMode === 'custom' }"
+                    :disabled="!baseCandidates.length"
+                    :title="
+                      baseCandidates.length
+                        ? '与任意一条历史快照对比：看这两个版本之间总共改了什么'
+                        : '还没有其它快照可作为对比基线'
+                    "
+                    @click="baseMode = 'custom'"
+                  >
+                    指定版本
+                  </button>
+                  <button
+                    class="vc-base-btn"
+                    :class="{ active: baseMode === 'worktree' }"
+                    title="与磁盘上的当前内容对比：看这些快照之后工作区又被改了什么（含手工改动）"
+                    @click="baseMode = 'worktree'"
+                  >
+                    当前工作区
+                  </button>
+                </div>
+                <!-- 指定版本：从历史快照里选一条作为基线 -->
+                <select v-if="baseMode === 'custom'" v-model="customBase" class="vc-base-select">
+                  <option value="">选择对比版本…</option>
+                  <option v-for="c in baseCandidates" :key="c.hash" :value="c.hash">
+                    {{ c.shortHash }} · {{ String(c.time).slice(5, 16) }} · {{ c.subject }}
+                  </option>
+                </select>
+                <span class="vc-base-hint">{{ baseLabel }}</span>
+              </div>
+
               <div v-if="filesLoading" class="vc-empty">读取变更文件…</div>
               <div v-else-if="filesError" class="vc-empty vc-error">{{ filesError }}</div>
-              <div v-else-if="!files.length" class="vc-empty">这个快照没有文件变更。</div>
+              <div v-else-if="!files.length" class="vc-empty">
+                {{
+                  baseMode === 'worktree'
+                    ? '当前工作区与该快照没有差异。'
+                    : baseMode === 'custom'
+                      ? '这两个版本之间没有文件差异。'
+                      : '这个快照没有文件变更。'
+                }}
+              </div>
               <template v-else>
                 <div class="vc-files">
                   <button
@@ -373,6 +533,7 @@ watch(
 
                 <div class="vc-diff-toolbar">
                   <span class="vc-diff-path" :title="activePath">{{ activePath }}</span>
+                  <span class="vc-diff-base">{{ baseLabel }}</span>
                   <label class="vc-toggle">
                     <input v-model="sideBySide" type="checkbox" />
                     并排
@@ -397,10 +558,12 @@ watch(
                       v-code-diff 的 CodeDiff：整份文件前后对比。
                       传 language 前已做白名单校验（见 langOf），未知后缀退回 plaintext——
                       它内置的 highlight.js 对未注册语言是直接抛异常的。
+                      key 里带 baseParam：换对比基线后必须重建组件，否则它内部缓存的
+                      行对齐结果不会跟着变（表现为「切了基线但画面没动」）。
                     -->
                     <div class="vc-diff-host">
                       <CodeDiff
-                        :key="`${activeHash}:${diff.path}:${sideBySide}:${collapseUnchanged}`"
+                        :key="`${activeHash}:${baseParam}:${diff.path}:${sideBySide}:${collapseUnchanged}`"
                         :old-string="diff.before || ''"
                         :new-string="diff.after || ''"
                         :language="langOf(diff.path)"
@@ -606,6 +769,102 @@ watch(
   border-radius: var(--dsw-radius-pill);
   background: var(--dsw-bg-hover);
   color: var(--dsw-text-3);
+}
+
+/* 「本会话」标记：同一工作区被多个会话共用时，区分出自己这一轮的快照 */
+.vc-badge.is-current {
+  background: var(--dsw-accent-soft);
+  color: var(--dsw-accent-hover);
+}
+
+.vc-filecount {
+  color: var(--dsw-text-3);
+}
+
+/* 本会话的快照在列表里带一点强调色，便于在长历史里快速找到 */
+.vc-commit.is-current .vc-commit-subject {
+  color: var(--dsw-text-1);
+}
+
+/* ===== 对比口径选择器：上一版本 / 指定版本 / 当前工作区 ===== */
+.vc-base-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--dsw-border);
+  background: var(--dsw-bg-surface-2);
+}
+
+.vc-base-label {
+  font-size: 11.5px;
+  color: var(--dsw-text-3);
+  flex-shrink: 0;
+}
+
+.vc-base-modes {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-bg-base);
+}
+
+.vc-base-btn {
+  padding: 3px 9px;
+  border-radius: 4px;
+  font-size: 11.5px;
+  color: var(--dsw-text-2);
+  white-space: nowrap;
+  transition:
+    background 0.13s,
+    color 0.13s;
+}
+
+.vc-base-btn:hover:not(:disabled) {
+  color: var(--dsw-text-1);
+}
+
+.vc-base-btn.active {
+  background: var(--dsw-accent-soft);
+  color: var(--dsw-accent-hover);
+}
+
+.vc-base-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* 指定版本下拉：宽度跟着可用空间走，但至少能看清一条快照标题 */
+.vc-base-select {
+  flex: 1;
+  min-width: 200px;
+  max-width: 420px;
+  padding: 4px 8px;
+  border: 1px solid var(--dsw-border-strong);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-bg-surface);
+  color: var(--dsw-text-1);
+  font-size: 11.5px;
+  outline: none;
+}
+
+.vc-base-hint {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--dsw-text-3);
+  white-space: nowrap;
+}
+
+.vc-diff-base {
+  flex-shrink: 0;
+  padding: 0 6px;
+  border-radius: var(--dsw-radius-pill);
+  background: var(--dsw-accent-softer);
+  color: var(--dsw-accent-hover);
+  font-size: 11px;
+  white-space: nowrap;
 }
 
 .vc-detail {

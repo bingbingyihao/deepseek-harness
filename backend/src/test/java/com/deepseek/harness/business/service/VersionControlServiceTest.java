@@ -201,6 +201,102 @@ class VersionControlServiceTest {
         // 相对路径里不允许出现 ..
         assertThrowsBiz(() -> service.fileDiff(workspace.toString(), hash, "../../etc/passwd"));
         assertThrowsBiz(() -> service.fileDiff(workspace.toString(), hash, "/etc/passwd"));
+        // 对比基线同样会被拼进 git 参数：非法值必须挡住，只放行十六进制与 worktree
+        assertThrowsBiz(() -> service.commitDetail(workspace.toString(), hash, "--output=/tmp/x"));
+        assertThrowsBiz(() -> service.fileDiff(workspace.toString(), hash, "a.txt", "--exec=rm -rf /"));
+    }
+
+    @Test
+    @DisplayName("快照会记录本轮的文件数与会话/消息归属，便于聊天区域展示「本轮改了什么」")
+    void 快照记录文件数与归属(@TempDir Path temp) throws Exception {
+        Path workspace = temp.resolve("ws");
+        Files.createDirectories(workspace);
+        Files.writeString(workspace.resolve("a.txt"), GIT_FILE_PROBE, StandardCharsets.UTF_8);
+        VersionControlService service = service(temp.resolve("vc"), true);
+        if (!gitUsable(service)) {
+            return;
+        }
+
+        service.beginTurn(1L, workspace.toString());
+        Files.writeString(workspace.resolve("a.txt"), "changed", StandardCharsets.UTF_8);
+        Files.writeString(workspace.resolve("b.txt"), "new", StandardCharsets.UTF_8);
+        assertTrue(service.endTurn(1L, 9527L, "改两个文件", workspace.toString()));
+
+        var commits = service.commits(workspace.toString(), 0);
+        var latest = commits.get(0);
+        assertEquals(2, latest.get("fileCount"), "快照应记录本轮变更文件数");
+        assertEquals("1", String.valueOf(latest.get("sessionId")), "快照应记录所属会话");
+        assertEquals(9527L, latest.get("messageId"), "快照应记录对应的助手消息 id");
+
+        // 按会话筛选：只回该会话自己的快照，且排除基线
+        var mine = service.commitsBySession(workspace.toString(), 1L, 0);
+        assertEquals(1, mine.size(), "基线快照不应被当作某一轮的产出");
+        assertFalse(Boolean.TRUE.equals(mine.get(0).get("baseline")));
+        assertTrue(service.commitsBySession(workspace.toString(), 999L, 0).isEmpty(), "其它会话不应查到本会话的快照");
+        assertTrue(service.commitsBySession(workspace.toString(), null, 0).isEmpty(), "会话 id 为空时应安静返回空列表");
+    }
+
+    @Test
+    @DisplayName("可以指定任意历史版本作为对比基线（含与当前工作区对比）")
+    void 支持与指定版本对比(@TempDir Path temp) throws Exception {
+        Path workspace = temp.resolve("ws");
+        Files.createDirectories(workspace);
+        Path file = workspace.resolve("a.txt");
+        Files.writeString(file, "v1", StandardCharsets.UTF_8);
+        VersionControlService service = service(temp.resolve("vc"), true);
+        if (!gitUsable(service)) {
+            return;
+        }
+
+        service.beginTurn(1L, workspace.toString());
+        Files.writeString(file, "v2", StandardCharsets.UTF_8);
+        assertTrue(service.endTurn(1L, 1L, "第一次改", workspace.toString()));
+
+        service.beginTurn(1L, workspace.toString());
+        Files.writeString(file, "v3", StandardCharsets.UTF_8);
+        assertTrue(service.endTurn(1L, 2L, "第二次改", workspace.toString()));
+
+        var mine = service.commitsBySession(workspace.toString(), 1L, 0);
+        String newest = String.valueOf(mine.get(0).get("hash"));
+        String older = String.valueOf(mine.get(1).get("hash"));
+
+        // 默认对比父提交：只有 1 个文件、1 行改动
+        var byParent = service.commitDetail(workspace.toString(), newest, null);
+        assertEquals(1, byParent.get("fileCount"));
+        assertEquals(1, byParent.get("additions"), "父提交对比应只统计本轮这一次改动");
+
+        // 与更早的快照对比：等价于「这两轮一共改了什么」
+        var byOldest = service.commitDetail(workspace.toString(), newest, older);
+        assertEquals(1, byOldest.get("fileCount"));
+        assertEquals(
+                "v2",
+                service.fileDiff(workspace.toString(), newest, "a.txt", older).get("before"));
+
+        // 与当前工作区对比：手工再改一次磁盘上的文件，应能看出来
+        Files.writeString(file, "v4", StandardCharsets.UTF_8);
+        var againstWorktree = service.commitDetail(workspace.toString(), newest, VersionControlService.WORKTREE);
+        assertEquals(1, againstWorktree.get("fileCount"), "与工作区对比应看到手工改动");
+        // 断言具体内容而不只是条数：若把 worktree 当 git 参数传给 git，git 会输出报错文本，
+        // 那段文本会被当成「一条变更」解析出来——条数依然是 1，但路径与增删行数全错。
+        @SuppressWarnings("unchecked")
+        var worktreeFiles = (java.util.List<java.util.Map<String, Object>>) againstWorktree.get("files");
+        assertEquals("a.txt", worktreeFiles.get(0).get("path"), "与工作区对比应返回真实文件路径");
+        assertEquals(1, worktreeFiles.get(0).get("additions"), "v3 → v4 应为一处修改");
+        assertEquals(1, worktreeFiles.get(0).get("deletions"));
+        var worktreeDiff = service.fileDiff(workspace.toString(), newest, "a.txt", VersionControlService.WORKTREE);
+        assertEquals("v3", worktreeDiff.get("before"));
+        assertEquals("v4", worktreeDiff.get("after"));
+
+        // 磁盘上已被删除的文件：与工作区对比时应表现为「删除」，after 为空
+        Files.delete(file);
+        var deleted = service.fileDiff(workspace.toString(), newest, "a.txt", VersionControlService.WORKTREE);
+        assertEquals("v3", deleted.get("before"));
+        assertEquals("", deleted.get("after"));
+        assertEquals(true, deleted.get("afterEmpty"), "磁盘上已不存在的文件应标记 afterEmpty");
+
+        // 越界路径不允许读到工作区之外（与其它 diff 接口同一口径）
+        assertThrowsBiz(() ->
+                service.fileDiff(workspace.toString(), newest, "../../etc/passwd", VersionControlService.WORKTREE));
     }
 
     private void assertThrowsBiz(Runnable runnable) {

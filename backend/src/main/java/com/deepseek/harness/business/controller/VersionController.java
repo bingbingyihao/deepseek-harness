@@ -53,10 +53,40 @@ public class VersionController {
         return ApiResult.ok(data);
     }
 
-    /** 单个快照的变更文件清单（新增 / 修改 / 删除 + 增删行数）。 */
+    /**
+     * 某个会话产生过的对话快照（新的在前，已排除基线）。
+     *
+     * <p>聊天区域用它显示「本轮改动了 N 个文件，点开可看具体变更」：只回传该会话自己的快照，
+     * 且每条都带 {@code fileCount}，不需要为每条快照再查一次文件清单。
+     *
+     * <p>同样是只读：仓库还没建立时返回空列表（前端据此不展示任何提示）。
+     */
+    @GetMapping("/session-commits")
+    public ApiResult<Map<String, Object>> sessionCommits(
+            @RequestParam String workspacePath,
+            @RequestParam(required = false) Long sessionId,
+            @RequestParam(defaultValue = "0") int limit) {
+        List<Map<String, Object>> list = versionControlService.commitsBySession(workspacePath, sessionId, limit);
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("workspacePath", workspacePath);
+        data.put("sessionId", sessionId);
+        data.put("commits", list);
+        data.put("count", list.size());
+        return ApiResult.ok(data);
+    }
+
+    /**
+     * 单个快照的变更文件清单（新增 / 修改 / 删除 + 增删行数）。
+     *
+     * @param base 对比基线（可选）：缺省 = 该快照的父提交（「这一轮改了什么」）；
+     *             传另一条快照的哈希 = 与任意历史版本对比；传 {@code worktree} = 与当前工作区对比
+     */
     @GetMapping("/commit")
-    public ApiResult<Map<String, Object>> commit(@RequestParam String workspacePath, @RequestParam String hash) {
-        return ApiResult.ok(versionControlService.commitDetail(workspacePath, hash));
+    public ApiResult<Map<String, Object>> commit(
+            @RequestParam String workspacePath,
+            @RequestParam String hash,
+            @RequestParam(required = false) String base) {
+        return ApiResult.ok(versionControlService.commitDetail(workspacePath, hash, base));
     }
 
     /**
@@ -65,10 +95,15 @@ public class VersionController {
      * <p>返回 {@code { path, status, before, after, binary, truncated, limit }}；
      * 二进制文件与超长内容会通过 {@code binary} / {@code truncated} 标记出来，
      * 而不是把几 MB 的内容直接塞进响应。
+     *
+     * @param base 同 {@link #commit} 的 base；传 {@code worktree} 时对比对象是磁盘上的当前文件
      */
     @GetMapping("/file-diff")
     public ApiResult<Map<String, Object>> fileDiff(
-            @RequestParam String workspacePath, @RequestParam String hash, @RequestParam String path) {
-        return ApiResult.ok(versionControlService.fileDiff(workspacePath, hash, path));
+            @RequestParam String workspacePath,
+            @RequestParam String hash,
+            @RequestParam String path,
+            @RequestParam(required = false) String base) {
+        return ApiResult.ok(versionControlService.fileDiff(workspacePath, hash, path, base));
     }
 }
