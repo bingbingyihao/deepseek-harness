@@ -611,6 +611,56 @@ watch(
               </template>
             </div>
 
+            <!--
+              中栏：变更文件树。
+              桌面端与左侧快照列表、右侧 diff 并排（与文件编辑器一致的三栏阅读习惯）；
+              移动端会被 CSS 折成上下堆叠，见底部媒体查询。
+            -->
+            <div class="vc-tree-pane">
+              <!-- 树头部：规模摘要 + 全部展开/折叠（filesLoading 时也保留，避免布局跳动） -->
+              <div class="vc-tree-bar">
+                <span v-if="files.length" class="vc-tree-summary">
+                  {{ treeStats.fileCount }} 个文件 · {{ treeStats.dirCount }} 个目录
+                </span>
+                <span v-else class="vc-tree-summary">变更文件</span>
+                <button
+                  v-if="files.length"
+                  class="vc-tree-btn"
+                  :title="allExpanded ? '全部折叠' : '全部展开'"
+                  @click="toggleAllDirs"
+                >
+                  <AppIcon :name="allExpanded ? 'chevrons-up' : 'chevron-down'" :size="12" />
+                  {{ allExpanded ? '全部折叠' : '全部展开' }}
+                </button>
+              </div>
+
+              <div v-if="filesLoading" class="vc-empty">读取变更文件…</div>
+              <div v-else-if="filesError" class="vc-empty vc-error">{{ filesError }}</div>
+              <div v-else-if="!files.length" class="vc-empty">
+                {{
+                  baseMode === 'worktree'
+                    ? '当前工作区与该快照没有差异。'
+                    : baseMode === 'custom'
+                      ? '这两个版本之间没有文件差异。'
+                      : '这个快照没有文件变更。'
+                }}
+              </div>
+              <!-- 树形目录结构：跨多个目录的改动平铺成一长串路径时看不出归属，
+                   树形后能直接看出「改了哪个模块」，折叠时也能看到该目录的规模 -->
+              <div v-else class="vc-tree">
+                <ChangeFileTreeNode
+                  v-for="node in tree"
+                  :key="node.path"
+                  :node="node"
+                  :depth="0"
+                  :active-path="activePath"
+                  :expanded="expandedDirs"
+                  @select-file="selectFile"
+                  @toggle-dir="toggleDir"
+                />
+              </div>
+            </div>
+
             <div class="vc-detail">
               <!-- 对比口径：决定「和谁比」，是「看历史」与「在指定版本上再调整」的关键开关 -->
               <div class="vc-base-bar">
@@ -656,95 +706,51 @@ watch(
                 <span class="vc-base-hint">{{ baseLabel }}</span>
               </div>
 
-              <div v-if="filesLoading" class="vc-empty">读取变更文件…</div>
-              <div v-else-if="filesError" class="vc-empty vc-error">{{ filesError }}</div>
-              <div v-else-if="!files.length" class="vc-empty">
-                {{
-                  baseMode === 'worktree'
-                    ? '当前工作区与该快照没有差异。'
-                    : baseMode === 'custom'
-                      ? '这两个版本之间没有文件差异。'
-                      : '这个快照没有文件变更。'
-                }}
+              <div class="vc-diff-toolbar">
+                <span class="vc-diff-path" :title="activePath">{{ activePath }}</span>
+                <span class="vc-diff-base">{{ baseLabel }}</span>
+                <label class="vc-toggle">
+                  <input v-model="sideBySide" type="checkbox" />
+                  并排
+                </label>
+                <label class="vc-toggle">
+                  <input v-model="collapseUnchanged" type="checkbox" />
+                  折叠未改动
+                </label>
               </div>
-              <template v-else>
-                <!--
-                  文件列表：树形目录结构（与文件编辑器同一套视觉与交互）。
-                  跨多个目录的改动在平铺列表里会变成一长串看不出归属的路径，
-                  树形后能直接看出「改了哪个模块」，折叠时也能看到该目录的规模。
-                -->
-                <div class="vc-tree-bar">
-                  <span class="vc-tree-summary">
-                    {{ treeStats.fileCount }} 个文件 · {{ treeStats.dirCount }} 个目录
-                  </span>
-                  <button
-                    class="vc-tree-btn"
-                    :title="allExpanded ? '全部折叠' : '全部展开'"
-                    @click="toggleAllDirs"
-                  >
-                    <AppIcon :name="allExpanded ? 'chevrons-up' : 'chevron-down'" :size="12" />
-                    {{ allExpanded ? '全部折叠' : '全部展开' }}
-                  </button>
-                </div>
-                <div class="vc-tree">
-                  <ChangeFileTreeNode
-                    v-for="node in tree"
-                    :key="node.path"
-                    :node="node"
-                    :depth="0"
-                    :active-path="activePath"
-                    :expanded="expandedDirs"
-                    @select-file="selectFile"
-                    @toggle-dir="toggleDir"
-                  />
-                </div>
 
-                <div class="vc-diff-toolbar">
-                  <span class="vc-diff-path" :title="activePath">{{ activePath }}</span>
-                  <span class="vc-diff-base">{{ baseLabel }}</span>
-                  <label class="vc-toggle">
-                    <input v-model="sideBySide" type="checkbox" />
-                    并排
-                  </label>
-                  <label class="vc-toggle">
-                    <input v-model="collapseUnchanged" type="checkbox" />
-                    折叠未改动
-                  </label>
+              <div class="vc-diff-wrap">
+                <div v-if="diffLoading" class="vc-empty">读取文件内容…</div>
+                <div v-else-if="diffError" class="vc-empty vc-error">{{ diffError }}</div>
+                <div v-else-if="diff && diff.binary" class="vc-empty">
+                  该文件是二进制内容，无法做文本对比。
                 </div>
-
-                <div class="vc-diff-wrap">
-                  <div v-if="diffLoading" class="vc-empty">读取文件内容…</div>
-                  <div v-else-if="diffError" class="vc-empty vc-error">{{ diffError }}</div>
-                  <div v-else-if="diff && diff.binary" class="vc-empty">
-                    该文件是二进制内容，无法做文本对比。
+                <template v-else-if="diff">
+                  <p v-if="diff.truncated" class="vc-truncated">
+                    文件内容较长，仅展示前 {{ diff.limit }} 个字符。
+                  </p>
+                  <!--
+                    v-code-diff 的 CodeDiff：整份文件前后对比。
+                    传 language 前已做白名单校验（见 langOf），未知后缀退回 plaintext——
+                    它内置的 highlight.js 对未注册语言是直接抛异常的。
+                    key 里带 baseParam：换对比基线后必须重建组件，否则它内部缓存的
+                    行对齐结果不会跟着变（表现为「切了基线但画面没动」）。
+                  -->
+                  <div class="vc-diff-host">
+                    <CodeDiff
+                      :key="`${activeHash}:${baseParam}:${diff.path}:${sideBySide}:${collapseUnchanged}`"
+                      :old-string="diff.before || ''"
+                      :new-string="diff.after || ''"
+                      :language="langOf(diff.path)"
+                      :filename="`改动前 · ${shortPath(diff.path)}`"
+                      :new-filename="`改动后 · ${shortPath(diff.path)}`"
+                      :output-format="sideBySide ? 'side-by-side' : 'line-by-line'"
+                      :context="diffContext"
+                      :theme="diffTheme"
+                    />
                   </div>
-                  <template v-else-if="diff">
-                    <p v-if="diff.truncated" class="vc-truncated">
-                      文件内容较长，仅展示前 {{ diff.limit }} 个字符。
-                    </p>
-                    <!--
-                      v-code-diff 的 CodeDiff：整份文件前后对比。
-                      传 language 前已做白名单校验（见 langOf），未知后缀退回 plaintext——
-                      它内置的 highlight.js 对未注册语言是直接抛异常的。
-                      key 里带 baseParam：换对比基线后必须重建组件，否则它内部缓存的
-                      行对齐结果不会跟着变（表现为「切了基线但画面没动」）。
-                    -->
-                    <div class="vc-diff-host">
-                      <CodeDiff
-                        :key="`${activeHash}:${baseParam}:${diff.path}:${sideBySide}:${collapseUnchanged}`"
-                        :old-string="diff.before || ''"
-                        :new-string="diff.after || ''"
-                        :language="langOf(diff.path)"
-                        :filename="`改动前 · ${shortPath(diff.path)}`"
-                        :new-filename="`改动后 · ${shortPath(diff.path)}`"
-                        :output-format="sideBySide ? 'side-by-side' : 'line-by-line'"
-                        :context="diffContext"
-                        :theme="diffTheme"
-                      />
-                    </div>
-                  </template>
-                </div>
-              </template>
+                </template>
+              </div>
             </div>
           </div>
 
@@ -893,8 +899,15 @@ watch(
   flex: 1;
   min-height: 0;
   display: grid;
-  /* 快照列表固定窄栏，剩余空间全给 diff（弹窗加宽后这里能多出 ~500px） */
-  grid-template-columns: 300px minmax(0, 1fr);
+  /*
+   * 三栏：快照列表 | 变更文件树 | diff。
+   *
+   * 为什么把文件树也放到左侧（而不是压在 diff 上方）：文件树是「导航」，diff 是「内容」，
+   * 导航长期占一列、内容独占剩余宽度，才符合编辑器里「左树右编辑器」的阅读习惯；
+   * 上下堆叠时树会挤掉 diff 的纵向空间，宽屏下尤其浪费。
+   * 两列都给 minmax(0, …) 是必须的：否则长路径会把栏撑开、把 diff 挤没。
+   */
+  grid-template-columns: 260px 240px minmax(0, 1fr);
   gap: 1px;
   margin-top: 10px;
   background: var(--dsw-border);
@@ -1072,14 +1085,19 @@ watch(
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 6px 12px;
+  gap: 8px;
+  flex-shrink: 0;
+  padding: 6px 10px;
   border-bottom: 1px solid var(--dsw-border);
   font-size: 11.5px;
   color: var(--dsw-text-3);
 }
 
+/* 窄栏里摘要可能放不下（「12 个文件 · 3 个目录」），允许省略而不是撑开整栏 */
 .vc-tree-summary {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
@@ -1088,7 +1106,7 @@ watch(
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
-  padding: 2px 8px;
+  padding: 2px 6px;
   border-radius: var(--dsw-radius-pill);
   font-size: 11.5px;
   color: var(--dsw-text-2);
@@ -1102,13 +1120,21 @@ watch(
   color: var(--dsw-text-1);
 }
 
-/* 树本体：高度受限并自滚动，长清单不会把 diff 区挤没 */
-.vc-tree {
-  padding: 4px 0 6px;
-  border-bottom: 1px solid var(--dsw-border);
-  max-height: 220px;
-  overflow: auto;
+/* 文件树所在的中间栏：撑满整列高度并自滚动（不再限制高度，纵向空间由整列提供） */
+.vc-tree-pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
   background: var(--dsw-bg-surface);
+}
+
+/* 树本体：占满本栏剩余高度，内部滚动 */
+.vc-tree {
+  flex: 1;
+  min-height: 0;
+  padding: 4px 0 6px;
+  overflow: auto;
 }
 
 .vc-diff-toolbar {
@@ -1266,11 +1292,39 @@ watch(
   transform: scale(0.97);
 }
 /* ============================================================
-   窄屏适配：版本历史弹窗
+   响应式布局：版本历史弹窗
    ------------------------------------------------------------
-   桌面是「快照列表 + diff」两栏，手机上横排会把 diff 挤到没法看，
-   这里改成上下堆叠：快照横向滚动 → 文件列表 → diff 占满剩余高度。
+   桌面（>1280）三栏：快照列表 | 变更文件树 | diff；
+   逐级收窄（1280 / 1024），到手机（≤768）折成上下堆叠：
+   快照横向条 → 文件树 → diff 独占剩余高度。
    ============================================================ */
+/*
+ * 中等宽度（≈ 笔记本 1280 及以下）：三栏仍然成立，但要收窄两侧，
+ * 否则 diff 的可读宽度会被挤到 400px 以下（并排对比时每侧只剩一半）。
+ */
+@media (max-width: 1280px) {
+  .vc-body {
+    grid-template-columns: 220px 200px minmax(0, 1fr);
+  }
+
+  /* 快照条目在窄栏里隐藏哈希，保留标题与时间（信息密度更高） */
+  .vc-commit-meta .vc-hash {
+    display: none;
+  }
+}
+
+/* 小宽度（≈ 平板竖屏）：文件树收得更窄，优先保 diff */
+@media (max-width: 1024px) {
+  .vc-body {
+    grid-template-columns: 200px 180px minmax(0, 1fr);
+  }
+
+  .vc-tree-summary {
+    /* 空间不足时只留文件数，「M 个目录」被省略号截掉即可 */
+    font-size: 11px;
+  }
+}
+
 @media (max-width: 768px) {
   .vc-mask {
     padding: 0;
@@ -1299,9 +1353,16 @@ watch(
     margin: 8px 12px 0;
   }
 
+  /*
+   * 移动端：三栏折成上下堆叠 —— 快照横向条 → 文件树 → diff。
+   *
+   * 窄屏上并排三栏每栏都只剩几十像素，diff 会完全没法读；
+   * 堆叠后 diff 独占剩余纵向空间，是手机上唯一可用的形态。
+   */
   .vc-body {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: auto minmax(0, 1fr);
+    /* 快照条与文件树按内容高度，剩余全给 diff */
+    grid-template-rows: auto auto minmax(0, 1fr);
     margin-top: 8px;
   }
 
@@ -1325,9 +1386,21 @@ watch(
     border: 1px solid var(--dsw-border-strong);
   }
 
-  /* 移动端：树高度放宽一点（窄屏上下空间本来就紧，diff 区相应压缩） */
+  /* 文件树：手机上限制高度，避免文件多时把 diff 挤出屏幕 */
+  .vc-tree-pane {
+    max-height: 40dvh;
+    border-bottom: 1px solid var(--dsw-border);
+  }
+
   .vc-tree {
-    max-height: 180px;
+    /* 堆叠模式下由父级的 max-height 限制，这里恢复成内容高度 */
+    max-height: none;
+  }
+
+  /* 触屏上「全部展开/折叠」是常用操作，给足点击区域 */
+  .vc-tree-btn {
+    min-height: 30px;
+    padding: 2px 10px;
   }
 
   .vc-footer {
