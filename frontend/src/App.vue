@@ -2107,6 +2107,7 @@ onBeforeUnmount(() => {
       :workspaces="workspaces"
       :teams="teams"
       :active-team-uuid="activeTeamUuid"
+      :in-team-view="inTeamView"
       :is-mobile="isMobile"
       @select="onSelectSession"
       @new-session="onNewSession"

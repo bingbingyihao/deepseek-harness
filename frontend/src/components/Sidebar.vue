@@ -20,6 +20,11 @@ const props = defineProps({
   teams: { type: Array, default: () => [] },
   // 当前正在查看的项目群 uuid：群聊在右侧内容区页内展示，侧栏据此高亮对应项
   activeTeamUuid: { type: String, default: '' },
+  // 当前是否正停在群视图（右侧内容区展示的是项目群，而不是某个会话）
+  //
+  // 为什么需要它：进入群聊时 App 会刻意保留 sessionId（退出群聊要回到原来那个会话），
+  // 若侧栏只按 sessionId 判断选中态，普通会话就会和群同时高亮，让人误判在看哪个。
+  inTeamView: { type: Boolean, default: false },
   // 移动端（≤768px）：侧栏以抽屉呈现，需要多一个显式的关闭入口
   isMobile: { type: Boolean, default: false },
 })
@@ -458,7 +463,7 @@ async function onDeleteTeam(team) {
               :key="s.id"
               type="button"
               class="team-session-item"
-              :class="{ active: s.id === activeSessionId }"
+              :class="{ active: !inTeamView && s.id === activeSessionId }"
               :title="`打开「${s.displayName}」的会话记录`"
               @click="emit('select', s.id)"
             >
@@ -532,7 +537,7 @@ async function onDeleteTeam(team) {
               <button
                 v-else
                 class="nav-item"
-                :class="{ active: !selectionMode && s.id === activeSessionId }"
+                :class="{ active: !selectionMode && !inTeamView && s.id === activeSessionId }"
                 @click="onItemClick(s)"
               >
                 <span
