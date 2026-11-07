@@ -535,6 +535,11 @@ const needsFolder = computed(() => !folderPath.value)
 // 仅“已选未绑定”时可更换文件夹；绑定后工作区随会话固定、不可再改
 const folderChangeable = computed(() => !currentWorkspace.value && !!pendingPath.value)
 
+// ---------- 文件编辑器页路由：/editor（新标签页打开，?root= 带入工作区目录） ----------
+// 与下面的项目群路由同为「整页切换」：这类独立页面不该被对话页的框架与状态机包住。
+const isEditorRoute = computed(() => window.location.pathname.startsWith('/editor'))
+const editorRoot = computed(() => new URLSearchParams(window.location.search).get('root') || '')
+
 /** 右上角「文件编辑器」入口：优先携带当前会话工作区目录，未绑定则打开后自选文件夹。 */
 function openEditor() {
   const root = folderPath.value

@@ -191,12 +191,13 @@ async function onDeleteSelected() {
     selectionMode.value = false
     selectedIds.value = []
   }
-  /** 打开项目群：群有自己的整页路由，这里直接整页跳转（不共享对话页的事件流与状态）。 */
-  function onOpenTeam(team) {
-    if (!team?.uuid) return
-    emit('close-nav')
-    window.location.href = `/team/${team.uuid}`
-  }
+}
+
+/** 打开项目群：群有自己的整页路由，这里直接整页跳转（不共享对话页的事件流与状态）。 */
+function onOpenTeam(team) {
+  if (!team?.uuid) return
+  emit('close-nav')
+  window.location.href = `/team/${team.uuid}`
 }
 </script>
 
