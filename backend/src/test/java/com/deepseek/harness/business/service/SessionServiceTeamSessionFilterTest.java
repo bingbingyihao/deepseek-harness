@@ -2,6 +2,7 @@ package com.deepseek.harness.business.service;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -16,6 +17,7 @@ import com.deepseek.harness.business.dao.SessionMapper;
 import com.deepseek.harness.business.dao.TeamMemberMapper;
 import com.deepseek.harness.business.dao.WorkspaceMapper;
 import com.deepseek.harness.business.pojo.entity.ChatSession;
+import com.deepseek.harness.business.pojo.entity.Workspace;
 import com.deepseek.harness.business.pojo.vo.SessionVO;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -38,6 +40,7 @@ class SessionServiceTeamSessionFilterTest {
 
     private SessionMapper sessionMapper;
     private TeamMemberMapper teamMemberMapper;
+    private WorkspaceMapper workspaceMapper;
     private SessionService service;
 
     @BeforeEach
@@ -52,7 +55,7 @@ class SessionServiceTeamSessionFilterTest {
         sessionMapper = mock(SessionMapper.class);
         teamMemberMapper = mock(TeamMemberMapper.class);
         MessageMapper messageMapper = mock(MessageMapper.class);
-        WorkspaceMapper workspaceMapper = mock(WorkspaceMapper.class);
+        workspaceMapper = mock(WorkspaceMapper.class);
         WorkspaceService workspaceService = new WorkspaceService(workspaceMapper, teamMemberMapper);
         RemoteServerService remoteServerService = mock(RemoteServerService.class);
         TempSessionService tempSessionService = mock(TempSessionService.class);
@@ -148,5 +151,37 @@ class SessionServiceTeamSessionFilterTest {
         when(sessionMapper.selectList(any(Wrapper.class))).thenReturn(List.of(session(1L, "会话")));
 
         assertEquals(1, service.list(null).size());
+    }
+
+    /**
+     * 单条查询要带回工作区路径。
+     *
+     * <p>项目群的角色会话绑定的是自己的沙箱工作区，而沙箱被排除在工作区<b>列表</b>之外。
+     * 前端若只看列表，就会把这类会话判成「未绑定工作区」——于是显示「选择文件夹」引导、
+     * 连输入框都不给。所以单条查询必须带上路径（列表过滤、详情带全，两者缺一不可）。
+     */
+    @Test
+    void 按id查会话带回工作区路径() {
+        ChatSession s = session(7L, "代码落地师");
+        s.setWorkspaceId(88L);
+        when(sessionMapper.selectById(7L)).thenReturn(s);
+        Workspace ws = new Workspace();
+        ws.setId(88L);
+        ws.setPath("/data/teams/g1/sandbox/coder");
+        when(workspaceMapper.selectById(88L)).thenReturn(ws);
+
+        SessionVO vo = service.get(7L);
+
+        assertEquals("/data/teams/g1/sandbox/coder", vo.getWorkspacePath(), "角色会话必须能拿到沙箱路径");
+    }
+
+    /** 未绑定工作区的会话：路径为 null，且不能因为「查了个不存在的 id」而报错。 */
+    @Test
+    void 无工作区的会话路径为null() {
+        ChatSession s = session(8L, "无工作区会话");
+        s.setWorkspaceId(null);
+        when(sessionMapper.selectById(8L)).thenReturn(s);
+
+        assertNull(service.get(8L).getWorkspacePath());
     }
 }

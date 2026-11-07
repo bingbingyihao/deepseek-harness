@@ -14,6 +14,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -56,7 +57,11 @@ public class SessionService {
             wrapper.eq(ChatSession::getWorkspaceId, workspaceId);
         }
         excludeTeamSessions(wrapper);
-        return sessionMapper.selectList(wrapper).stream().map(this::toVO).toList();
+        List<ChatSession> rows = sessionMapper.selectList(wrapper);
+        Map<Long, String> pathByWorkspace = workspacePathsOf(rows);
+        return rows.stream()
+                .map(s -> toVO(s, s.getWorkspaceId() == null ? null : pathByWorkspace.get(s.getWorkspaceId())))
+                .toList();
     }
 
     /** 把「属于某个项目群角色的会话 id」排除出查询（无群/无成员时不做任何过滤）。 */
@@ -325,6 +330,36 @@ public class SessionService {
         }
     }
 
+    /**
+     * 批量取「工作区 id → 根目录」映射。
+     *
+     * <p>列表接口用：一次 in 查询覆盖整页会话，而不是每行 selectById 一次（N+1）。
+     * 查不到或没有路径的工作区不会出现在 Map 里，调用方按 null 处理。
+     */
+    private Map<Long, String> workspacePathsOf(List<ChatSession> sessions) {
+        List<Long> ids = sessions.stream()
+                .map(ChatSession::getWorkspaceId)
+                .filter(java.util.Objects::nonNull)
+                .distinct()
+                .toList();
+        if (ids.isEmpty()) {
+            // 用 HashMap 而不是 Map.of()：调用方会用「可能为 null 的 workspaceId」直接 get，
+            // 而不可变集合的 get(null) 会抛 NPE（未绑定工作区的会话就会踩到）。
+            return new java.util.HashMap<>();
+        }
+        Map<Long, String> out = new java.util.HashMap<>();
+        try {
+            for (Workspace w : workspaceMapper.selectBatchIds(ids)) {
+                if (w.getPath() != null) {
+                    out.put(w.getId(), w.getPath());
+                }
+            }
+        } catch (Exception e) {
+            log.warn("批量读取工作区路径失败，本次会话列表不带工作区路径: {}", e.getMessage());
+        }
+        return out;
+    }
+
     /** 取工作区路径（工作区不存在时返回 null）。 */
     private String workspacePathOf(Long workspaceId) {
         if (workspaceId == null) {
@@ -405,6 +440,11 @@ public class SessionService {
     }
 
     private SessionVO toVO(ChatSession session) {
+        return toVO(session, workspacePathOf(session.getWorkspaceId()));
+    }
+
+    /** 带已知工作区路径的转换（列表接口用，避免逐行查库）。 */
+    private SessionVO toVO(ChatSession session, String workspacePath) {
         Long serverId = session.getServerId();
         String serverName = null;
         if (serverId != null) {
@@ -420,6 +460,7 @@ public class SessionService {
                 session.getTitle(),
                 session.getPermission(),
                 session.getWorkspaceId(),
+                workspacePath,
                 serverId,
                 serverName,
                 relativeTime(session.getUpdatedAt()),

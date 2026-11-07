@@ -22,6 +22,15 @@ public class SessionVO {
     private Long workspaceId;
 
     /**
+     * 工作区根目录（绝对路径）；没有工作区或工作区未绑定目录时为 null。
+     *
+     * <p>为什么单独回一个路径：工作区<b>列表</b>会排除项目群的角色沙箱（否则侧栏每建一个群
+     * 就多出十几个同名空分组），但前端判断「当前会话有没有工作目录」不能依赖列表——
+     * 否则角色会话会被误判成「未绑定工作区」，界面退回「选择文件夹」引导。
+     */
+    private String workspacePath;
+
+    /**
      * 绑定的远程服务器 id；null 表示未绑定（此时 ssh_* 工具拒绝执行）。
      *
      * <p>仅回 id 与名称，<b>不回任何主机/账号/密码信息</b>：前端只需要展示「当前操作哪台机器」。
@@ -35,7 +44,7 @@ public class SessionVO {
 
     private LocalDateTime updatedAt;
 
-    /** 兼容既有构造（无服务器绑定）。 */
+    /** 兼容既有构造（无工作区路径、无服务器绑定）。 */
     public SessionVO(
             Long id,
             String uuid,
@@ -44,6 +53,6 @@ public class SessionVO {
             Long workspaceId,
             String time,
             LocalDateTime updatedAt) {
-        this(id, uuid, title, permission, workspaceId, null, null, time, updatedAt);
+        this(id, uuid, title, permission, workspaceId, null, null, null, time, updatedAt);
     }
 }

@@ -515,7 +515,18 @@ function stopFindObserver() {
   }
 }
 
-const currentSession = computed(() => sessions.value.find((s) => s.id === sessionId.value) || null)
+// 当前打开的那条会话对象（来自后端，可能是主列表里没有的角色会话）
+//
+// 为什么不直接从 sessions 里 find：项目群的角色会话被刻意排除在主列表之外
+// （否则每建一个群，侧栏就凭空多出十几条同名会话）。但用户点开它时，顶栏、
+// 工作区判断、权限显示都需要它自己的信息，所以单独记一份。
+const openedSession = ref(null)
+
+const currentSession = computed(() => {
+  const opened = openedSession.value
+  if (opened && opened.id === sessionId.value) return opened
+  return sessions.value.find((s) => s.id === sessionId.value) || null
+})
 // 当前会话是否处于「生成/输出中」：本端流式发送(sending)、resume 续播或后台轮询到任务时，
 // 输入框主按钮应切换为「停止」，让用户切会话回来也能随时中断后台生成
 const outputting = computed(() => sending.value || resumeActive.value || bgRunning.value)
@@ -526,11 +537,27 @@ const hasCompressibleContext = computed(() => {
   return list[list.length - 1].role !== 'summary'
 })
 // 生效的工作区：仅当会话绑定了带根目录路径的工作区（无路径的旧工作区视为未绑定）
+//
+// 两条来源，顺序不能反：
+//   1. 工作区列表里的对象 —— 能拿到 id 与展示名，顶栏、导出等地方都要用；
+//   2. 会话自带的 workspacePath —— 项目群的角色会话走这条。它们的沙箱工作区
+//      被刻意排除在列表之外（否则侧栏每建一个群就多出十几个同名空分组），
+//      只看列表会把它们误判成「未绑定工作区」，界面退回「选择文件夹」引导，
+//      输入框也跟着消失。
 const currentWorkspace = computed(() => {
-  const wsId = currentSession.value?.workspaceId
-  if (wsId == null) return null
-  const ws = workspaces.value.find((w) => w.id === wsId)
-  return ws && ws.path ? ws : null
+  const session = currentSession.value
+  const wsId = session?.workspaceId
+  if (wsId != null) {
+    const ws = workspaces.value.find((w) => w.id === wsId)
+    if (ws && ws.path) return ws
+  }
+  const path = session?.workspacePath
+  if (path) {
+    // 列表里没有（角色沙箱）：用会话自带的路径兜一个最小可用对象，
+    // name 取目录名，与工作区自动命名规则一致
+    return { id: wsId ?? null, path, name: path.split(/[\\/]/).filter(Boolean).pop() || path }
+  }
+  return null
 })
 // 当前上下文是否缺少工作区文件夹（此时聊天框切换为“选择文件夹”）
 const folderPath = computed(() => currentWorkspace.value?.path || pendingPath.value || '')
@@ -1163,6 +1190,7 @@ async function openSession(session) {
   clearContextRefresh() // 切换会话：丢弃旧会话待执行的占用刷新
   resetFindState() // 消息列表将重建：旧的查找计数/高亮不能带过来
   sessionId.value = session.id
+  openedSession.value = session
   pendingPath.value = ''
   // 刚创建的会话要立刻出现在侧栏，所以不在列表里就补进去；
   // 但项目群的角色会话例外：它属于「项目群 → 某个群」这一层，混进主列表就会
@@ -1183,6 +1211,7 @@ function resetToEmpty() {
   stopBgPoll()
   stopLocalStream()
   sessionId.value = null
+  openedSession.value = null
   clearContextRefresh() // 回到空会话草稿：不再刷新上一个会话的占用
   resetFindState() // 消息已清空：右侧导航与查找命中一并复位
   pendingPath.value = ''
@@ -1199,6 +1228,13 @@ async function refreshSessions() {
   try {
     const { items } = await api.getSessions()
     sessions.value = items
+    // 当前打开的会话若在主列表里，用最新数据覆盖（重命名/改权限后顶栏才不会显示旧值）。
+    // 角色会话不在列表里，保持 openedSession 原样即可——它的数据来自后端单条查询。
+    const opened = openedSession.value
+    if (opened) {
+      const fresh = items.find((s) => s.id === opened.id)
+      if (fresh) openedSession.value = fresh
+    }
   } catch (e) {
     console.warn('getSessions failed:', e)
   }
@@ -1362,17 +1398,29 @@ async function onSelectSession(id) {
   // 进入群聊不会清空 sessionId（为了返回时保留原会话状态），
   // 若这里一律短路，用户从群聊点回原来那个会话就会毫无反应——界面仍停在群上。
   if (id === sessionId.value && !inTeamView.value) return
-  const session = sessionById(id)
-  if (session) {
-    await openSession(session)
+
+  const local = sessions.value.find((s) => s.id === id)
+  if (local) {
+    await openSession(local)
     return
   }
-  // 兜底：拿不到会话对象时（例如列表刚被刷新、或进入了一个不在主列表里的角色会话），
-  // 按 id 向服务端取一次，而不是静默什么都不做
+
+  // 不在主列表里：多半是项目群的角色会话（它们被刻意排除在主列表之外）。
+  // 这类会话底层仍是普通会话，必须有完整信息才能正常对话——尤其是 workspacePath，
+  // 缺了它界面会误判成「未绑定工作区」，于是显示「选择文件夹」引导、把输入框也换掉。
   try {
     const fetched = await api.getSession(id)
-    if (fetched) await openSession(fetched)
+    if (fetched) {
+      await openSession(fetched)
+      return
+    }
   } catch (e) {
+    // 取不到就退回本地兜底（会话可能刚被删，或后端暂时不可用）
+    const fallback = sessionById(id)
+    if (fallback) {
+      await openSession(fallback)
+      return
+    }
     showMessage(e.message || '打开会话失败', 'error')
   }
 }
