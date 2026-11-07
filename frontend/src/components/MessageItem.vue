@@ -167,6 +167,18 @@ async function onCopyMessage() {
     setTimeout(() => (copied.value = false), 1500)
   }
 }
+
+// 生成过程中插入的补充说明：它在流式行里，不在 message.content 上，单独记一份反馈状态
+const supplementCopied = ref(-1)
+let supplementCopyTimer = null
+
+async function onCopySupplement(index, content) {
+  const ok = await copyText(content || '')
+  if (!ok) return
+  supplementCopied.value = index
+  if (supplementCopyTimer) clearTimeout(supplementCopyTimer)
+  supplementCopyTimer = setTimeout(() => (supplementCopied.value = -1), 1500)
+}
 </script>
 
 <template>
@@ -213,6 +225,15 @@ async function onCopyMessage() {
       <div class="msg-meta">
         <span class="msg-role">你</span>
         <span class="msg-time">{{ message.time }}</span>
+        <!-- 复制自己发过的话：长指令重新手打一遍代价太大 -->
+        <button
+          class="msg-action user-copy"
+          :class="{ active: copied }"
+          :title="copied ? '已复制' : '复制这条发言'"
+          @click="onCopyMessage"
+        >
+          <AppIcon :name="copied ? 'check' : 'copy'" :size="13" />
+        </button>
       </div>
     </template>
 
@@ -236,6 +257,14 @@ async function onCopyMessage() {
             <div class="msg-meta">
               <span class="msg-role">你（补充）</span>
               <span class="msg-time">{{ row.supplement.time }}</span>
+              <button
+                class="msg-action user-copy"
+                :class="{ active: supplementCopied === ri }"
+                :title="supplementCopied === ri ? '已复制' : '复制这条补充'"
+                @click="onCopySupplement(ri, row.supplement.content)"
+              >
+                <AppIcon :name="supplementCopied === ri ? 'check' : 'copy'" :size="13" />
+              </button>
             </div>
           </div>
           <ThinkingChunk
@@ -566,6 +595,48 @@ async function onCopyMessage() {
 .live-supplement .user-bubble {
   /* 补充是插话，比正式提问矮一点、弱一点，避免抢主线 */
   opacity: 0.96;
+}
+
+/*
+ * 用户发言的复制按钮：挂在「你 · 时间」这一行末尾，
+ * 默认低调，鼠标移到消息上才明显——它是备用入口，不该抢正文的注意力。
+ */
+.user-copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: var(--dsw-radius-sm);
+  color: var(--dsw-text-3);
+  opacity: 0;
+  transition:
+    opacity 0.13s,
+    background 0.13s,
+    color 0.13s;
+}
+
+.message-user:hover .user-copy,
+.live-supplement:hover .user-copy,
+.user-copy:focus-visible,
+.user-copy.active {
+  opacity: 1;
+}
+
+.user-copy:hover {
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-1);
+}
+
+.user-copy.active {
+  color: var(--dsw-green);
+}
+
+/* 触屏没有 hover：直接常显，否则用户根本没有入口 */
+@media (hover: none) {
+  .user-copy {
+    opacity: 1;
+  }
 }
 
 .user-content {

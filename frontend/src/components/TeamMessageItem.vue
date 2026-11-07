@@ -11,7 +11,7 @@ export default {
 
 <script setup>
 import { computed, ref } from 'vue'
-import { renderMarkdown } from '../utils/markdown.js'
+import { renderMarkdown, copyText } from '../utils/markdown.js'
 import AppIcon from './AppIcon.vue'
 
 const props = defineProps({
@@ -43,6 +43,19 @@ const senderName = computed(() => {
 })
 
 const html = computed(() => renderMarkdown(props.message.content || ''))
+
+// 复制成功后的短暂反馈：与主对话页的消息操作保持同一套视觉（图标切成对勾）
+const copied = ref(false)
+let copyTimer = null
+
+/** 复制这条消息的原始正文（原文而非渲染后的 HTML：代码块与换行都能原样带走）。 */
+async function onCopy() {
+  const ok = await copyText(props.message.content || '')
+  if (!ok) return
+  copied.value = true
+  if (copyTimer) clearTimeout(copyTimer)
+  copyTimer = setTimeout(() => (copied.value = false), 1500)
+}
 
 // 只有很长的消息才需要折叠（短消息折叠按钮反而干扰阅读）
 const collapsible = computed(() => (props.message.content || '').length > 1400)
@@ -97,6 +110,19 @@ function formatSize(bytes) {
         <!-- eslint-disable-next-line vue/no-v-html -- renderMarkdown 内部已用 DOMPurify 清洗 -->
         <div class="md" v-html="html"></div>
         <div v-if="collapsible && !expanded" class="msg-fade"></div>
+      </div>
+
+      <!-- 用户自己的发言：给一个显式复制入口（拖选蓝底白字容易看不清选中范围） -->
+      <div v-if="isUser" class="msg-actions">
+        <button
+          class="msg-action"
+          :class="{ active: copied }"
+          :title="copied ? '已复制' : '复制这条发言'"
+          @click="onCopy"
+        >
+          <AppIcon :name="copied ? 'check' : 'copy'" :size="13" />
+          <span>{{ copied ? '已复制' : '复制' }}</span>
+        </button>
       </div>
 
       <button v-if="collapsible" class="msg-expand" @click="expanded = !expanded">
@@ -260,6 +286,21 @@ function formatSize(bytes) {
   flex-direction: row-reverse;
 }
 
+/*
+ * 用户气泡里的选中文本：浏览器默认选区是浅蓝半透明，叠在强调色蓝底上几乎看不见。
+ * 用户在拖选自己说的话时完全不知道自己选中了什么，想复制就会反复拖。
+ * 这里显式给一个「浅底 + 深字」的选区样式，与气泡底色形成反差。
+ */
+.msg-user .msg-bubble ::selection {
+  background: rgba(255, 255, 255, 0.92);
+  color: var(--dsw-accent-hover);
+}
+
+.msg-user .msg-bubble ::-moz-selection {
+  background: rgba(255, 255, 255, 0.92);
+  color: var(--dsw-accent-hover);
+}
+
 .msg-user .msg-body {
   display: flex;
   flex-direction: column;
@@ -295,6 +336,46 @@ function formatSize(bytes) {
 
 .msg-user .msg-bubble :deep(.md pre code) {
   background: none;
+}
+
+/*
+ * 用户发言的复制入口。默认低调（半透明），悬停才明显：
+ * 它的作用是「想复制时有地方点」，而不是每句话下面挂一排按钮抢注意力。
+ */
+.msg-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 4px;
+  margin-top: 2px;
+  opacity: 0.55;
+  transition: opacity 0.14s;
+}
+
+.msg:hover .msg-actions,
+.msg-actions:focus-within {
+  opacity: 1;
+}
+
+.msg-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: var(--dsw-radius-sm);
+  font-size: 11.5px;
+  color: var(--dsw-text-3);
+  transition:
+    background 0.13s,
+    color 0.13s;
+}
+
+.msg-action:hover {
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-1);
+}
+
+.msg-action.active {
+  color: var(--dsw-green);
 }
 
 /* ---------- 项目经理：气泡外面加一道强调色边，暗示"这是调度层的说法" ---------- */
