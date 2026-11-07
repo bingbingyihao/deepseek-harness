@@ -50,8 +50,9 @@ const selectedIds = ref([])
 // 各工作区分组的**展开**状态（key = 工作区 id 或 'orphan'）
 //
 // 默认全部收起：一进首页时侧栏只该有几行分组头，而不是把所有会话一次性铺满。
-// 只自动展开「当前聚焦会话所在的那个分组」，切换会话时收敛到新分组（手风琴式），
-// 保证任何时刻最多只有「当前这个」是展开的。
+// 打开某个会话时会自动展开它所在的分组，但**不会收起别的分组**——
+// 这些分组之间没有互斥理由，用户手动展开过的应当一直开着。
+// （早期是手风琴语义，切个会话就把其余分组全关了，很别扭。）
 const expandedKeys = reactive(new Set())
 // 项目群分组默认收起：它是「另一条工作线」，不该一进页面就把半个侧栏占满
 const teamsCollapsed = ref(true)
@@ -180,21 +181,19 @@ function toggleGroup(key) {
 }
 
 /**
- * 把展开状态收敛到「新会话所在的分组」，其它分组一律收起。
+ * 确保「新会话所在的分组」是展开的；<b>只加不减</b>。
  *
- * <p>手风琴语义：侧栏任何时刻最多只有一段是展开的，列表长度稳定，
- * 不会随着用户点来点去越堆越长。
+ * <p>不收起其它分组：这些分组之间没有任何互斥理由，用户手动展开过的应当一直开着。
+ * 早期是手风琴语义（切换会话就 clear 掉其余），表现为「切个会话，刚展开的分组全没了」。
  *
- * <p>key 为空（当前没有聚焦会话，例如新建草稿 / 在群聊里）时**全部收起**：
- * 这正是「进首页只看到几行分组头」的默认形态。
+ * <p><b>key 为空时也什么都不做</b>。空 key 出现在两种情况，都不该触发收起：
+ *   · 删除会话后当前会话变空；
+ *   · 切到项目群的角色会话——它不在 props.sessions 里，算不出分组。
+ * 这两种都是「切换/删除动作的副作用」，不是「用户要回到首页」。
+ * 默认全收起由 expandedKeys 的初始空 Set 保证，不需要靠 clear 维持。
  */
 function focusGroupOf(key) {
-  if (!key) {
-    expandedKeys.clear()
-    return
-  }
-  if (expandedKeys.has(key) && expandedKeys.size === 1) return
-  expandedKeys.clear()
+  if (!key) return
   expandedKeys.add(key)
 }
 
@@ -209,7 +208,7 @@ function toggleSelectionMode() {
   selectionMode.value = !selectionMode.value
   selectedIds.value = []
   if (selectionMode.value) expandAllGroups()
-  else focusGroupOf(activeGroupKey.value)
+  else focusGroupOf(activeGroupKey.value) // 只补开当前分组，不关闭用户已展开的（展开状态一律保留）
 }
 
 /** 一次性展开所有分组（仅批量选择模式使用；退出时收回到当前聚焦分组）。 */
@@ -299,8 +298,8 @@ async function onDeleteSelected() {
     emit('delete-many', ids)
     selectionMode.value = false
     selectedIds.value = []
-    // 退出批量选择后收回到「当前聚焦分组」：批量模式是全展开的，
-    // 不收回来会留下一屏展开的分组，与默认收起的行为不一致
+    // 退出批量选择：只保证当前聚焦的分组是展开的，不强行把其它分组收起。
+    // 「凡是刚动过就全收起」会让用户丢掉自己摊开的视野，比留一屏展开更烦人。
     focusGroupOf(activeGroupKey.value)
   }
 }
