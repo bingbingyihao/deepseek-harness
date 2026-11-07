@@ -325,7 +325,13 @@ function saveDraft(text) {
     /* 存储不可用时忽略 */
   }
 }
-/** 发言：立即返回（调度在后台跑），过程通过事件流回来。 */
+/**
+ * 发言：立即返回（调度在后台跑），过程通过事件流回来。
+ *
+ * <p>群里已经有调度在跑时也照常发送：后端会把它当「插话」处理
+ * （落库 + 注入正在干活的角色 + 并入下一次调度决策），行为与普通会话的生成中补充说明一致。
+ * 因此这里不再拦截，只是按返回的 mode 给出不同提示。
+ */
 async function onSend() {
   const content = draft.value.trim()
   const id = teamId.value
@@ -335,10 +341,17 @@ async function onSend() {
   saveDraft('')
   autoFollow.value = true
   scrollToBottom()
+  const wasRunning = running.value
   try {
-    await api.sendTeamMessage(id, content)
+    const res = await api.sendTeamMessage(id, content)
     running.value = true
-    statusText.value = '正在安排…'
+    if (res?.mode === 'supplement' || wasRunning) {
+      // 插进了正在跑的那一轮：不新开一轮，别显示「正在安排…」误导用户
+      statusText.value = '已收到你的补充，正在调整后续步骤'
+      showMessage('已插入当前这轮，群里会接着你的意思推进', 'info')
+    } else {
+      statusText.value = '正在安排…'
+    }
     // 用户消息由后端落库后经事件流推回；推送迟迟不来时兜底刷新
     setTimeout(() => {
       if (!disposed && !messages.value.some((m) => m.role === 'user' && m.content === content)) {
@@ -669,7 +682,7 @@ watch(
                 rows="1"
                 :placeholder="
                   running
-                    ? '有事可以直接说，会排进它的上下文（Enter 发送，Shift+Enter 换行）'
+                    ? '进行中也可以直接说，会并进当前这轮一起考虑（Enter 发送，Shift+Enter 换行）'
                     : '说说你想做什么，或者对它刚做的结果提意见（Enter 发送，Shift+Enter 换行）'
                 "
                 @input="autoGrow"
@@ -677,7 +690,11 @@ watch(
               />
               <div class="composer-tools">
                 <span class="composer-hint">
-                  {{ running ? '正在推进，可随时插话纠偏' : '群里说一句，项目经理安排人干活' }}
+                  {{
+                    running
+                      ? '进行中也可以直接说，会并进当前这轮一起考虑'
+                      : '群里说一句，项目经理安排人干活'
+                  }}
                 </span>
                 <button v-if="running" class="stop-btn" title="停止当前调度" @click="onStop">
                   <AppIcon name="stop" :size="14" />

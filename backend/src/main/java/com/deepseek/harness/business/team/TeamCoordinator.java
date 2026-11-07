@@ -21,6 +21,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
@@ -44,10 +45,13 @@ import org.springframework.util.StringUtils;
  * <p><b>为什么每次重新决策，而不是一次性规划全流程</b>：真实项目的下一步强依赖上一步的结果
  * （测试发现缺陷就该回编码，而不是继续部署）。每步重新决策能让调度看到最新产出；
  * 一次性规划必然在第一次偏离计划后就失去意义。
- *
  * <p><b>防跑飞的三道闸</b>：单轮环节上限、单任务超时（在 runner 内）、
  * 同一角色连续失败超过阈值后不再自动重试（改为把问题摊给用户）。目的都是不让项目
  * 在无人确认的情况下无声地跑偏很远。
+ *
+ * <p><b>用户可以随时插话</b>：一轮调度跑十几分钟是常态，此时不该把用户锁在门外。
+ * 进行中发来的消息不当错误，而是「插话」——落库并推给前端，同时注入正在干活的角色会话，
+ * 并排进队列由下一次决策消费（见 {@link #submit}）。这与普通会话的生成中补充说明语义一致。
  */
 @Slf4j
 @Service
@@ -83,8 +87,43 @@ public class TeamCoordinator {
     private final HarnessProperties props;
     private final ObjectMapper objectMapper;
 
+    /**
+     * 单轮调度期间允许排队等待消费的插话条数上限。
+     *
+     * <p>与普通会话的 {@code MAX_SUPPLEMENTS_PER_RUN} 同理：插话会进模型上下文，
+     * 无限追加既撑上下文，也容易让一轮任务永远收敛不了。
+     */
+    private static final int MAX_PENDING_INPUTS = 20;
+
+    /** 受理结果：开启新一轮调度。 */
+    public static final String MODE_STARTED = "started";
+
+    /** 受理结果：插进了正在跑的那一轮（不新开一轮）。 */
+    public static final String MODE_SUPPLEMENT = "supplement";
+
     /** 群 → 是否在跑调度（同一群同时只允许一次调度，避免两条指令交叉派活）。 */
     private final Map<Long, Boolean> runningGroups = new ConcurrentHashMap<>();
+
+    /**
+     * 群 → 用户在调度进行中追加的插话（待调度器下一次决策时消费）。
+     *
+     * <p><b>为什么要有这个队列，而不是像早期实现那样直接 409 拒绝</b>：项目群一轮调度可能跑十几分钟，
+     * 用户看着 agent 跑偏、想说「先别部署，先把登录补上」是常态。普通会话早就支持生成中插话
+     * （见 {@code ChatStreamService#supplement}），项目群却把用户锁在门外，交互上说不通。
+     *
+     * <p>插话同时走两条路：① 注入正在干活的角色会话，它若正处在两轮模型调用之间，下一次调用就能看到；
+     * ② 进本队列，由调度器在下一次决策时并进「用户刚说的话」，影响「下一步派给谁」。
+     * 两条路都不修改正在进行的这次模型调用，避免破坏 tool_calls 与 tool 结果的配对关系。
+     */
+    private final Map<Long, ConcurrentLinkedQueue<String>> pendingInputs = new ConcurrentHashMap<>();
+
+    /**
+     * 群 → 当前正在干活的角色会话 id。
+     *
+     * <p>只用于把插话注入到「真正在跑的那个 agent」，不作为权限或状态来源：
+     * 「谁在跑」仍由 {@link #runningGroups} 与任务表决定。
+     */
+    private final Map<Long, Long> workingSessions = new ConcurrentHashMap<>();
 
     /** 调度执行线程池：项目群数量级很小（通常个位数），4 个线程足够且能防堆线程。 */
     private final ExecutorService executor = Executors.newFixedThreadPool(4, threadFactory());
@@ -113,36 +152,124 @@ public class TeamCoordinator {
     }
 
     /**
-     * 处理一条用户消息：异步启动调度并立即返回。
+     * 处理一条用户消息。
+     *
+     * <p>两种情形：
+     * <ul>
+     *   <li>群里空闲：开启新一轮调度（异步执行，立即返回，过程走事件流）；</li>
+     *   <li>群里已有调度在跑：<b>不当成错误</b>，而是当「插话」处理——消息照常落库并推给前端，
+     *       同时注入正在干活的角色会话、并排进调度队列，影响它下一次决策与下一次模型调用。</li>
+     * </ul>
      *
      * <p>异步的原因与单会话对话一致：一轮调度可能跑十几分钟，同步接口会先被网关超时掐断。
      * 过程通过事件推给前端，用户关掉页面也不影响它跑完。
+     *
+     * @return {@link #MODE_STARTED}（开启新一轮）或 {@link #MODE_SUPPLEMENT}（插进了进行中的那一轮）
      */
-    public void submit(Long groupId, String content, EventSink events) {
+    public String submit(Long groupId, String content, EventSink events) {
         TeamGroup group = groupService.require(groupId);
         if (TeamGroupService.STATUS_ARCHIVED.equals(group.getStatus())) {
             throw new BizException(400, "该项目群已封存，请先解封再继续");
         }
-        if (runningGroups.putIfAbsent(groupId, Boolean.TRUE) != null) {
-            throw new BizException(409, "该项目群已有任务正在执行，请等它跑完或先停止");
-        }
+        boolean acquired = runningGroups.putIfAbsent(groupId, Boolean.TRUE) == null;
         TeamMessage userMessage;
         try {
             // 用户消息先落库：即便调度随即失败，用户也能看到自己说了什么（而不是消息凭空消失）
             userMessage = messageService.saveUser(groupId, content);
             groupService.renameIfUnnamed(groupId, content);
             groupService.touch(groupId);
+            if (!acquired) {
+                // 已有调度在跑：这条消息作为「插话」排进队列，交给正在跑的那一轮消费。
+                // 先入队再广播，保证「用户看到自己发出去了」与「调度一定会看到」这两件事都不落空。
+                enqueueInput(groupId, content);
+            }
         } catch (RuntimeException e) {
-            runningGroups.remove(groupId);
+            if (acquired) {
+                runningGroups.remove(groupId);
+            }
             throw e;
         }
         events.publish("message", messageService.toView(userMessage));
+        if (!acquired) {
+            injectToWorkingAgent(groupId, content);
+            log.info("项目群 {} 已有调度在跑，用户消息按插话处理", groupId);
+            return MODE_SUPPLEMENT;
+        }
         try {
             executor.execute(() -> runTurn(groupId, content, events));
         } catch (RuntimeException e) {
             runningGroups.remove(groupId);
             log.error("项目群 {} 的调度任务提交失败: {}", groupId, e.getMessage(), e);
             throw new BizException(503, "服务正在关闭或繁忙，请稍后重试");
+        }
+        return MODE_STARTED;
+    }
+
+    /**
+     * 插话入队（超过上限时丢弃最早的一条：宁可少听一句，也不让上下文无限膨胀）。
+     *
+     * <p>包内可见（而非 private）以便同包单测直接驱动该行为（见 TeamCoordinatorSupplementTest）。
+     */
+    void enqueueInput(Long groupId, String content) {
+        if (!StringUtils.hasText(content)) {
+            return;
+        }
+        ConcurrentLinkedQueue<String> queue =
+                pendingInputs.computeIfAbsent(groupId, k -> new ConcurrentLinkedQueue<>());
+        queue.add(content.trim());
+        while (queue.size() > MAX_PENDING_INPUTS) {
+            queue.poll();
+        }
+    }
+
+    /**
+     * 取走并清空当前排队的插话（调度器在每次决策前调用）。
+     *
+     * @return 按用户发言顺序拼接的插话文本；无插话时返回 null
+     */
+    String drainPendingInputs(Long groupId) {
+        ConcurrentLinkedQueue<String> queue = pendingInputs.get(groupId);
+        if (queue == null || queue.isEmpty()) {
+            return null;
+        }
+        List<String> drained = new ArrayList<>();
+        String item;
+        while ((item = queue.poll()) != null) {
+            drained.add(item);
+        }
+        if (drained.isEmpty()) {
+            return null;
+        }
+        return drained.size() == 1 ? drained.get(0) : String.join("\n", drained);
+    }
+
+    /** 清空该群的插话队列（新一轮开始、停止、结束时都调用，避免串到下一轮）。 */
+    void clearPendingInputs(Long groupId) {
+        ConcurrentLinkedQueue<String> queue = pendingInputs.get(groupId);
+        if (queue != null) {
+            queue.clear();
+        }
+    }
+
+    /**
+     * 把插话注入正在干活的角色会话（走 {@code ChatStreamService#supplement}）。
+     *
+     * <p>best-effort：注入失败不影响主流程，因为这条插话已经排进调度队列，
+     * 最迟在下一次决策时仍会被看到。这里不做重试，避免插话本身变成一个新的失败点。
+     */
+    private void injectToWorkingAgent(Long groupId, String content) {
+        Long sessionId = workingSessions.get(groupId);
+        if (sessionId == null || !StringUtils.hasText(content)) {
+            return;
+        }
+        try {
+            int applied = chatStreamService.supplement(sessionId, content);
+            if (applied > 0) {
+                log.info("项目群 {} 的插话已注入角色会话 {}", groupId, sessionId);
+            }
+        } catch (Exception e) {
+            // 超出单轮插话上限、或该角色刚刚结束：都属正常情形，交给调度队列兜住
+            log.debug("项目群 {} 的插话注入角色会话 {} 未成功（{}），已转入调度队列", groupId, sessionId, e.getMessage());
         }
     }
 
@@ -164,6 +291,10 @@ public class TeamCoordinator {
                 }
             }
         }
+        // 停止即丢弃排队中的插话：它们属于「这一轮」，下一轮该由用户重新组织一句完整的话；
+        // 留着会让用户下次发言时莫名多出一堆旧要求
+        clearPendingInputs(groupId);
+        workingSessions.remove(groupId);
         cancelRunningTasks(groupId);
         return wasRunning;
     }
@@ -211,13 +342,25 @@ public class TeamCoordinator {
         try {
             int round = currentRound(groupId);
             int maxSteps = Math.max(1, props.getTeamMaxStepsPerTurn());
+            // 决策次数另设上限：插话会让同一轮多决策几次，只用 maxSteps 兜不住
+            // （steps 只在真正派活时自增，光问不派会绕圈）
+            int maxDecisions = Math.max(maxSteps + MAX_PENDING_INPUTS, MAX_DECISIONS_PER_TURN);
             int steps = 0;
+            int decisions = 0;
             String pendingInput = userInput;
             // 同一角色连续失败计数：连续栽两次就说明不是运气问题，该把问题交给用户
             Map<String, Integer> failures = new LinkedHashMap<>();
 
-            while (steps < maxSteps) {
+            while (steps < maxSteps && decisions < maxDecisions) {
+                // 用户在本轮推进过程中追加的插话：并进「用户刚说的话」，影响这一次决策。
+                // 放在决策之前取，是为了让「下一步派给谁」立刻反映用户的最新意图。
+                String supplement = drainPendingInputs(groupId);
+                if (supplement != null) {
+                    pendingInput = mergeInputs(pendingInput, supplement);
+                    publishNotice(groupId, events, "收到你的补充，已并入当前这轮考虑。");
+                }
                 TeamGroup group = groupService.require(groupId);
+                decisions++;
                 Decision decision = decide(group, pendingInput);
                 pendingInput = null;
 
@@ -230,10 +373,18 @@ public class TeamCoordinator {
                 }
 
                 if (ACTION_FINISH.equals(decision.action())) {
+                    // 用户刚又补了一句：不能当成「本轮结束」把它丢掉，继续按他的话走
+                    if (hasPendingInputs(groupId)) {
+                        continue;
+                    }
                     log.info("项目群 {} 本轮调度结束（项目经理判定无需继续）", groupId);
                     break;
                 }
                 if (ACTION_ASK_USER.equals(decision.action())) {
+                    // 同理：用户已经在补充说明了，就不必再问一遍
+                    if (hasPendingInputs(groupId)) {
+                        continue;
+                    }
                     log.info("项目群 {} 本轮调度暂停，等待用户确认", groupId);
                     break;
                 }
@@ -271,6 +422,11 @@ public class TeamCoordinator {
             if (steps >= maxSteps) {
                 publishNotice(groupId, events, "本轮已连续推进 " + maxSteps + " 个环节，先停下等您确认。确认没问题就回复「继续」，" + "或直接说要调整什么。");
             }
+            // 收尾时仍有没被消费的插话（多发生在"某一步失败就中止"的路径上）：
+            // 明说一句，别让用户以为那句补充已经生效了
+            if (hasPendingInputs(groupId)) {
+                publishNotice(groupId, events, "本轮已结束，你最后补充的那句话没有执行到，请重新说一次。");
+            }
         } catch (Exception e) {
             log.error("项目群 {} 的调度失败: {}", groupId, e.getMessage(), e);
             try {
@@ -280,10 +436,30 @@ public class TeamCoordinator {
             }
         } finally {
             runningGroups.remove(groupId);
+            // 队列与「谁在干活」都属于本轮，必须随本轮一起清掉：留下会让下一轮莫名多出旧要求
+            clearPendingInputs(groupId);
+            workingSessions.remove(groupId);
             // 先清回放缓存再发 done：否则重连的客户端会重放上一轮的过程事件，看起来像「又跑了一遍」
             eventHub.clearBacklog(groupId);
             events.publish("done", Map.of("running", false));
         }
+    }
+
+    /** 队列里是否还有待消费的插话。 */
+    boolean hasPendingInputs(Long groupId) {
+        ConcurrentLinkedQueue<String> queue = pendingInputs.get(groupId);
+        return queue != null && !queue.isEmpty();
+    }
+
+    /** 合并「原本那句」与「中途插话」：保持用户发言顺序，并标明后者是补充说明。 */
+    String mergeInputs(String first, String supplement) {
+        if (!StringUtils.hasText(first)) {
+            return supplement;
+        }
+        if (!StringUtils.hasText(supplement)) {
+            return first;
+        }
+        return first.trim() + "\n\n【在推进过程中补充的说明】\n" + supplement.trim();
     }
 
     /** 执行一个环节：落进度事件 → 跑 agent → 落成果消息；返回该环节是否成功。 */
@@ -311,8 +487,17 @@ public class TeamCoordinator {
 
         List<TeamMessage> recent = messageService.list(groupId);
         List<TeamArtifact> artifacts = messageService.artifacts(groupId);
-        TeamAgentRunner.Outcome outcome =
-                agentRunner.run(group, role, member, decision.stage(), round, instruction, recent, artifacts);
+        // 登记「谁在干活」：用户此刻插话时，submit() 据此把补充注入到这个角色的会话里，
+        // 而不是只能等下一次决策才发现
+        if (member.getSessionId() != null) {
+            workingSessions.put(groupId, member.getSessionId());
+        }
+        TeamAgentRunner.Outcome outcome;
+        try {
+            outcome = agentRunner.run(group, role, member, decision.stage(), round, instruction, recent, artifacts);
+        } finally {
+            workingSessions.remove(groupId);
+        }
 
         // 角色成果作为群消息落库：这就是「每个环节用户都可见」的载体
         Map<String, Object> meta = new LinkedHashMap<>();

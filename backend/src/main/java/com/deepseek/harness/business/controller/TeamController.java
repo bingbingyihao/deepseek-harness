@@ -185,12 +185,23 @@ public class TeamController {
      * <p>返回 204 而不是 SSE 流：调度过程通过 {@code /events} 这个长连接推送。
      * 拆成两个接口的原因——「发消息」必须立刻返回（否则浏览器会以为请求卡住），
      * 而过程推送需要一条常驻连接（用户刷新页面后还能接上）。
+     *
+     * <p><b>已有调度在跑时不报错</b>：项目群一轮可能跑十几分钟，此时用户想补充一句是常态。
+     * 这条消息会作为「插话」处理（落库 + 注入正在干活的角色 + 排进调度队列），
+     * 返回体里用 {@code mode} 区分：{@code started} 开启新一轮、{@code supplement} 插入当前轮。
+     * 与单会话的 {@code /messages/supplement} 语义对齐，前端据此给出不同提示。
      */
     @PostMapping("/{id}/messages")
     public ApiResult<Map<String, Object>> send(@PathVariable Long id, @Valid @RequestBody SendTeamMessageDTO dto) {
         groupService.require(id);
-        coordinator.submit(id, dto.getContent(), (name, data) -> eventHub.publish(id, name, data));
-        return ApiResult.ok(Map.of("accepted", true, "running", true));
+        String mode = coordinator.submit(id, dto.getContent(), (name, data) -> eventHub.publish(id, name, data));
+        boolean supplement = TeamCoordinator.MODE_SUPPLEMENT.equals(mode);
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("accepted", true);
+        result.put("running", true);
+        result.put("mode", mode);
+        result.put("supplement", supplement);
+        return ApiResult.ok(result);
     }
 
     /**
