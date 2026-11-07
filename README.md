@@ -107,8 +107,9 @@ cd frontend && npm install && npm run dev
 | `HARNESS_VERSION_CONTROL_DIR` | 版本仓库根目录，默认 `{数据目录}/version-control` |
 | `HARNESS_GIT_PATH` | git 可执行文件（默认 `git`；Windows 自动识别不到时填 `git.exe` 绝对路径） |
 | `HARNESS_TEAM_WORK_DIR` | 项目群根目录（每个群在其下按 uuid 建 `shared/` 与 `sandbox/{roleKey}/`），默认 `{数据目录}/teams` |
-| `HARNESS_TEAM_MAX_STEPS` | 核心调度单轮最多推进的环节数，默认 3（到上限就把决定权交回用户确认） |
-| `HARNESS_TEAM_TASK_TIMEOUT` | 单个角色 agent 单次执行的最长等待秒数，默认 1800 |
+| `HARNESS_TEAM_MAX_STEPS` | 核心调度单轮最多推进的环节数，默认 20（兜底上限：正常流水线只有 6 个环节） |
+| `HARNESS_TEAM_TASK_TIMEOUT` | 单个角色 agent 单次执行的最长等待秒数，默认 18000 |
+| `HARNESS_TEAM_CONTEXT_MESSAGES` | 拼给 agent 的群消息上下文条数（从最新往前取），默认 200 |
 
 `harness.*` 下的安全项（Host/Origin 白名单、`file-roots` 编辑器目录白名单、MCP 允许的命令与主机）见 `HarnessProperties` 注释。
 

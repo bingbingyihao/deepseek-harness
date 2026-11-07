@@ -116,16 +116,20 @@ public class HarnessProperties {
      * <p>必须有这个上限：一个角色卡在工具循环里出不来时，整个群会停在「某某正在处理」，
      * 用户既看不到进展、也无法确认下一步。超时后该任务标记为失败，调度据此决定是重派还是来问用户。
      */
-    private int teamTaskTimeoutSeconds = 1800;
+    private int teamTaskTimeoutSeconds = 18000;
 
     /**
      * 核心调度 agent（项目经理）单轮最多推进的环节数。
      *
-     * <p>为什么需要上限：一次用户消息如果让调度无限推进，可能出现「用户去泡了杯咖啡回来，
-     * 项目已经跑完需求、设计、代码、测试、部署、验收」的情况——中间该确认的地方全被跳过了。
+     * <p>这是兜底闸而不是流程闸：正常一条流水线只有 需求→设计→编码→测试→部署→验收 这 6 个环节，
+     * 默认值给得比它宽得多，让「用户说一句话、团队连续推进多个环节」成为常态，
+     * 不必每走一步都回来点一次继续。
+     *
+     * <p>之所以仍要上限：调度一旦陷进「派活→结论不达标→重派」的循环，
+     * 没有硬上限就会整轮跑不完，用户既看不到中断点也没机会纠偏。
      * 达到上限后本轮停止并把决定权交回用户。
      */
-    private int teamMaxStepsPerTurn = 3;
+    private int teamMaxStepsPerTurn = 20;
 
     /**
      * 拼给 agent 的群消息上下文条数上限（从最新往前取）。
@@ -133,7 +137,7 @@ public class HarnessProperties {
      * <p>不给 agent 灌全量历史：长项目几万字全塞进去既贵，也会让 agent 分不清哪些是它的活。
      * 「最近 N 条 + 共享区产物清单」已足够它接上上下文。
      */
-    private int teamContextMessages = 40;
+    private int teamContextMessages = 200;
 
     /**
      * GMSSH 的访问地址（环境变量 {@code HARNESS_GMSSH_URL}），形如 {@code http://127.0.0.1:8081}。
