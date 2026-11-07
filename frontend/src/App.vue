@@ -478,6 +478,9 @@ function onGlobalKeydown(e) {
   const key = String(e.key || '').toLowerCase()
   if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && key === 'f') {
     if (isEditorRoute.value) return // 编辑器页有 Monaco 自己的查找
+    // 群聊视图下没有会话内的搜索条：此时拦下浏览器默认查找更糟（用户会以为查找坏了），
+    // 直接放行为浏览器原生查找即可——群消息同样是页面上可见的文本。
+    if (inTeamView.value) return
     e.preventDefault()
     openSearch()
   }
@@ -536,7 +539,8 @@ const needsFolder = computed(() => !folderPath.value)
 const folderChangeable = computed(() => !currentWorkspace.value && !!pendingPath.value)
 
 // ---------- 文件编辑器页路由：/editor（新标签页打开，?root= 带入工作区目录） ----------
-// 与下面的项目群路由同为「整页切换」：这类独立页面不该被对话页的框架与状态机包住。
+// 它是真正独立的一页：有自己的 monaco 实例与编辑态，不该被对话页的框架与状态机包住，
+// 所以仍走整页切换（新标签页打开）。项目群则不同，见下面的 activeTeamUuid。
 const isEditorRoute = computed(() => window.location.pathname.startsWith('/editor'))
 const editorRoot = computed(() => new URLSearchParams(window.location.search).get('root') || '')
 
@@ -548,19 +552,66 @@ function openEditor() {
   window.open(url, '_blank')
 }
 
-// ---------- 项目群（团队协作）路由：/team/{uuid} ----------
-// 与文件编辑器同样是「整页切换」而不是弹层：群聊是独立的协作空间，
-// 有自己的三栏布局与长连接，塞进对话页的框架里只会彼此干扰。
-const isTeamRoute = computed(() => window.location.pathname.startsWith('/team'))
-const teamUuid = computed(() => {
-  const m = window.location.pathname.match(/^\/team\/([0-9a-fA-F-]{36})$/)
-  return m ? m[1] : ''
+// ---------- 项目群（团队协作）：在「右侧内容区」内切换，而不是整页跳转 ----------
+//
+// 为什么不做整页路由：群聊和会话是同一个应用里的两条工作线，用户会在两者之间来回切。
+// 整页跳转会把左侧会话列表、输入草稿、滚动位置全部推倒重来，浏览器后退也变成「退出应用」。
+// 因此这里只替换 <main> 里的内容区：侧栏、路由栈、会话状态全部保留。
+// 地址栏仍然带 /team/{uuid}，深链与刷新都能回到同一个群。
+const activeTeamUuid = ref('')
+/** 当前是否正在看某个项目群（决定内容区渲染对话区还是群聊）。 */
+const inTeamView = computed(() => !!activeTeamUuid.value)
+
+// ---------- 视图切换后的重新绑定 ----------
+//
+// 群聊与对话区是 v-if / v-else 互斥渲染的：切到群聊时消息列表节点被销毁，切回来是**新的** DOM 节点。
+// 而 listElReady 与 findObserver 记的都是旧节点：不复位就会出现「切回会话后滚轮不再解除自动跟随、
+// 展开折叠后搜索高亮不再重打」这类只有来回切过才复现的问题。
+watch(inTeamView, (inTeam) => {
+  if (inTeam) {
+    // 离开对话区：旧节点即将销毁，先把观察器与绑定标记复位
+    stopFindObserver()
+    listElReady = null
+    return
+  }
+  // 回到对话区：等新节点挂载后重新绑定事件与观察器
+  nextTick(() => {
+    bindListEvents()
+    startFindObserver()
+  })
 })
 
-/** 进入某个项目群（整页跳转：群聊页不共享对话页的状态与事件流）。 */
-function openTeam(uuid) {
-  if (!uuid) return
-  window.location.href = `/team/${uuid}`
+/**
+ * 进入某个项目群：断开会话侧的后台流，其余状态（会话列表/草稿）原样保留。
+ *
+ * <p>点同一个群时不重复做一遍断开动作：否则用户在群视图里连点两下侧栏，
+ * 会把正在 resume/轮询中的会话任务莫名断掉（后端还在跑，但本端状态被清）。
+ */
+async function openTeam(uuid) {
+  if (!uuid || uuid === activeTeamUuid.value) return
+  closeNav()
+  // 会话侧的后台生成在群聊里没有展示位：这里只断开本端读取，后端任务照常跑完落库
+  stopResume()
+  stopBgPoll()
+  stopLocalStream()
+  activeTeamUuid.value = uuid
+  pushPath(`/team/${uuid}`)
+  // 记下「上次停在哪个群」：下次直接打开首页（根路径）时据此回到同一个群
+  saveLastView({ type: 'team', uuid })
+}
+
+/**
+ * 退出群聊回到对话区（默认回到最近一条会话，没有会话则回到新建草稿）。
+ *
+ * <p>退出后地址栏由 openSession / resetToEmpty 负责改成 /session/{uuid} 或 /，
+ * 所以用户按后退键能正常回到刚才那个群，而不是被卡在 /team/{uuid} 上。
+ */
+function closeTeam() {
+  if (!activeTeamUuid.value) return
+  activeTeamUuid.value = ''
+  const latest = sessions.value[0]
+  if (latest) openSession(latest)
+  else resetToEmpty()
 }
 
 /** 打开工作区导出弹窗：入口来自顶栏（当前会话工作区）或侧栏工作区分组头。 */
@@ -584,17 +635,77 @@ const headerTitle = computed(() => {
   return parts.length ? parts[parts.length - 1] : '新会话'
 })
 
-// ---------- 地址栏路由：/ 空会话（草稿），/session/:uuid 指定会话 ----------
+// ---------- 地址栏路由：/ 空会话（草稿），/session/:uuid 指定会话，/team/:uuid 项目群 ----------
 function uuidFromUrl() {
   const m = window.location.pathname.match(/^\/session\/([0-9a-fA-F-]{36})$/)
   return m ? m[1] : null
 }
 
-function navigateTo(uuid) {
-  const path = uuid ? `/session/${uuid}` : '/'
+/** 路由里的项目群 uuid（/team/{uuid}）：用于刷新页面或深链直接回到该群。 */
+function teamUuidFromUrl() {
+  const m = window.location.pathname.match(/^\/team\/([0-9a-fA-F-]{36})$/)
+  return m ? m[1] : ''
+}
+
+/** 统一的地址栏写入：同路径不重复 push，避免后退键里塞满重复项。 */
+function pushPath(path) {
   if (window.location.pathname !== path) {
     history.pushState(null, '', path)
   }
+}
+
+function navigateTo(uuid) {
+  pushPath(uuid ? `/session/${uuid}` : '/')
+}
+
+// ---------- 上次访问的视图：重新打开首页时回到同一处 ----------
+//
+// 为什么需要它：地址栏已经能表达「当前在哪个视图」，但用户常常直接访问根路径 /
+// （收藏夹、输入域名、关掉标签页后重新打开），此时 URL 里没有任何 uuid。
+// 若一律回退到「最近一个普通会话」，一直在项目群里干活的人每次打开都得重新找回位置。
+// 这里把最近一次真正进入的视图记下来，只在 URL 没有指定目标时生效。
+const LAST_VIEW_KEY = 'dsw-last-view'
+
+/** 记录上次访问的视图（{ type: 'team'|'session', uuid }；传 null 清除）。 */
+function saveLastView(view) {
+  try {
+    if (view && view.uuid) localStorage.setItem(LAST_VIEW_KEY, JSON.stringify(view))
+    else localStorage.removeItem(LAST_VIEW_KEY)
+  } catch {
+    /* 存储不可用（隐私模式等）时忽略：只是少一次自动恢复 */
+  }
+}
+
+/** 读取上次访问的视图；内容不合法或不存在时返回 null。 */
+function loadLastView() {
+  try {
+    const raw = localStorage.getItem(LAST_VIEW_KEY)
+    if (!raw) return null
+    const view = JSON.parse(raw)
+    if (!view || typeof view.uuid !== 'string' || !view.uuid) return null
+    if (view.type !== 'team' && view.type !== 'session') return null
+    return view
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 按上次访问的视图恢复；目标已不存在（被删除、群表未建）时返回 false，
+ * 由调用方继续走原有默认规则，避免把用户卡在一个空视图上。
+ */
+async function restoreLastView() {
+  const view = loadLastView()
+  if (!view) return false
+  if (view.type === 'team') {
+    if (!teams.value.some((t) => t.uuid === view.uuid)) return false
+    await openTeam(view.uuid)
+    return true
+  }
+  const session = sessions.value.find((s) => s.uuid === view.uuid)
+  if (!session) return false
+  await openSession(session)
+  return true
 }
 
 function hhmm() {
@@ -1044,6 +1155,8 @@ async function startResume(sid) {
 
 /** 打开指定会话并同步地址栏；深链会话不在本地列表时补插，保证分组与标题一致。 */
 async function openSession(session) {
+  // 从群聊点回某个会话：内容区要先退出群视图，否则会话会渲染在隐藏的对话区里
+  activeTeamUuid.value = ''
   stopResume()
   stopBgPoll()
   stopLocalStream() // 断开当前会话的本地流式读取（后台任务继续，切回时经 resume 续播）
@@ -1055,11 +1168,14 @@ async function openSession(session) {
     sessions.value.unshift(session)
   }
   navigateTo(session.uuid)
+  // 记下「上次停在哪个会话」：下次直接打开首页（根路径）时据此回到同一个会话
+  saveLastView({ type: 'session', uuid: session.uuid })
   await loadMessages(session.id)
 }
 
 /** 回到空会话（新会话草稿）：仅清空本地状态并跳转 /，不创建后端记录。 */
 function resetToEmpty() {
+  activeTeamUuid.value = ''
   stopResume()
   stopBgPoll()
   stopLocalStream()
@@ -1142,23 +1258,65 @@ async function refreshTeams() {
   }
 }
 
-/** 新建项目群：建好后直接进入群页（用户下一步就是在群里说需求）。 */
+/** 新建项目群：建好后直接进入群视图（用户下一步就是在群里说需求）。 */
 async function onNewTeam() {
   try {
     const team = await api.createTeam()
     await refreshTeams()
-    openTeam(team.uuid)
+    await openTeam(team.uuid)
   } catch (e) {
     showMessage(e.message || '新建项目群失败', 'error')
   }
 }
 
+/**
+ * 删除项目群：确认由侧栏完成，这里只负责调接口与收尾。
+ *
+ * <p>删的是「当前正在看的群」时要退回对话区：否则内容区会停在一个已经不存在的群上，
+ * 后续任何刷新都会 404。
+ */
+async function onDeleteTeam(team) {
+  const uuid = team?.uuid || ''
+  try {
+    await api.deleteTeam(team.id)
+  } catch (e) {
+    showMessage(e.message || '删除项目群失败', 'error')
+    return
+  }
+  showMessage(`已删除项目群「${team.title || '新项目'}」`)
+  await refreshTeams()
+  if (uuid && uuid === activeTeamUuid.value) closeTeam()
+}
+
 async function init() {
   await Promise.all([refreshSessions(), refreshWorkspaces(), refreshTeams()])
 
+  // 深链 /team/{uuid}：刷新页面或从别处直接打开时，仍回到同一个群
+  const teamUuid = teamUuidFromUrl()
+  if (teamUuid) {
+    const known = teams.value.some((t) => t.uuid === teamUuid)
+    if (known) {
+      await openTeam(teamUuid)
+      return
+    }
+    // 群列表里没有（刚被删除 / 后端 team 表未建 / 接口失败）：
+    // 退回对话区并纠正地址栏——否则用户会停在一个指向不存在群的 URL 上，
+    // 之后每次刷新都重新走一遍失败流程。
+    showMessage('该项目群不存在或已删除', 'error')
+    activeTeamUuid.value = ''
+    const fallback = sessions.value[0]
+    if (fallback) await openSession(fallback)
+    else resetToEmpty()
+    return
+  }
+
   const uuid = uuidFromUrl()
   if (!uuid) {
-    // 首页（无 uuid）：默认加载最近活跃的会话（列表按更新时间倒序，首个即最近）；
+    // 首页（无 uuid）：优先回到上次真正停留过的视图（项目群或某个会话）。
+    // 这条分支只处理「URL 里没有指定目标」的直接访问（收藏夹 / 输入域名 / 重开标签页），
+    // 深链仍然严格按 URL 走，不会被历史记录劫持。
+    if (await restoreLastView()) return
+    // 没有历史记录或目标已失效：回到最近活跃的会话（列表按更新时间倒序，首个即最近）；
     // 仅在无任何历史会话时才停留在空会话草稿
     const latest = sessions.value[0]
     if (latest) {
@@ -1189,7 +1347,10 @@ function closeNav() {
 
 function onSelectSession(id) {
   closeNav() // 移动端：选中会话后立即让位给内容区，省掉一次手动关闭
-  if (id === sessionId.value) return
+  // 同一个会话通常无需重复打开，但「当前正停在项目群」时必须放行：
+  // 进入群聊不会清空 sessionId（为了返回时保留原会话状态），
+  // 若这里一律短路，用户从群聊点回原来那个会话就会毫无反应——界面仍停在群上。
+  if (id === sessionId.value && !inTeamView.value) return
   const session = sessions.value.find((s) => s.id === id)
   if (session) openSession(session)
 }
@@ -1813,9 +1974,19 @@ provide('onExplainCommand', onExplainCommand)
 // 供 ToolCallCard 的「回填手动执行输出」使用
 provide('onManualOutput', onManualOutput)
 
-// 浏览器前进 / 后退时同步路由（仅对话页；编辑器新标签页内无导航需求）
+// 浏览器前进 / 后退时同步路由（仅对话页与群聊；编辑器新标签页内无导航需求）
 function onPopState() {
   if (isEditorRoute.value) return
+  // 后退到 /team/{uuid}：直接切回群视图（不重新拉取列表，群组件自己会加载）
+  const teamUuid = teamUuidFromUrl()
+  if (teamUuid) {
+    if (teamUuid !== activeTeamUuid.value) {
+      activeTeamUuid.value = teamUuid
+    }
+    return
+  }
+  // 从群视图后退到会话/首页：先退出群视图，再按地址栏恢复会话
+  if (activeTeamUuid.value) activeTeamUuid.value = ''
   const uuid = uuidFromUrl()
   if (!uuid) {
     resetToEmpty()
@@ -1871,23 +2042,22 @@ onBeforeUnmount(() => {
 <template>
   <!-- 文件编辑器页：独立新标签页路由 /editor，左右风格沿用全局深浅主题 -->
   <FileEditor v-if="isEditorRoute" :initial-root="editorRoot" />
-  <!-- 项目群聊页：独立整页路由 /team/{uuid}（有自己的三栏布局与长连接） -->
-  <TeamChat v-else-if="isTeamRoute" :team-uuid="teamUuid" />
   <div v-else class="app" :class="{ 'nav-open': navOpen }">
     <!-- 移动端：侧栏抽屉遮罩（桌面端侧栏常驻，不渲染遮罩） -->
-    <Transition name="scrim">
-      <div v-if="isMobile && navOpen" class="nav-scrim" @click="closeNav"></div>
-    </Transition>
     <Sidebar
       class="app-sidebar"
+      :active-session-id="sessionId"
       :sessions="sessions"
       :workspaces="workspaces"
       :teams="teams"
+      :active-team-uuid="activeTeamUuid"
       :is-mobile="isMobile"
       @select="onSelectSession"
       @new-session="onNewSession"
       @new-temp-session="onNewTempSession"
       @new-team="onNewTeam"
+      @open-team="openTeam"
+      @delete-team="onDeleteTeam"
       @new-workspace-session="onNewWorkspaceSession"
       @export-workspace="onOpenExport"
       @delete="onDeleteSession"
@@ -1895,7 +2065,15 @@ onBeforeUnmount(() => {
       @rename="onRenameSession"
       @close-nav="closeNav"
     />
-    <main class="main">
+    <!-- 项目群：只替换右侧内容区（侧栏与会话状态原样保留），交互上与打开会话一致 -->
+    <TeamChat
+      v-if="inTeamView"
+      :team-uuid="activeTeamUuid"
+      :is-mobile="isMobile"
+      @open-nav="navOpen = true"
+      @close="closeTeam"
+    />
+    <main v-else class="main">
       <ChatHeader
         :title="headerTitle"
         :session-id="sessionId"

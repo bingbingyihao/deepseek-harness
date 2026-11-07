@@ -5,7 +5,7 @@ export default {
 </script>
 
 <script setup>
-import { ref, reactive, computed, nextTick, onMounted, onBeforeUnmount } from 'vue'
+import { ref, reactive, computed, nextTick, watch, onMounted, onBeforeUnmount } from 'vue'
 import AppIcon from './AppIcon.vue'
 import { api } from '../api/index.js'
 import { confirmDialog } from '../utils/modal.js'
@@ -18,6 +18,8 @@ const props = defineProps({
   workspaces: { type: Array, default: () => [] },
   // 项目群列表（团队协作）：与会话是两条并行的线，群有自己的页面与长连接
   teams: { type: Array, default: () => [] },
+  // 当前正在查看的项目群 uuid：群聊在右侧内容区页内展示，侧栏据此高亮对应项
+  activeTeamUuid: { type: String, default: '' },
   // 移动端（≤768px）：侧栏以抽屉呈现，需要多一个显式的关闭入口
   isMobile: { type: Boolean, default: false },
 })
@@ -27,6 +29,8 @@ const emit = defineEmits([
   'new-session',
   'new-temp-session',
   'new-team',
+  'open-team',
+  'delete-team',
   'new-workspace-session',
   'export-workspace',
   'delete',
@@ -38,8 +42,14 @@ const keyword = ref('')
 // 批量删除选择模式
 const selectionMode = ref(false)
 const selectedIds = ref([])
-// 各工作区分组折叠状态（key = 工作区 id 或 'orphan'）
-const collapsedKeys = reactive(new Set())
+// 各工作区分组的**展开**状态（key = 工作区 id 或 'orphan'）
+//
+// 默认全部收起：一进首页时侧栏只该有几行分组头，而不是把所有会话一次性铺满。
+// 只自动展开「当前聚焦会话所在的那个分组」，切换会话时收敛到新分组（手风琴式），
+// 保证任何时刻最多只有「当前这个」是展开的。
+const expandedKeys = reactive(new Set())
+// 项目群分组默认收起：它是「另一条工作线」，不该一进页面就把半个侧栏占满
+const teamsCollapsed = ref(true)
 
 // ---------- 底部“后端连接状态”：定时轻量探测，避免断连时仍显示“已连接” ----------
 const online = ref(true)
@@ -95,18 +105,73 @@ const groups = computed(() => {
 
 const hasAnySession = computed(() => props.sessions.length > 0)
 
+/**
+ * 当前会话落在哪个分组（工作区 id 或 'orphan'；没有会话时为空串）。
+ *
+ * <p>这是「只展开当前聚焦分组」的唯一依据：会话切换时分组跟着换，用户不必自己去找。
+ */
+const activeGroupKey = computed(() => {
+  const sid = props.activeSessionId
+  if (sid == null) return ''
+  const s = props.sessions.find((x) => x.id === sid)
+  if (!s) return ''
+  const ws = s.workspaceId != null ? props.workspaces.find((w) => w.id === s.workspaceId) : null
+  return ws ? ws.id : 'orphan'
+})
+
+/** 搜索时临时展开所有命中分组：否则关键词命中的会话都被折叠在分组里，等于白搜。 */
+const searching = computed(() => !!keyword.value.trim())
+
+/** 分组是否收起：搜索中一律展开，否则看用户手动状态。 */
 function isCollapsed(key) {
-  return collapsedKeys.has(key)
+  if (searching.value) return false
+  return !expandedKeys.has(key)
 }
 
+/** 点分组头：普通的手动展开/收起（搜索状态下不响应折叠，避免与命中展示打架）。 */
 function toggleGroup(key) {
-  if (collapsedKeys.has(key)) collapsedKeys.delete(key)
-  else collapsedKeys.add(key)
+  if (searching.value) return
+  if (expandedKeys.has(key)) expandedKeys.delete(key)
+  else expandedKeys.add(key)
 }
 
+/**
+ * 把展开状态收敛到「新会话所在的分组」，其它分组一律收起。
+ *
+ * <p>手风琴语义：侧栏任何时刻最多只有一段是展开的，列表长度稳定，
+ * 不会随着用户点来点去越堆越长。
+ *
+ * <p>key 为空（当前没有聚焦会话，例如新建草稿 / 在群聊里）时**全部收起**：
+ * 这正是「进首页只看到几行分组头」的默认形态。
+ */
+function focusGroupOf(key) {
+  if (!key) {
+    expandedKeys.clear()
+    return
+  }
+  if (expandedKeys.has(key) && expandedKeys.size === 1) return
+  expandedKeys.clear()
+  expandedKeys.add(key)
+}
+
+watch(
+  () => activeGroupKey.value,
+  (key) => focusGroupOf(key),
+  { immediate: true }
+)
+
+/** 进入/退出批量选择：进入时展开全部分组，否则用户看不到待勾选的会话。 */
 function toggleSelectionMode() {
   selectionMode.value = !selectionMode.value
   selectedIds.value = []
+  if (selectionMode.value) expandAllGroups()
+  else focusGroupOf(activeGroupKey.value)
+}
+
+/** 一次性展开所有分组（仅批量选择模式使用；退出时收回到当前聚焦分组）。 */
+function expandAllGroups() {
+  expandedKeys.clear()
+  for (const g of groups.value) expandedKeys.add(g.key)
 }
 
 function toggleSelect(id) {
@@ -190,14 +255,49 @@ async function onDeleteSelected() {
     emit('delete-many', ids)
     selectionMode.value = false
     selectedIds.value = []
+    // 退出批量选择后收回到「当前聚焦分组」：批量模式是全展开的，
+    // 不收回来会留下一屏展开的分组，与默认收起的行为不一致
+    focusGroupOf(activeGroupKey.value)
   }
 }
 
-/** 打开项目群：群有自己的整页路由，这里直接整页跳转（不共享对话页的事件流与状态）。 */
+/**
+ * 当前正在看的群必须可见。
+ *
+ * <p>分组默认收起（不抢会话列表的位置），但若用户此刻就在某个群里（侧栏点过，
+ * 或直接打开的 /team/{uuid} 深链），收起它会让「我在哪儿」失去参照，
+ * 所以一旦有 activeTeamUuid 就自动展开。
+ */
+watch(
+  () => props.activeTeamUuid,
+  (uuid) => {
+    if (uuid) teamsCollapsed.value = false
+  },
+  { immediate: true }
+)
+
+/**
+ * 打开项目群：只在右侧内容区切换视图（与打开会话同一条交互路径）。
+ *
+ * <p>不再整页跳转：老街机式的整页跳转会丢掉侧栏、丢掉正在输入的草稿，
+ * 也让浏览器后退变成"退出应用"而不是"回到上一个会话"。这里统一交给 App 处理路由。
+ */
 function onOpenTeam(team) {
   if (!team?.uuid) return
   emit('close-nav')
-  window.location.href = `/team/${team.uuid}`
+  emit('open-team', team.uuid)
+}
+
+/** 删除项目群：与删除会话同样的确认 + 回传，具体清理（消息/任务/产物/沙箱）由后端完成。 */
+async function onDeleteTeam(team) {
+  const name = team.title || '该项目群'
+  const ok = await confirmDialog({
+    title: '删除项目群',
+    message: `删除项目群「${name}」？群内消息、任务、交付产物与沙箱目录都会一并清理，且不可恢复。`,
+    danger: true,
+    confirmText: '删除',
+  })
+  if (ok) emit('delete-team', team)
 }
 </script>
 
@@ -248,28 +348,46 @@ function onOpenTeam(team) {
       </div>
     </div>
 
-    <!-- 项目群（团队协作）：放在会话列表之前，因为它是「推进一个完整项目」的主入口 -->
+    <!-- 项目群（团队协作）：与会话并列但默认收起——它是另一条工作线，
+         一进页面就铺开会把会话列表挤到下面去；点分组头展开，展开状态在本次会话内保持 -->
     <div v-if="teams.length" class="team-group">
       <div class="team-group-title">
-        <AppIcon name="users" :size="13" />
-        <span>项目群</span>
-        <span class="nav-group-count">{{ teams.length }}</span>
+        <button type="button" class="team-group-toggle" @click="teamsCollapsed = !teamsCollapsed">
+          <AppIcon :name="teamsCollapsed ? 'chevron-right' : 'chevron-down'" :size="14" />
+          <AppIcon name="users" :size="13" />
+          <span class="team-group-label">项目群</span>
+          <span class="nav-group-count">{{ teams.length }}</span>
+        </button>
+        <button
+          type="button"
+          class="nav-group-add"
+          title="新建项目群（团队协作：需求→设计→代码→测试→部署→验收）"
+          @click.stop="emit('new-team')"
+        >
+          <AppIcon name="plus" :size="13" />
+        </button>
       </div>
-      <button
-        v-for="t in teams"
-        :key="t.id"
-        type="button"
-        class="team-item"
-        :title="t.goal || t.title || '项目群'"
-        @click="onOpenTeam(t)"
-      >
-        <span class="team-item-emoji">🧭</span>
-        <span class="team-item-main">
-          <span class="team-item-title">{{ t.title || '新项目' }}</span>
-          <span class="team-item-stage">{{ t.stageLabel }}</span>
-        </span>
-        <span v-if="t.running" class="team-item-dot" title="正在处理"></span>
-      </button>
+
+      <div v-show="!teamsCollapsed" class="team-items">
+        <div
+          v-for="t in teams"
+          :key="t.id"
+          class="team-item"
+          :class="{ active: activeTeamUuid && t.uuid === activeTeamUuid }"
+          :title="t.goal || t.title || '项目群'"
+          @click="onOpenTeam(t)"
+        >
+          <span class="team-item-emoji">🧭</span>
+          <span class="team-item-main">
+            <span class="team-item-title">{{ t.title || '新项目' }}</span>
+            <span class="team-item-stage">{{ t.stageLabel }}</span>
+          </span>
+          <span v-if="t.running" class="team-item-dot" title="正在处理"></span>
+          <span class="team-item-delete" title="删除项目群" @click.stop="onDeleteTeam(t)">
+            <AppIcon name="trash" :size="13" />
+          </span>
+        </div>
+      </div>
     </div>
 
     <!-- 按工作区分组的会话 -->
@@ -499,41 +617,60 @@ function onOpenTeam(team) {
   padding: 0 8px 6px;
   border-bottom: 1px solid var(--dsw-border);
   margin-bottom: 4px;
+  flex-shrink: 0;
 }
 
 .team-group-title {
   display: flex;
   align-items: center;
+  gap: 2px;
+  padding: 1px 4px 1px 8px;
+  border-radius: var(--dsw-radius-sm);
+  color: var(--dsw-text-2);
+  font-size: 13px;
+  font-weight: 500;
+  transition: all 0.15s;
+}
+
+.team-group-title:hover {
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-1);
+}
+
+/* 分组头就是一个折叠开关：与工作区分组头保持同样的排版与手感冒 */
+.team-group-toggle {
+  display: flex;
+  align-items: center;
   gap: 6px;
-  padding: 6px 6px 5px;
-  font-size: 11.5px;
-  color: var(--dsw-text-3);
+  flex: 1;
+  min-width: 0;
+  padding: 6px 0;
+  border: none;
+  background: none;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  border-radius: var(--dsw-radius-sm);
+}
+
+.team-group-label {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.team-items {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-left: 10px;
 }
 
 .team-confirm {
   padding: 2px 6px 8px;
-}
-
-.team-confirm input {
-  width: 100%;
-  padding: 6px 9px;
-  border: 1px solid var(--dsw-border-strong);
-  border-radius: var(--dsw-radius-sm);
-  background: var(--dsw-bg-input);
-  color: var(--dsw-text-1);
-  font-size: 12.5px;
-  outline: none;
-}
-
-.team-confirm input:focus {
-  border-color: var(--dsw-border-accent);
-}
-
-.team-confirm-tip {
-  margin-top: 5px;
-  font-size: 10.5px;
-  line-height: 1.5;
-  color: var(--dsw-text-3);
 }
 
 .team-item {
@@ -544,11 +681,22 @@ function onOpenTeam(team) {
   padding: 6px 8px;
   border-radius: var(--dsw-radius-md);
   text-align: left;
-  transition: background 0.14s;
+  color: var(--dsw-text-2);
+  cursor: pointer;
+  transition:
+    background 0.14s,
+    color 0.14s;
 }
 
 .team-item:hover {
   background: var(--dsw-bg-hover);
+  color: var(--dsw-text-1);
+}
+
+/* 当前正在看这个群：与会话项选中态一致，避免「不知道自己在哪儿」 */
+.team-item.active {
+  background: var(--dsw-bg-surface-2);
+  color: var(--dsw-text-1);
 }
 
 .team-item-emoji {
@@ -584,6 +732,33 @@ function onOpenTeam(team) {
   border-radius: 50%;
   background: var(--dsw-green);
   animation: team-blink 1.3s infinite;
+}
+
+/* 删除入口：与会话项一样悬浮显示，触屏下常显（见文末 hover: none 分支） */
+.team-item-delete {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  color: var(--dsw-text-3);
+  opacity: 0;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition:
+    opacity 0.13s,
+    color 0.13s,
+    background 0.13s;
+}
+
+.team-item:hover .team-item-delete {
+  opacity: 1;
+}
+
+.team-item-delete:hover {
+  color: var(--dsw-red);
+  background: var(--dsw-red-soft);
 }
 
 @keyframes team-blink {
@@ -997,12 +1172,14 @@ function onOpenTeam(team) {
   /* 触屏没有 hover：重命名/删除/分组新建按钮改为常显，否则手机上点不到 */
   .nav-item-rename,
   .nav-item-delete,
-  .nav-group-add {
+  .nav-group-add,
+  .team-item-delete {
     opacity: 1;
   }
 
   .nav-item-rename,
-  .nav-item-delete {
+  .nav-item-delete,
+  .team-item-delete {
     width: 26px;
     height: 26px;
   }
@@ -1013,6 +1190,16 @@ function onOpenTeam(team) {
   }
   .nav-group-count {
     line-height: 18px;
+  }
+
+  /* 项目群项与分组头同样放大到适合手指点击 */
+  .team-item {
+    min-height: 44px;
+    padding: 8px 9px;
+  }
+
+  .team-group-toggle {
+    padding: 9px 0;
   }
 
   .batch-bar {
@@ -1035,7 +1222,8 @@ function onOpenTeam(team) {
 @media (hover: none) {
   .nav-item-rename,
   .nav-item-delete,
-  .nav-group-add {
+  .nav-group-add,
+  .team-item-delete {
     opacity: 1;
     width: 26px;
     height: 26px;

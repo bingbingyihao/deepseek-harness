@@ -63,11 +63,21 @@ public class TeamController {
     private final TeamExportService exportService;
     private final TeamTaskMapper taskMapper;
 
-    /** 群列表。 */
+    /**
+     * 群列表。
+     *
+     * <p>列表里也带上 running：侧栏据此给「正在推进」的群点一个呼吸小圆点。
+     * 少了它，用户只能点进群才知道调度跑到哪了——而侧栏正是他扫一眼全局的地方。
+     */
     @GetMapping
     public ApiResult<ItemsVO<Map<String, Object>>> list() {
-        List<Map<String, Object>> items =
-                groupService.listAll().stream().map(this::groupView).toList();
+        List<Map<String, Object>> items = groupService.listAll().stream()
+                .map(group -> {
+                    Map<String, Object> view = groupView(group);
+                    view.put("running", coordinator.isRunning(group.getId()));
+                    return view;
+                })
+                .toList();
         return ApiResult.ok(new ItemsVO<>(items));
     }
 
