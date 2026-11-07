@@ -30,7 +30,8 @@ const props = defineProps({
 })
 
 // open-nav：移动端请求打开左侧会话抽屉（从群聊退回会话列表的唯一入口）
-const emit = defineEmits(['open-nav', 'close'])
+// team-update：本群的阶段/运行状态/成员状态有变化（侧栏据此实时更新，不必等手动刷新）
+const emit = defineEmits(['open-nav', 'close', 'team-update'])
 
 const team = ref(null)
 const members = ref([])
@@ -188,6 +189,8 @@ async function loadAll() {
     loading.value = false
     autoFollow.value = true
     scrollToBottom()
+    // 以接口返回为准校正一次侧栏：刷新页面/切群进来时，侧栏也该是这份数据
+    notifyTeamUpdate()
   } catch (e) {
     loading.value = false
     showMessage(e.message || '加载项目群失败', 'error')
@@ -200,6 +203,31 @@ function appendMessage(message) {
   if (messages.value.some((m) => m.id === message.id)) return
   messages.value.push(message)
   if (autoFollow.value) scrollToBottom()
+}
+
+/**
+ * 把本群的实时状态告诉父组件（App → 侧栏）。
+ *
+ * <p>为什么必须上报：侧栏的「项目群」分组读的是 App 里的 teams 列表，
+ * 只有本组件多接了一条 SSE。不把阶段/运行状态/成员状态传出去，
+ * 侧栏就会停在进入群那一刻的旧值（阶段文字不动、小绿点该亮不亮），
+ * 用户只能刷新整页才对得上。
+ *
+ * <p>只传增量字段：父组件按 uuid 合并进已有条目，不整条替换，
+ * 免得把侧栏里的 sessions 等字段覆盖掉。
+ */
+function notifyTeamUpdate() {
+  if (!team.value) return
+  const working = members.value.filter((m) => m?.status === 'working').map((m) => m.roleKey)
+  emit('team-update', {
+    id: team.value.id,
+    uuid: team.value.uuid,
+    title: team.value.title,
+    stage: team.value.stage,
+    stageLabel: team.value.stageLabel,
+    running: running.value,
+    workingRoles: working,
+  })
 }
 
 /** 接上群事件流：谁接手、谁干完、任务状态都由它推送。 */
@@ -215,21 +243,27 @@ async function connectEvents() {
       {
         hello: (d) => {
           running.value = !!d?.running
+          notifyTeamUpdate()
         },
         message: (d) => appendMessage(d),
         member: (d) => {
           const target = members.value.find((m) => m.roleKey === d?.roleKey)
           if (target) target.status = d.status
+          // 成员状态变化（谁开始干活/干完了）同步给侧栏：小绿点跟的就是它
+          notifyTeamUpdate()
         },
         stage: (d) => {
           if (team.value && d) {
             team.value.stage = d.stage
             team.value.stageLabel = d.label
+            // 阶段推进立刻同步给侧栏，不必等本轮结束
+            notifyTeamUpdate()
           }
         },
         task_start: (d) => {
           running.value = true
           statusText.value = `${d.roleName || '同事'}正在处理：${d.stageLabel || ''}`
+          notifyTeamUpdate()
         },
         task: () => refreshTasks(),
         notice: (d) => {
@@ -238,6 +272,7 @@ async function connectEvents() {
         done: () => {
           running.value = false
           statusText.value = ''
+          notifyTeamUpdate()
           scheduleReload()
         },
       },
@@ -289,6 +324,8 @@ async function reload() {
     members.value = detail.members || []
     running.value = !!detail.running
     if (autoFollow.value) scrollToBottom()
+    // 重拉后以库里的状态为准再同步一次侧栏（覆盖 SSE 漏收/重连的情况）
+    notifyTeamUpdate()
   } catch (e) {
     // 静默失败：下一次事件会再触发刷新
   }

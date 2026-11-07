@@ -1298,6 +1298,42 @@ async function refreshTeams() {
 }
 
 /**
+ * 群页面推送来的实时状态：原地更新侧栏那一条，不重拉整个列表。
+ *
+ * <p>为什么不用 refreshTeams 了事：一轮调度会连续推十几条事件（阶段推进、谁开始干活、
+ * 谁干完了），每来一条就重拉一次群列表，等于把侧栏当轮询接口用。这里只改变化的那几个字段，
+ * 侧栏就可以「阶段文字跟着走、小绿点落到正在干活的那个角色上」。
+ *
+ * <p>用 map + 整体替换触发响应式：直接 teams.value[i].stage = ... 在数组元素是被冻结/包装过
+ * 的情况下不一定能触发视图更新，替换成新数组最稳妥。
+ */
+function onTeamUpdate(payload) {
+  const uuid = payload?.uuid || ''
+  if (!uuid) return
+  const idx = teams.value.findIndex((t) => t.uuid === uuid)
+  if (idx < 0) return
+  const prev = teams.value[idx]
+  const next = {
+    ...prev,
+    title: payload.title || prev.title,
+    stage: payload.stage || prev.stage,
+    stageLabel: payload.stageLabel || prev.stageLabel,
+    running: !!payload.running,
+  }
+  // 角色小绿点：把 working 落到对应的角色会话上（侧栏第二层展示的是 sessions）
+  if (Array.isArray(prev.sessions) && Array.isArray(payload.workingRoles)) {
+    const working = new Set(payload.workingRoles)
+    next.sessions = prev.sessions.map((s) => {
+      const status = working.has(s.roleKey) ? 'working' : s.status === 'working' ? 'idle' : s.status
+      return status === s.status ? s : { ...s, status }
+    })
+  }
+  const copy = teams.value.slice()
+  copy[idx] = next
+  teams.value = copy
+}
+
+/**
  * 新建项目群：建好后直接进入群视图（用户下一步就是在群里说需求）。
  *
  * <p>同时刷新会话与工作区：建群会给每个角色各建一个沙箱工作区与会话，
@@ -2177,6 +2213,7 @@ onBeforeUnmount(() => {
       :is-mobile="isMobile"
       @open-nav="navOpen = true"
       @close="closeTeam"
+      @team-update="onTeamUpdate"
     />
     <main v-else class="main">
       <ChatHeader

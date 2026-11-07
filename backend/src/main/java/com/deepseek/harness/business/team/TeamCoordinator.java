@@ -296,6 +296,13 @@ public class TeamCoordinator {
         clearPendingInputs(groupId);
         workingSessions.remove(groupId);
         cancelRunningTasks(groupId);
+        // 被中断的那一步不会再走到收尾分支，这里主动把 working 复位：
+        // 否则侧栏的小绿点会一直亮着，直到下一次刷新列表才熄灭
+        for (TeamMember member : groupService.members(groupId)) {
+            if (TeamGroupService.MEMBER_WORKING.equals(member.getStatus())) {
+                markMemberStatus(groupId, member.getRoleKey(), TeamGroupService.MEMBER_IDLE);
+            }
+        }
         return wasRunning;
     }
 
@@ -439,9 +446,30 @@ public class TeamCoordinator {
             // 队列与「谁在干活」都属于本轮，必须随本轮一起清掉：留下会让下一轮莫名多出旧要求
             clearPendingInputs(groupId);
             workingSessions.remove(groupId);
+            // 兜底复位成员状态：正常路径已在每步收尾时置回 idle，这里覆盖「抛异常提前退出」
+            // 这类跳过了收尾分支的情况，避免侧栏的小绿点一直亮着不走
+            resetWorkingMembers(groupId);
             // 先清回放缓存再发 done：否则重连的客户端会重放上一轮的过程事件，看起来像「又跑了一遍」
             eventHub.clearBacklog(groupId);
             events.publish("done", Map.of("running", false));
+        }
+    }
+
+    /**
+     * 把该群里仍标记为 working 的成员复位成 idle。
+     *
+     * <p>只动「仍然 working」的那些：已经收尾成 idle/error 的成员不再改写，
+     * 以免把上一步真实的失败结果（error）抹成 idle。
+     */
+    private void resetWorkingMembers(Long groupId) {
+        try {
+            for (TeamMember member : groupService.members(groupId)) {
+                if (TeamGroupService.MEMBER_WORKING.equals(member.getStatus())) {
+                    markMemberStatus(groupId, member.getRoleKey(), TeamGroupService.MEMBER_IDLE);
+                }
+            }
+        } catch (Exception e) {
+            log.warn("复位项目群 {} 的成员状态失败: {}", groupId, e.getMessage());
         }
     }
 
@@ -474,7 +502,10 @@ public class TeamCoordinator {
         String instruction =
                 StringUtils.hasText(decision.instruction()) ? decision.instruction() : "请按你的角色职责，基于群里的上下文继续推进当前环节。";
 
-        // 成员状态先推给前端：用户能立刻看到「谁开始干活了」，而不是盯着不动的界面
+        // 成员状态先落库再推给前端：用户能立刻看到「谁开始干活了」，而不是盯着不动的界面。
+        // 落库这一步不能省——侧栏的群列表接口读的是成员表；只推事件的话，
+        // 「谁在工作」在刷新页面/换设备后就对不上了。
+        markMemberStatus(groupId, role.roleKey(), TeamGroupService.MEMBER_WORKING);
         events.publish("member", memberPayload(member, role, TeamGroupService.MEMBER_WORKING));
         events.publish(
                 "task_start",
@@ -531,12 +562,29 @@ public class TeamCoordinator {
                         agentRunner.taskView(outcome.task()),
                         "artifacts",
                         meta.getOrDefault("artifacts", List.of())));
-        events.publish(
-                "member",
-                memberPayload(
-                        member, role, outcome.ok() ? TeamGroupService.MEMBER_IDLE : TeamGroupService.MEMBER_ERROR));
+        // 收尾状态同样要先落库：否则侧栏的小绿点会一直亮着，
+        // 直到下一次刷新列表才熄灭——那正是「进度看起来不动」的由来。
+        String finalStatus = outcome.ok() ? TeamGroupService.MEMBER_IDLE : TeamGroupService.MEMBER_ERROR;
+        markMemberStatus(groupId, role.roleKey(), finalStatus);
+        events.publish("member", memberPayload(member, role, finalStatus));
         groupService.touch(groupId);
         return outcome.ok();
+    }
+
+    /**
+     * 把成员状态写回成员表（best-effort）。
+     *
+     * <p>状态有两个消费者：群页面走 SSE 推送、侧栏走群列表接口读库。只推事件不落库时，
+     * 侧栏那份就会一直是旧值（刷新页面后才"突然正确"），因此这里必须落库。
+     *
+     * <p>失败只记日志：状态只是展示用的附加信息，写失败不该让整轮调度中断。
+     */
+    private void markMemberStatus(Long groupId, String roleKey, String status) {
+        try {
+            groupService.setMemberStatus(groupId, roleKey, status);
+        } catch (Exception e) {
+            log.warn("更新项目群 {} 成员 {} 状态为 {} 失败: {}", groupId, roleKey, status, e.getMessage());
+        }
     }
 
     /** 发给群里的一条项目经理消息。 */
