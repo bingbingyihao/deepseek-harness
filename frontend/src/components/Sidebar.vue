@@ -16,13 +16,17 @@ const props = defineProps({
   // 会话/工作区列表由父组件（App）统一管理并在刷新后下发，避免两侧数据不同步
   sessions: { type: Array, default: () => [] },
   workspaces: { type: Array, default: () => [] },
+  // 项目群列表（团队协作）：与会话是两条并行的线，群有自己的页面与长连接
+  teams: { type: Array, default: () => [] },
   // 移动端（≤768px）：侧栏以抽屉呈现，需要多一个显式的关闭入口
   isMobile: { type: Boolean, default: false },
 })
+
 const emit = defineEmits([
   'select',
   'new-session',
   'new-temp-session',
+  'new-team',
   'new-workspace-session',
   'export-workspace',
   'delete',
@@ -30,7 +34,6 @@ const emit = defineEmits([
   'rename',
   'close-nav',
 ])
-
 const keyword = ref('')
 // 批量删除选择模式
 const selectionMode = ref(false)
@@ -188,6 +191,12 @@ async function onDeleteSelected() {
     selectionMode.value = false
     selectedIds.value = []
   }
+  /** 打开项目群：群有自己的整页路由，这里直接整页跳转（不共享对话页的事件流与状态）。 */
+  function onOpenTeam(team) {
+    if (!team?.uuid) return
+    emit('close-nav')
+    window.location.href = `/team/${team.uuid}`
+  }
 }
 </script>
 
@@ -211,13 +220,20 @@ async function onDeleteSelected() {
         <button class="icon-btn new-session" title="新建会话" @click="emit('new-session')">
           <AppIcon name="plus" :size="18" />
         </button>
-        <!-- 临时会话：不开文件夹、直接在自动创建的临时目录里对话，删除会话时目录一并清理 -->
         <button
           class="icon-btn new-session"
           title="新建临时会话（自动创建临时目录，不占用项目文件夹）"
           @click="emit('new-temp-session')"
         >
           <AppIcon name="sparkles" :size="17" />
+        </button>
+        <!-- 新建项目群：团队协作入口（9 个角色 agent 在一个群里协作推进整个开发周期） -->
+        <button
+          class="icon-btn new-session"
+          title="新建项目群（团队协作：需求→设计→代码→测试→部署→验收）"
+          @click="emit('new-team')"
+        >
+          <AppIcon name="users" :size="17" />
         </button>
         <!-- 移动端抽屉：多一个显式关闭入口（点遮罩、选中会话也会自动收起） -->
         <button
@@ -231,11 +247,28 @@ async function onDeleteSelected() {
       </div>
     </div>
 
-    <!-- 搜索 -->
-    <!-- 搜索 -->
-    <div class="sidebar-search">
-      <AppIcon name="search" :size="14" />
-      <input v-model="keyword" type="text" placeholder="搜索会话…" />
+    <!-- 项目群（团队协作）：放在会话列表之前，因为它是「推进一个完整项目」的主入口 -->
+    <div v-if="teams.length" class="team-group">
+      <div class="team-group-title">
+        <AppIcon name="users" :size="13" />
+        <span>项目群</span>
+        <span class="nav-group-count">{{ teams.length }}</span>
+      </div>
+      <button
+        v-for="t in teams"
+        :key="t.id"
+        type="button"
+        class="team-item"
+        :title="t.goal || t.title || '项目群'"
+        @click="onOpenTeam(t)"
+      >
+        <span class="team-item-emoji">🧭</span>
+        <span class="team-item-main">
+          <span class="team-item-title">{{ t.title || '新项目' }}</span>
+          <span class="team-item-stage">{{ t.stageLabel }}</span>
+        </span>
+        <span v-if="t.running" class="team-item-dot" title="正在处理"></span>
+      </button>
     </div>
 
     <!-- 按工作区分组的会话 -->
@@ -459,6 +492,107 @@ async function onDeleteSelected() {
 
 .nav-group {
   margin-bottom: 2px;
+}
+/* ---------- 项目群（团队协作） ---------- */
+.team-group {
+  padding: 0 8px 6px;
+  border-bottom: 1px solid var(--dsw-border);
+  margin-bottom: 4px;
+}
+
+.team-group-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 6px 5px;
+  font-size: 11.5px;
+  color: var(--dsw-text-3);
+}
+
+.team-confirm {
+  padding: 2px 6px 8px;
+}
+
+.team-confirm input {
+  width: 100%;
+  padding: 6px 9px;
+  border: 1px solid var(--dsw-border-strong);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-bg-input);
+  color: var(--dsw-text-1);
+  font-size: 12.5px;
+  outline: none;
+}
+
+.team-confirm input:focus {
+  border-color: var(--dsw-border-accent);
+}
+
+.team-confirm-tip {
+  margin-top: 5px;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--dsw-text-3);
+}
+
+.team-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: var(--dsw-radius-md);
+  text-align: left;
+  transition: background 0.14s;
+}
+
+.team-item:hover {
+  background: var(--dsw-bg-hover);
+}
+
+.team-item-emoji {
+  flex-shrink: 0;
+  font-size: 14px;
+}
+
+.team-item-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.team-item-title {
+  font-size: 12.5px;
+  color: var(--dsw-text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.team-item-stage {
+  font-size: 10.5px;
+  color: var(--dsw-text-3);
+}
+
+.team-item-dot {
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--dsw-green);
+  animation: team-blink 1.3s infinite;
+}
+
+@keyframes team-blink {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.25;
+  }
 }
 
 .nav-group-title {

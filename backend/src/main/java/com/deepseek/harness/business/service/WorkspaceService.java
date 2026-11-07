@@ -165,6 +165,26 @@ public class WorkspaceService {
         return workspace;
     }
 
+    /**
+     * 删除工作区记录（不存在或删除失败都不抛异常）。
+     *
+     * <p>用于清理「随宿主一起消亡」的工作区：如团队协作里某个角色的沙箱工作区。
+     * 这类清理是收尾动作，失败最坏只留一条孤儿记录，不该让删除流程整体失败。
+     *
+     * <p><b>只删数据库记录，不删磁盘目录</b>：目录由调用方按路径校验后统一清理，
+     * 避免「记录删了目录还在」，更避免删错目录。
+     */
+    public void deleteWorkspaceQuietly(Long id) {
+        if (id == null) {
+            return;
+        }
+        try {
+            workspaceMapper.deleteById(id);
+        } catch (Exception e) {
+            org.slf4j.LoggerFactory.getLogger(WorkspaceService.class).warn("清理工作区记录 {} 失败: {}", id, e.getMessage());
+        }
+    }
+
     private WorkspaceVO toVO(Workspace w) {
         return new WorkspaceVO(w.getId(), w.getName(), w.getPath());
     }

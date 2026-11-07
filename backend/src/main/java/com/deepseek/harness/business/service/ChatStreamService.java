@@ -47,6 +47,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -251,6 +252,8 @@ public class ChatStreamService {
             List<DeepSeekClient.ToolCallRef> calls,
             List<Map<String, Object>> callDefs,
             Map<String, Object> usage) {}
+    /** 无头运行的事件（与 SSE 事件同名同结构，供团队协作转成群消息播报）。 */
+    public record HeadlessEvent(String name, Object data) {}
 
     /** 开局准备的产物（见 {@link #prepare}）：模型端点 + 初始消息序列 + 工具定义 + 工具上下文。 */
     private record Prepared(
@@ -354,6 +357,24 @@ public class ChatStreamService {
         final DeepSeekClient.CancelToken token = new DeepSeekClient.CancelToken();
         /** 本次运行生效的权限（会话级覆盖全局，缺省取全局配置；见 effectivePermission）。 */
         volatile String effectivePermission;
+        /**
+         * 无头运行的收尾通知（团队协作等没有 SSE 客户端的调用方据此阻塞等待）。
+         *
+         * <p>为空表示这是普通 SSE 运行；非空时 {@link #handle} 收尾后会 complete 它。
+         */
+        volatile java.util.concurrent.CompletableFuture<Void> headlessFinished;
+
+        /** 无头运行的事件监听（把过程信息转给团队侧在群里播报）；普通 SSE 运行为 null。 */
+        volatile java.util.function.Consumer<HeadlessEvent> listener;
+
+        /** 本轮最终正文（无头运行的返回值来源；普通运行不使用）。 */
+        volatile String finalContent;
+
+        /** 本轮失败原因（无头运行的返回值来源）；为 null 表示正常完成。 */
+        volatile String failureMessage;
+
+        /** 本轮是否被用户/调度方中断。 */
+        volatile boolean cancelledByUser;
 
         /**
          * 本次运行生效的服务器命令审批策略（见 {@link RemotePolicies}）。
@@ -562,6 +583,150 @@ public class ChatStreamService {
             } catch (Exception ignored) {
                 // 已完成/已断开的 emitter 无需处理
             }
+        }
+    }
+
+    /**
+     * 无头运行的结束结论（供团队协作等「没有前端 SSE 客户端」的调用方使用）。
+     *
+     * @param content 本轮最终正文（已落库的那条 assistant 消息的正文）
+     * @param cancelled 是否被取消（超时或主动停止）
+     * @param error 失败原因；为 null 表示正常完成
+     * @param messageId 最终 assistant 消息 id（可用于追溯）
+     */
+    public record HeadlessResult(String content, boolean cancelled, String error, Long messageId) {
+
+        public boolean ok() {
+            return error == null && !cancelled;
+        }
+    }
+
+    /**
+     * 无头运行：执行一次完整的「模型 → 工具 → 模型」回合，但不依赖任何 SSE 客户端。
+     *
+     * <p><b>为什么复用本类而不是另写一套执行器</b>：工具调用循环里塞满了踩过坑才有的细节
+     * （工具轮次上限、权限复检、结果截断、上下文瘦身、落库重试、版本快照、中断收尾…），
+     * 团队协作的 agent 需要的正是这一整套能力。旁路复制一份必然逐渐走偏。
+     *
+     * <p>与 {@link #stream} 的差异只有三点：
+     * <ul>
+     *   <li>不向浏览器广播 SSE，而是把事件转发给 {@code listener}（团队据此在群里播报「谁在干什么」）；
+     *   <li>同步阻塞直到本轮结束（带超时），便于调度器串行推进；
+     *   <li>结束后把最终正文一并返回，省得调用方再查库。
+     * </ul>
+     *
+     * <p>超时按「取消」处理：调 {@link #cancel(Long)} 打断模型调用与在途工具，
+     * 让本轮尽快收尾落库，而不是让调度线程一直挂着。
+     *
+     * @param sessionId 该 agent 的隐藏会话 id
+     * @param content 本次派活拼好的完整输入
+     * @param listener 事件监听（可为 null）；事件名与 SSE 事件同名，如 message_delta / tool / notice
+     * @param timeoutMs 最长等待毫秒数；&lt;=0 表示不设超时
+     */
+    public HeadlessResult runHeadless(
+            Long sessionId, String content, Consumer<HeadlessEvent> listener, long timeoutMs) {
+        sessionService.require(sessionId);
+        Run run = new Run(sessionId);
+        if (activeRuns.putIfAbsent(sessionId, run) != null) {
+            throw new BizException(409, "该角色上一轮任务尚未结束，请等待完成后再派活");
+        }
+        if (!runSlots.tryAcquire()) {
+            activeRuns.remove(sessionId);
+            throw new BizException(429, "同时进行的生成任务过多，请稍后重试");
+        }
+        run.listener = listener;
+        try {
+            messageService.save(sessionId, "user", content, null, null, null, null, null, null, null);
+            sessionService.onMessage(sessionId, content);
+        } catch (Exception e) {
+            runSlots.release();
+            activeRuns.remove(sessionId);
+            throw e;
+        }
+        CompletableFuture<Void> finished = new CompletableFuture<>();
+        run.headlessFinished = finished;
+        try {
+            executor.execute(() -> {
+                try {
+                    handle(run);
+                } finally {
+                    finished.complete(null);
+                }
+            });
+        } catch (RuntimeException e) {
+            log.error("会话 {} 的无头任务提交失败: {}", sessionId, e.getMessage(), e);
+            activeRuns.remove(sessionId);
+            runSlots.release();
+            throw new BizException(503, "服务正在关闭或繁忙，请稍后重试");
+        }
+        return awaitHeadless(sessionId, run, finished, timeoutMs);
+    }
+
+    /** 等待无头运行收尾（带超时），并汇总为 {@link HeadlessResult}。 */
+    private HeadlessResult awaitHeadless(Long sessionId, Run run, CompletableFuture<Void> finished, long timeoutMs) {
+        boolean timedOut = false;
+        try {
+            if (timeoutMs > 0) {
+                finished.get(timeoutMs, TimeUnit.MILLISECONDS);
+            } else {
+                finished.get();
+            }
+        } catch (TimeoutException e) {
+            timedOut = true;
+            log.warn("会话 {} 的无头任务超过 {}ms 仍未结束，已请求中断", sessionId, timeoutMs);
+            cancel(sessionId);
+            try {
+                // 给收尾留一点时间把已产出内容落库；再等不到就按超时失败返回，绝不无限期挂住调度线程
+                finished.get(30, TimeUnit.SECONDS);
+            } catch (Exception ignored) {
+                // 依旧没结束：直接按超时返回
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            cancel(sessionId);
+            return new HeadlessResult(null, true, "任务被中断", run.lastMessageId);
+        } catch (java.util.concurrent.ExecutionException e) {
+            Throwable cause = e.getCause() == null ? e : e.getCause();
+            String reason = cause.getMessage() == null ? cause.toString() : cause.getMessage();
+            return new HeadlessResult(null, false, reason, run.lastMessageId);
+        }
+        if (timedOut) {
+            return new HeadlessResult(null, true, "执行超时（超过 " + (timeoutMs / 1000) + " 秒），已中断", run.lastMessageId);
+        }
+        String failure = run.failureMessage;
+        String text = run.finalContent;
+        if (text == null || text.isBlank()) {
+            text = latestAssistantContent(sessionId);
+        }
+        return new HeadlessResult(text, run.cancelledByUser, failure, run.lastMessageId);
+    }
+
+    /** 兜底：无头运行结束时若没能拿到正文，就从库里取最后一条 assistant 消息。 */
+    private String latestAssistantContent(Long sessionId) {
+        try {
+            return messageService.latestAssistantContent(sessionId);
+        } catch (Exception e) {
+            log.warn("读取会话 {} 的最后一条 assistant 消息失败: {}", sessionId, e.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * 无结果块投递到群聊：转发事件而不是让团队侧自己再挂一遍监听。
+     *
+     * <p>所有业务事件都经 {@link #send} 单点发出，因此只要在这里转一次，
+     * 「模型在思考 / 调了什么工具 / 有什么提示」这些过程信息就都能落到群消息里。
+     */
+    private void forwardToListener(Run run, String name, Object data) {
+        Consumer<HeadlessEvent> listener = run.listener;
+        if (listener == null) {
+            return;
+        }
+        try {
+            listener.accept(new HeadlessEvent(name, data));
+        } catch (RuntimeException e) {
+            // 监听器异常绝不能影响生成本身（它只负责转发展示信息）
+            log.debug("会话 {} 的无头事件监听器抛错，已忽略: {}", run.sessionId, e.getMessage());
         }
     }
 
@@ -844,6 +1009,12 @@ public class ChatStreamService {
             // 提交耗时（大仓库可能要几秒）不会让前端多等，也不会让用户紧接着发下一条时撞上 409。
             // 该方法内部全程吞异常：版本管理失败绝不影响本轮对话的结果。
             snapshotAfterTurn(run.sessionId, run.lastMessageId);
+            // 无头运行（团队协作）的收尾通知放最后：监听方据此认为「该角色的活干完了」，
+            // 此时落库与快照都已完成，它去读库一定读得到完整结果。
+            java.util.concurrent.CompletableFuture<Void> finished = run.headlessFinished;
+            if (finished != null) {
+                finished.complete(null);
+            }
         }
     }
 
@@ -1301,6 +1472,12 @@ public class ChatStreamService {
                     ? "（本轮通过工具完成操作）"
                     : finalContent.isBlank() ? "（模型未返回内容）" : finalContent;
         }
+
+        // 无头运行（团队协作）需要拿到这轮的真实结果，而不是去猜 SSE 事件流：
+        // 取消与失败要分开记录，因为「用户主动停」和「跑挂了」在调度侧的处理完全不同。
+        run.finalContent = content;
+        run.failureMessage = failureMessage;
+        run.cancelledByUser = cancelled;
 
         Map<String, Object> statsMap = buildStats(
                 aggPrompt,
@@ -2482,6 +2659,7 @@ public class ChatStreamService {
      */
     private void send(Run run, String name, Object data) {
         run.recordAndSend(name, data);
+        forwardToListener(run, name, data);
     }
 
     /** 结束该运行的全部 SSE 客户端连接（幂等）。 */

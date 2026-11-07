@@ -177,6 +177,16 @@ public class MessageService {
         DbRetry.run(() -> messageMapper.updateById(message), DB_RETRY_ATTEMPTS, DB_RETRY_BASE_DELAY_MS, "工具卡落库");
     }
 
+    /** 会话中最后一条 assistant 消息的正文；没有则返回 null。 */
+    public String latestAssistantContent(Long sessionId) {
+        ChatMessage message = messageMapper.selectOne(new LambdaQueryWrapper<ChatMessage>()
+                .eq(ChatMessage::getSessionId, sessionId)
+                .eq(ChatMessage::getRole, "assistant")
+                .orderByDesc(ChatMessage::getId)
+                .last("LIMIT 1"));
+        return message == null ? null : message.getContent();
+    }
+
     /** 按列的真实容量截断字段（列容量在首次使用时从 information_schema 探测）。 */
     private String fit(String column, String text) {
         return columnLimits.fit(column, text);

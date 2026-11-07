@@ -43,6 +43,8 @@ const FileEditor = defineAsyncComponent(() => import('./components/FileEditor.vu
 const VersionHistoryDialog = defineAsyncComponent(
   () => import('./components/VersionHistoryDialog.vue')
 )
+// 项目群聊页：只在 /team/{uuid} 路由下加载（群聊页体积不小，且绝大多数访问不会进它）
+const TeamChat = defineAsyncComponent(() => import('./components/TeamChat.vue'))
 
 // ---------- 移动端（≤768px）：侧栏改为左侧抽屉，顶栏与输入区的次要操作收进底部抽屉 ----------
 // 以下状态纯 UI，不参与会话/生成流程；桌面端（isMobile=false）不渲染相关节点，行为与改动前一致。
@@ -67,6 +69,8 @@ const composerEl = ref(null)
 const sessionId = ref(null) // 当前会话 id；未创建会话（空会话草稿）时为 null
 const sessions = ref([])
 const workspaces = ref([])
+// 项目群（团队协作）列表：与会话并列展示在侧栏，但走独立页面与独立事件流
+const teams = ref([])
 const messageList = ref([])
 const loading = ref(false)
 const sending = ref(false)
@@ -531,16 +535,27 @@ const needsFolder = computed(() => !folderPath.value)
 // 仅“已选未绑定”时可更换文件夹；绑定后工作区随会话固定、不可再改
 const folderChangeable = computed(() => !currentWorkspace.value && !!pendingPath.value)
 
-// ---------- 文件编辑器页路由：/editor（新标签页打开，?root= 带入工作区目录） ----------
-const isEditorRoute = computed(() => window.location.pathname.startsWith('/editor'))
-const editorRoot = computed(() => new URLSearchParams(window.location.search).get('root') || '')
-
 /** 右上角「文件编辑器」入口：优先携带当前会话工作区目录，未绑定则打开后自选文件夹。 */
 function openEditor() {
   const root = folderPath.value
   const base = location.origin + (import.meta.env.BASE_URL || '/')
   const url = `${base}editor${root ? `?root=${encodeURIComponent(root)}` : ''}`
   window.open(url, '_blank')
+}
+
+// ---------- 项目群（团队协作）路由：/team/{uuid} ----------
+// 与文件编辑器同样是「整页切换」而不是弹层：群聊是独立的协作空间，
+// 有自己的三栏布局与长连接，塞进对话页的框架里只会彼此干扰。
+const isTeamRoute = computed(() => window.location.pathname.startsWith('/team'))
+const teamUuid = computed(() => {
+  const m = window.location.pathname.match(/^\/team\/([0-9a-fA-F-]{36})$/)
+  return m ? m[1] : ''
+})
+
+/** 进入某个项目群（整页跳转：群聊页不共享对话页的状态与事件流）。 */
+function openTeam(uuid) {
+  if (!uuid) return
+  window.location.href = `/team/${uuid}`
 }
 
 /** 打开工作区导出弹窗：入口来自顶栏（当前会话工作区）或侧栏工作区分组头。 */
@@ -1107,9 +1122,34 @@ async function refreshWorkspaces() {
     console.warn('getWorkspaces failed:', e)
   }
 }
+/**
+ * 刷新项目群列表（团队协作）。
+ *
+ * <p>失败只打日志：团队协作是「加分项」能力，后端未执行 team_* 建表脚本时该接口会 500，
+ * 此时对话主流程必须照常可用，不能因为侧栏拉不到群列表就整页报错。
+ */
+async function refreshTeams() {
+  try {
+    const { items } = await api.getTeams()
+    teams.value = items || []
+  } catch (e) {
+    teams.value = []
+  }
+}
+
+/** 新建项目群：建好后直接进入群页（用户下一步就是在群里说需求）。 */
+async function onNewTeam() {
+  try {
+    const team = await api.createTeam()
+    await refreshTeams()
+    openTeam(team.uuid)
+  } catch (e) {
+    showMessage(e.message || '新建项目群失败', 'error')
+  }
+}
 
 async function init() {
-  await Promise.all([refreshSessions(), refreshWorkspaces()])
+  await Promise.all([refreshSessions(), refreshWorkspaces(), refreshTeams()])
 
   const uuid = uuidFromUrl()
   if (!uuid) {
@@ -1826,6 +1866,8 @@ onBeforeUnmount(() => {
 <template>
   <!-- 文件编辑器页：独立新标签页路由 /editor，左右风格沿用全局深浅主题 -->
   <FileEditor v-if="isEditorRoute" :initial-root="editorRoot" />
+  <!-- 项目群聊页：独立整页路由 /team/{uuid}（有自己的三栏布局与长连接） -->
+  <TeamChat v-else-if="isTeamRoute" :team-uuid="teamUuid" />
   <div v-else class="app" :class="{ 'nav-open': navOpen }">
     <!-- 移动端：侧栏抽屉遮罩（桌面端侧栏常驻，不渲染遮罩） -->
     <Transition name="scrim">
@@ -1833,13 +1875,14 @@ onBeforeUnmount(() => {
     </Transition>
     <Sidebar
       class="app-sidebar"
-      :active-session-id="sessionId"
       :sessions="sessions"
       :workspaces="workspaces"
+      :teams="teams"
       :is-mobile="isMobile"
       @select="onSelectSession"
       @new-session="onNewSession"
       @new-temp-session="onNewTempSession"
+      @new-team="onNewTeam"
       @new-workspace-session="onNewWorkspaceSession"
       @export-workspace="onOpenExport"
       @delete="onDeleteSession"

@@ -103,12 +103,21 @@ const paths = {
   // 外链：新标签页打开（跳转类按钮统一用这个，提示「会离开当前页面」）
   externalLink:
     '<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
+  // 团队成员（项目群左侧成员面板）
+  users:
+    '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
+  // 任务列表（项目群右侧任务面板）
+  list: '<line x1="8" x2="21" y1="6" y2="6"/><line x1="8" x2="21" y1="12" y2="12"/><line x1="8" x2="21" y1="18" y2="18"/><line x1="3" x2="3.01" y1="6" y2="6"/><line x1="3" x2="3.01" y1="12" y2="12"/><line x1="3" x2="3.01" y1="18" y2="18"/>',
+  // 解封（封存的反向操作）
+  unlock:
+    '<rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/>',
 }
 
 const strokeMap = {
   'chevron-up': 'chevronUp',
   'chevron-down': 'chevronDown',
   'chevron-right': 'chevronRight',
+  'chevron-left': 'arrowLeft',
   'git-branch': 'gitBranch',
   'thumb-up': 'thumbUp',
   'thumb-down': 'thumbDown',

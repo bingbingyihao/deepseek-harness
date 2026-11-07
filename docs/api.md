@@ -968,3 +968,113 @@ git 的 exclude 与 `.gitignore` 同规则：不含斜杠的名字匹配**任意
 `kind` 缺省 `auto` 自动判定，也可显式指定 `path` / `attachment` / `url` / `data`。
 图片统一转成 base64 data URL 后随请求体发送，受 `maxImageMb` / `maxImages` 限制。
 
+## 团队协作（项目群聊）
+
+一个项目群 = 一次完整的开发周期。用户只在群里说话，**核心 agent（项目经理）**判断该谁干活并派活，
+每个角色在**自己的沙箱目录**里干活，产出交回群。设计说明见 [team-collab-agents.md](team-collab-agents.md)。
+
+### 角色目录
+
+- `GET /api/v1/teams/roles` —— 9 个角色的定义
+
+```json
+{
+  "items": [
+    {
+      "roleKey": "manager",
+      "displayName": "项目经理",
+      "emoji": "🧭",
+      "stage": "requirement",
+      "stageLabel": "需求收集与分析",
+      "duty": "判断当前该谁干活，派活、收敛、向用户汇报",
+      "defaultPermission": "只读",
+      "isManager": true,
+      "canWrite": false
+    }
+  ]
+}
+```
+
+`roleKey` 为稳定标识（需求收集 `requirement_collector`、需求分析 `requirement_analyst`、
+设计 `design_writer`、代码 `coder`、测试 `tester`、部署 `deployer`、验收 `acceptor`、
+反馈 `feedback_handler`、调度 `manager`）。
+
+### 群管理
+
+- `GET /api/v1/teams` —— 群列表（按更新时间倒序）
+- `POST /api/v1/teams` —— 新建群；请求体 `{ "title": "可选", "goal": "可选" }`。
+  后端会建群目录（`shared/` + `sandbox/{roleKey}/`）、为 9 个角色各建沙箱与**隐藏会话**
+- `GET /api/v1/teams/{id}` —— 群详情（含 `members`、`running`、`stats`）
+- `GET /api/v1/teams/by-uuid/{uuid}` —— 按 uuid 查（URL 深链用）
+- `PATCH /api/v1/teams/{id}` —— 重命名 `{ "title": "..." }`
+- `DELETE /api/v1/teams/{id}` —— 删除群（连带清理消息、任务、产物、隐藏会话与群目录）
+- `POST /api/v1/teams/{id}/archive` / `unarchive` —— 封存（只读）/ 解封
+- `GET /api/v1/teams/{id}/export` —— 导出 zip（`chat.md` / `tasks.md` / `artifacts.md` /
+  `shared/` / `group.json`）
+
+### 消息与调度
+
+- `GET /api/v1/teams/{id}/messages?limit=` —— 群消息（`limit` 缺省取全量）
+- `POST /api/v1/teams/{id}/messages` —— 用户在群里发言 `{ "content": "..." }`
+
+该接口**立即返回**（调度在后台跑），返回 `{ "accepted": true, "running": true }`。
+同一群同时只允许一次调度：已有任务在跑时返回 409。
+
+- `GET /api/v1/teams/{id}/events` —— **常驻** SSE 事件流（进入群页就接上）
+
+| 事件 | 数据 | 说明 |
+| --- | --- | --- |
+| `hello` | `{ running }` | 连上后的首帧，告知当前是否有调度在跑 |
+| `message` | 消息对象 | 新群消息（用户 / 项目经理 / 某角色 / 系统） |
+| `member` | `{ roleKey, displayName, status, … }` | 成员状态变化（`idle` / `working` / `error`） |
+| `task_start` | `{ roleKey, roleName, stage, stageLabel, instruction }` | 某角色开始干活 |
+| `task` | `{ task, artifacts }` | 任务收尾（含状态、耗时、产物清单） |
+| `stage` | `{ stage, label }` | 阶段推进 |
+| `notice` | `{ message }` | 面向用户的提示 |
+| `done` | `{ running: false }` | 本轮调度结束 |
+
+断开重连会自动回放**进行中**的过程事件（完整历史走消息列表接口）。
+
+- `GET /api/v1/teams/{id}/status` —— `{ running }`
+- `POST /api/v1/teams/{id}/stop` —— 停止当前调度（已落库的消息与产物不受影响）
+
+### 任务、产物与成员
+
+- `GET /api/v1/teams/{id}/tasks` —— 派活任务（含状态、耗时、结论、失败原因）
+- `GET /api/v1/teams/{id}/artifacts` —— 交付产物（`content` 为文本正文，供前端预览）
+- `GET /api/v1/teams/{id}/members/{roleKey}/sandbox` —— 该角色沙箱的顶层文件
+- `PATCH /api/v1/teams/{id}/members/{roleKey}` —— 调整成员
+
+```json
+{ "permission": "只读", "model": "deepseek-chat", "enabled": true }
+```
+
+权限同时同步到该角色的隐藏会话（`permission` 变更立即对该角色生效）。
+项目经理不可停用（它是唯一的调度者）。
+
+### 调度决策格式
+
+核心 agent 的每次决策是一次结构化模型调用，要求只返回一个 JSON：
+
+```json
+{
+  "thought": "内部判断",
+  "speak": "要发到群里给用户看的话",
+  "action": "assign | ask_user | finish",
+  "role": "要派活的 roleKey",
+  "instruction": "派给该角色的具体任务指令",
+  "stage": "requirement | design | code | test | deploy | accept | done"
+}
+```
+
+解析失败、`action` 非法、或 `assign` 缺 `role` 时统一降级为 `ask_user`
+（把问题摊给用户，而不是盲派给某个默认角色）。
+
+### 安全边界
+
+- **身份不由模型决定**：派活给哪个角色、用哪个会话与沙箱，全部由后端按 `team_member` 查得，
+  绝不接受模型输出里的路径或会话 id（防群消息内容注入引导越权）。
+- **沙箱隔离复用既有机制**：每个角色的隐藏会话工作区指向自己的沙箱，现有文件/命令类工具
+  由 `ToolContext` 天然限制在沙箱内，不存在第二套权限判定。
+- **产物路径校验**：agent 声明的产物路径按沙箱根解析，越界（如 `../other-role/x`）直接跳过。
+- **目录删除只认 UUID 形态**：删除群目录时目录名必须是群 uuid，任何 `..` 之类写法一律拒绝。

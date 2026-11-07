@@ -180,6 +180,45 @@ export const api = {
         `&sessionId=${encodeURIComponent(sessionId)}&limit=${encodeURIComponent(limit)}`
     ),
 
+  // ---- 团队协作（项目群聊）----
+  // 角色目录：9 个角色的定义（roleKey / 展示名 / 职责 / 默认权限）
+  getTeamRoles: () => request('/teams/roles'),
+  // 项目群列表
+  getTeams: () => request('/teams'),
+  // 新建项目群：后端会建群目录、9 个角色沙箱与各自的隐藏会话
+  createTeam: (title = '', goal = '') =>
+    request('/teams', { method: 'POST', body: JSON.stringify({ title, goal }) }),
+  getTeam: (id) => request(`/teams/${id}`),
+  getTeamByUuid: (uuid) => request(`/teams/by-uuid/${encodeURIComponent(uuid)}`),
+  renameTeam: (id, title) =>
+    request(`/teams/${id}`, { method: 'PATCH', body: JSON.stringify({ title }) }),
+  deleteTeam: (id) => request(`/teams/${id}`, { method: 'DELETE' }),
+  // 群消息（limit 缺省取全量；长群可分页取最近 N 条）
+  getTeamMessages: (id, limit = 0) =>
+    request(`/teams/${id}/messages${limit ? `?limit=${encodeURIComponent(limit)}` : ''}`),
+  // 在群里发言：触发核心调度（异步执行，过程通过 events 长连接推送）
+  sendTeamMessage: (id, content) =>
+    request(`/teams/${id}/messages`, { method: 'POST', body: JSON.stringify({ content }) }),
+  // 任务与产物
+  getTeamTasks: (id) => request(`/teams/${id}/tasks`),
+  getTeamArtifacts: (id) => request(`/teams/${id}/artifacts`),
+  // 是否有调度在跑（刷新页面后判断要不要接续显示「进行中」）
+  getTeamStatus: (id) => request(`/teams/${id}/status`),
+  stopTeam: (id) => request(`/teams/${id}/stop`, { method: 'POST' }),
+  // 调整成员：权限 / 模型 / 是否启用
+  updateTeamMember: (id, roleKey, patch) =>
+    request(`/teams/${id}/members/${encodeURIComponent(roleKey)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  // 查看某个角色的沙箱（前端「它的工作目录」入口）
+  getTeamSandbox: (id, roleKey) =>
+    request(`/teams/${id}/members/${encodeURIComponent(roleKey)}/sandbox`),
+  archiveTeam: (id) => request(`/teams/${id}/archive`, { method: 'POST' }),
+  unarchiveTeam: (id) => request(`/teams/${id}/unarchive`, { method: 'POST' }),
+  // 导出群记录（zip）：直接给出下载地址，由浏览器接管下载
+  exportTeamUrl: (id) => `${BASE}/teams/${id}/export`,
+
   // ---- 设置-模型提供商 ----
   getProviders: () => request('/settings/providers'),
   getProviderPresets: () => request('/settings/providers/presets'),
@@ -354,6 +393,17 @@ export async function resumeChat(sessionId, handlers, options = {}) {
   if (!res.ok) {
     const err = await res.json().catch(() => null)
     throw new Error(err?.message || `续播失败（${res.status}）`)
+  }
+  await readEventStream(res, handlers)
+}
+// 项目群事件流（常驻长连接）：调度过程中的消息、成员状态、任务进度都从这里来。
+// handlers 形如 { hello, message, member, task, task_start, stage, notice, done }
+// 与单会话 SSE 的区别：这条连接长期存在（群可能很久没事件），断开重连会自动回放进行中的过程。
+export async function streamTeamEvents(teamId, handlers, options = {}) {
+  const res = await fetch(`${BASE}/teams/${teamId}/events`, { signal: options.signal })
+  if (!res.ok) {
+    const err = await res.json().catch(() => null)
+    throw new Error(err?.message || `事件流连接失败（${res.status}）`)
   }
   await readEventStream(res, handlers)
 }
