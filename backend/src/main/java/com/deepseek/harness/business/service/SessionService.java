@@ -28,6 +28,7 @@ public class SessionService {
     private final SessionMapper sessionMapper;
     private final MessageMapper messageMapper;
     private final WorkspaceMapper workspaceMapper;
+    private final com.deepseek.harness.business.dao.TeamMemberMapper teamMemberMapper;
     private final WorkspaceService workspaceService;
     private final RemoteServerService remoteServerService;
     private final TempSessionService tempSessionService;
@@ -38,14 +39,37 @@ public class SessionService {
      */
     private final org.springframework.beans.factory.ObjectProvider<ChatStreamService> chatStreamProvider;
 
-    /** 会话列表（按更新时间倒序，可选的按工作区过滤）。 */
+    /**
+     * 会话列表（按更新时间倒序，可选的按工作区过滤）。
+     *
+     * <p><b>不包含项目群的角色会话</b>：每个项目群都会给 9 个角色各建一个隐藏会话
+     * （{@code team_member.session_id}），它们的工作区指向各自的沙箱目录。
+     * 若不过滤，用户每建一个群，侧栏就凭空多出十几个同名分组与同名会话——
+     * 而这些会话既不该被用户直接打开（打开后是个孤立沙箱），删掉还会把群弄坏。
+     * 它们在侧栏里有自己的归宿：按群分组展示于「项目群」栏目下
+     * （见 {@code TeamGroupService#sessionViews}）。
+     */
     public List<SessionVO> list(Long workspaceId) {
         LambdaQueryWrapper<ChatSession> wrapper =
                 new LambdaQueryWrapper<ChatSession>().orderByDesc(ChatSession::getUpdatedAt);
         if (workspaceId != null) {
             wrapper.eq(ChatSession::getWorkspaceId, workspaceId);
         }
+        excludeTeamSessions(wrapper);
         return sessionMapper.selectList(wrapper).stream().map(this::toVO).toList();
+    }
+
+    /** 把「属于某个项目群角色的会话 id」排除出查询（无群/无成员时不做任何过滤）。 */
+    private void excludeTeamSessions(LambdaQueryWrapper<ChatSession> wrapper) {
+        try {
+            List<Long> teamSessionIds = teamMemberMapper.selectAllTeamSessionIds();
+            if (teamSessionIds != null && !teamSessionIds.isEmpty()) {
+                wrapper.notIn(ChatSession::getId, teamSessionIds);
+            }
+        } catch (Exception e) {
+            // 查不到就不过滤：宁可多显示几条，也不要因为一张辅助表读失败导致会话列表整页空白
+            log.warn("排除项目群角色会话失败，本次按不过滤处理: {}", e.getMessage());
+        }
     }
 
     public SessionVO get(Long id) {

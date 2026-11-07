@@ -1,6 +1,8 @@
 package com.deepseek.harness.business.team;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doThrow;
@@ -203,6 +205,42 @@ class TeamGroupDeleteSessionsTest {
                 com.deepseek.harness.common.BizException.class, () -> service.delete(99L));
         assertEquals(404, e.getCode());
         verify(sessionService, never()).delete(anyLong());
+    }
+
+    /**
+     * 群列表要带上各角色的会话，供侧栏做「项目群 → 某个群 → 角色会话」三层展示。
+     *
+     * <p>同时守住一条边界：不能把沙箱绝对路径塞进返回体——侧栏不需要它，
+     * 而本机路径属于实现细节，没必要下发到前端。
+     */
+    @Test
+    void 群会话视图只暴露展示字段() {
+        long groupId = 14L;
+        TeamMember coder = member(groupId, TeamRoles.CODER, 601L, 61L);
+        coder.setDisplayName("代码落地师");
+        coder.setSandboxPath("/very/secret/sandbox/path");
+        TeamMember manager = member(groupId, TeamRoles.MANAGER, 602L, 62L);
+        manager.setDisplayName("项目经理");
+        when(memberMapper.selectList(any(Wrapper.class))).thenReturn(List.of(manager, coder));
+
+        java.util.List<java.util.Map<String, Object>> views = service.sessionViews(groupId);
+
+        assertEquals(2, views.size(), "每个有会话的成员都应出现");
+        java.util.Map<String, Object> first = views.get(0);
+        assertEquals(602L, first.get("id"));
+        assertEquals("项目经理", first.get("displayName"));
+        assertEquals(Boolean.TRUE, first.get("isManager"), "项目经理应被标记，侧栏据此加「调度」标签");
+        assertFalse(first.containsKey("sandboxPath"), "不应下发沙箱绝对路径");
+    }
+
+    /** 没有会话的成员（历史数据不全）应被跳过，不能返回 id 为 null 的条目。 */
+    @Test
+    void 群会话视图跳过无会话成员() {
+        long groupId = 15L;
+        when(memberMapper.selectList(any(Wrapper.class)))
+                .thenReturn(List.of(member(groupId, TeamRoles.CODER, null, null)));
+
+        assertTrue(service.sessionViews(groupId).isEmpty());
     }
 
     /** 多个成员共用同一工作区记录时，逐个清理也不该出问题（幂等兜底）。 */

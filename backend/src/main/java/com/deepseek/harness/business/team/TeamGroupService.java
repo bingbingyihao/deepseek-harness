@@ -477,6 +477,33 @@ public class TeamGroupService {
         }
     }
 
+    /**
+     * 群内各角色的会话视图（供侧栏按「项目群 → 某个群 → 它的角色会话」三层展示）。
+     *
+     * <p>这些会话<b>不会</b>出现在普通会话列表里（见 SessionService#list 的排除逻辑）：
+     * 它们由群自动创建，若混进会话栏，每建一个群就会凭空多出十几个同名会话与同名分组。
+     *
+     * <p>只返回展示所需字段，不暴露沙箱绝对路径：侧栏不需要它，而路径属于本机实现细节。
+     */
+    public List<Map<String, Object>> sessionViews(Long groupId) {
+        List<Map<String, Object>> items = new ArrayList<>();
+        for (TeamMember member : members(groupId)) {
+            if (member.getSessionId() == null) {
+                continue;
+            }
+            Role role = TeamRoles.find(member.getRoleKey()).orElse(null);
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("id", member.getSessionId());
+            item.put("roleKey", member.getRoleKey());
+            item.put("displayName", member.getDisplayName());
+            item.put("emoji", role == null ? "" : role.emoji());
+            item.put("isManager", role != null && role.isManager());
+            item.put("status", member.getStatus());
+            items.add(item);
+        }
+        return items;
+    }
+
     /** 群成员状态视图（供前端展示：名称、职责、状态、是否可派活）。 */
     public List<Map<String, Object>> memberViews(Long groupId) {
         List<Map<String, Object>> items = new ArrayList<>();

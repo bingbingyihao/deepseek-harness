@@ -68,6 +68,10 @@ public class TeamController {
      *
      * <p>列表里也带上 running：侧栏据此给「正在推进」的群点一个呼吸小圆点。
      * 少了它，用户只能点进群才知道调度跑到哪了——而侧栏正是他扫一眼全局的地方。
+     *
+     * <p>同时带上 {@code sessions}（该群各角色的隐藏会话）：侧栏要在「项目群」栏目下
+     * 按群分组展示它们。放在这里而不是让前端逐群请求，是为了避免 N+1 请求——
+     * 成员表本来就要按群读一遍。
      */
     @GetMapping
     public ApiResult<ItemsVO<Map<String, Object>>> list() {
@@ -75,6 +79,7 @@ public class TeamController {
                 .map(group -> {
                     Map<String, Object> view = groupView(group);
                     view.put("running", coordinator.isRunning(group.getId()));
+                    view.put("sessions", groupService.sessionViews(group.getId()));
                     return view;
                 })
                 .toList();

@@ -51,6 +51,35 @@ const expandedKeys = reactive(new Set())
 // 项目群分组默认收起：它是「另一条工作线」，不该一进页面就把半个侧栏占满
 const teamsCollapsed = ref(true)
 
+// 已展开的角色会话列表属于哪个群（key = 群 id）。
+//
+// 为什么也默认收起：一个群有 10 个角色会话，全部展开同样会把侧栏铺满。
+// 用户真正要进的是「群」本身，角色会话只是「我想单独看看某个 agent 的历史」时的次要入口。
+const expandedTeamKeys = reactive(new Set())
+
+/**
+ * 项目群 + 群内角色会话（第三层）。
+ *
+ * <p>角色会话由后端随群自动创建，<b>已从普通会话列表中排除</b>（否则每建一个群，
+ * 侧栏就凭空多出十几个同名会话与同名工作区分组）。它们在这里按群归拢展示，
+ * 既保住了「能找到某个角色的历史」的能力，又不会污染主会话列表。
+ *
+ * <p>搜索时：群名命中就整组保留（它下面所有角色一起显示）；群名没命中但某个角色名命中，
+ * 也只保留命中的那个角色——避免出现「搜了关键词却整组都在」的噪声。
+ */
+const teamViews = computed(() => {
+  const kw = keyword.value.trim().toLowerCase()
+  const out = []
+  for (const t of props.teams) {
+    const title = (t.title || '新项目').toLowerCase()
+    const all = t.sessions || []
+    const titleHit = !!kw && title.includes(kw)
+    const matched = kw ? all.filter((s) => (s.displayName || '').toLowerCase().includes(kw)) : all
+    if (kw && !titleHit && !matched.length) continue
+    out.push({ team: t, sessions: titleHit ? all : matched, total: all.length })
+  }
+  return out
+})
 // ---------- 底部“后端连接状态”：定时轻量探测，避免断连时仍显示“已连接” ----------
 const online = ref(true)
 let healthTimer = null
@@ -96,14 +125,24 @@ const groups = computed(() => {
   const out = []
   for (const w of props.workspaces) {
     const items = byWs.get(w.id) || []
-    if (kw && !items.length) continue // 搜索时隐藏空分组
+    // 没有会话的工作区分组一律不渲染（不只是搜索时）：
+    // 项目群每个角色都有一个沙箱工作区，若照常渲染，每建一个群就会多出十几个同名空分组头，
+    // 与「项目群」栏目里的角色会话重复。真正的会话列表只该出现「有东西可点」的分组。
+    if (!items.length) continue
     out.push({ key: w.id, ws: w, items })
   }
   if (orphans.length) out.push({ key: 'orphan', ws: null, items: orphans })
   return out
 })
 
-const hasAnySession = computed(() => props.sessions.length > 0)
+/**
+ * 是否有会话可展示（决定要不要显示空状态引导）。
+ *
+ * <p>取「实际渲染出来的分组」而不是原始 sessions 数量：
+ * 分组会因为「该工作区没有会话」而被跳过，也可能因为搜索没命中而为空。
+ * 只看 sessions.length 会在这些情况下显示「暂无会话」，与用户的认知冲突。
+ */
+const hasAnySession = computed(() => groups.value.length > 0)
 
 /**
  * 当前会话落在哪个分组（工作区 id 或 'orphan'；没有会话时为空串）。
@@ -288,6 +327,17 @@ function onOpenTeam(team) {
   emit('open-team', team.uuid)
 }
 
+/** 展开/收起某个群的角色会话列表。 */
+function toggleTeamSessions(teamId) {
+  if (expandedTeamKeys.has(teamId)) expandedTeamKeys.delete(teamId)
+  else expandedTeamKeys.add(teamId)
+}
+
+/** 某个群的角色会话是否展开；搜索时强制展开（否则命中的结果被折叠等于白搜）。 */
+function isTeamExpanded(teamId) {
+  return !!keyword.value.trim() || expandedTeamKeys.has(teamId)
+}
+
 /** 删除项目群：与删除会话同样的确认 + 回传，具体清理（消息/任务/产物/沙箱）由后端完成。 */
 async function onDeleteTeam(team) {
   const name = team.title || '该项目群'
@@ -356,7 +406,7 @@ async function onDeleteTeam(team) {
           <AppIcon :name="teamsCollapsed ? 'chevron-right' : 'chevron-down'" :size="14" />
           <AppIcon name="users" :size="13" />
           <span class="team-group-label">项目群</span>
-          <span class="nav-group-count">{{ teams.length }}</span>
+          <span class="nav-group-count">{{ teamViews.length }}</span>
         </button>
         <button
           type="button"
@@ -369,23 +419,60 @@ async function onDeleteTeam(team) {
       </div>
 
       <div v-show="!teamsCollapsed" class="team-items">
-        <div
-          v-for="t in teams"
-          :key="t.id"
-          class="team-item"
-          :class="{ active: activeTeamUuid && t.uuid === activeTeamUuid }"
-          :title="t.goal || t.title || '项目群'"
-          @click="onOpenTeam(t)"
-        >
-          <span class="team-item-emoji">🧭</span>
-          <span class="team-item-main">
-            <span class="team-item-title">{{ t.title || '新项目' }}</span>
-            <span class="team-item-stage">{{ t.stageLabel }}</span>
-          </span>
-          <span v-if="t.running" class="team-item-dot" title="正在处理"></span>
-          <span class="team-item-delete" title="删除项目群" @click.stop="onDeleteTeam(t)">
-            <AppIcon name="trash" :size="13" />
-          </span>
+        <div v-for="v in teamViews" :key="v.team.id" class="team-block">
+          <div
+            class="team-item"
+            :class="{ active: activeTeamUuid && v.team.uuid === activeTeamUuid }"
+            :title="v.team.goal || v.team.title || '项目群'"
+            @click="onOpenTeam(v.team)"
+          >
+            <!-- 展开箭头单独成一个按钮：点它只展开角色会话，点整行才是进群 -->
+            <button
+              v-if="v.total"
+              type="button"
+              class="team-item-caret"
+              :title="isTeamExpanded(v.team.id) ? '收起角色会话' : '展开角色会话'"
+              @click.stop="toggleTeamSessions(v.team.id)"
+            >
+              <AppIcon
+                :name="isTeamExpanded(v.team.id) ? 'chevron-down' : 'chevron-right'"
+                :size="12"
+              />
+            </button>
+            <span v-else class="team-item-caret"></span>
+            <span class="team-item-emoji">🧭</span>
+            <span class="team-item-main">
+              <span class="team-item-title">{{ v.team.title || '新项目' }}</span>
+              <span class="team-item-stage">{{ v.team.stageLabel }}</span>
+            </span>
+            <span v-if="v.team.running" class="team-item-dot" title="正在处理"></span>
+            <span class="team-item-delete" title="删除项目群" @click.stop="onDeleteTeam(v.team)">
+              <AppIcon name="trash" :size="13" />
+            </span>
+          </div>
+
+          <!-- 第三层：该群各角色 agent 的会话。默认收起，点群项左侧箭头展开 -->
+          <div v-show="isTeamExpanded(v.team.id)" class="team-sessions">
+            <button
+              v-for="s in v.sessions"
+              :key="s.id"
+              type="button"
+              class="team-session-item"
+              :class="{ active: s.id === activeSessionId }"
+              :title="`打开「${s.displayName}」的会话记录`"
+              @click="emit('select', s.id)"
+            >
+              <span class="team-session-emoji">{{ s.emoji || '🤖' }}</span>
+              <span class="team-session-label">{{ s.displayName }}</span>
+              <span v-if="s.isManager" class="team-session-tag">调度</span>
+              <span
+                v-if="s.status === 'working'"
+                class="team-session-working"
+                title="正在处理"
+              ></span>
+            </button>
+            <div v-if="!v.sessions.length" class="team-sessions-empty">（没有匹配的角色会话）</div>
+          </div>
         </div>
       </div>
     </div>
@@ -671,6 +758,118 @@ async function onDeleteTeam(team) {
 
 .team-confirm {
   padding: 2px 6px 8px;
+}
+
+/* 一个「群 + 它的角色会话」的整体容器：角色会话要贴着它所属的群，
+   否则三层结构在视觉上会连成一片，分不清哪几个属于谁 */
+.team-block {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+/* 群项左侧的展开箭头。只有真的存在角色会话时才可点（否则留一个占位保持对齐） */
+.team-item-caret {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  border-radius: 3px;
+  color: var(--dsw-text-3);
+  transition:
+    background 0.13s,
+    color 0.13s;
+}
+
+button.team-item-caret:hover {
+  background: var(--dsw-bg-surface-2);
+  color: var(--dsw-text-1);
+}
+
+/* 第三层：该群各角色 agent 的会话。缩进 + 左侧细线，明确「隶属于上面那个群」 */
+.team-sessions {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: 1px 0 3px 27px;
+  padding-left: 7px;
+  border-left: 1px solid var(--dsw-border);
+}
+
+.team-session-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 4px 7px;
+  border-radius: var(--dsw-radius-sm);
+  text-align: left;
+  font-size: 12px;
+  color: var(--dsw-text-3);
+  transition:
+    background 0.13s,
+    color 0.13s;
+}
+
+.team-session-item:hover {
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-1);
+}
+
+.team-session-item.active {
+  background: var(--dsw-bg-surface-2);
+  color: var(--dsw-text-1);
+}
+
+.team-session-emoji {
+  flex-shrink: 0;
+  font-size: 12px;
+}
+
+.team-session-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 「调度」小标签：项目经理和其他 9 个角色在侧栏里长得一样，需要一眼区分 */
+.team-session-tag {
+  flex-shrink: 0;
+  padding: 0 5px;
+  border-radius: var(--dsw-radius-pill);
+  background: var(--dsw-accent-soft);
+  font-size: 10px;
+  color: var(--dsw-accent-hover);
+}
+
+/* 该角色正在干活：与会话列表里「正在生成」用同一个视觉语言 */
+.team-session-working {
+  width: 5px;
+  height: 5px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--dsw-green);
+  animation: team-session-pulse 1.3s infinite;
+}
+
+@keyframes team-session-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.3;
+  }
+}
+
+.team-sessions-empty {
+  padding: 3px 7px;
+  font-size: 11.5px;
+  color: var(--dsw-text-3);
 }
 
 .team-item {

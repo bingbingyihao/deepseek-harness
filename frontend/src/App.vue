@@ -1164,7 +1164,10 @@ async function openSession(session) {
   resetFindState() // 消息列表将重建：旧的查找计数/高亮不能带过来
   sessionId.value = session.id
   pendingPath.value = ''
-  if (!sessions.value.some((s) => s.id === session.id)) {
+  // 刚创建的会话要立刻出现在侧栏，所以不在列表里就补进去；
+  // 但项目群的角色会话例外：它属于「项目群 → 某个群」这一层，混进主列表就会
+  // 变成用户点一次就永久多出一条的脏数据（正是这次要根治的问题）。
+  if (!isTeamRoleSession(session.id) && !sessions.value.some((s) => s.id === session.id)) {
     sessions.value.unshift(session)
   }
   navigateTo(session.uuid)
@@ -1258,11 +1261,17 @@ async function refreshTeams() {
   }
 }
 
-/** 新建项目群：建好后直接进入群视图（用户下一步就是在群里说需求）。 */
+/**
+ * 新建项目群：建好后直接进入群视图（用户下一步就是在群里说需求）。
+ *
+ * <p>同时刷新会话与工作区：建群会给每个角色各建一个沙箱工作区与会话，
+ * 侧栏的工作区分组与此相关（例如沙箱目录下的会话计数）。只刷群列表会让这两处保持陈旧，
+ * 用户得手动刷新页面才对得上。
+ */
 async function onNewTeam() {
   try {
     const team = await api.createTeam()
-    await refreshTeams()
+    await Promise.all([refreshTeams(), refreshSessions(), refreshWorkspaces()])
     await openTeam(team.uuid)
   } catch (e) {
     showMessage(e.message || '新建项目群失败', 'error')
@@ -1284,7 +1293,9 @@ async function onDeleteTeam(team) {
     return
   }
   showMessage(`已删除项目群「${team.title || '新项目'}」`)
-  await refreshTeams()
+  // 删群会连带清理各角色会话与其沙箱工作区：会话/工作区列表必须一起刷新，
+  // 否则侧栏会留着已不存在的条目（点进去 404），用户只能手动刷新页面
+  await Promise.all([refreshTeams(), refreshSessions(), refreshWorkspaces()])
   if (uuid && uuid === activeTeamUuid.value) closeTeam()
 }
 
@@ -1345,14 +1356,59 @@ function closeNav() {
   navOpen.value = false
 }
 
-function onSelectSession(id) {
+async function onSelectSession(id) {
   closeNav() // 移动端：选中会话后立即让位给内容区，省掉一次手动关闭
   // 同一个会话通常无需重复打开，但「当前正停在项目群」时必须放行：
   // 进入群聊不会清空 sessionId（为了返回时保留原会话状态），
   // 若这里一律短路，用户从群聊点回原来那个会话就会毫无反应——界面仍停在群上。
   if (id === sessionId.value && !inTeamView.value) return
-  const session = sessions.value.find((s) => s.id === id)
-  if (session) openSession(session)
+  const session = sessionById(id)
+  if (session) {
+    await openSession(session)
+    return
+  }
+  // 兜底：拿不到会话对象时（例如列表刚被刷新、或进入了一个不在主列表里的角色会话），
+  // 按 id 向服务端取一次，而不是静默什么都不做
+  try {
+    const fetched = await api.getSession(id)
+    if (fetched) await openSession(fetched)
+  } catch (e) {
+    showMessage(e.message || '打开会话失败', 'error')
+  }
+}
+
+/** 该 id 是否为某个项目群的角色会话（这类会话只属于群，不进主会话列表）。 */
+function isTeamRoleSession(id) {
+  for (const t of teams.value) {
+    if ((t.sessions || []).some((s) => s.id === id)) return true
+  }
+  return false
+}
+
+/**
+ * 按 id 找会话对象：先查主列表，再查各项目群的角色会话。
+ *
+ * <p>角色会话由群自动创建，已被后端从主列表里排除（否则每建一个群，
+ * 侧栏就会凭空多出十几个同名会话与同名工作区分组）。但用户仍可能从
+ * 「项目群 → 某个群 → 角色会话」这一层点进去看它的历史，因此需要在这里能找得到。
+ */
+function sessionById(id) {
+  const hit = sessions.value.find((s) => s.id === id)
+  if (hit) return hit
+  for (const t of teams.value) {
+    const s = (t.sessions || []).find((x) => x.id === id)
+    if (s) {
+      // 角色会话没有独立的标题与 uuid：用角色名与 id 兜一个最小可用对象。
+      // 不写进 sessions 列表——它属于群，不该占主列表的位置。
+      return {
+        id: s.id,
+        uuid: s.uuid || `team-session-${s.id}`,
+        title: `${t.title || '新项目'} · ${s.displayName || s.roleKey}`,
+        workspaceId: s.workspaceId ?? null,
+      }
+    }
+  }
+  return null
 }
 
 // 新建会话：进入空会话草稿；真正创建发生在用户选好文件夹发出首条消息时

@@ -1002,6 +1002,10 @@ git 的 exclude 与 `.gitignore` 同规则：不含斜杠的名字匹配**任意
 ### 群管理
 
 - `GET /api/v1/teams` —— 群列表（按更新时间倒序）
+
+  每项除群本身字段外，还带 `running`（是否有调度在跑）与 `sessions`（该群各角色的隐藏会话：
+  `id` / `roleKey` / `displayName` / `emoji` / `isManager` / `status`），
+  供侧栏做「项目群 → 某个群 → 角色会话」三层展示。
 - `POST /api/v1/teams` —— 新建群；请求体 `{ "title": "可选", "goal": "可选" }`。
   后端会建群目录（`shared/` + `sandbox/{roleKey}/`）、为 9 个角色各建沙箱与**隐藏会话**
 - `GET /api/v1/teams/{id}` —— 群详情（含 `members`、`running`、`stats`）
