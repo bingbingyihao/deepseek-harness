@@ -2,20 +2,21 @@ package com.deepseek.harness.business.team;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.deepseek.harness.business.config.Permissions;
-import com.deepseek.harness.business.dao.MessageMapper;
 import com.deepseek.harness.business.dao.SessionMapper;
+import com.deepseek.harness.business.dao.SshAuditLogMapper;
 import com.deepseek.harness.business.dao.TeamArtifactMapper;
 import com.deepseek.harness.business.dao.TeamGroupMapper;
 import com.deepseek.harness.business.dao.TeamMemberMapper;
 import com.deepseek.harness.business.dao.TeamMessageMapper;
 import com.deepseek.harness.business.dao.TeamTaskMapper;
-import com.deepseek.harness.business.pojo.entity.ChatMessage;
 import com.deepseek.harness.business.pojo.entity.ChatSession;
+import com.deepseek.harness.business.pojo.entity.SshAuditLog;
 import com.deepseek.harness.business.pojo.entity.TeamGroup;
 import com.deepseek.harness.business.pojo.entity.TeamMember;
 import com.deepseek.harness.business.pojo.entity.TeamMessage;
 import com.deepseek.harness.business.pojo.entity.TeamTask;
 import com.deepseek.harness.business.pojo.entity.Workspace;
+import com.deepseek.harness.business.service.SessionService;
 import com.deepseek.harness.business.service.WorkspaceService;
 import com.deepseek.harness.business.team.TeamRoles.Role;
 import com.deepseek.harness.common.BizException;
@@ -62,8 +63,9 @@ public class TeamGroupService {
     private final TeamTaskMapper taskMapper;
     private final TeamArtifactMapper artifactMapper;
     private final SessionMapper sessionMapper;
-    private final MessageMapper chatMessageMapper;
+    private final SshAuditLogMapper sshAuditLogMapper;
     private final WorkspaceService workspaceService;
+    private final SessionService sessionService;
     private final TeamWorkspaceService teamWorkspaceService;
 
     /** 群列表（按更新时间倒序）。 */
@@ -427,19 +429,51 @@ public class TeamGroupService {
         log.info("已删除项目群 {}", groupId);
     }
 
-    /** 删除成员的隐藏会话及其消息与工作区记录（不动目录：目录随群整体清理）。 */
+    /**
+     * 删除成员的隐藏会话（连同消息、远程审计、工作区记录；目录随群整体清理，不在此处置）。
+     *
+     * <p><b>为什么复用 SessionService#delete 而不是自己删</b>：那条链路已经包含「先中断后台生成
+     * 并等待收尾 → 删消息 → 删会话 → 判断工作区是否已无会话」。少做任一步都会留下实际问题：
+     * 不等收尾，后台线程会在删除后继续插入该会话的孤儿消息；不判断工作区孤儿，沙箱工作区记录会残留。
+     * 两条删除路径各写一套，迟早分叉成「普通会话删得干净、群里的角色会话删不干净」。
+     *
+     * <p>额外的 {@code ssh_audit_log} 清理是本方法专有的：它按 session_id 关联，
+     * 既不属于群级表（不会被群删除覆盖），也不在 SessionService 的清理范围内——
+     * 不管就会成为永久孤儿记录。
+     */
     private void deleteHiddenSession(TeamMember member) {
         if (member.getSessionId() == null) {
             return;
         }
+        Long sessionId = member.getSessionId();
+        boolean removed = false;
         try {
-            chatMessageMapper.delete(
-                    new LambdaQueryWrapper<ChatMessage>().eq(ChatMessage::getSessionId, member.getSessionId()));
-            sessionMapper.deleteById(member.getSessionId());
-            // 工作区记录按路径复用，同一个沙箱只被一个成员持有，可安全删除
-            workspaceService.deleteWorkspaceQuietly(member.getWorkspaceId());
+            sessionService.delete(sessionId);
+            removed = true;
         } catch (Exception e) {
-            log.warn("删除角色 {} 的隐藏会话失败: {}", member.getRoleKey(), e.getMessage());
+            // 会话可能已被用户单独删掉（隐藏会话在设置里可见）：此时按已清理处理，不该让删群整体失败。
+            // 但如果会话仍在，说明删除真失败了——那就别动它的审计记录，留着还有排查价值。
+            log.warn("删除角色 {} 的隐藏会话 {} 未成功: {}", member.getRoleKey(), sessionId, e.getMessage());
+            removed = !sessionExists(sessionId);
+        }
+        if (!removed) {
+            return;
+        }
+        // 远程审计：按会话关联但不随会话链路清理（既不在群级表里，也不在 SessionService 的范围内），
+        // 只在这里兜住；顺序放在会话删成功之后，避免「会话没删掉、审计记录却先没了」。
+        try {
+            sshAuditLogMapper.delete(new LambdaQueryWrapper<SshAuditLog>().eq(SshAuditLog::getSessionId, sessionId));
+        } catch (Exception e) {
+            log.warn("清理角色 {} 的远程审计记录失败: {}", member.getRoleKey(), e.getMessage());
+        }
+    }
+
+    /** 会话是否仍存在于库中（用于区分「已被单独删除」与「删除真失败」）。 */
+    private boolean sessionExists(Long sessionId) {
+        try {
+            return sessionMapper.selectById(sessionId) != null;
+        } catch (Exception e) {
+            return false;
         }
     }
 

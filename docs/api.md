@@ -1008,6 +1008,10 @@ git 的 exclude 与 `.gitignore` 同规则：不含斜杠的名字匹配**任意
 - `GET /api/v1/teams/by-uuid/{uuid}` —— 按 uuid 查（URL 深链用）
 - `PATCH /api/v1/teams/{id}` —— 重命名 `{ "title": "..." }`
 - `DELETE /api/v1/teams/{id}` —— 删除群（连带清理消息、任务、产物、隐藏会话与群目录）
+
+  角色会话按**普通会话的删除链路**清理（中断后台生成并等待收尾 → 删消息 → 删会话 →
+  判断工作区是否已无会话），并清理该会话的远程操作审计记录；
+  单个会话删不掉不会让删群整体失败，但也不会先删掉它的审计记录。
 - `POST /api/v1/teams/{id}/archive` / `unarchive` —— 封存（只读）/ 解封
 - `GET /api/v1/teams/{id}/export` —— 导出 zip（`chat.md` / `tasks.md` / `artifacts.md` /
   `shared/` / `group.json`）
@@ -1017,8 +1021,19 @@ git 的 exclude 与 `.gitignore` 同规则：不含斜杠的名字匹配**任意
 - `GET /api/v1/teams/{id}/messages?limit=` —— 群消息（`limit` 缺省取全量）
 - `POST /api/v1/teams/{id}/messages` —— 用户在群里发言 `{ "content": "..." }`
 
-该接口**立即返回**（调度在后台跑），返回 `{ "accepted": true, "running": true }`。
-同一群同时只允许一次调度：已有任务在跑时返回 409。
+该接口**立即返回**（调度在后台跑），返回：
+
+```json
+{ "accepted": true, "running": true, "mode": "started | supplement", "supplement": false }
+```
+
+- `mode=started`：群里空闲，这次发言开启**新一轮**调度；
+- `mode=supplement`（`supplement=true`）：群里已有调度在跑，这条消息作为**插话**处理——
+  照常落库并推给前端，同时注入正在干活的角色会话、并排进调度队列，
+  由调度器在下一次决策时并进「用户刚说的话」，影响「下一步派给谁」。
+
+也就是说：**这里不会因为「正在执行」而拒绝**（与单会话的 `/messages/supplement` 语义一致）。
+一轮调度可能跑十几分钟，此时用户最自然的动作就是补一句，把入口锁死并不合理。
 
 - `GET /api/v1/teams/{id}/events` —— **常驻** SSE 事件流（进入群页就接上）
 
