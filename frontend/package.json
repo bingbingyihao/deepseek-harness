@@ -8,7 +8,8 @@
     "build": "vite build",
     "preview": "vite preview",
     "lint": "eslint . --ext .vue,.js,.jsx,.cjs --fix",
-    "format": "prettier --write src/"
+    "format": "prettier --write src/",
+    "check:sfc": "node check-sfc-bindings.cjs"
   },
   "dependencies": {
     "dompurify": "^3.4.15",

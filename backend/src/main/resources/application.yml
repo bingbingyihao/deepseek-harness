@@ -83,6 +83,15 @@ harness:
   # 单轮用户消息内允许的最大模型调用轮次（见 ChatStreamService.maxToolRounds）。
   # 作用是兜住「模型陷在工具循环里出不来」的情况；正常任务几十轮即收敛，故默认给足。
   max-tool-rounds: ${HARNESS_MAX_TOOL_ROUNDS:5000}
+  # 团队协作（项目群）：每个群在其下按群 uuid 建独立目录（shared/ + sandbox/{roleKey}/）。
+  # 留空则用 ${harness.data-dir}/teams；可用环境变量 HARNESS_TEAM_WORK_DIR 覆盖。
+  team-work-dir: ${HARNESS_TEAM_WORK_DIR:}
+  # 单个角色 agent 单次执行的最长等待时间（秒），超时按失败处理（避免群卡在“正在处理”）。
+  team-task-timeout-seconds: ${HARNESS_TEAM_TASK_TIMEOUT:18000}
+  # 核心调度 agent 单轮最多推进的环节数：超过就把决定权交回用户，防止一口气跑完整条流水线。
+  team-max-steps-per-turn: ${HARNESS_TEAM_MAX_STEPS:20}
+  # 拼给 agent 的群消息上下文条数（从最新往前取），避免长项目把上下文灌爆。
+  team-context-messages: ${HARNESS_TEAM_CONTEXT_MESSAGES:200}
   # GMSSH 访问地址：留空表示未部署，前端不显示「打开 GMSSH」入口。
   # Docker 部署时由 compose 注入（形如 http://127.0.0.1:8081），见 docker-compose.yml 的 gmssh 段。
   # 说明：这里只用于前端展示跳转，后端不代理、也不探测它的可达性。

@@ -27,12 +27,25 @@ import org.springframework.stereotype.Service;
 public class WorkspaceService {
 
     private final WorkspaceMapper workspaceMapper;
+    private final com.deepseek.harness.business.dao.TeamMemberMapper teamMemberMapper;
 
-    /** 工作区列表（按创建顺序）。 */
+    /**
+     * 工作区列表（按创建顺序）。
+     *
+     * <p><b>不包含项目群的角色沙箱</b>：建群会给每个角色各建一个沙箱目录，并各自落一条工作区记录。
+     * 侧栏的会话分组是「遍历本列表」渲染的，若不过滤，每建一个群就会多出十几个空分组头
+     * （同名、下面写着「暂无会话」），与「项目群」栏目里的角色会话完全重复。
+     *
+     * <p>这些沙箱仍然照常工作：角色 agent 的会话仍绑定它们，文件/命令类工具仍以它们为根，
+     * 只是不出现在「用户可选的工作区」清单里。
+     */
     public List<WorkspaceVO> list() {
-        return workspaceMapper.selectList(new LambdaQueryWrapper<Workspace>().orderByAsc(Workspace::getId)).stream()
-                .map(this::toVO)
-                .toList();
+        LambdaQueryWrapper<Workspace> wrapper = new LambdaQueryWrapper<Workspace>().orderByAsc(Workspace::getId);
+        List<Long> sandboxIds = teamMemberMapper.selectAllTeamWorkspaceIds();
+        if (sandboxIds != null && !sandboxIds.isEmpty()) {
+            wrapper.notIn(Workspace::getId, sandboxIds);
+        }
+        return workspaceMapper.selectList(wrapper).stream().map(this::toVO).toList();
     }
 
     /** 工作区详情。 */
@@ -163,6 +176,26 @@ public class WorkspaceService {
             throw new BizException(404, "工作区不存在");
         }
         return workspace;
+    }
+
+    /**
+     * 删除工作区记录（不存在或删除失败都不抛异常）。
+     *
+     * <p>用于清理「随宿主一起消亡」的工作区：如团队协作里某个角色的沙箱工作区。
+     * 这类清理是收尾动作，失败最坏只留一条孤儿记录，不该让删除流程整体失败。
+     *
+     * <p><b>只删数据库记录，不删磁盘目录</b>：目录由调用方按路径校验后统一清理，
+     * 避免「记录删了目录还在」，更避免删错目录。
+     */
+    public void deleteWorkspaceQuietly(Long id) {
+        if (id == null) {
+            return;
+        }
+        try {
+            workspaceMapper.deleteById(id);
+        } catch (Exception e) {
+            org.slf4j.LoggerFactory.getLogger(WorkspaceService.class).warn("清理工作区记录 {} 失败: {}", id, e.getMessage());
+        }
     }
 
     private WorkspaceVO toVO(Workspace w) {

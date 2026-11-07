@@ -1,0 +1,1376 @@
+<script>
+// 项目群聊视图：作为「右侧内容区」的一块面板渲染（不接管整页）
+//
+// 交互沿用聊天软件的习惯：
+//   · 上方一条紧凑信息栏（群名 / 阶段 / 进行中状态 / 返回）
+//   · 中间是气泡式消息流，同一个人的连续发言合并成一组，跨时段插时间分隔
+//   · 下方是输入区，Enter 发送、Shift+Enter 换行，生成中显示「停止」
+//   · 成员与任务/产物收进右侧可滑出的抽屉，默认收起——聊天时不该被侧栏挤窄
+export default {
+  name: 'TeamChat',
+}
+</script>
+
+<script setup>
+import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import { api, streamTeamEvents } from '../api/index.js'
+import { showMessage } from '../utils/message.js'
+import { confirmDialog } from '../utils/modal.js'
+import AppIcon from './AppIcon.vue'
+import BottomSheet from './BottomSheet.vue'
+import TeamMemberPanel from './TeamMemberPanel.vue'
+import TeamMessageItem from './TeamMessageItem.vue'
+import TeamSidePanel from './TeamSidePanel.vue'
+
+const props = defineProps({
+  // 群 uuid（侧栏选中项 / URL 深链 /team/{uuid}）
+  teamUuid: { type: String, default: '' },
+  // 移动端（≤768px）：成员与任务收进底部抽屉，信息栏精简
+  isMobile: { type: Boolean, default: false },
+})
+
+// open-nav：移动端请求打开左侧会话抽屉（从群聊退回会话列表的唯一入口）
+const emit = defineEmits(['open-nav', 'close'])
+
+const team = ref(null)
+const members = ref([])
+const messages = ref([])
+const tasks = ref([])
+const artifacts = ref([])
+const loading = ref(true)
+const sending = ref(false)
+const running = ref(false)
+const draft = ref('')
+const statusText = ref('')
+
+// 右侧抽屉（桌面端）：'' | 'members' | 'work'
+const drawer = ref('')
+// 移动端底部抽屉：'' | 'members' | 'work'
+const sheet = ref('')
+
+const listEl = ref(null)
+const inputEl = ref(null)
+const autoFollow = ref(true)
+const showJump = ref(false)
+
+let eventsAbort = null
+let reloadTimer = null
+let reconnectTimer = null
+let disposed = false
+
+const teamId = computed(() => team.value?.id || null)
+const isArchived = computed(() => team.value?.status === 'archived')
+const memberMap = computed(() => {
+  const map = new Map()
+  for (const m of members.value) map.set(m.roleKey, m)
+  return map
+})
+
+/** 阶段进度：把当前阶段映射到 0-100，让用户一眼看出走到哪了。 */
+const stages = ['requirement', 'design', 'code', 'test', 'deploy', 'accept', 'done']
+const stageLabels = ['需求', '设计', '编码', '测试', '部署', '验收', '完成']
+const stageIndex = computed(() => {
+  const idx = stages.indexOf(team.value?.stage || 'requirement')
+  return idx < 0 ? 0 : idx
+})
+
+const canSend = computed(() => {
+  const text = draft.value.trim()
+  return !!text && !sending.value && !isArchived.value
+})
+
+function hhmm(value) {
+  const d = parseDate(value)
+  if (!d) return ''
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
+function parseDate(value) {
+  if (!value) return null
+  const d = new Date(String(value).replace(' ', 'T'))
+  return Number.isNaN(d.getTime()) ? null : d
+}
+
+/** 时间分隔条文案：今天只显示时间，跨天补上日期。 */
+function dividerText(value) {
+  const d = parseDate(value)
+  if (!d) return ''
+  const now = new Date()
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate()
+  if (sameDay) return hhmm(value)
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${hhmm(value)}`
+}
+
+// ---------- 消息分组：同一个人的连续发言合并，跨时段插时间分隔 ----------
+const GROUP_GAP_MS = 5 * 60 * 1000
+
+/**
+ * 渲染用的消息序列：每条带上 grouped（合并到上一条）与 divider（是否插入时间分隔）。
+ *
+ * <p>为什么要分组：群里的消息大多是「几个角色各说一段」，不合并的话每一行都要重复
+ * 头像 + 名字 + 时间，一屏能看到的有效内容被挤掉一半；合并后视觉上就是一段对话。
+ */
+const renderedMessages = computed(() => {
+  const out = []
+  let prev = null
+  let prevTs = 0
+  for (const m of messages.value) {
+    const ts = parseDate(m.createdAt)?.getTime() || 0
+    const sameSender =
+      !!prev &&
+      m.role !== 'system' &&
+      prev.role === m.role &&
+      (m.senderRoleKey || '') === (prev.senderRoleKey || '')
+    const gap = ts && prevTs ? ts - prevTs : 0
+    const grouped = sameSender && gap >= 0 && gap <= GROUP_GAP_MS
+    const divider = !prev || gap > GROUP_GAP_MS || m.role === 'system' || prev.role === 'system'
+    out.push({
+      message: m,
+      grouped,
+      divider,
+      dividerLabel: divider ? dividerText(m.createdAt) : '',
+      time: hhmm(m.createdAt),
+    })
+    prev = m
+    prevTs = ts
+  }
+  return out
+})
+
+function scrollToBottom() {
+  nextTick(() => {
+    const el = listEl.value
+    if (el) el.scrollTop = el.scrollHeight
+  })
+}
+
+function onListScroll() {
+  const el = listEl.value
+  if (!el) return
+  const gap = el.scrollHeight - el.scrollTop - el.clientHeight
+  autoFollow.value = gap <= 60
+  showJump.value = gap > 200
+}
+
+function jumpToBottom() {
+  autoFollow.value = true
+  showJump.value = false
+  nextTick(() => {
+    listEl.value?.scrollTo({ top: listEl.value.scrollHeight, behavior: 'smooth' })
+  })
+}
+
+/** 加载群详情 + 消息 + 任务 + 产物（进页面、切换群、调度结束后都走这里）。 */
+async function loadAll() {
+  if (!props.teamUuid) {
+    loading.value = false
+    return
+  }
+  loading.value = true
+  try {
+    const detail = await api.getTeamByUuid(props.teamUuid)
+    if (disposed) return
+    team.value = detail
+    members.value = detail.members || []
+    running.value = !!detail.running
+    const [msgRes, taskRes, artRes] = await Promise.all([
+      api.getTeamMessages(detail.id),
+      api.getTeamTasks(detail.id),
+      api.getTeamArtifacts(detail.id),
+    ])
+    if (disposed) return
+    messages.value = msgRes.items || []
+    tasks.value = taskRes.items || []
+    artifacts.value = artRes.items || []
+    loading.value = false
+    autoFollow.value = true
+    scrollToBottom()
+  } catch (e) {
+    loading.value = false
+    showMessage(e.message || '加载项目群失败', 'error')
+  }
+}
+
+/** 追加一条消息（带 id 去重：SSE 推送与主动刷新可能重复到同一条）。 */
+function appendMessage(message) {
+  if (!message || message.id == null) return
+  if (messages.value.some((m) => m.id === message.id)) return
+  messages.value.push(message)
+  if (autoFollow.value) scrollToBottom()
+}
+
+/** 接上群事件流：谁接手、谁干完、任务状态都由它推送。 */
+async function connectEvents() {
+  const id = teamId.value
+  if (!id) return
+  disconnectEvents()
+  const ac = new AbortController()
+  eventsAbort = ac
+  try {
+    await streamTeamEvents(
+      id,
+      {
+        hello: (d) => {
+          running.value = !!d?.running
+        },
+        message: (d) => appendMessage(d),
+        member: (d) => {
+          const target = members.value.find((m) => m.roleKey === d?.roleKey)
+          if (target) target.status = d.status
+        },
+        stage: (d) => {
+          if (team.value && d) {
+            team.value.stage = d.stage
+            team.value.stageLabel = d.label
+          }
+        },
+        task_start: (d) => {
+          running.value = true
+          statusText.value = `${d.roleName || '同事'}正在处理：${d.stageLabel || ''}`
+        },
+        task: () => refreshTasks(),
+        notice: (d) => {
+          if (d?.message) showMessage(d.message, 'info')
+        },
+        done: () => {
+          running.value = false
+          statusText.value = ''
+          scheduleReload()
+        },
+      },
+      { signal: ac.signal }
+    )
+  } catch (e) {
+    if (disposed || ac.signal.aborted) return
+    // 连接断了（网络抖动/服务重启）：稍后重连，群页面不该因此变成死页面
+    if (reconnectTimer) clearTimeout(reconnectTimer)
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null
+      if (!disposed) connectEvents()
+    }, 3000)
+  }
+}
+
+function disconnectEvents() {
+  if (eventsAbort) {
+    eventsAbort.abort()
+    eventsAbort = null
+  }
+}
+
+/** 调度结束后统一重拉（防抖：一轮可能连发多个 done 相关事件）。 */
+function scheduleReload() {
+  if (reloadTimer) clearTimeout(reloadTimer)
+  reloadTimer = setTimeout(() => {
+    reloadTimer = null
+    reload()
+  }, 400)
+}
+
+/** 轻量刷新（不动 loading 骨架）：消息、任务、产物一起对齐。 */
+async function reload() {
+  const id = teamId.value
+  if (!id) return
+  try {
+    const [msgRes, taskRes, artRes, detail] = await Promise.all([
+      api.getTeamMessages(id),
+      api.getTeamTasks(id),
+      api.getTeamArtifacts(id),
+      api.getTeam(id),
+    ])
+    if (disposed) return
+    messages.value = msgRes.items || []
+    tasks.value = taskRes.items || []
+    artifacts.value = artRes.items || []
+    team.value = detail
+    members.value = detail.members || []
+    running.value = !!detail.running
+    if (autoFollow.value) scrollToBottom()
+  } catch (e) {
+    // 静默失败：下一次事件会再触发刷新
+  }
+}
+
+async function refreshTasks() {
+  const id = teamId.value
+  if (!id) return
+  try {
+    const res = await api.getTeamTasks(id)
+    if (!disposed) tasks.value = res.items || []
+  } catch (e) {
+    /* 任务面板刷新失败不影响主流程 */
+  }
+}
+
+// ---------- 输入草稿：按群持久化，切换群 / 刷新页面都不丢 ----------
+const DRAFT_PREFIX = 'dsw-team-draft:'
+function draftKey() {
+  return `${DRAFT_PREFIX}${props.teamUuid || ''}`
+}
+function loadDraft() {
+  try {
+    return localStorage.getItem(draftKey()) || ''
+  } catch {
+    return ''
+  }
+}
+function saveDraft(text) {
+  try {
+    if (text) localStorage.setItem(draftKey(), text)
+    else localStorage.removeItem(draftKey())
+  } catch {
+    /* 存储不可用时忽略 */
+  }
+}
+/**
+ * 发言：立即返回（调度在后台跑），过程通过事件流回来。
+ *
+ * <p>群里已经有调度在跑时也照常发送：后端会把它当「插话」处理
+ * （落库 + 注入正在干活的角色 + 并入下一次调度决策），行为与普通会话的生成中补充说明一致。
+ * 因此这里不再拦截，只是按返回的 mode 给出不同提示。
+ */
+async function onSend() {
+  const content = draft.value.trim()
+  const id = teamId.value
+  if (!content || !id || sending.value) return
+  sending.value = true
+  draft.value = ''
+  saveDraft('')
+  autoFollow.value = true
+  scrollToBottom()
+  const wasRunning = running.value
+  try {
+    const res = await api.sendTeamMessage(id, content)
+    running.value = true
+    if (res?.mode === 'supplement' || wasRunning) {
+      // 插进了正在跑的那一轮：不新开一轮，别显示「正在安排…」误导用户
+      statusText.value = '已收到你的补充，正在调整后续步骤'
+      showMessage('已插入当前这轮，群里会接着你的意思推进', 'info')
+    } else {
+      statusText.value = '正在安排…'
+    }
+    // 用户消息由后端落库后经事件流推回；推送迟迟不来时兜底刷新
+    setTimeout(() => {
+      if (!disposed && !messages.value.some((m) => m.role === 'user' && m.content === content)) {
+        reload()
+      }
+    }, 1500)
+  } catch (e) {
+    draft.value = content
+    showMessage(e.message || '发送失败', 'error')
+  } finally {
+    sending.value = false
+    nextTick(() => inputEl.value?.focus())
+  }
+}
+
+function onKeydown(event) {
+  // Enter 发送，Shift+Enter 换行（与主对话页一致）；输入法组合中不拦截
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+    event.preventDefault()
+    onSend()
+  }
+}
+
+/** 输入框随内容长高（最多 160px），避免长指令只看到一行。 */
+function autoGrow() {
+  const el = inputEl.value
+  if (!el) return
+  el.style.height = 'auto'
+  el.style.height = `${Math.min(el.scrollHeight, 160)}px`
+}
+
+async function onStop() {
+  const id = teamId.value
+  if (!id) return
+  try {
+    await api.stopTeam(id)
+    running.value = false
+    statusText.value = ''
+    showMessage('已停止当前调度', 'info')
+    reload()
+  } catch (e) {
+    showMessage(e.message || '停止失败', 'error')
+  }
+}
+
+async function onToggleMember(member) {
+  const id = teamId.value
+  if (!id) return
+  try {
+    await api.updateTeamMember(id, member.roleKey, { enabled: !member.enabled })
+    await reload()
+  } catch (e) {
+    showMessage(e.message || '调整失败', 'error')
+  }
+}
+
+async function onChangeMemberPermission(member, permission) {
+  const id = teamId.value
+  if (!id) return
+  try {
+    await api.updateTeamMember(id, member.roleKey, { permission })
+    showMessage(`${member.displayName}的权限已更新`, 'success')
+    await reload()
+  } catch (e) {
+    showMessage(e.message || '调整失败', 'error')
+  }
+}
+
+async function onArchive() {
+  const id = teamId.value
+  if (!id) return
+  const archiving = !isArchived.value
+  const ok = await confirmDialog({
+    title: archiving ? '封存该项目群？' : '解封该项目群？',
+    message: archiving
+      ? '封存后转为只读，不能再发消息触发调度。记录与产物都会保留，可随时导出归档。'
+      : '解封后可以继续在群里推进需求。',
+    confirmText: archiving ? '封存' : '解封',
+  })
+  if (!ok) return
+  try {
+    if (archiving) await api.archiveTeam(id)
+    else await api.unarchiveTeam(id)
+    await reload()
+    showMessage(archiving ? '已封存' : '已解封', 'success')
+  } catch (e) {
+    showMessage(e.message || '操作失败', 'error')
+  }
+}
+
+function onExport() {
+  const id = teamId.value
+  if (!id) return
+  window.location.href = api.exportTeamUrl(id)
+}
+
+/** 收起抽屉（桌面右侧抽屉与移动端底部抽屉共用）。 */
+function closePanels() {
+  drawer.value = ''
+  sheet.value = ''
+}
+
+/** 空群引导里的示例诉求：点一下直接填进输入框，省去用户想措辞。 */
+const SUGGESTIONS = [
+  '我想做一个待办清单应用，先帮我理清需求',
+  '把这个项目的接口设计整理成文档',
+  '帮我检查一下当前代码有哪些明显问题',
+]
+
+function useSuggestion(text) {
+  draft.value = text
+  nextTick(() => {
+    autoGrow()
+    inputEl.value?.focus()
+  })
+}
+
+onMounted(async () => {
+  draft.value = loadDraft()
+  window.addEventListener('keydown', onWindowKeydown)
+  await loadAll()
+  if (teamId.value) connectEvents()
+  nextTick(autoGrow)
+})
+
+onBeforeUnmount(() => {
+  disposed = true
+  window.removeEventListener('keydown', onWindowKeydown)
+  disconnectEvents()
+  if (reloadTimer) clearTimeout(reloadTimer)
+  if (reconnectTimer) clearTimeout(reconnectTimer)
+})
+
+/**
+ * Esc：只负责收起抽屉。
+ *
+ * <p>不在这里顺手「退出群聊」：Esc 在浏览器里语义很轻（关个浮层、取消输入），
+ * 用它把用户从群里踢回会话区太粗暴；退出群聊走顶栏返回按钮或点侧栏会话。
+ */
+function onWindowKeydown(e) {
+  if (e.key === 'Escape' && (drawer.value || sheet.value)) closePanels()
+}
+
+// 输入内容实时落到「本群」的草稿槽位：切群 / 刷新都不丢半截指令
+watch(draft, (text) => saveDraft(text))
+
+// 切换群（侧栏点另一个群 / 浏览器前进后退）时重新加载，不必刷新整页
+watch(
+  () => props.teamUuid,
+  async (next, prev) => {
+    if (!next || next === prev) return
+    loading.value = true
+    messages.value = []
+    tasks.value = []
+    artifacts.value = []
+    team.value = null
+    drawer.value = ''
+    sheet.value = ''
+    draft.value = loadDraft()
+    await loadAll()
+    connectEvents()
+    nextTick(() => {
+      autoGrow()
+      scrollToBottom()
+    })
+  }
+)
+
+// 尺寸变化把底部抽屉收掉：切到桌面宽度时不该留一个移动端面板挂在屏幕上
+watch(
+  () => props.isMobile,
+  (mobile) => {
+    if (!mobile) sheet.value = ''
+  }
+)
+</script>
+
+<template>
+  <div class="team-view">
+    <!-- 顶部信息栏：群名 + 阶段 + 进行中状态 + 操作。高度与对话页顶栏接近，切换时不会"跳一下" -->
+    <header class="team-head">
+      <button v-if="isMobile" class="head-icon" title="打开会话列表" @click="emit('open-nav')">
+        <AppIcon name="menu" :size="18" />
+      </button>
+      <!-- 桌面端：返回会话区。群聊现在只是内容区的另一种视图，需要一个显式的"回到对话"出口 -->
+      <button v-else class="head-icon" title="返回到会话" @click="emit('close')">
+        <AppIcon name="chevron-left" :size="18" />
+      </button>
+      <div class="head-avatar">🧭</div>
+      <div class="head-main">
+        <div class="head-title-row">
+          <span class="head-title">{{ team?.title || '项目群' }}</span>
+          <span v-if="isArchived" class="head-badge">已封存</span>
+          <span v-else-if="running" class="head-badge running">
+            <i class="head-dot"></i>
+            进行中
+          </span>
+        </div>
+        <div class="head-sub">
+          <span class="head-stage">{{ team?.stageLabel || '需求收集与分析' }}</span>
+          <span v-if="team?.goal" class="head-goal" :title="team.goal">· {{ team.goal }}</span>
+        </div>
+      </div>
+      <div class="head-actions">
+        <button
+          class="head-btn"
+          :class="{ active: drawer === 'members' || sheet === 'members' }"
+          title="团队成员"
+          @click="
+            isMobile
+              ? (sheet = sheet === 'members' ? '' : 'members')
+              : (drawer = drawer === 'members' ? '' : 'members')
+          "
+        >
+          <AppIcon name="users" :size="16" />
+          <span class="head-btn-label">成员</span>
+        </button>
+        <button
+          class="head-btn"
+          :class="{ active: drawer === 'work' || sheet === 'work' }"
+          title="任务与产物"
+          @click="
+            isMobile
+              ? (sheet = sheet === 'work' ? '' : 'work')
+              : (drawer = drawer === 'work' ? '' : 'work')
+          "
+        >
+          <AppIcon name="list" :size="16" />
+          <span class="head-btn-label">任务</span>
+        </button>
+        <button
+          class="head-btn"
+          :title="isArchived ? '解封' : '封存（转为只读）'"
+          @click="onArchive"
+        >
+          <AppIcon :name="isArchived ? 'unlock' : 'archive'" :size="16" />
+        </button>
+        <button class="head-btn" title="导出群记录（zip）" @click="onExport">
+          <AppIcon name="download" :size="16" />
+        </button>
+      </div>
+    </header>
+
+    <!-- 阶段进度：压成一条细线，聊天流才是主角 -->
+    <div class="team-progress" :title="`当前阶段：${team?.stageLabel || ''}`">
+      <div class="progress-track">
+        <div
+          class="progress-fill"
+          :style="{ width: `${((stageIndex + 1) / stages.length) * 100}%` }"
+        ></div>
+      </div>
+      <div class="progress-labels">
+        <span
+          v-for="(stage, i) in stages"
+          :key="stage"
+          class="progress-label"
+          :class="{ active: i === stageIndex, passed: i < stageIndex }"
+        >
+          {{ stageLabels[i] }}
+        </span>
+      </div>
+    </div>
+
+    <div class="team-body">
+      <main class="team-chat">
+        <div ref="listEl" class="msg-stream" @scroll.passive="onListScroll">
+          <div v-if="loading" class="stream-hint">加载中…</div>
+
+          <div v-else-if="!messages.length" class="stream-empty">
+            <div class="empty-icon">🧭</div>
+            <p class="empty-title">团队已就位</p>
+            <p class="empty-desc">
+              直接说出你想做什么，项目经理会判断该由谁来接手。<br />
+              需求、设计、代码、测试、部署、验收，每个环节的产出都会出现在这里。
+            </p>
+            <div class="empty-chips">
+              <button
+                v-for="s in SUGGESTIONS"
+                :key="s"
+                class="empty-chip"
+                @click="useSuggestion(s)"
+              >
+                {{ s }}
+              </button>
+            </div>
+          </div>
+
+          <div v-else class="stream-inner">
+            <template v-for="item in renderedMessages" :key="item.message.id">
+              <div v-if="item.divider" class="time-divider">
+                <span>{{ item.dividerLabel }}</span>
+              </div>
+              <TeamMessageItem
+                :message="item.message"
+                :time="item.time"
+                :member="memberMap.get(item.message.senderRoleKey)"
+                :grouped="item.grouped"
+              />
+            </template>
+
+            <!-- 正在处理：三点跳动 + 当前谁在干什么 -->
+            <div v-if="running" class="typing">
+              <i class="typing-dot"></i>
+              <i class="typing-dot"></i>
+              <i class="typing-dot"></i>
+              <span class="typing-text">{{ statusText || '正在处理…' }}</span>
+            </div>
+          </div>
+        </div>
+
+        <transition name="jump-fade">
+          <button v-if="showJump" class="jump-bottom" title="回到最新消息" @click="jumpToBottom">
+            <AppIcon name="chevron-down" :size="18" />
+          </button>
+        </transition>
+
+        <!-- 输入区：与对话页输入区的观感保持一致（圆角框 + 右下角发送） -->
+        <div class="team-composer">
+          <div v-if="isArchived" class="composer-locked">
+            该项目群已封存，转为只读。可点右上角「解封」继续推进，或「导出」归档。
+          </div>
+          <template v-else>
+            <div class="composer-box">
+              <textarea
+                ref="inputEl"
+                v-model="draft"
+                class="composer-input"
+                rows="1"
+                :placeholder="
+                  running
+                    ? '进行中也可以直接说，会并进当前这轮一起考虑（Enter 发送，Shift+Enter 换行）'
+                    : '说说你想做什么，或者对它刚做的结果提意见（Enter 发送，Shift+Enter 换行）'
+                "
+                @input="autoGrow"
+                @keydown="onKeydown"
+              />
+              <div class="composer-tools">
+                <span class="composer-hint">
+                  {{
+                    running
+                      ? '进行中也可以直接说，会并进当前这轮一起考虑'
+                      : '群里说一句，项目经理安排人干活'
+                  }}
+                </span>
+                <button v-if="running" class="stop-btn" title="停止当前调度" @click="onStop">
+                  <AppIcon name="stop" :size="14" />
+                  停止
+                </button>
+                <button class="send-btn" :disabled="!canSend" title="发送（Enter）" @click="onSend">
+                  <AppIcon name="send" :size="16" />
+                </button>
+              </div>
+            </div>
+          </template>
+        </div>
+      </main>
+
+      <!-- 桌面端右侧抽屉：成员 / 任务与产物。默认收起，只在需要时展开 -->
+      <transition name="drawer">
+        <aside v-if="!isMobile && drawer" class="team-drawer">
+          <div class="drawer-head">
+            <span class="drawer-title">{{ drawer === 'members' ? '团队成员' : '任务与产物' }}</span>
+            <button class="head-icon" title="收起" @click="drawer = ''">
+              <AppIcon name="x" :size="15" />
+            </button>
+          </div>
+          <div class="drawer-body">
+            <TeamMemberPanel
+              v-if="drawer === 'members'"
+              :members="members"
+              :team-id="teamId"
+              :running="running"
+              @toggle="onToggleMember"
+              @change-permission="onChangeMemberPermission"
+            />
+            <TeamSidePanel
+              v-else
+              :tasks="tasks"
+              :artifacts="artifacts"
+              :team-id="teamId"
+              :running="running"
+            />
+          </div>
+        </aside>
+      </transition>
+    </div>
+
+    <!-- 移动端：成员与任务收进底部抽屉 -->
+    <BottomSheet
+      v-if="isMobile"
+      :model-value="!!sheet"
+      :title="sheet === 'members' ? '团队成员' : '任务与产物'"
+      @update:model-value="(v) => (sheet = v ? sheet : '')"
+    >
+      <TeamMemberPanel
+        v-if="sheet === 'members'"
+        :members="members"
+        :team-id="teamId"
+        :running="running"
+        @toggle="onToggleMember"
+        @change-permission="onChangeMemberPermission"
+      />
+      <TeamSidePanel
+        v-else
+        :tasks="tasks"
+        :artifacts="artifacts"
+        :team-id="teamId"
+        :running="running"
+      />
+    </BottomSheet>
+  </div>
+</template>
+
+<style scoped>
+/* 整块视图占据 main 的全部空间：侧栏与页面框架由 App 负责，这里只管对话区 */
+.team-view {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--dsw-bg-base);
+}
+
+/* ---------- 顶部信息栏 ---------- */
+.team-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--dsw-border);
+  background: var(--dsw-bg-header);
+  backdrop-filter: blur(10px);
+  flex-shrink: 0;
+  z-index: 5;
+}
+
+.head-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--dsw-radius-sm);
+  color: var(--dsw-text-2);
+  flex-shrink: 0;
+  transition:
+    background 0.13s,
+    color 0.13s;
+}
+
+.head-icon:hover {
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-1);
+}
+
+.head-avatar {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--dsw-accent-soft);
+  font-size: 15px;
+  flex-shrink: 0;
+}
+
+.head-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.head-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.head-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--dsw-text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.head-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  padding: 1px 8px;
+  border-radius: var(--dsw-radius-pill);
+  border: 1px solid var(--dsw-border);
+  background: var(--dsw-bg-surface-2);
+  font-size: 11.5px;
+  color: var(--dsw-text-3);
+}
+
+.head-badge.running {
+  border-color: rgba(47, 191, 113, 0.4);
+  background: var(--dsw-green-soft);
+  color: var(--dsw-green);
+}
+
+.head-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--dsw-green);
+  animation: team-pulse 1.3s infinite;
+}
+
+@keyframes team-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.3;
+  }
+}
+
+.head-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 1px;
+  font-size: 12px;
+  color: var(--dsw-text-3);
+  overflow: hidden;
+}
+
+.head-stage {
+  color: var(--dsw-accent-hover);
+  flex-shrink: 0;
+}
+
+.head-goal {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.head-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.head-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: var(--dsw-radius-sm);
+  color: var(--dsw-text-2);
+  font-size: 12.5px;
+  transition:
+    background 0.13s,
+    color 0.13s;
+}
+
+.head-btn:hover {
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-1);
+}
+
+.head-btn.active {
+  background: var(--dsw-accent-soft);
+  color: var(--dsw-accent-hover);
+}
+
+/* ---------- 阶段进度条 ---------- */
+.team-progress {
+  padding: 7px 18px 8px;
+  border-bottom: 1px solid var(--dsw-border);
+  background: var(--dsw-bg-surface);
+  flex-shrink: 0;
+}
+
+.progress-track {
+  height: 3px;
+  border-radius: 2px;
+  background: var(--dsw-bg-surface-2);
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  border-radius: 2px;
+  background: linear-gradient(90deg, var(--dsw-accent), var(--dsw-accent-hover));
+  transition: width 0.4s ease;
+}
+
+.progress-labels {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 5px;
+  font-size: 11px;
+  color: var(--dsw-text-3);
+}
+
+.progress-label.passed {
+  color: var(--dsw-text-2);
+}
+
+.progress-label.active {
+  color: var(--dsw-accent-hover);
+  font-weight: 600;
+}
+
+/* ---------- 主体：消息流 + 输入区（+ 可选右侧抽屉） ---------- */
+.team-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
+.team-chat {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+
+.msg-stream {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 20px 6px;
+}
+
+/* 消息流按聊天气泡的舒适宽度居中，长屏下不会一路拉到边缘 */
+.stream-inner {
+  max-width: 900px;
+  margin: 0 auto;
+}
+
+.stream-hint {
+  padding: 40px 0;
+  text-align: center;
+  color: var(--dsw-text-3);
+  font-size: 13px;
+}
+
+.stream-empty {
+  max-width: 460px;
+  margin: 8vh auto 0;
+  text-align: center;
+  padding: 0 12px;
+}
+
+.empty-icon {
+  font-size: 34px;
+  margin-bottom: 10px;
+}
+
+.empty-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--dsw-text-1);
+  margin-bottom: 8px;
+}
+
+.empty-desc {
+  font-size: 13px;
+  line-height: 1.75;
+  color: var(--dsw-text-3);
+}
+
+.empty-chips {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 18px;
+}
+
+.empty-chip {
+  padding: 9px 14px;
+  border-radius: var(--dsw-radius-md);
+  border: 1px solid var(--dsw-border);
+  background: var(--dsw-bg-surface);
+  color: var(--dsw-text-2);
+  font-size: 12.5px;
+  text-align: left;
+  transition: all 0.14s;
+}
+
+.empty-chip:hover {
+  border-color: var(--dsw-border-accent);
+  background: var(--dsw-accent-softer);
+  color: var(--dsw-text-1);
+}
+
+/* 时间分隔：一条淡淡的横线 + 中间时间，聊天软件的常见做法 */
+.time-divider {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px 0 4px;
+}
+
+.time-divider span {
+  padding: 1px 10px;
+  border-radius: var(--dsw-radius-pill);
+  background: var(--dsw-bg-surface-2);
+  color: var(--dsw-text-3);
+  font-size: 11px;
+}
+
+/* 正在处理的三点动画 */
+.typing {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 8px 2px 12px;
+  color: var(--dsw-text-3);
+  font-size: 12.5px;
+}
+
+.typing-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--dsw-accent);
+  animation: typing-bounce 1.2s infinite ease-in-out;
+}
+
+.typing-dot:nth-child(2) {
+  animation-delay: 0.15s;
+}
+
+.typing-dot:nth-child(3) {
+  animation-delay: 0.3s;
+}
+
+@keyframes typing-bounce {
+  0%,
+  80%,
+  100% {
+    opacity: 0.3;
+    transform: translateY(0);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(-3px);
+  }
+}
+
+.typing-text {
+  margin-left: 6px;
+}
+
+/* 回到底部 */
+.jump-bottom {
+  position: absolute;
+  right: 22px;
+  bottom: 120px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: var(--dsw-bg-surface-2);
+  border: 1px solid var(--dsw-border-strong);
+  color: var(--dsw-text-2);
+  box-shadow: var(--dsw-shadow-pop);
+  z-index: 8;
+  transition:
+    background 0.15s,
+    color 0.15s,
+    transform 0.15s;
+}
+
+.jump-bottom:hover {
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-1);
+  transform: translateY(-1px);
+}
+
+.jump-fade-enter-active,
+.jump-fade-leave-active {
+  transition:
+    opacity 0.18s,
+    transform 0.18s;
+}
+
+.jump-fade-enter-from,
+.jump-fade-leave-to {
+  opacity: 0;
+  transform: translateY(8px);
+}
+
+/* ---------- 输入区 ---------- */
+.team-composer {
+  flex-shrink: 0;
+  padding: 8px 20px 14px;
+}
+
+.composer-box {
+  max-width: 900px;
+  margin: 0 auto;
+  border: 1px solid var(--dsw-border);
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-bg-input);
+  box-shadow: var(--dsw-shadow-composer);
+  transition: border-color 0.15s;
+}
+
+.composer-box:focus-within {
+  border-color: var(--dsw-border-accent);
+}
+
+.composer-input {
+  width: 100%;
+  min-height: 46px;
+  max-height: 160px;
+  padding: 12px 14px 4px;
+  border: none;
+  background: none;
+  color: var(--dsw-text-1);
+  font-size: 14px;
+  line-height: 1.6;
+  font-family: inherit;
+  resize: none;
+  outline: none;
+}
+
+.composer-input::placeholder {
+  color: var(--dsw-text-3);
+}
+
+.composer-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px 9px 14px;
+}
+
+.composer-hint {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--dsw-text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stop-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 11px;
+  border-radius: var(--dsw-radius-pill);
+  border: 1px solid rgba(242, 97, 97, 0.35);
+  color: var(--dsw-red);
+  font-size: 12px;
+  transition: all 0.14s;
+}
+
+.stop-btn:hover {
+  background: var(--dsw-red-soft);
+}
+
+.send-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-accent);
+  color: #fff;
+  flex-shrink: 0;
+  transition:
+    background 0.15s,
+    opacity 0.15s;
+}
+
+.send-btn:hover:not(:disabled) {
+  background: var(--dsw-accent-hover);
+}
+
+.send-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.composer-locked {
+  max-width: 900px;
+  margin: 0 auto;
+  padding: 14px;
+  border: 1px dashed var(--dsw-border-strong);
+  border-radius: var(--dsw-radius-md);
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--dsw-text-3);
+}
+
+/* ---------- 右侧抽屉 ---------- */
+.team-drawer {
+  width: 292px;
+  flex-shrink: 0;
+  border-left: 1px solid var(--dsw-border);
+  background: var(--dsw-bg-sidebar);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 10px 9px 14px;
+  border-bottom: 1px solid var(--dsw-border);
+  flex-shrink: 0;
+}
+
+.drawer-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--dsw-text-2);
+}
+
+.drawer-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.drawer-enter-active,
+.drawer-leave-active {
+  transition:
+    width 0.2s ease,
+    opacity 0.2s ease;
+}
+
+.drawer-enter-from,
+.drawer-leave-to {
+  width: 0;
+  opacity: 0;
+}
+
+/* ---------- 窄屏适配 ---------- */
+@media (max-width: 1024px) {
+  .head-btn-label {
+    display: none;
+  }
+
+  .msg-stream {
+    padding: 12px 14px 4px;
+  }
+
+  .team-composer {
+    padding: 6px 12px 12px;
+  }
+
+  .team-progress {
+    padding: 6px 14px 7px;
+  }
+}
+
+@media (max-width: 768px) {
+  .team-head {
+    padding: 8px 10px;
+  }
+
+  .head-sub {
+    font-size: 11.5px;
+  }
+
+  .head-actions {
+    gap: 2px;
+  }
+
+  .head-btn {
+    padding: 0 7px;
+  }
+
+  .progress-labels {
+    font-size: 10px;
+  }
+
+  .msg-stream {
+    padding: 10px 10px 4px;
+  }
+
+  .jump-bottom {
+    right: 12px;
+    bottom: calc(96px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .team-composer {
+    padding: 6px 10px;
+    padding-bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+  }
+
+  /* 移动端输入框统一 16px，规避 iOS 聚焦自动放大页面 */
+  .composer-input {
+    font-size: 16px;
+  }
+
+  .composer-hint {
+    display: none;
+  }
+
+  .composer-tools {
+    justify-content: flex-end;
+  }
+}
+</style>
