@@ -22,7 +22,7 @@ import SessionStatsDialog from './components/SessionStatsDialog.vue'
 import AppIcon from './components/AppIcon.vue'
 import ConversationRail from './components/ConversationRail.vue'
 import ChatSearchBar from './components/ChatSearchBar.vue'
-import { api, streamChat, resumeChat } from './api/index.js'
+import { api, streamChat, resumeChat, streamAllTeamEvents } from './api/index.js'
 import { showMessage } from './utils/message.js'
 import { confirmDialog } from './utils/modal.js'
 import { useIsMobile } from './utils/device.js'
@@ -1287,13 +1287,178 @@ async function refreshWorkspaces() {
  *
  * <p>失败只打日志：团队协作是「加分项」能力，后端未执行 team_* 建表脚本时该接口会 500，
  * 此时对话主流程必须照常可用，不能因为侧栏拉不到群列表就整页报错。
+ *
+ * <p><b>失败时保留上一次的列表，不清空</b>：这个函数现在会被群进度兜底轮询反复调用，
+ * 一旦把「接口抖动」当成「一个群都没有」，侧栏就会每隔几秒闪一次空列表——
+ * 比停在旧数据上难受得多。真的没有群时接口会正常返回空数组，那条路径照样能清空。
  */
 async function refreshTeams() {
   try {
     const { items } = await api.getTeams()
     teams.value = items || []
   } catch (e) {
-    teams.value = []
+    console.warn('getTeams failed（保留上一份群列表）:', e)
+  }
+}
+
+// ---------- 群进度兜底轮询 ----------
+//
+// 侧栏的群进度（「第 2/5 步 · 正在做什么」+ 小绿点）只有一条数据通路：
+// 当前打开的那个群页面用 SSE 推 team-update。于是有两个覆盖不到的缺口：
+//   ① 用户切到别的会话/别的群时，原群页面被卸载、SSE 断开，而后端调度还在跑——
+//      进度就冻在离开那一刻（即用户反馈的「左边不动」）；
+//   ② 多个群同时推进时，只有正看着的那个能实时更新。
+//
+// 这里补一条兜底：只要还有群在跑，就定时重拉一次群列表。后端 /teams 已经把
+// running / plan / sessions 一起下发，一次请求就能校正所有群，代价很小；
+// 全部群都停下后自动收手，不做长期空转，也不与群页面的 SSE 抢着更新。
+const TEAM_POLL_MS = 4000
+let teamPollTimer = null
+
+/** 是否还有任意一个群在推进（决定兜底轮询要不要继续跑）。 */
+function anyTeamRunning() {
+  return teams.value.some((t) => !!t.running)
+}
+
+function stopTeamPoll() {
+  if (teamPollTimer) {
+    clearInterval(teamPollTimer)
+    teamPollTimer = null
+  }
+}
+
+function startTeamPoll() {
+  if (teamPollTimer) return
+  teamPollTimer = setInterval(async () => {
+    if (document.hidden) return // 后台标签页不轮询，回来时由 visibilitychange 补一次
+    await refreshTeams()
+    if (!anyTeamRunning()) stopTeamPoll() // 全部跑完：自行收手
+  }, TEAM_POLL_MS)
+}
+
+/**
+ * 有群开始推进就启动轮询，全部停下就停止。
+ *
+ * <p>刻意<b>不</b>在「正在看群」时跳过：用户盯着 A 群时，B 群的进度同样需要被刷新，
+ * 而这正是当前实现最缺的一块（以前只更新正在展示的那个群）。
+ */
+watch(anyTeamRunning, (running) => {
+  if (running) startTeamPoll()
+  else stopTeamPoll()
+})
+
+/**
+ * 页面重新可见时对齐一次。
+ *
+ * <p>后台标签页期间轮询是暂停的（没必要为一个看不见的界面每秒打后端），
+ * 但用户切回来的第一眼必须是新数据，不能让他盯着离开时的旧进度猜。
+ */
+function onVisibilityChange() {
+  if (!document.hidden && anyTeamRunning()) refreshTeams()
+}
+
+// ---------- 全局群事件流：侧栏进度不再依赖「用户正看着哪个群」 ----------
+//
+// 这是方案 A（兜底轮询）之上的正解。轮询能保证「不落后太多」，但每 4 秒一次、
+// 且多群并行时仍会滞后几拍；而群页面自带的 SSE 又只覆盖当前打开的那个群。
+// 这里接一条覆盖所有群的常驻流：任何群的状态变化都会立刻到 App，由它落到侧栏对应行。
+//
+// 与 TeamChat 的 team-update 是互补而非重复：那条只在群页面打开时有，
+// 提供的是「本群的完整成员名单」；这条永远在，提供的是「所有群的增量」。
+let allEventsAbort = null
+let allEventsReconnectTimer = null
+
+/** 全局事件里我们能安全应用的字段（其余字段以 REST 全量为准，避免增量把数据改瘦）。 */
+function applyTeamEvent(groupId, name, data) {
+  if (groupId == null) return
+  const idx = teams.value.findIndex((t) => t.id === groupId)
+  if (idx < 0) return // 群还没进列表（列表尚未拉到/刚建）：跳过，下一次 REST 会补上
+  const prev = teams.value[idx]
+  let next = null
+
+  if (name === 'plan') {
+    if (!data) return
+    next = { ...prev, plan: data }
+  } else if (name === 'member') {
+    // 成员状态变化：只改对应那一行的 status（新成员的出现由 REST 拉全量兜住）
+    if (!data?.roleKey) return
+    const sessions = Array.isArray(prev.sessions) ? prev.sessions : []
+    const hit = sessions.some((s) => s.roleKey === data.roleKey)
+    if (!hit) {
+      // 名单里没有这位（组长刚点名）：交给兜底轮询/下一次进群拉全量，
+      // 在这里凭空插一行拿不到 sessionId，插了也点不开。
+      return
+    }
+    next = {
+      ...prev,
+      sessions: sessions.map((s) =>
+        s.roleKey === data.roleKey ? { ...s, status: data.status || s.status } : s
+      ),
+    }
+  } else if (name === 'task_start') {
+    next = { ...prev, running: true }
+  } else if (name === 'done') {
+    next = {
+      ...prev,
+      running: false,
+      // 一轮结束时把还在 working 的成员一并落回 idle：done 之后不会再有 member 事件，
+      // 不在这里收尾，侧栏的小绿点会一直亮到下次刷新。
+      sessions: (prev.sessions || []).map((s) =>
+        s.status === 'working' ? { ...s, status: 'idle' } : s
+      ),
+    }
+  }
+  if (!next) return
+  const copy = teams.value.slice()
+  copy[idx] = next
+  teams.value = copy
+}
+
+/**
+ * 接上全局事件流；断开后自动重连。
+ *
+ * <p>重连间隔取 3s，与群页面的 SSE 保持一致：后端重启、网络抖动都不该让侧栏停止更新。
+ * 重连成功后顺手重拉一次群列表——断线期间漏掉的增量不会回放，只能靠全量对齐。
+ */
+async function connectAllTeamEvents() {
+  if (allEventsAbort) return // 已有连接在跑
+  const ac = new AbortController()
+  allEventsAbort = ac
+  try {
+    await streamAllTeamEvents(
+      {
+        hello: () => {
+          // 连上即对齐一次：断开期间可能漏了若干增量（全局流不做回放）
+          refreshTeams()
+        },
+        'team-event': (env) => {
+          if (!env?.name) return
+          applyTeamEvent(env.groupId, env.name, env.data)
+        },
+      },
+      { signal: ac.signal }
+    )
+  } catch (e) {
+    // 连接异常/服务重启：交给下面的重连逻辑
+  } finally {
+    if (allEventsAbort === ac) allEventsAbort = null
+    if (ac.signal.aborted) return // 主动断开（组件销毁）：不再重连
+    if (allEventsReconnectTimer) clearTimeout(allEventsReconnectTimer)
+    allEventsReconnectTimer = setTimeout(() => {
+      allEventsReconnectTimer = null
+      connectAllTeamEvents()
+    }, 3000)
+  }
+}
+
+function disconnectAllTeamEvents() {
+  if (allEventsReconnectTimer) {
+    clearTimeout(allEventsReconnectTimer)
+    allEventsReconnectTimer = null
+  }
+  if (allEventsAbort) {
+    allEventsAbort.abort()
+    allEventsAbort = null
   }
 }
 
@@ -2181,6 +2346,7 @@ function onPopState() {
 onMounted(async () => {
   window.addEventListener('popstate', onPopState)
   window.addEventListener('keydown', onGlobalKeydown)
+  document.addEventListener('visibilitychange', onVisibilityChange)
   if (isEditorRoute.value) {
     // 编辑器新标签页：跳过对话初始化
     return
@@ -2188,12 +2354,18 @@ onMounted(async () => {
   init()
   bindListEvents()
   startFindObserver() // 展开/折叠思考与工具结果后重新打标记
+  // 全局群事件流：让侧栏的群进度不依赖「用户正打开哪个群」
+  connectAllTeamEvents()
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('popstate', onPopState)
   window.removeEventListener('keydown', onGlobalKeydown)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  stopTeamPoll() // 群进度兜底轮询：组件销毁后不该继续打后端
+  disconnectAllTeamEvents() // 全局群事件流
   clearContextRefresh()
+
   stopBgPoll()
   stopResume()
   // 查找相关的定时器 / 帧回调：不清理会在组件销毁后继续跑

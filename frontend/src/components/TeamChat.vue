@@ -433,6 +433,9 @@ async function onSend() {
   try {
     const res = await api.sendTeamMessage(id, content)
     running.value = true
+    // 立刻上报一次：侧栏的小绿点与「第几步」不该等到下一条 SSE 事件才亮起来。
+    // 发送接口返回即代表后端已受理并开始调度，这是最早能确定 running 的时刻。
+    notifyTeamUpdate()
     if (res?.mode === 'supplement' || wasRunning) {
       // 插进了正在跑的那一轮：不新开一轮，别显示「正在安排…」误导用户
       showMessage('已插进当前这轮，会接着你的意思往前走', 'info')

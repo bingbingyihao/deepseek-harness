@@ -411,3 +411,15 @@ export async function streamTeamEvents(teamId, handlers, options = {}) {
   }
   await readEventStream(res, handlers)
 }
+// 全局群事件流（常驻长连接）：一次覆盖**所有群**的进度变化，供侧栏使用。
+// 与 streamTeamEvents 的分工：那个只服务「用户正打开的这个群」，切走就断；
+// 侧栏需要在同一屏展示全部群的进度，因此单独接这条，不依赖用户当前在哪个群。
+// 每条事件都包成 { groupId, name, data }，handler 按 name 分派（见 App.vue）。
+export async function streamAllTeamEvents(handlers, options = {}) {
+  const res = await fetch(`${BASE}/teams/events/all`, { signal: options.signal })
+  if (!res.ok) {
+    const err = await res.json().catch(() => null)
+    throw new Error(err?.message || `群事件总流连接失败（${res.status}）`)
+  }
+  await readEventStream(res, handlers)
+}

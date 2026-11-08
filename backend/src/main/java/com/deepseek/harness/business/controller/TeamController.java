@@ -239,6 +239,42 @@ public class TeamController {
         return ApiResult.ok(Map.of("running", coordinator.isRunning(id)));
     }
 
+    /**
+     * 全局群事件流（常驻）：一次覆盖<b>所有群</b>的进度变化。
+     *
+     * <p>为什么在「单群事件流」之外再加一条：{@code /{id}/events} 只服务用户当前打开的那个群，
+     * 切走就断。而侧栏要在同一屏里展示所有群的进度，用户同一时刻只可能打开一个群——
+     * 其余群的进度因此无人接收，表现为「只有当前展示的群才会实时更新」。
+     *
+     * <p>每条事件载荷形如 {@code { groupId, name, data }}：前端按 groupId 落到侧栏对应那一行。
+     * 不做回放：连上后前端先自己拉一次群列表拿全量状态，之后靠这里的增量维持实时。
+     *
+     * <p>路径选 {@code /events/all} 而不是 {@code /{id}/...}：后者会被 {@code /{id}/events}
+     * 当成「id = events」的路由竞争，语义上也不属于某一个群。
+     */
+    @GetMapping(value = "/events/all", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public SseEmitter eventsAll(HttpServletResponse response) {
+        response.setHeader("X-Accel-Buffering", "no");
+        response.setHeader("Cache-Control", "no-cache");
+        SseEmitter emitter = new SseEmitter(SSE_TIMEOUT);
+        emitter.onCompletion(() -> {
+            eventHub.detachGlobal(emitter);
+            log.debug("全局群事件流连接关闭");
+        });
+        emitter.onTimeout(() -> eventHub.detachGlobal(emitter));
+        emitter.onError(e -> {
+            eventHub.detachGlobal(emitter);
+            log.debug("全局群事件流连接异常: {}", e.getMessage());
+        });
+        eventHub.attachGlobal(emitter);
+        try {
+            emitter.send(SseEmitter.event().name("hello").data(Map.of("ok", true)));
+        } catch (Exception e) {
+            log.debug("全局群事件流首帧发送失败: {}", e.getMessage());
+        }
+        return emitter;
+    }
+
     /** 停止当前调度。 */
     @PostMapping("/{id}/stop")
     public ApiResult<Map<String, Object>> stop(@PathVariable Long id) {
