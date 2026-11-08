@@ -250,6 +250,18 @@ function notifyTeamUpdate() {
     running: running.value,
     workingRoles: [...workingMembers.value],
     plan: plan.value,
+    // 整份成员名单一起上报：侧栏第三层是按「成员会话」渲染的，
+    // 只传 workingRoles 的话，组长新点名的帮手在侧栏根本不出现（没有可落的行），
+    // 绿点自然也没地方画。这里传全量，父组件据此「增删改」侧栏那份会话列表。
+    members: members.value.map((m) => ({
+      roleKey: m.roleKey,
+      displayName: m.displayName,
+      emoji: m.emoji,
+      status: m.status,
+      isManager: m.isManager,
+      enabled: m.enabled,
+      sessionId: m.sessionId,
+    })),
   })
 }
 
@@ -284,6 +296,8 @@ async function connectEvents() {
               duty: d.duty,
               enabled: d.enabled,
               isManager: d.isManager,
+              // 侧栏要靠它把这位新帮手渲染成一行会话，缺了就只能等刷新整页
+              sessionId: d.sessionId ?? null,
             })
           }
           syncWorkingMembers()

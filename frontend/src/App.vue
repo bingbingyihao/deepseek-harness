@@ -1300,12 +1300,16 @@ async function refreshTeams() {
 /**
  * 群页面推送来的实时状态：原地更新侧栏那一条，不重拉整个列表。
  *
- * <p>为什么不用 refreshTeams 了事：一轮调度会连续推十几条事件（阶段推进、谁开始干活、
+ * <p>为什么不用 refreshTeams 了事：一轮调度会连续推十几条事件（谁被点名、谁开始干活、
  * 谁干完了），每来一条就重拉一次群列表，等于把侧栏当轮询接口用。这里只改变化的那几个字段，
- * 侧栏就可以「阶段文字跟着走、小绿点落到正在干活的那个角色上」。
+ * 侧栏就能「进度文字跟着走、小绿点落到正在干活的那个成员上」。
  *
- * <p>用 map + 整体替换触发响应式：直接 teams.value[i].stage = ... 在数组元素是被冻结/包装过
- * 的情况下不一定能触发视图更新，替换成新数组最稳妥。
+ * <p>两件事必须一起做，否则会出现用户反馈的「左边不动」：
+ * ① 成员名单要能**增删** —— 组长中途点名的帮手原本不在 sessions 里，只更新已有行永远不会出现；
+ * ② 状态要就地更新 —— 绿点靠 status，靠重新拉列表则要等下一次手动刷新。
+ *
+ * <p>用 map + 整体替换触发响应式：直接改 teams.value[i].xxx 在元素被冻结/包装过时
+ * 不一定能触发视图更新，替换成新数组最稳妥。
  */
 function onTeamUpdate(payload) {
   const uuid = payload?.uuid || ''
@@ -1316,21 +1320,59 @@ function onTeamUpdate(payload) {
   const next = {
     ...prev,
     title: payload.title || prev.title,
-    stage: payload.stage || prev.stage,
-    stageLabel: payload.stageLabel || prev.stageLabel,
     running: !!payload.running,
   }
-  // 角色小绿点：把 working 落到对应的角色会话上（侧栏第二层展示的是 sessions）
-  if (Array.isArray(prev.sessions) && Array.isArray(payload.workingRoles)) {
-    const working = new Set(payload.workingRoles)
-    next.sessions = prev.sessions.map((s) => {
-      const status = working.has(s.roleKey) ? 'working' : s.status === 'working' ? 'idle' : s.status
-      return status === s.status ? s : { ...s, status }
-    })
-  }
+  if (payload.plan) next.plan = payload.plan
+  next.sessions = mergeTeamSessions(prev.sessions, payload)
   const copy = teams.value.slice()
   copy[idx] = next
   teams.value = copy
+}
+
+/**
+ * 把群页面推来的成员状态合并进侧栏那份「成员会话」列表。
+ *
+ * <p>入参 payload.members 是群里的**全量**成员（含刚点名的帮手），workingRoles 是正在干活的人。
+ * 合并规则：
+ *   · 以 members 为准补齐缺失的行（新帮手立刻出现在侧栏，这是原来最缺的一环）；
+ *   · 沿用 members 的顺序（组长规划顺序），同时保留仅存在于旧数据里的行——
+ *     万一某次推送不完整，也不该让侧栏突然少掉几行，那比显示旧状态更让人困惑；
+ *   · 状态优先取成员自身的 status（后端已落库，SSE 与刷新读的是同一份）。
+ */
+function mergeTeamSessions(existing, payload) {
+  const oldList = Array.isArray(existing) ? existing : []
+  const byRole = new Map(oldList.map((s) => [s.roleKey, s]))
+  const members = Array.isArray(payload?.members) ? payload.members : []
+  const working = new Set(Array.isArray(payload?.workingRoles) ? payload.workingRoles : [])
+
+  const merged = []
+  const used = new Set()
+  for (const m of members) {
+    if (!m?.roleKey) continue
+    const old = byRole.get(m.roleKey) || {}
+    used.add(m.roleKey)
+    // 会话 id：新成员由后端在成员视图里带下来；万一是旧数据没带，就退回旧值
+    const sessionId = m.sessionId ?? old.id ?? null
+    if (sessionId == null) continue // 还没有隐藏会话（建人失败/尚未落库）：先不展示这一行
+    merged.push({
+      id: sessionId,
+      roleKey: m.roleKey,
+      displayName: m.displayName || old.displayName || m.roleKey,
+      emoji: m.emoji || old.emoji || '',
+      isManager: !!m.isManager,
+      // 状态以推送的成员状态为准；workingRoles 作为兜底（成员状态偶尔滞后于事件）
+      status: m.status || (working.has(m.roleKey) ? 'working' : old.status || 'idle'),
+    })
+  }
+  // 旧数据里存在、这次推送没提到的行：原样保留（避免侧栏突然少行）
+  for (const s of oldList) {
+    if (s?.roleKey && !used.has(s.roleKey)) merged.push(s)
+  }
+  // 状态兜底：成员状态没变但 workingRoles 表明他在干活时，补上绿点
+  return merged.map((s) => {
+    const status = working.has(s.roleKey) ? 'working' : s.status
+    return status === s.status ? s : { ...s, status }
+  })
 }
 
 /**

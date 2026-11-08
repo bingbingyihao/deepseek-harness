@@ -599,6 +599,9 @@ public class TeamGroupService {
             item.put("roleKey", member.getRoleKey());
             item.put("roleKind", member.getRoleKind());
             item.put("displayName", member.getDisplayName());
+            // 会话 id 一并下发：前端要能凭它把「成员」映射成侧栏第三层那一行，
+            // 否则组长新点名的帮手只出现在群页面里，侧栏永远停在进群那一刻的旧名单。
+            item.put("sessionId", member.getSessionId());
             item.put("status", member.getStatus());
             item.put("enabled", member.getEnabled() != null && member.getEnabled() == 1);
             item.put("model", member.getModel());

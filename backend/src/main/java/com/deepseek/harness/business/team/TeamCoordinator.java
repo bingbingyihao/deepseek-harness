@@ -904,6 +904,9 @@ public class TeamCoordinator {
         payload.put("emoji", member.getEmoji() == null ? "" : member.getEmoji());
         payload.put("status", status);
         payload.put("duty", member.getDuty() == null ? "" : member.getDuty());
+        // 会话 id 必须带上：前端收到「新帮手」事件时要立刻在侧栏第三层补一行，
+        // 缺了它就只能在群页面的头像条里看到这个人，侧栏要等刷新整页才出现。
+        payload.put("sessionId", member.getSessionId());
         payload.put("enabled", member.available());
         payload.put("isManager", member.isManager());
         return payload;

@@ -80,6 +80,9 @@ public class TeamController {
                     Map<String, Object> view = groupView(group);
                     view.put("running", coordinator.isRunning(group.getId()));
                     view.put("sessions", groupService.sessionViews(group.getId()));
+                    // 计划随列表一起下发：侧栏那条副标题要显示「第几步 / 共几步」，
+                    // 少了它侧栏只剩一个静态标题，用户扫一眼看不出这个群推进到哪了。
+                    view.put("plan", TeamPlanCodec.view(groupService.planOf(group)));
                     return view;
                 })
                 .toList();

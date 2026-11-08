@@ -336,6 +336,27 @@ function toggleTeamSessions(teamId) {
   if (expandedTeamKeys.has(teamId)) expandedTeamKeys.delete(teamId)
   else expandedTeamKeys.add(teamId)
 }
+/**
+ * 群条目副标题：显示「当前在做什么 + 第几步 / 共几步」。
+ *
+ * <p>为什么不直接显示里程碑标题：侧栏只有一行宽度，标题一长就被截断，
+ * 用户看到的会是「帮我出一份云南 7 天自…」，反而不知道整体进度。
+ * 用「第 2/5 步 · 正在做什么」这种固定形状，一眼就能扫出哪个群卡住了。
+ *
+ * <p>没有计划时退回 running 文案：群里可能还在商量（或组长刚拟计划），
+ * 这时显示「整理中」比显示空白更有信息量。
+ */
+function teamProgressText(team) {
+  const plan = team?.plan
+  const items = Array.isArray(plan?.milestones) ? plan.milestones : []
+  if (items.length) {
+    const done = items.filter((m) => m.status === 'done').length
+    const current = plan.current || ''
+    const step = `第 ${Math.min(done + 1, items.length)}/${items.length} 步`
+    return current ? `${step} · ${current}` : step
+  }
+  return team?.running ? '正在整理计划…' : ''
+}
 
 /** 某个群的角色会话是否展开；搜索时强制展开（否则命中的结果被折叠等于白搜）。 */
 function isTeamExpanded(teamId) {
@@ -447,7 +468,7 @@ async function onDeleteTeam(team) {
             <span class="team-item-emoji">🧭</span>
             <span class="team-item-main">
               <span class="team-item-title">{{ v.team.title || '新项目' }}</span>
-              <span class="team-item-stage">{{ v.team.stageLabel }}</span>
+              <span class="team-item-stage">{{ teamProgressText(v.team) }}</span>
             </span>
             <span v-if="v.team.running" class="team-item-dot" title="正在处理"></span>
             <span class="team-item-delete" title="删除项目群" @click.stop="onDeleteTeam(v.team)">
