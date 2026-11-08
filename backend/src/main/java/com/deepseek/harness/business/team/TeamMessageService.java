@@ -7,7 +7,6 @@ import com.deepseek.harness.business.dao.TeamMessageMapper;
 import com.deepseek.harness.business.pojo.entity.TeamArtifact;
 import com.deepseek.harness.business.pojo.entity.TeamMember;
 import com.deepseek.harness.business.pojo.entity.TeamMessage;
-import com.deepseek.harness.business.team.TeamRoles.Role;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -22,11 +21,11 @@ import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
 /**
- * 项目群消息服务：落库、读取、以及给 agent 拼上下文。
+ * 群消息服务：落库、读取、以及给成员拼上下文。
  *
- * <p>核心职责是<b>「把群聊变成 agent 能用的输入」</b>：agent 看不到整个群的历史，
+ * <p>核心职责是<b>「把群聊变成成员能用的输入」</b>：成员看不到整个群的历史，
  * 只能看到我们拼给它的那一段。拼装策略直接决定它能不能接上上下文，
- * 所以这里刻意做了「最近 N 条 + 产物清单」而不是全量灌入（见 {@link #buildAgentContext}）。
+ * 所以这里刻意做了「最近 N 条 + 交付物清单」而不是全量灌入（见 {@link #buildAgentContext}）。
  */
 @Slf4j
 @Service
@@ -77,12 +76,12 @@ public class TeamMessageService {
         return save(groupId, TeamMessage.ROLE_USER, null, "用户", content, null, null);
     }
 
-    /** 落一条项目经理（核心 agent）消息。 */
+    /** 落一条组长（核心 agent）消息。 */
     public TeamMessage saveManager(Long groupId, String content, Map<String, Object> meta) {
-        return save(groupId, TeamMessage.ROLE_MANAGER, TeamRoles.MANAGER, "项目经理", content, null, meta);
+        return save(groupId, TeamMessage.ROLE_MANAGER, TeamRoles.MANAGER, "组长", content, null, meta);
     }
 
-    /** 落一条角色 agent 的成果消息。 */
+    /** 落一条成员（帮手）的成果消息。 */
     public TeamMessage saveAgent(
             Long groupId, String roleKey, String senderName, String content, Long taskId, Map<String, Object> meta) {
         return save(groupId, TeamMessage.ROLE_AGENT, roleKey, senderName, content, taskId, meta);
@@ -91,6 +90,16 @@ public class TeamMessageService {
     /** 落一条系统事件（建群、封存、错误等）。 */
     public TeamMessage saveSystem(Long groupId, String content) {
         return save(groupId, TeamMessage.ROLE_SYSTEM, null, "系统", content, null, null);
+    }
+
+    /**
+     * 落一张计划卡（计划是独立消息类型，前端渲染成进度卡片而不是普通气泡）。
+     *
+     * <p>{@code content} 存一份人类可读的纯文本快照：即便前端渲染不出卡片
+     * （老客户端、导出成 markdown 时），用户仍能看懂计划是什么。
+     */
+    public TeamMessage savePlan(Long groupId, String content, Map<String, Object> meta) {
+        return save(groupId, TeamMessage.ROLE_PLAN, TeamRoles.MANAGER, "计划", content, null, meta);
     }
 
     /** 统一落库入口（meta 序列化为 JSON 字符串）。 */
@@ -116,45 +125,47 @@ public class TeamMessageService {
     }
 
     /**
-     * 拼给某个 agent 的完整输入。
+     * 拼给某个成员的完整输入。
      *
-     * <p>结构：项目目标 → 最近若干条群消息 → 共享区产物清单 → 本次任务。
-     * <b>不灌全量历史</b>：长项目几万字全塞进去既贵，也会让 agent 分不清哪些是它该干的；
+     * <p>结构：群目标 → 当前计划 → 最近若干条群消息 → 已有交付物清单 → 本次任务。
+     * <b>不灌全量历史</b>：长项目几万字全塞进去既贵，也会让成员分不清哪些是它该干的；
      * 「最近 N 条 + 产物清单」已足够它接上上下文，需要细看的东西它可以自己去读文件。
      *
-     * @param group 群（取目标与阶段）
-     * @param role 本次干活的角色
-     * @param instruction 核心 agent 生成的任务指令
+     * @param group 群（取目标与计划）
+     * @param member 本次干活的成员（取展示名与工作要点）
+     * @param instruction 组长生成的任务指令
      * @param recentMessages 最近的群消息（已按时间正序）
-     * @param artifacts 共享区已有产物（供它参考/复用）
+     * @param artifacts 已有产物（供它参考/复用）
      */
     public String buildAgentContext(
             com.deepseek.harness.business.pojo.entity.TeamGroup group,
-            Role role,
+            TeamMember member,
             String instruction,
             List<TeamMessage> recentMessages,
             List<TeamArtifact> artifacts) {
         StringBuilder sb = new StringBuilder();
-        sb.append("【项目群】")
-                .append(StringUtils.hasText(group.getTitle()) ? group.getTitle() : "未命名项目")
+        sb.append("【群】")
+                .append(StringUtils.hasText(group.getTitle()) ? group.getTitle() : "未命名任务")
                 .append('\n');
         if (StringUtils.hasText(group.getGoal())) {
-            sb.append("【项目目标】").append(group.getGoal()).append('\n');
+            sb.append("【目标】").append(group.getGoal()).append('\n');
         }
-        sb.append("【当前阶段】").append(stageLabel(group.getCurrentStage())).append('\n');
-        sb.append("【你的角色】")
-                .append(role.displayName())
-                .append("（")
-                .append(role.duty())
-                .append("）\n");
-        sb.append("【你的工作目录】就是本次会话的工作区。请只在这里面操作与产出文件。\n\n");
+        TeamPlan.Plan plan = TeamPlanCodec.parse(objectMapper, group.getPlanJson());
+        if (!plan.milestones().isEmpty()) {
+            sb.append("【当前计划】").append(plan.currentTitle()).append('\n');
+        }
+        sb.append("【你是谁】")
+                .append(member.getDisplayName())
+                .append(StringUtils.hasText(member.getDuty()) ? "（" + member.getDuty() + "）" : "")
+                .append('\n');
+        sb.append("【工作目录】就是本次会话的工作区，群里的同事都在这里干活。").append("你可以直接读他们产出的文件，自己产出的文件也放在这里。\n\n");
 
         appendMessages(sb, recentMessages);
         appendArtifacts(sb, artifacts);
 
-        sb.append("\n========== 本次任务 ==========\n");
+        sb.append("\n========== 这次要你做的事 ==========\n");
         sb.append(instruction == null ? "" : instruction.trim()).append('\n');
-        sb.append("\n请按你角色约定的格式输出结论。产出文件时写进你的工作目录，并明确列出产出的文件相对路径。\n");
+        sb.append("\n做完直接说结论：做了什么、结果是什么、有什么问题。").append("产出文件时写在工作目录里，并说明文件名叫什么。不要写客套话。\n");
         return sb.toString();
     }
 
@@ -179,28 +190,28 @@ public class TeamMessageService {
         }
     }
 
-    /** 拼「共享区产物」段。 */
+    /** 拼「已有交付物」段。 */
     private void appendArtifacts(StringBuilder sb, List<TeamArtifact> artifacts) {
         if (artifacts == null || artifacts.isEmpty()) {
             return;
         }
-        sb.append("\n========== 已有交付物（共享区） ==========\n");
+        sb.append("\n========== 工作目录里已有的文件 ==========\n");
         int limit = Math.min(artifacts.size(), MAX_ARTIFACT_LIST);
         for (int i = 0; i < limit; i++) {
             TeamArtifact a = artifacts.get(i);
             sb.append("- ").append(a.getName());
             if (StringUtils.hasText(a.getRoleKey())) {
-                sb.append("（由 ").append(roleDisplayName(a.getRoleKey())).append(" 产出）");
+                sb.append("（").append(roleDisplayName(a.getRoleKey())).append(" 做的）");
             }
             sb.append('\n');
         }
         if (artifacts.size() > limit) {
             sb.append("- …另有 ").append(artifacts.size() - limit).append(" 份文件未列出\n");
         }
-        sb.append("这些文件在共享区，你可以在自己的目录里重新生成同类文件；需要引用时请说明文件名。\n");
+        sb.append("需要细节就直接读这些文件，别凭空猜。\n");
     }
 
-    /** 消息正文超长时保留头尾，中间标注省略（避免一整份设计文档挤爆上下文）。 */
+    /** 消息正文超长时保留头尾，中间标注省略（避免一整份文档挤爆上下文）。 */
     private String clip(String content) {
         if (content == null) {
             return "";
@@ -218,12 +229,13 @@ public class TeamMessageService {
                 + text.substring(text.length() - tail);
     }
 
-    /** 发言人的展示标签：用户 / 项目经理 / 某角色 / 系统。 */
+    /** 发言人的展示标签：用户 / 组长 / 某成员 / 系统 / 计划。 */
     private String speakerLabel(TeamMessage m) {
         String role = m.getRole() == null ? "" : m.getRole();
         return switch (role) {
             case TeamMessage.ROLE_USER -> "用户";
-            case TeamMessage.ROLE_MANAGER -> "项目经理";
+            case TeamMessage.ROLE_MANAGER -> "组长";
+            case TeamMessage.ROLE_PLAN -> "计划";
             case TeamMessage.ROLE_AGENT -> StringUtils.hasText(m.getSenderName())
                     ? m.getSenderName()
                     : roleDisplayName(m.getSenderRoleKey());
@@ -231,26 +243,20 @@ public class TeamMessageService {
         };
     }
 
-    /** 角色展示名（未知角色回退为 roleKey 本身，避免出现空白）。 */
+    /**
+     * 成员展示名。
+     *
+     * <p>名字现在存在成员表里（角色由组长点名创建），因此这里拿不到库时只能用 roleKey 兜底。
+     * 调用方应优先用 {@code team_member.display_name}，本方法只用于「产物/任务上只存了 roleKey」的场合。
+     */
     public String roleDisplayName(String roleKey) {
-        return TeamRoles.find(roleKey).map(Role::displayName).orElse(roleKey == null ? "未知角色" : roleKey);
-    }
-
-    /** 阶段的中文标签（前端与上下文共用一套说法，避免两处叫法不一致）。 */
-    public static String stageLabel(String stage) {
-        if (stage == null) {
-            return "需求收集";
+        if (!StringUtils.hasText(roleKey)) {
+            return "成员";
         }
-        return switch (stage.trim()) {
-            case TeamRoles.STAGE_REQUIREMENT -> "需求收集与分析";
-            case TeamRoles.STAGE_DESIGN -> "技术设计";
-            case TeamRoles.STAGE_CODE -> "编码实现";
-            case TeamRoles.STAGE_TEST -> "测试验证";
-            case TeamRoles.STAGE_DEPLOY -> "部署上线";
-            case TeamRoles.STAGE_ACCEPT -> "验收交付";
-            case TeamRoles.STAGE_DONE -> "已完成";
-            default -> stage;
-        };
+        if (TeamRoles.MANAGER.equals(roleKey)) {
+            return TeamRoles.MANAGER_ROLE.displayName();
+        }
+        return roleKey;
     }
 
     /** 群内用户消息条数（= 已进行的迭代轮次）。 */
@@ -276,19 +282,16 @@ public class TeamMessageService {
     }
 
     /**
-     * 把 agent 沙箱里的产物登记下来，并复制一份到群共享区。
+     * 把成员在群工作目录里产出的文件登记为交付物。
      *
-     * <p><b>为什么要复制</b>：沙箱是 agent 的私有工作区，用户看不见，且随群删除会被清理。
-     * 交付物必须能被后续环节的 agent 与用户读取，所以统一复制到 {@code shared/} 并落库登记。
-     *
-     * <p><b>路径安全</b>：只有「按沙箱根解析后仍位于沙箱内」的相对路径才会被接受，
-     * 越界（如 {@code ../other-role/secret}）直接跳过。产物路径来自 agent 输出，属于不可信输入。
+     * <p><b>路径安全</b>：只有「按群目录解析后仍位于群目录内」的相对路径才会被接受，
+     * 越界（如 {@code ../other/secret}）直接跳过。产物路径来自成员输出，属于不可信输入。
      *
      * @return 实际登记成功的产物条数
      */
-    public int collectArtifacts(
-            Long groupId, TeamMember member, Long taskId, Path sandbox, Path sharedDir, List<String> relativePaths) {
-        if (relativePaths == null || relativePaths.isEmpty() || sandbox == null || sharedDir == null) {
+    public int registerArtifacts(
+            Long groupId, TeamMember member, Long taskId, Path groupDir, List<String> relativePaths) {
+        if (relativePaths == null || relativePaths.isEmpty() || groupDir == null) {
             return 0;
         }
         int saved = 0;
@@ -302,32 +305,23 @@ public class TeamMessageService {
             if (rel.startsWith("./")) {
                 rel = rel.substring(2);
             }
-            Path source = resolveInside(sandbox, rel);
+            Path source = resolveInside(groupDir, rel);
             if (source == null) {
-                log.warn("角色 {} 声明的产物路径越界，已跳过: {}", member.getRoleKey(), raw);
+                log.warn("成员 {} 声明的产物路径越界，已跳过: {}", member.getRoleKey(), raw);
                 continue;
             }
             if (!Files.isRegularFile(source)) {
-                log.debug("角色 {} 声明的产物不存在或不是文件，已跳过: {}", member.getRoleKey(), rel);
+                log.debug("成员 {} 声明的产物不存在或不是文件，已跳过: {}", member.getRoleKey(), rel);
                 continue;
             }
             try {
                 long size = Files.size(source);
-                String sharedRel = member.getRoleKey() + "-" + fileNameOf(source);
-                Path target = resolveInside(sharedDir, sharedRel);
-                if (target == null) {
-                    continue;
-                }
-                Files.createDirectories(target.getParent());
-                Files.copy(source, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-
                 TeamArtifact artifact = new TeamArtifact();
                 artifact.setGroupId(groupId);
                 artifact.setTaskId(taskId);
                 artifact.setRoleKey(member.getRoleKey());
                 artifact.setName(fileNameOf(source));
                 artifact.setPath(rel);
-                artifact.setSharedPath(sharedRel.replace('\\', '/'));
                 artifact.setSizeBytes(size);
                 artifact.setContent(readTextIfSmall(source, size));
                 artifact.setCreatedAt(LocalDateTime.now());

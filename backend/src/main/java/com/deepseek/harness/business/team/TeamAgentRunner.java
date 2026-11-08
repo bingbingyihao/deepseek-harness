@@ -10,7 +10,6 @@ import com.deepseek.harness.business.pojo.entity.TeamMember;
 import com.deepseek.harness.business.pojo.entity.TeamMessage;
 import com.deepseek.harness.business.pojo.entity.TeamTask;
 import com.deepseek.harness.business.service.ChatStreamService;
-import com.deepseek.harness.business.team.TeamRoles.Role;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
@@ -27,13 +26,17 @@ import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
 /**
- * 角色 agent 的执行器：把一次派活真正跑完。
+ * 成员 agent 的执行器：把一次派活真正跑完。
  *
- * <p>四步：落任务 → 拼上下文并跑 agent（走 {@code ChatStreamService.runHeadless}）→ 收产物 → 落成果与状态。
+ * <p>四步：落任务 → 拼上下文并跑 agent（走 {@code ChatStreamService.runHeadless}）→ 登记产物 → 落结论与状态。
  *
  * <p><b>为什么执行侧复用 ChatStreamService</b>：工具调用循环里已经有工具箱、权限门控、
  * 轮次上限、结果截断、上下文瘦身、落库重试、版本快照等一整套踩过坑的实现。
  * 团队协作的 agent 需要的正是这些能力，旁路复制一份必然逐渐走偏。
+ *
+ * <p><b>与早期版本的关键区别</b>：不再有「沙箱 → shared/ 的中转复制」，
+ * 也不再需要「给只读角色代写文档」那套特例——所有成员都在群工作目录里干活，
+ * 它写了什么文件，下一个成员与用户都能直接看到。
  */
 @Slf4j
 @Service
@@ -41,29 +44,104 @@ import org.springframework.util.StringUtils;
 public class TeamAgentRunner {
 
     /**
+     * 文件名允许出现的字符（含 / 以便匹配 docs/api.md 这类带目录的相对路径）。
+     *
+     * <p><b>必须包含中文（以及任何 Unicode 字母/数字）</b>：早期用 {@code \w} 只认 ASCII，
+     * 于是「行程.csv」「预算表.xlsx」这类名字一个都提取不到——而这恰恰是做行程、做报表时
+     * 最常见的交付物名字。产物登记不上，用户就会觉得「它说做完了，但我什么都没拿到」。
+     */
+    private static final String FILE_PATH_CHARS = "[\\p{L}\\p{N}._\\-/]";
+
+    /**
+     * 认作「交付物」的扩展名。
+     *
+     * <p>覆盖的不只是代码文件：文档、表格、演示、图片、压缩包都算，
+     * 因为这套功能要能写论文、做行程表、交付设计稿，而不只是写代码。
+     *
+     * <p><b>长扩展名必须排在短的前面</b>（csv 在 c 之前、xlsx 在 xls 之前）：
+     * 正则交替是「先匹配先生效」，若 {@code c} 排在 {@code csv} 之前，
+     * 「行程.csv」会被截成「行程.c」——登记的产物名就成了错的。
+     */
+    private static final String DOC_EXTENSIONS = String.join(
+            "|",
+            "markdown",
+            "properties",
+            "gradle",
+            "csv",
+            "tsv",
+            "xlsx?",
+            "docx?",
+            "pptx?",
+            "json",
+            "ya?ml",
+            "toml",
+            "kts",
+            "md",
+            "txt",
+            "sql",
+            "java",
+            "py",
+            "js",
+            "ts",
+            "tsx",
+            "jsx",
+            "vue",
+            "xml",
+            "html",
+            "css",
+            "scss",
+            "sh",
+            "bat",
+            "ps1",
+            "go",
+            "rs",
+            "rb",
+            "php",
+            "cpp",
+            "hpp",
+            "cs",
+            "swift",
+            "kt",
+            "pdf",
+            "png",
+            "jpe?g",
+            "svg",
+            "gif",
+            "webp",
+            "zip",
+            "gz",
+            "tar",
+            "c",
+            "h");
+
+    /**
      * 从 agent 结论里提取「产出的文件相对路径」。
      *
-     * <p>为什么要用正则兜底：角色提示里已经要求它显式列出产物路径，但模型的输出格式并不稳定，
+     * <p>为什么要用正则兜底：提示里已经要求它显式列出产物路径，但模型的输出格式并不稳定，
      * 常见写法有「产出的文件：xxx.md」「- xxx.md」「`xxx.md`」。三条规则依次尝试，
-     * 都提取不到时再退回「扫描沙箱里的文本文件」（见 {@link #scanSandboxArtifacts}）——
+     * 都提取不到时再退回「扫描工作目录里本次任务期间变动过的文件」（见 {@link #scanNewArtifacts}）——
      * 宁可多登记一份，也不要让用户看不到产出。
      */
-    private static final Pattern ARTIFACT_LINE = Pattern.compile(
-            "(?m)^[\\s\\-*(\\d.)]*(?:产出|产物|输出|文件|交付)[^\\n:：]{0,12}[:：]?\\s*`?([\\w./\\-]+\\.(?:md|txt|json|ya?ml|sql|java|py|js|ts|vue|xml|html|css|sh|properties|toml|gradle|kts|go|rs|rb|php|c|h|cpp|hpp))`?");
+    private static final Pattern ARTIFACT_LINE =
+            Pattern.compile("(?m)^[\\s\\-*(\\d.)]*(?:产出|产物|输出|文件|交付|写了|保存)[^\\n:：]{0,12}[:：]?\\s*`?(" + FILE_PATH_CHARS
+                    + "+\\.(?:" + DOC_EXTENSIONS + "))`?");
 
     private static final Pattern BACKTICK_FILE =
-            Pattern.compile("`([\\w./\\-]+\\.(?:md|txt|json|ya?ml|sql|java|py|js|ts|vue|xml|html|css|sh))`");
-    private static final Pattern BARE_FILE = Pattern.compile(
-            "(?<![\\w/`])([\\w.\\-]+\\.(?:md|txt|json|ya?ml|sql|java|py|js|ts|vue|xml|html|css|sh))\\b");
+            Pattern.compile("`(" + FILE_PATH_CHARS + "+\\.(?:" + DOC_EXTENSIONS + "))`");
 
-    /** 沙箱兜底扫描时最多登记多少个文件（防止一个巨大的沙箱把产物表刷爆）。 */
+    private static final Pattern BARE_FILE = Pattern.compile(
+            "(?<![" + FILE_PATH_CHARS + "`])(" + FILE_PATH_CHARS + "+\\.(?:" + DOC_EXTENSIONS + "))(?![\\p{L}\\p{N}])");
+
+    /** 兜底扫描时最多登记多少个文件（防止一个巨大的目录把产物表刷爆）。 */
     private static final int MAX_SCAN_FILES = 20;
 
     /** 兜底扫描时单文件大小上限：超过的当二进制/大文件跳过正文入库。 */
     private static final long SCAN_MAX_FILE_BYTES = 2_000_000;
 
     private static final String STATUS_IDLE = "idle";
+
     private static final String STATUS_WORKING = "working";
+
     private static final String STATUS_ERROR = "error";
 
     private final TeamTaskMapper taskMapper;
@@ -71,7 +149,6 @@ public class TeamAgentRunner {
     private final TeamArtifactMapper artifactMapper;
     private final TeamGroupService groupService;
     private final TeamMessageService messageService;
-    private final TeamWorkspaceService workspaceService;
     private final ChatStreamService chatStreamService;
     private final HarnessProperties props;
 
@@ -79,7 +156,7 @@ public class TeamAgentRunner {
     public record Outcome(
             TeamTask task, String content, boolean ok, List<TeamArtifact> artifacts, List<String> progress) {
 
-        /** 给调度器看的极简结论（避免把整篇文档塞进调度上下文）。 */
+        /** 给组长看的极简结论（避免把整篇文档塞进决策上下文）。 */
         public String briefForCoordinator(int maxChars) {
             if (!StringUtils.hasText(content)) {
                 return ok ? "（已完成，但未返回文字结论）" : "（执行失败）";
@@ -95,42 +172,36 @@ public class TeamAgentRunner {
     /**
      * 派活并等待完成。
      *
-     * <p>整个过程是同步的（带超时）：调度器串行推进各环节，这样「谁干完了、结论是什么」
-     * 在下一步决策时一定是确定的，不需要在消息流里猜。
+     * <p>整个过程是同步的（带超时）：这个方法本身被调度器放进线程池并行调用，
+     * 所以「同步」指的是「调用线程会阻塞到这次派活结束」，而不是「全群串行」。
      *
      * @param group 群
-     * @param role 本次执行的角色
-     * @param member 角色成员（提供隐藏会话与沙箱）
-     * @param stage 本次所属阶段
-     * @param round 迭代轮次
+     * @param member 本次执行任务的成员
+     * @param task 已创建的任务（由调度器统一建，便于同一批任务共享 batchNo）
      * @param instruction 派活指令
      * @param recentMessages 最近的群消息（拼给 agent 的上下文）
-     * @param artifacts 共享区已有产物（让 agent 知道前面环节产出了什么）
+     * @param artifacts 工作目录里已有产物（让 agent 知道前面的人做了什么）
      */
     public Outcome run(
             TeamGroup group,
-            Role role,
             TeamMember member,
-            String stage,
-            int round,
+            TeamTask task,
             String instruction,
             List<TeamMessage> recentMessages,
             List<TeamArtifact> artifacts) {
-        TeamTask task = createTask(group, role, member, stage, round, instruction);
         List<String> progress = new ArrayList<>();
         Long groupId = group.getId();
         try {
             markMember(groupId, member, STATUS_WORKING);
-            Path sandbox = groupService.sandboxOf(member);
-            Path shared = workspaceService.sharedDir(groupService.groupRoot(group));
-            String prompt = messageService.buildAgentContext(group, role, instruction, recentMessages, artifacts);
+            Path groupDir = groupService.groupDir(group);
+            String prompt = messageService.buildAgentContext(group, member, instruction, recentMessages, artifacts);
 
             // 只把「值得让用户看见的过程」转成群内进度：思考与工具调用属于实现细节，
             // 全量推给群聊会让消息流变成日志墙，用户反而看不清进展。
             ChatStreamService.HeadlessResult result = chatStreamService.runHeadless(
                     member.getSessionId(),
                     prompt,
-                    event -> collectProgress(event, role, progress),
+                    event -> collectProgress(event, progress),
                     Math.max(60, props.getTeamTaskTimeoutSeconds()) * 1000L);
 
             long elapsed = elapsedSince(task.getCreatedAt());
@@ -144,22 +215,16 @@ public class TeamAgentRunner {
             }
 
             String content = result.content() == null ? "" : result.content();
-            // 只读角色（需求/设计/验收/反馈/项目经理）没有写文件工具，产出只存在于它的回复正文里。
-            // 若只靠「提取它声明的路径」，这类角色永远交不出文件——用户拿不到需求清单与设计文档。
-            // 因此这里由后端代写一份 markdown 落到它的沙箱，保持角色最小权限不变，同时保证有交付物。
-            Path produced = materializeDocIfMissing(role, content, sandbox, task.getId());
-            List<String> paths = produced != null
-                    ? List.of(sandbox.relativize(produced).toString().replace('\\', '/'))
-                    : extractArtifactPaths(content, sandbox, task.getId());
-            int saved = messageService.collectArtifacts(groupId, member, task.getId(), sandbox, shared, paths);
+            List<String> paths = extractArtifactPaths(content, groupDir, task.getId());
+            int saved = messageService.registerArtifacts(groupId, member, task.getId(), groupDir, paths);
             List<TeamArtifact> created = messageService.artifactsOfTask(groupId, task.getId());
             finishTask(task, TeamTask.STATUS_DONE, content, null, elapsed);
             markMember(groupId, member, STATUS_IDLE);
             log.info(
-                    "项目群 {} 任务 {}（{}）完成：{}ms，产物 {} 份（声明 {} 条）",
+                    "群 {} 任务 {}（{}）完成：{}ms，产物 {} 份（声明 {} 条）",
                     groupId,
                     task.getId(),
-                    role.roleKey(),
+                    member.getRoleKey(),
                     elapsed,
                     saved,
                     paths.size());
@@ -167,7 +232,7 @@ public class TeamAgentRunner {
         } catch (Exception e) {
             long elapsed = elapsedSince(task.getCreatedAt());
             String reason = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
-            log.error("项目群 {} 任务 {}（{}）执行异常: {}", groupId, task.getId(), role.roleKey(), reason, e);
+            log.error("群 {} 任务 {}（{}）执行异常: {}", groupId, task.getId(), member.getRoleKey(), reason, e);
             finishTask(task, TeamTask.STATUS_FAILED, null, reason, elapsed);
             markMember(groupId, member, STATUS_ERROR);
             return new Outcome(task, null, false, List.of(), progress);
@@ -175,7 +240,7 @@ public class TeamAgentRunner {
     }
 
     /** 把 agent 的无头事件收敛成「可读的进度行」。 */
-    private void collectProgress(ChatStreamService.HeadlessEvent event, Role role, List<String> progress) {
+    private void collectProgress(ChatStreamService.HeadlessEvent event, List<String> progress) {
         String name = event.name() == null ? "" : event.name();
         Object data = event.data();
         if ("tool".equals(name) && data instanceof Map<?, ?> map) {
@@ -192,79 +257,31 @@ public class TeamAgentRunner {
         }
     }
 
-    /**
-     * 为只读角色把它的正文落成一份 markdown 文件（仅当沙箱里没产出任何文件时）。
-     *
-     * <p>为什么需要：需求收集师 / 需求分析师 / 设计文档输出师 / 验收师 / 反馈师默认只有只读权限，
-     * 它们的产出天然只存在于回复正文里。若不代写，这些角色永远交不出交付物，
-     * 用户在产物面板里只能看到代码落地师的文件——「需求清单、设计文档」这些最该沉淀的东西反而丢了。
-     *
-     * <p>为什么不直接给它们写权限：写权限还包含 run_command 等执行类工具，
-     * 为了「能存个文档」而给一个只需要思考的角色配上执行能力，是拿安全换便利。
-     * 由后端代写则两全：角色能力不变，交付物照样有。
-     *
-     * @return 代写的文件路径；已有产物或正文为空时返回 null
-     *
-     * <p>包内可见（而非 private）以便同包单测直接驱动该行为（见 TeamAgentRunnerDocFallbackTest）。
-     */
-    Path materializeDocIfMissing(Role role, String content, Path sandbox, Long taskId) {
-        if (sandbox == null || !StringUtils.hasText(content)) {
-            return null;
-        }
-        Path target = sandbox.resolve(defaultDocName(role.roleKey()));
-        // 只排除「本轮任务产出的**其它**文件」：
-        //   - 本轮它自己写了别的文件（比如设计文档输出师顺手补了个 schema.sql），就不要再硬塞一份文档；
-        //   - 但不能因为「上一轮留下的同名文档还在」就跳过——那会让这一版的结论永远落不了盘
-        //     （用户的产物面板里会一直躺着旧内容，看起来像「改了却没生效」）。
-        List<String> produced = scanSandboxArtifacts(sandbox, taskId).stream()
-                .filter(path ->
-                        !path.equals(sandbox.relativize(target).toString().replace('\\', '/')))
-                .toList();
-        if (!produced.isEmpty()) {
-            return null;
-        }
-        try {
-            Files.createDirectories(sandbox);
-            // 同名覆盖：同一角色多轮迭代时产物面板里永远是最新版，而不是堆一堆 v1/v2/v3
-            Files.writeString(target, content, java.nio.charset.StandardCharsets.UTF_8);
-            log.info("角色 {} 未产出文件，已由后端代写交付文档 {}", role.roleKey(), target.getFileName());
-            return target;
-        } catch (Exception e) {
-            log.warn("代写角色 {} 的交付文档失败: {}", role.roleKey(), e.getMessage());
-            return null;
-        }
-    }
-
-    /** 各角色默认交付文档名（固定的好处是同一环节反复迭代时覆盖同一份，而不是堆一堆 v1/v2）。 */
-    private String defaultDocName(String roleKey) {
-        return switch (roleKey) {
-            case TeamRoles.REQUIREMENT_COLLECTOR -> "requirements.md";
-            case TeamRoles.REQUIREMENT_ANALYST -> "requirement-spec.md";
-            case TeamRoles.DESIGN_WRITER -> "design.md";
-            case TeamRoles.ACCEPTOR -> "acceptance-report.md";
-            case TeamRoles.FEEDBACK_HANDLER -> "feedback.md";
-            default -> roleKey + "-report.md";
-        };
-    }
-
-    /** 建任务记录（状态 pending → running）。 */
-    private TeamTask createTask(
-            TeamGroup group, Role role, TeamMember member, String stage, int round, String instruction) {
+    /** 建任务记录（状态 pending → running）。包内可见以便调度器同批建任务。 */
+    TeamTask createTask(
+            Long groupId,
+            int round,
+            int batchNo,
+            String roleKey,
+            String milestone,
+            String instruction,
+            Long sessionId) {
         TeamTask task = new TeamTask();
-        task.setGroupId(group.getId());
+        task.setGroupId(groupId);
         task.setRound(Math.max(1, round));
-        task.setRoleKey(role.roleKey());
-        task.setStage(stage);
+        task.setBatchNo(batchNo);
+        task.setRoleKey(roleKey);
+        task.setMilestone(milestone);
         task.setInstruction(instruction == null ? "" : instruction);
         task.setStatus(TeamTask.STATUS_RUNNING);
-        task.setSessionId(member.getSessionId());
+        task.setSessionId(sessionId);
         task.setCreatedAt(LocalDateTime.now());
         taskMapper.insert(task);
         return task;
     }
 
     /** 结束任务并回填结论/失败原因/耗时。 */
-    private void finishTask(TeamTask task, String status, String summary, String error, long elapsedMs) {
+    void finishTask(TeamTask task, String status, String summary, String error, long elapsedMs) {
         task.setStatus(status);
         task.setSummary(summary);
         task.setError(error != null && error.length() > 1000 ? error.substring(0, 1000) : error);
@@ -284,7 +301,7 @@ public class TeamAgentRunner {
             member.setStatus(status);
             memberMapper.updateById(member);
         } catch (Exception e) {
-            log.warn("更新项目群 {} 成员 {} 状态失败: {}", groupId, member.getRoleKey(), e.getMessage());
+            log.warn("更新群 {} 成员 {} 状态失败: {}", groupId, member.getRoleKey(), e.getMessage());
         }
     }
 
@@ -300,23 +317,22 @@ public class TeamAgentRunner {
     /**
      * 从结论文本里提取产物相对路径。
      *
-     * <p>三级兜底：显式「产出：xxx」行 → 任意反引号包裹的文件名 → 裸文件名；
-     * 全都提取不到时，扫描沙箱里「本次任务期间被修改过的文本文件」（见 {@link #scanSandboxArtifacts}）。
-     * 兜底的意义：模型经常把文件写了却忘了在结论里说，用户不该因此看不到产出。
+     * <p>三级规则<b>取并集</b>而不是「前一级有结果就停」：显式「产出：xxx」行最可靠，
+     * 但一句「产物：行程.csv、预算.xlsx」里并列的第二个文件名未必符合「产出+冒号」的形态，
+     * 只认第一级就会漏登记其中一半。三级都跑一遍后按出现顺序去重，能捞全同一段话里提到的所有文件。
+     *
+     * <p>全都没有命中时，扫描工作目录里「本次任务期间被修改过的文件」（见 {@link #scanNewArtifacts}）：
+     * 模型经常把文件写了却忘了在结论里说，用户不该因此看不到产出。
      */
-    List<String> extractArtifactPaths(String content, Path sandbox, Long taskId) {
+    List<String> extractArtifactPaths(String content, Path groupDir, Long taskId) {
         List<String> found = new ArrayList<>();
         if (StringUtils.hasText(content)) {
             collectMatches(ARTIFACT_LINE, content, found);
-            if (found.isEmpty()) {
-                collectMatches(BACKTICK_FILE, content, found);
-            }
-            if (found.isEmpty()) {
-                collectMatches(BARE_FILE, content, found);
-            }
+            collectMatches(BACKTICK_FILE, content, found);
+            collectMatches(BARE_FILE, content, found);
         }
         if (found.isEmpty()) {
-            found.addAll(scanSandboxArtifacts(sandbox, taskId));
+            found.addAll(scanNewArtifacts(groupDir, taskId));
         }
         return found;
     }
@@ -332,43 +348,44 @@ public class TeamAgentRunner {
     }
 
     /**
-     * 兜底：扫描沙箱里「本次任务开始后修改过」的文本文件。
+     * 兜底：扫描工作目录里「本次任务开始后修改过」的文件。
      *
-     * <p>只挑任务创建之后被改动的文件：否则第一次派活就会把整个沙箱（可能包含上一轮的产出）
-     * 全部登记一遍，产物列表很快变成垃圾场。深度限制在 3 层，跳过依赖/构建目录。
+     * <p>只挑任务创建之后被改动的文件：否则第一次派活就会把整个目录（可能包含上一轮的产出、
+     * 甚至用户自己放进来的项目代码）全部登记一遍，产物列表很快变成垃圾场。
+     * 深度限制在 3 层，跳过依赖/构建目录。
      */
-    private List<String> scanSandboxArtifacts(Path sandbox, Long taskId) {
+    private List<String> scanNewArtifacts(Path groupDir, Long taskId) {
         List<String> out = new ArrayList<>();
-        if (sandbox == null || !Files.isDirectory(sandbox)) {
+        if (groupDir == null || !Files.isDirectory(groupDir)) {
             return out;
         }
         TeamTask task = taskId == null ? null : taskMapper.selectById(taskId);
         LocalDateTime since = task == null || task.getCreatedAt() == null
                 ? LocalDateTime.now().minusMinutes(30)
                 : task.getCreatedAt().minusSeconds(5);
-        try (Stream<Path> walk = Files.walk(sandbox, 3)) {
+        try (Stream<Path> walk = Files.walk(groupDir, 3)) {
             walk.filter(Files::isRegularFile)
-                    .filter(p -> !isNoise(p, sandbox))
+                    .filter(p -> !isNoise(p, groupDir))
                     .filter(p -> modifiedAfter(p, since))
                     .limit(MAX_SCAN_FILES)
                     .forEach(p -> {
                         try {
                             if (Files.size(p) <= SCAN_MAX_FILE_BYTES) {
-                                out.add(sandbox.relativize(p).toString().replace('\\', '/'));
+                                out.add(groupDir.relativize(p).toString().replace('\\', '/'));
                             }
                         } catch (Exception ignored) {
                             // 单个文件读不到就跳过
                         }
                     });
         } catch (Exception e) {
-            log.warn("扫描沙箱产物失败 {}: {}", sandbox, e.getMessage());
+            log.warn("扫描工作目录产物失败 {}: {}", groupDir, e.getMessage());
         }
         return out;
     }
 
     /** 是否属于噪音目录/隐藏文件（不当作交付物登记）。 */
-    private boolean isNoise(Path file, Path sandbox) {
-        Path rel = sandbox.relativize(file);
+    private boolean isNoise(Path file, Path groupDir) {
+        Path rel = groupDir.relativize(file);
         for (Path part : rel) {
             String name = part.toString();
             if (name.startsWith(".")
@@ -403,10 +420,10 @@ public class TeamAgentRunner {
         Map<String, Object> item = new LinkedHashMap<>();
         item.put("id", task.getId());
         item.put("round", task.getRound());
+        item.put("batchNo", task.getBatchNo());
         item.put("roleKey", task.getRoleKey());
-        item.put("roleName", messageService.roleDisplayName(task.getRoleKey()));
-        item.put("stage", task.getStage());
-        item.put("stageLabel", TeamMessageService.stageLabel(task.getStage()));
+        item.put("roleName", memberNameOf(task.getGroupId(), task.getRoleKey()));
+        item.put("milestone", task.getMilestone());
         item.put("instruction", task.getInstruction());
         item.put("summary", task.getSummary());
         item.put("status", task.getStatus());
@@ -415,5 +432,30 @@ public class TeamAgentRunner {
         item.put("createdAt", task.getCreatedAt());
         item.put("finishedAt", task.getFinishedAt());
         return item;
+    }
+
+    /**
+     * 取成员展示名（查库失败时退回 roleKey）。
+     *
+     * <p>名字现在存在 {@code team_member} 里（角色是数据不是代码），因此这里必须查库；
+     * 但面板展示名拿不到时不该让整个任务列表接口失败，所以查不到就退回 key。
+     */
+    private String memberNameOf(Long groupId, String roleKey) {
+        if (groupId == null || !StringUtils.hasText(roleKey)) {
+            return "";
+        }
+        if (TeamRoles.MANAGER.equals(roleKey)) {
+            return TeamRoles.MANAGER_ROLE.displayName();
+        }
+        try {
+            return groupService.requireMember(groupId, roleKey).getDisplayName();
+        } catch (Exception e) {
+            return roleKey;
+        }
+    }
+
+    /** 产物登记器（供调度器/导出复用）。 */
+    public TeamArtifactMapper artifactMapper() {
+        return artifactMapper;
     }
 }

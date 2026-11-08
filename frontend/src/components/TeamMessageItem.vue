@@ -1,9 +1,9 @@
 <script>
-// 项目群里的一条消息：用户 / 项目经理 / 某个角色 / 系统事件
+// 群里的一条消息：用户 / 组长 / 某个成员 / 系统事件 / 计划卡
 //
 // 展示形态按聊天软件的习惯组织：自己的发言靠右、气泡高亮；同事发言靠左、头像 + 名字 + 气泡；
-// 系统事件居中显示为一行浅色提示。连续同一个人的消息会「合并成一组」（头像与名字只出现一次），
-// 长群聊看起来才像对话，而不是一排重复的卡片。
+// 系统事件居中显示为一行浅色提示；计划卡是独立的一张进度卡（不是气泡）。
+// 连续同一个人的消息会「合并成一组」（头像与名字只出现一次），长群聊看起来才像对话。
 export default {
   name: 'TeamMessageItem',
 }
@@ -25,15 +25,15 @@ const props = defineProps({
 // 长文档默认折叠：设计文档动辄几百行，全展开会把消息流变成一堵墙。
 // 但用户随时能点开看全文，所以折叠只影响初始展示，不影响可访问性。
 const expanded = ref(false)
-const COLLAPSE_HEIGHT = 420
 
 const isUser = computed(() => props.message.role === 'user')
 const isSystem = computed(() => props.message.role === 'system')
 const isManager = computed(() => props.message.role === 'manager')
+const isPlan = computed(() => props.message.role === 'plan')
 
 const emoji = computed(() => {
   if (isManager.value) return '🧭'
-  return props.member?.emoji || '🤖'
+  return props.member?.emoji || '🙋'
 })
 
 const senderName = computed(() => {
@@ -67,6 +67,31 @@ const artifacts = computed(() => {
 
 const failed = computed(() => props.message.meta?.status === 'failed')
 
+/** 计划卡数据：组长每次调整计划都会推一张新的，这就是「到哪了」的唯一真相。 */
+const plan = computed(() => props.message.meta?.plan || null)
+const planMilestones = computed(() => {
+  const list = plan.value?.milestones
+  return Array.isArray(list) ? list : []
+})
+const planDone = computed(() => planMilestones.value.filter((m) => m.status === 'done').length)
+const planPercent = computed(() => {
+  const total = planMilestones.value.length
+  return total ? Math.round((planDone.value / total) * 100) : 0
+})
+const planCollapsed = ref(false)
+
+function milestoneClass(status) {
+  if (status === 'done') return 'done'
+  if (status === 'doing') return 'doing'
+  return 'todo'
+}
+
+function milestoneIcon(status) {
+  if (status === 'done') return '✅'
+  if (status === 'doing') return '🔄'
+  return '⬜'
+}
+
 function formatSize(bytes) {
   if (!bytes || bytes <= 0) return ''
   if (bytes < 1024) return bytes + ' B'
@@ -76,8 +101,39 @@ function formatSize(bytes) {
 </script>
 
 <template>
+  <!-- 计划卡：独立卡片形态，醒目但不打断聊天节奏 -->
+  <div v-if="isPlan" class="plan-card">
+    <div class="plan-head" @click="planCollapsed = !planCollapsed">
+      <span class="plan-icon">🗺️</span>
+      <div class="plan-title-main">
+        <span class="plan-title">{{ plan?.goal || '当前计划' }}</span>
+        <span class="plan-sub">{{ planDone }} / {{ planMilestones.length }} 步完成</span>
+      </div>
+      <div class="plan-bar">
+        <div class="plan-bar-fill" :style="{ width: planPercent + '%' }"></div>
+      </div>
+      <AppIcon
+        :name="planCollapsed ? 'chevron-down' : 'chevron-up'"
+        :size="14"
+        class="plan-chevron"
+      />
+    </div>
+    <ol v-if="!planCollapsed && planMilestones.length" class="plan-steps">
+      <li
+        v-for="(m, i) in planMilestones"
+        :key="i"
+        class="plan-step"
+        :class="milestoneClass(m.status)"
+      >
+        <span class="step-icon">{{ milestoneIcon(m.status) }}</span>
+        <span class="step-text">{{ m.title }}</span>
+      </li>
+    </ol>
+    <div v-if="!planMilestones.length" class="plan-empty">组长还没把计划拆细</div>
+  </div>
+
   <!-- 系统事件：居中一行浅色提示，不占消息流的视觉重量 -->
-  <div v-if="isSystem" class="msg-system">
+  <div v-else-if="isSystem" class="msg-system">
     <span>{{ message.content }}</span>
   </div>
 
@@ -101,7 +157,7 @@ function formatSize(bytes) {
     <div class="msg-body">
       <div v-if="!isUser && !grouped" class="msg-head">
         <span class="msg-name">{{ senderName }}</span>
-        <span v-if="isManager" class="msg-tag">调度</span>
+        <span v-if="isManager" class="msg-tag">组长</span>
         <span v-if="failed" class="msg-tag failed">未完成</span>
         <span class="msg-time">{{ time }}</span>
       </div>
@@ -141,8 +197,112 @@ function formatSize(bytes) {
     </div>
   </div>
 </template>
-
 <style scoped>
+/* ---------- 计划卡 ---------- */
+.plan-card {
+  margin: 10px 0;
+  border-radius: var(--dsw-radius-md);
+  border: 1px solid var(--dsw-border-accent);
+  background: var(--dsw-accent-softer);
+  overflow: hidden;
+}
+
+.plan-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 12px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.plan-icon {
+  font-size: 15px;
+  flex-shrink: 0;
+}
+
+.plan-title-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.plan-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--dsw-text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.plan-sub {
+  font-size: 11px;
+  color: var(--dsw-text-3);
+}
+
+.plan-bar {
+  width: 84px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--dsw-bg-surface-2);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.plan-bar-fill {
+  height: 100%;
+  background: var(--dsw-accent);
+  transition: width 0.3s ease;
+}
+
+.plan-chevron {
+  color: var(--dsw-text-3);
+  flex-shrink: 0;
+}
+
+.plan-steps {
+  margin: 0;
+  padding: 0 12px 10px;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.plan-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--dsw-text-2);
+}
+
+.plan-step.done .step-text {
+  color: var(--dsw-text-3);
+  text-decoration: line-through;
+}
+
+.plan-step.doing .step-text {
+  color: var(--dsw-text-1);
+  font-weight: 500;
+}
+
+.step-icon {
+  flex-shrink: 0;
+  font-size: 11px;
+  line-height: 1.7;
+}
+
+.plan-empty {
+  padding: 0 12px 10px;
+  font-size: 12px;
+  color: var(--dsw-text-3);
+}
+
 /* ---------- 系统事件 ---------- */
 .msg-system {
   display: flex;
@@ -378,7 +538,7 @@ function formatSize(bytes) {
   color: var(--dsw-green);
 }
 
-/* ---------- 项目经理：气泡外面加一道强调色边，暗示"这是调度层的说法" ---------- */
+/* ---------- 组长：气泡外面加一道强调色边，暗示"这是调度层的说法" ---------- */
 .msg-manager .msg-bubble {
   border-color: var(--dsw-border-accent);
   background: var(--dsw-accent-softer);
@@ -441,6 +601,10 @@ function formatSize(bytes) {
 
   .msg-bubble {
     padding: 8px 11px;
+  }
+
+  .plan-bar {
+    width: 56px;
   }
 }
 </style>

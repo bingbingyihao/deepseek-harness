@@ -15,6 +15,9 @@ import org.junit.jupiter.api.Test;
  * 早期的实现直接 409 拒绝，用户被锁在门外；改成插话后，真正的风险变成
  * <b>插话被静默丢掉</b>或<b>串到下一轮</b>——两者都表现为「我说了但它没照做」，
  * 是最难让用户理解、也最难定位的失败形态。因此这里逐条钉住语义。
+ *
+ * <p>并行改造后多了一个新风险：一批可能有多个成员同时在跑，
+ * 插话要送到<b>所有</b>正在干活的会话，而不是只发给其中一个。
  */
 class TeamCoordinatorSupplementTest {
 
@@ -33,10 +36,10 @@ class TeamCoordinatorSupplementTest {
     /** 入队后能取出，且取出即清空（只消费一次，不重复生效）。 */
     @Test
     void 插话入队后可取走且只生效一次() {
-        coordinator.enqueueInput(GROUP, "先别部署，把登录补上");
+        coordinator.enqueueInput(GROUP, "先别急着出终稿，把数据核对一下");
         assertTrue(coordinator.hasPendingInputs(GROUP));
 
-        assertEquals("先别部署，把登录补上", coordinator.drainPendingInputs(GROUP));
+        assertEquals("先别急着出终稿，把数据核对一下", coordinator.drainPendingInputs(GROUP));
         assertFalse(coordinator.hasPendingInputs(GROUP), "取走后队列必须为空");
         assertNull(coordinator.drainPendingInputs(GROUP), "同一条插话不该被消费第二次");
     }
@@ -61,8 +64,8 @@ class TeamCoordinatorSupplementTest {
     /** 插话前后空白被裁掉，避免喂给模型时出现无意义的空行。 */
     @Test
     void 插话两端空白被裁剪() {
-        coordinator.enqueueInput(GROUP, "  改成只读    ");
-        assertEquals("改成只读", coordinator.drainPendingInputs(GROUP));
+        coordinator.enqueueInput(GROUP, "  改成只写结论    ");
+        assertEquals("改成只写结论", coordinator.drainPendingInputs(GROUP));
     }
 
     /** 清空后不再有残留（停止调度时调用）。 */
@@ -103,10 +106,10 @@ class TeamCoordinatorSupplementTest {
     /** 合并时保留原文并把插话标成「补充说明」，让模型知道它不是新任务。 */
     @Test
     void 合并插话保留原话并标注为补充() {
-        String merged = coordinator.mergeInputs("做一个待办应用", "先只做增删改查");
-        assertTrue(merged.contains("做一个待办应用"), "原本那句不能丢");
-        assertTrue(merged.contains("先只做增删改查"), "插话不能丢");
-        assertTrue(merged.indexOf("做一个待办应用") < merged.indexOf("先只做增删改查"), "顺序应与用户发言一致");
+        String merged = coordinator.mergeInputs("做一份云南旅行计划", "先只做七天");
+        assertTrue(merged.contains("做一份云南旅行计划"), "原本那句不能丢");
+        assertTrue(merged.contains("先只做七天"), "插话不能丢");
+        assertTrue(merged.indexOf("做一份云南旅行计划") < merged.indexOf("先只做七天"), "顺序应与用户发言一致");
         assertTrue(merged.contains("补充"), "应标明这是中途补充，避免模型当成新任务");
     }
 
@@ -120,8 +123,8 @@ class TeamCoordinatorSupplementTest {
     /** 没有插话时原话保持不变（插话缺失不该污染原指令）。 */
     @Test
     void 没有插话时原话不变() {
-        assertEquals("做一个待办应用", coordinator.mergeInputs("做一个待办应用", null));
-        assertEquals("做一个待办应用", coordinator.mergeInputs("做一个待办应用", "   "));
+        assertEquals("做一份云南旅行计划", coordinator.mergeInputs("做一份云南旅行计划", null));
+        assertEquals("做一份云南旅行计划", coordinator.mergeInputs("做一份云南旅行计划", "   "));
     }
 
     /** 两种受理模式必须是不同取值：前端据此区分「开新一轮」与「插进当前轮」。 */
@@ -130,5 +133,12 @@ class TeamCoordinatorSupplementTest {
         assertEquals("started", TeamCoordinator.MODE_STARTED);
         assertEquals("supplement", TeamCoordinator.MODE_SUPPLEMENT);
         assertFalse(TeamCoordinator.MODE_STARTED.equals(TeamCoordinator.MODE_SUPPLEMENT));
+    }
+
+    /** 未注入配置时并行上限取默认值（10），不会变成 0 导致「一批永远派不出去」。 */
+    @Test
+    void 未配置时并行上限取默认值() {
+        assertEquals(TeamRoles.MAX_PARALLEL, coordinator.parallelLimit());
+        assertTrue(coordinator.parallelLimit() > 0, "并行上限为 0 会让任何一批都派不出去");
     }
 }

@@ -7,11 +7,12 @@ import java.time.LocalDateTime;
 import lombok.Data;
 
 /**
- * 交付产物实体：agent 在沙箱里产出、经后端复制到 shared/ 的文件。
+ * 交付产物实体：成员在群工作目录里产出、被登记为交付物的文件。
  *
- * <p>为什么必须复制出沙箱：沙箱是 agent 的私有工作区（用户看不见，且随群删除会被清理），
- * 而交付物要能被后续环节的 agent 与用户读取。复制 + 登记让每份产物都能追溯到
- * 「谁在哪条任务里产出的」，同时不打破沙箱隔离。
+ * <p>早期版本这里还有 {@code sharedPath}：那时每个成员有私有沙箱，产物必须靠后端
+ * 复制到 {@code shared/} 才能被别人看见。现在全群共用一个工作目录，成员之间天然能看到
+ * 彼此的文件，复制那一步连同这个字段一起没了——少一次磁盘读写，也少一类「复制失败」
+ * 的静默问题。
  */
 @Data
 @TableName("team_artifact")
@@ -29,11 +30,8 @@ public class TeamArtifact {
     /** 文件名（展示用）。 */
     private String name;
 
-    /** 在 agent 沙箱内的相对路径。 */
+    /** 相对群工作目录的路径。 */
     private String path;
-
-    /** 在群 shared/ 下的相对路径（空表示未复制成功）。 */
-    private String sharedPath;
 
     private Long sizeBytes;
 

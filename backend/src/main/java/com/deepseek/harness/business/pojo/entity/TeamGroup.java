@@ -6,7 +6,14 @@ import com.baomidou.mybatisplus.annotation.TableName;
 import java.time.LocalDateTime;
 import lombok.Data;
 
-/** 团队协作项目群实体。 */
+/**
+ * 团队协作群实体。
+ *
+ * <p>它是一间「小组作战室」：一个群 = 一个共享工作目录 + 一位组长 + 若干帮手。
+ * 早期实现里它带着 {@code current_stage}（requirement/design/code/…）这套开发流水线状态，
+ * 现已去除——那正是「写论文却显示编码实现」的根源。
+ * 现在群的进度是一条由组长自己拟定的计划（{@link #planJson}），而不是代码里的固定阶段。
+ */
 @Data
 @TableName("team_group")
 public class TeamGroup {
@@ -19,27 +26,26 @@ public class TeamGroup {
 
     private String title;
 
-    /** 项目目标（用户建群时填写，可空）。 */
+    /** 目标（用户建群时填写，可空；组长首次规划时会补全）。 */
     private String goal;
 
-    /** 群根目录（绝对路径），其下 shared/ 为共享区、sandbox/{roleKey}/ 为各角色沙箱。 */
+    /** 群工作目录（绝对路径）。所有角色共用这一个目录，不再有 per-role 沙箱。 */
     private String rootPath;
 
     /**
-     * 当前阶段：requirement / design / code / test / deploy / accept / done。
+     * 组长拟定的计划（JSON：{@code {"goal":"...","milestones":[{"title":"","status":""}]}}）。
      *
-     * <p><b>仅用于展示与拼上下文，不参与强制卡点</b>：真实项目一定反复改需求，
-     * 硬状态机会把用户卡在「回不去上一阶段」的死角里。
+     * <p>空表示还没规划过——此时用户的下一条消息会触发首次规划。
      */
-    private String currentStage;
+    private String planJson;
+
+    /** 计划最后一次更新时间（前端据此判断计划卡是否过期）。 */
+    private LocalDateTime planUpdatedAt;
 
     /** 群状态：active 进行中 / archived 已封存（只读）。 */
     private String status;
 
-    /** 群级权限覆盖（空=按角色默认；合法值见 Permissions）。 */
-    private String permission;
-
-    /** 群绑定的远程服务器 id（部署环节用；空=未绑定）。 */
+    /** 群绑定的远程服务器 id（部署/远程操作环节用；空=未绑定）。 */
     private Long serverId;
 
     private LocalDateTime createdAt;

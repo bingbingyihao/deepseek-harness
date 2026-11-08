@@ -237,96 +237,112 @@ CREATE TABLE IF NOT EXISTS remote_policy (
     PRIMARY KEY (id)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='远程命令审批策略表';
 -- =============================================================
--- 团队协作 Agent（项目群聊）相关表
+-- 团队协作（协作群聊）相关表
 -- 设计说明见 docs/team-collab-agents.md
 -- =============================================================
+--
+-- 形态说明（与早期版本的关键区别）：
+--   1. 群是一间「作战室」：一个共享工作目录 + 一位组长 + 若干帮手，不再是开发流水线；
+--   2. 角色是数据不是代码：帮手由组长规划时点名创建，本目录不再有固定的 8 个角色；
+--   3. 没有 per-role 沙箱：全部成员共用群工作目录，因而也没有「产物中转复制」这张表的语义；
+--   4. 进度是组长自己拟的计划（plan_json），不是代码里的固定阶段枚举。
 
--- 项目群表：一个项目群 = 一个完整的开发周期（需求 → 设计 → 代码 → 测试 → 部署 → 验收）
+-- 群表：一个群 = 一个共享工作目录 + 一套由组长拟定的计划
 --
 -- 为什么独立成表而不是复用 chat_session：会话是「一问一答」的线性单元，
--- 而项目群是「多角色围绕同一目标反复迭代」的容器，且需要阶段、状态、封存、导出等会话没有的字段。
--- 群里的每个角色 agent 各自持有一个隐藏 chat_session（见 team_member.session_id），
--- 这样每个角色的模型调用与工具执行都走既有链路，不需要为群聊重做一套执行器。
+-- 而群是「多角色围绕同一目标反复迭代」的容器，且需要计划、状态、封存、导出等会话没有的字段。
+-- 群里的每个成员各自持有一个隐藏 chat_session（见 team_member.session_id），
+-- 这样每个成员的模型调用与工具执行都走既有链路，不需要为群聊重做一套执行器。
 --
--- root_path 为群根目录（绝对路径），其下 shared/ 为共享区、sandbox/{role_key}/ 为各角色沙箱。
+-- root_path 为该群的共享工作目录（绝对路径）：所有成员都在这一个目录里读写文件。
+-- plan_json 为组长拟定的计划（{"goal":"...","milestones":[{"title":"","status":""}]}），
+-- 空表示还没规划过，用户的下一条消息会触发首次规划。
 -- status：active 进行中 / archived 已封存（只读）。
 CREATE TABLE IF NOT EXISTS team_group (
-    id            BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
-    uuid          VARCHAR(36)  NOT NULL COMMENT '群唯一标识（URL 中使用，由后端生成）',
-    title         VARCHAR(100) NOT NULL DEFAULT '' COMMENT '群标题（空字符串表示未命名，首条消息自动命名）',
-    goal          VARCHAR(2000) NULL COMMENT '项目目标（用户建群时填写，可空）',
-    root_path     VARCHAR(500) NULL COMMENT '群根目录（绝对路径；其下 shared/ 与 sandbox/）',
-    current_stage VARCHAR(32)  NOT NULL DEFAULT 'requirement' COMMENT '当前阶段（仅用于展示与上下文，不做硬状态机）',
-    status        VARCHAR(16)  NOT NULL DEFAULT 'active' COMMENT '群状态：active 进行中 / archived 已封存',
-    permission    VARCHAR(32)  NULL COMMENT '群级权限覆盖（空=按角色默认权限；合法值见 Permissions）',
-    server_id     BIGINT       NULL COMMENT '群绑定的远程服务器 id（部署环节用；空=未绑定）',
-    created_at    DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
-    updated_at    DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '更新时间',
+    id              BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
+    uuid            VARCHAR(36)  NOT NULL COMMENT '群唯一标识（URL 中使用，由后端生成）',
+    title           VARCHAR(100) NOT NULL DEFAULT '' COMMENT '群标题（空字符串表示未命名，首条消息自动命名）',
+    goal            VARCHAR(2000) NULL COMMENT '目标（建群可填，组长规划时补全）',
+    root_path       VARCHAR(500) NULL COMMENT '群共享工作目录（绝对路径，全部成员共用）',
+    plan_json       MEDIUMTEXT   NULL COMMENT '组长拟定的计划 JSON（goal + milestones）',
+    plan_updated_at DATETIME     NULL COMMENT '计划最后更新时间',
+    status          VARCHAR(16)  NOT NULL DEFAULT 'active' COMMENT '群状态：active 进行中 / archived 已封存',
+    server_id       BIGINT       NULL COMMENT '群绑定的远程服务器 id（远程操作环节用；空=未绑定）',
+    created_at      DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    updated_at      DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '更新时间',
     PRIMARY KEY (id),
     UNIQUE KEY uk_team_uuid (uuid)
-) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='团队协作项目群表';
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='团队协作群表';
 
--- 群成员表：一行 = 群里的一个角色 agent
+-- 群成员表：一行 = 群里的一个成员（组长或帮手）
 --
--- session_id 指向该角色专属的隐藏会话（chat_session.id）：agent 的模型调用、工具执行、
--- 上下文管理全部复用既有链路，本表只负责「这个角色在哪个沙箱里、用什么权限」。
--- workspace_id 指向该角色的沙箱工作区（workspace.id），因此现有文件/命令类工具天然被限制在沙箱内。
+-- 角色由组长在规划时点名创建，因此展示名 / 头像 / 职责 / 工作要点都落在这里，
+-- 代码里不再有固定的角色清单（早期版本写死 8 个开发角色，导致写论文时也在派「部署师」）。
+--
+-- role_key：组长固定 manager；帮手由后端生成 r1/r2…（只含小写字母与数字，天然无注入面）。
+-- session_id 指向该成员专属的隐藏会话：模型调用、工具执行、上下文管理全部复用既有链路。
+-- workspace_id 指向群共享工作目录（workspace.id）——所有人同一张桌子，不再有 per-role 沙箱。
 --
 -- 身份不由模型决定：派活时用哪个 role_key、对应哪个 session_id / workspace_id，
 -- 全部由后端按本表查得，绝不接受模型输出里的路径或会话 id（防群消息注入引导越权）。
 CREATE TABLE IF NOT EXISTS team_member (
     id           BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
-    group_id     BIGINT       NOT NULL COMMENT '所属项目群 id（team_group.id）',
-    role_key     VARCHAR(32)  NOT NULL COMMENT '角色标识（requirement_collector / coder / ...；manager 为核心调度）',
-    display_name VARCHAR(64)  NOT NULL COMMENT '展示名称（如「代码落地师」）',
-    session_id   BIGINT       NULL COMMENT '该角色专属的隐藏会话 id（chat_session.id）',
-    workspace_id BIGINT       NULL COMMENT '该角色沙箱工作区 id（workspace.id）',
-    sandbox_path VARCHAR(500) NULL COMMENT '沙箱目录绝对路径（冗余存储，便于展示与清理）',
-    model        VARCHAR(200) NULL COMMENT '该角色使用的模型（空=跟随全局当前提供商）',
-    permission   VARCHAR(32)  NULL COMMENT '该角色的权限（空=用角色默认权限）',
+    group_id     BIGINT       NOT NULL COMMENT '所属群 id（team_group.id）',
+    role_key     VARCHAR(32)  NOT NULL COMMENT '角色标识（manager / r1 / r2 …）',
+    role_kind    VARCHAR(16)  NOT NULL DEFAULT 'worker' COMMENT '成员类别：manager 组长 / worker 帮手',
+    display_name VARCHAR(64)  NOT NULL COMMENT '展示名称（如「路线规划师」）',
+    emoji        VARCHAR(16)  NULL COMMENT '头像字符（emoji）',
+    duty         VARCHAR(200) NULL COMMENT '一句话职责（列表与派活上下文展示）',
+    role_prompt  MEDIUMTEXT   NULL COMMENT '工作要点（作为该成员的系统提示，可空）',
+    session_id   BIGINT       NULL COMMENT '该成员专属的隐藏会话 id（chat_session.id）',
+    workspace_id BIGINT       NULL COMMENT '工作区 id（workspace.id）：指向群工作目录，全群共用',
+    model        VARCHAR(200) NULL COMMENT '该成员使用的模型（空=跟随全局当前提供商）',
     status       VARCHAR(16)  NOT NULL DEFAULT 'idle' COMMENT '运行状态：idle 空闲 / working 干活中 / error 上次失败',
-    enabled      TINYINT      NOT NULL DEFAULT 1 COMMENT '是否参与调度：1 是 / 0 否（用户可关掉某个角色）',
+    enabled      TINYINT      NOT NULL DEFAULT 1 COMMENT '是否参与调度：1 是 / 0 否（用户可停用某个成员）',
     sort_order   INT          NOT NULL DEFAULT 0 COMMENT '展示顺序',
     created_at   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     PRIMARY KEY (id),
     UNIQUE KEY uk_group_role (group_id, role_key),
     KEY idx_group (group_id, sort_order)
-) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='项目群成员（角色 agent）表';
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='群成员表';
 
--- 群消息表：整个群的统一上下文（用户 / 核心 agent / 各角色 agent / 系统事件）
+-- 群消息表：整个群的统一上下文（用户 / 组长 / 成员 / 系统事件 / 计划卡）
 --
--- role 取值：user=用户 / manager=核心调度 agent / agent=角色 agent / system=系统事件（建群、封存、错误）
--- sender_role_key 为发言角色（agent / manager 消息必填；user / system 为空）
--- meta 存 JSON：如产物清单、任务 id、失败原因等结构化附加信息
+-- role 取值：user 用户 / manager 组长 / agent 成员 / system 系统事件 / plan 计划卡
+-- sender_role_key 为发言成员（manager / agent 消息必填；user / system 为空）
+-- meta 存 JSON：如产物清单、任务 id、失败原因、计划快照等结构化附加信息
 CREATE TABLE IF NOT EXISTS team_message (
     id              BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
-    group_id        BIGINT       NOT NULL COMMENT '所属项目群 id（team_group.id）',
-    role            VARCHAR(16)  NOT NULL COMMENT '消息角色：user / manager / agent / system',
-    sender_role_key VARCHAR(32)  NULL COMMENT '发言角色标识（agent / manager 消息）',
-    sender_name     VARCHAR(64)  NULL COMMENT '发言者展示名（角色名；manager 为「项目经理」）',
+    group_id        BIGINT       NOT NULL COMMENT '所属群 id（team_group.id）',
+    role            VARCHAR(16)  NOT NULL COMMENT '消息角色：user / manager / agent / system / plan',
+    sender_role_key VARCHAR(32)  NULL COMMENT '发言成员标识（manager / agent 消息）',
+    sender_name     VARCHAR(64)  NULL COMMENT '发言者展示名',
     content         MEDIUMTEXT   NOT NULL COMMENT '消息内容（markdown）',
-    task_id         BIGINT       NULL COMMENT '关联任务 id（agent 的成果消息挂在其任务上）',
-    meta            MEDIUMTEXT   NULL COMMENT '附加信息 JSON（产物清单 / 错误原因等）',
+    task_id         BIGINT       NULL COMMENT '关联任务 id（成员的成果消息挂在其任务上）',
+    meta            MEDIUMTEXT   NULL COMMENT '附加信息 JSON（产物清单 / 任务状态 / 计划快照等）',
     created_at      DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     PRIMARY KEY (id),
     KEY idx_group_id (group_id, id)
-) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='项目群消息表';
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='群消息表';
 
 -- 派活记录表：一次派活 = 一条任务
 --
 -- 为什么要独立成表而不是只看消息：用户需要知道「谁在干什么、干到哪了、为什么失败」，
 -- 消息流是自然语言叙述，不适合做状态查询；且前端任务面板要按状态刷新。
 --
+-- batch_no 标记「同一批并行开跑」：组长的计划允许一次派多个互不依赖的活，
+-- 它们共享同一个 batch_no，前端据此把它们渲染成一组「正在并行处理」。
 -- status：pending 待执行 / running 执行中 / done 完成 / failed 失败 / cancelled 已取消
--- round 为「第几轮迭代」（用户每提一次新意见就 +1，同一需求反复调整时用于区分）
+-- round 为「第几轮迭代」（用户每提一次新意见就 +1）
 CREATE TABLE IF NOT EXISTS team_task (
     id          BIGINT        NOT NULL AUTO_INCREMENT COMMENT '主键',
-    group_id    BIGINT        NOT NULL COMMENT '所属项目群 id（team_group.id）',
+    group_id    BIGINT        NOT NULL COMMENT '所属群 id（team_group.id）',
     round       INT           NOT NULL DEFAULT 1 COMMENT '迭代轮次（用户每次提新意见 +1）',
-    role_key    VARCHAR(32)   NOT NULL COMMENT '执行角色标识',
-    stage       VARCHAR(32)   NULL COMMENT '所属阶段（requirement / design / code / test / deploy / accept）',
-    instruction MEDIUMTEXT    NOT NULL COMMENT '派活指令（核心 agent 生成）',
-    summary     MEDIUMTEXT    NULL COMMENT '执行结论（agent 回填）',
+    batch_no    INT           NOT NULL DEFAULT 0 COMMENT '批次号：同一批并行的任务共享同一个值',
+    role_key    VARCHAR(32)   NOT NULL COMMENT '执行成员标识',
+    milestone   VARCHAR(200)  NULL COMMENT '该任务服务于哪个里程碑（组长规划时的标题）',
+    instruction MEDIUMTEXT    NOT NULL COMMENT '派活指令（组长生成）',
+    summary     MEDIUMTEXT    NULL COMMENT '执行结论（成员回填）',
     status      VARCHAR(16)   NOT NULL DEFAULT 'pending' COMMENT '状态：pending / running / done / failed / cancelled',
     error       VARCHAR(1000) NULL COMMENT '失败原因（status=failed 时）',
     duration_ms INT           NULL COMMENT '执行耗时（毫秒）',
@@ -336,30 +352,28 @@ CREATE TABLE IF NOT EXISTS team_task (
     PRIMARY KEY (id),
     KEY idx_group (group_id, id),
     KEY idx_status (group_id, status)
-) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='项目群派活任务表';
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='派活任务表';
 
--- 交付产物表：agent 在沙箱里产出、经后端复制到 shared/ 的文件
+-- 交付产物表：成员在群工作目录里产出、被登记为交付物的文件
 --
--- 为什么必须复制出沙箱：沙箱是 agent 的私有工作区（用户看不见、且随群删除会被清理），
--- 而交付物要能被后续环节的 agent 与用户读取。复制 + 登记让每份产物都能追溯到「谁在哪条任务里产出的」。
+-- 现在全群共用一个工作目录，成员之间天然能看到彼此的文件，
+-- 因此不再需要「从沙箱复制到共享区」那一步：登记时只记录文件在群目录内的相对路径。
 --
--- path 为 agent 沙箱内相对路径；shared_path 为群 shared/ 下的相对路径；
--- content 存文本产物正文（二进制只留文件，不存正文）。
+-- path 为相对群工作目录的路径；content 存文本产物正文（二进制只留文件，不存正文）。
 CREATE TABLE IF NOT EXISTS team_artifact (
     id          BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
-    group_id    BIGINT       NOT NULL COMMENT '所属项目群 id（team_group.id）',
+    group_id    BIGINT       NOT NULL COMMENT '所属群 id（team_group.id）',
     task_id     BIGINT       NULL COMMENT '产出该产物的任务 id（team_task.id）',
-    role_key    VARCHAR(32)  NULL COMMENT '产出角色标识',
+    role_key    VARCHAR(32)  NULL COMMENT '产出成员标识',
     name        VARCHAR(200) NOT NULL COMMENT '文件名（展示用）',
-    path        VARCHAR(500) NOT NULL COMMENT '在 agent 沙箱内的相对路径',
-    shared_path VARCHAR(500) NULL COMMENT '在群 shared/ 下的相对路径（空表示未复制成功）',
+    path        VARCHAR(500) NOT NULL COMMENT '相对群工作目录的路径',
     size_bytes  BIGINT       NOT NULL DEFAULT 0 COMMENT '文件大小（字节）',
     content     MEDIUMTEXT   NULL COMMENT '文本正文（二进制产物为 NULL，仅保留文件）',
     created_at  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     PRIMARY KEY (id),
     KEY idx_group (group_id, id),
     KEY idx_task (task_id)
-) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='项目群交付产物表';
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='交付产物表';
 
 -- =============================================================
 -- 迁移语句（仅历史库需要执行；新建库由上面的 CREATE TABLE 直接建好）

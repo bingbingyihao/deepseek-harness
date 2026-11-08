@@ -17,7 +17,7 @@
 - **设置中心**：多模型提供商切换、MCP Server、技能（Skill）、全局记忆、S3 兼容对象存储、图片识别端点，密钥只标记「已配置」不回传明文
 - **全局记忆**：跨会话记住你的使用习惯（包管理器、代码风格、提交规范），经你批准后写入、随对话自动参考；设置页可查看/编辑/停用/删除
 - **三种形态**：开发模式（Vite + Spring Boot）、服务器部署（Nginx 反代 / Docker Compose）、Windows 桌面安装包（Electron + 内置后端 jar，复用本机 JDK 与 MySQL）
-- **团队协作（项目群）**：新建一个项目群，内置 9 个角色 agent（需求收集 / 需求分析 / 设计文档 / 代码落地 / 测试 / 部署 / 验收 / 客户反馈 + 项目经理）。你在群里说需求，**核心 agent 自动判断该谁干活**并把活派给对应角色；每个角色在**自己的沙箱目录**里干活、把结论与产物交回群里；需求 → 设计 → 代码 → 测试 → 部署 → 验收全程可见，验收通过后可封存并导出完整记录。详见 [docs/team-collab-agents.md](docs/team-collab-agents.md)
+- **团队协作（群聊）**：新建一个群，里面只有一位**组长（核心 agent）**。你说一句话，组长会拆计划、按需**自己点帮手**（写论文就找研究员和撰稿人，做行程就找路线和预算，写代码就找实施和审校——角色由它按任务决定，不是写死的），然后把互不依赖的活**同时派出去并行做**。全组在同一个工作目录里干活，产出彼此可见；每批做完组长会回来复盘并用人话告诉你「拿到了什么、下一步干嘛」。做完可封存并导出完整记录。详见 [docs/team-collab-agents.md](docs/team-collab-agents.md)
 - **可选 GMSSH**：一键把 [GMSSH](https://github.com/GMSSH/GMSSH)（浏览器里的 SSH 桌面）作为独立服务跑起来，界面留跳转入口；不启用则完全不影响现有功能
 
 ## 技术栈
@@ -106,10 +106,11 @@ cd frontend && npm install && npm run dev
 | `HARNESS_VERSION_CONTROL_ENABLED` | 是否启用对话级版本快照，默认 `true` |
 | `HARNESS_VERSION_CONTROL_DIR` | 版本仓库根目录，默认 `{数据目录}/version-control` |
 | `HARNESS_GIT_PATH` | git 可执行文件（默认 `git`；Windows 自动识别不到时填 `git.exe` 绝对路径） |
-| `HARNESS_TEAM_WORK_DIR` | 项目群根目录（每个群在其下按 uuid 建 `shared/` 与 `sandbox/{roleKey}/`），默认 `{数据目录}/teams` |
-| `HARNESS_TEAM_MAX_STEPS` | 核心调度单轮最多推进的环节数，默认 20（兜底上限：正常流水线只有 6 个环节） |
-| `HARNESS_TEAM_TASK_TIMEOUT` | 单个角色 agent 单次执行的最长等待秒数，默认 18000 |
-| `HARNESS_TEAM_CONTEXT_MESSAGES` | 拼给 agent 的群消息上下文条数（从最新往前取），默认 200 |
+| `HARNESS_TEAM_WORK_DIR` | 团队协作根目录（每个群在其下按 uuid 建一个共享工作目录，全组共用），默认 `{数据目录}/teams` |
+| `HARNESS_TEAM_MAX_PARALLEL` | 单批最多同时开跑的活数，默认 10（组长派得更多时超出部分顺延到下一批） |
+| `HARNESS_TEAM_MAX_STEPS` | 组长单轮最多决策几次（每次 = 一批派活 + 一次复盘），默认 20 |
+| `HARNESS_TEAM_TASK_TIMEOUT` | 单个成员单次执行的最长等待秒数，默认 18000 |
+| `HARNESS_TEAM_CONTEXT_MESSAGES` | 拼给成员的群消息上下文条数（从最新往前取），默认 200 |
 
 `harness.*` 下的安全项（Host/Origin 白名单、`file-roots` 编辑器目录白名单、MCP 允许的命令与主机）见 `HarnessProperties` 注释。
 

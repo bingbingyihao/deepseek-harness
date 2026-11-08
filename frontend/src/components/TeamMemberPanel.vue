@@ -1,5 +1,8 @@
 <script>
-// 项目群左侧成员面板：显示 9 个角色的职责、状态，并允许启用/停用与调整权限
+// 群成员面板：显示组长 + 各帮手的职责与状态，并允许停用 / 移除
+//
+// 这里刻意不再有「权限」下拉：群里所有人共用同一个工作目录、一律全部允许。
+// 留一个权限开关只会让用户以为「收紧某个人」有用，实际上文件是全群可见的。
 export default {
   name: 'TeamMemberPanel',
 }
@@ -15,17 +18,13 @@ const props = defineProps({
   running: { type: Boolean, default: false },
 })
 
-const emit = defineEmits(['toggle', 'change-permission'])
+const emit = defineEmits(['toggle', 'remove'])
 
-// 展开中的成员（点开才显示权限下拉，避免一进页面就是一排下拉框）
+// 展开中的成员（点开才显示操作，避免一进页面就是一排按钮）
 const expanded = ref('')
-
-// 权限选项：与后端 Permissions 的四种取值一致
-const PERMISSIONS = ['只读', '自动（Ask）', '全部允许', '禁止']
 
 const manager = computed(() => props.members.find((m) => m.isManager))
 const workers = computed(() => props.members.filter((m) => !m.isManager))
-
 const workingCount = computed(() => props.members.filter((m) => m.status === 'working').length)
 
 /** 状态点样式：干活中是强调色，失败是红色，空闲是灰色。 */
@@ -36,8 +35,8 @@ function statusClass(member) {
 }
 
 function statusLabel(member) {
-  if (member.status === 'working') return '处理中'
-  if (member.status === 'error') return '上次失败'
+  if (member.status === 'working') return '正在忙'
+  if (member.status === 'error') return '上次没做成'
   return member.enabled ? '待命' : '已停用'
 }
 
@@ -49,29 +48,28 @@ function onToggle(member) {
   emit('toggle', member)
 }
 
-function onPermission(member, event) {
-  const value = event.target.value
-  if (value === member.permission) return
-  emit('change-permission', member, value)
+function onRemove(member) {
+  emit('remove', member)
 }
 </script>
 
 <template>
   <aside class="member-panel">
     <div class="panel-head">
-      <span class="panel-title">团队成员</span>
+      <span class="panel-title">组里的人</span>
       <span class="panel-count">{{ members.length }}</span>
     </div>
 
-    <!-- 项目经理单独置顶：它是唯一做决策的人，视觉上要能一眼区分开 -->
+    <!-- 组长单独置顶：它是唯一做决策的人，视觉上要能一眼区分开 -->
     <div v-if="manager" class="member-item manager">
       <div class="member-avatar">
         <span>{{ manager.emoji || '🧭' }}</span>
+        <i class="status-dot" :class="statusClass(manager)"></i>
       </div>
       <div class="member-main">
         <div class="member-name-row">
           <span class="member-name">{{ manager.displayName }}</span>
-          <span class="member-badge">调度</span>
+          <span class="member-badge">组长</span>
         </div>
         <div class="member-duty">{{ manager.duty }}</div>
       </div>
@@ -79,7 +77,11 @@ function onPermission(member, event) {
 
     <div class="member-divider"></div>
 
-    <!-- 执行角色：按流水线顺序排列，状态实时更新 -->
+    <!-- 帮手：由组长按任务点名，状态实时更新 -->
+    <div v-if="!workers.length" class="panel-empty">
+      还没有帮手。组长会在需要时自己点人，你也可以直接说「多找个人帮忙」。
+    </div>
+
     <div
       v-for="member in workers"
       :key="member.roleKey"
@@ -105,24 +107,18 @@ function onPermission(member, event) {
         />
       </button>
 
-      <!-- 展开区：权限与启停。默认收起，避免面板变成一排开关 -->
+      <!-- 展开区：启停与移除。默认收起，避免面板变成一排开关 -->
       <div v-if="expanded === member.roleKey" class="member-extra">
         <div class="extra-row">
-          <span class="extra-label">权限</span>
-          <select
-            class="extra-select"
-            :value="member.permission"
-            @change="onPermission(member, $event)"
-          >
-            <option v-for="p in PERMISSIONS" :key="p" :value="p">{{ p }}</option>
-          </select>
-        </div>
-        <div class="extra-row">
-          <span class="extra-label">参与调度</span>
+          <span class="extra-label">参与干活</span>
           <button class="switch" :class="{ on: member.enabled }" @click="onToggle(member)"></button>
         </div>
+        <button class="extra-remove" @click="onRemove(member)">
+          <AppIcon name="trash" :size="13" />
+          让他离开这个组
+        </button>
         <p class="extra-tip">
-          {{ member.canWrite ? '可写文件、执行命令（在自己的沙箱内）' : '只读，不会改动任何文件' }}
+          全组共用同一个工作目录，他产出的文件你随时能看到；停用只是不再派活给他。
         </p>
       </div>
     </div>
@@ -130,9 +126,9 @@ function onPermission(member, event) {
     <div class="panel-foot">
       <span v-if="running" class="foot-running">
         <i class="status-dot working"></i>
-        {{ workingCount ? `${workingCount} 位正在处理` : '正在调度' }}
+        {{ workingCount ? `${workingCount} 位正在忙` : '组长在安排' }}
       </span>
-      <span v-else class="foot-idle">全部待命</span>
+      <span v-else class="foot-idle">都在待命</span>
     </div>
   </aside>
 </template>
@@ -160,6 +156,13 @@ function onPermission(member, event) {
 
 .panel-count {
   font-size: 11.5px;
+  color: var(--dsw-text-3);
+}
+
+.panel-empty {
+  padding: 10px 8px;
+  font-size: 11.5px;
+  line-height: 1.6;
   color: var(--dsw-text-3);
 }
 
@@ -258,6 +261,8 @@ function onPermission(member, event) {
   font-weight: 500;
   color: var(--dsw-text-1);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .member-badge {
@@ -267,6 +272,7 @@ function onPermission(member, event) {
   color: var(--dsw-accent-hover);
   font-size: 10px;
   line-height: 15px;
+  flex-shrink: 0;
 }
 
 .member-state {
@@ -327,20 +333,24 @@ function onPermission(member, event) {
   color: var(--dsw-text-2);
 }
 
-.extra-select {
-  flex: 1;
-  max-width: 130px;
-  padding: 3px 6px;
-  border: 1px solid var(--dsw-border);
+.extra-remove {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 6px;
+  padding: 4px 8px;
   border-radius: var(--dsw-radius-sm);
-  background: var(--dsw-bg-input);
-  color: var(--dsw-text-1);
-  font-size: 12px;
-  outline: none;
+  font-size: 11.5px;
+  color: var(--dsw-red);
+  transition: background 0.13s;
+}
+
+.extra-remove:hover {
+  background: var(--dsw-red-soft);
 }
 
 .extra-tip {
-  margin-top: 4px;
+  margin-top: 6px;
   font-size: 11px;
   line-height: 1.5;
   color: var(--dsw-text-3);

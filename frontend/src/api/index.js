@@ -180,12 +180,12 @@ export const api = {
         `&sessionId=${encodeURIComponent(sessionId)}&limit=${encodeURIComponent(limit)}`
     ),
 
-  // ---- 团队协作（项目群聊）----
-  // 角色目录：9 个角色的定义（roleKey / 展示名 / 职责 / 默认权限）
+  // ---- 团队协作（群聊）----
+  // 角色模板：仅作「这个组大概会有谁」的参考，真实成员由组长按任务点名
   getTeamRoles: () => request('/teams/roles'),
-  // 项目群列表
+  // 群列表
   getTeams: () => request('/teams'),
-  // 新建项目群：后端会建群目录、9 个角色沙箱与各自的隐藏会话
+  // 新建群：后端只建一个共享工作目录 + 组长，帮手等组长看清任务后再点人
   createTeam: (title = '', goal = '') =>
     request('/teams', { method: 'POST', body: JSON.stringify({ title, goal }) }),
   getTeam: (id) => request(`/teams/${id}`),
@@ -196,7 +196,9 @@ export const api = {
   // 群消息（limit 缺省取全量；长群可分页取最近 N 条）
   getTeamMessages: (id, limit = 0) =>
     request(`/teams/${id}/messages${limit ? `?limit=${encodeURIComponent(limit)}` : ''}`),
-  // 在群里发言：触发核心调度（异步执行，过程通过 events 长连接推送）
+  // 当前计划（计划卡局部刷新用；群详情里也带一份）
+  getTeamPlan: (id) => request(`/teams/${id}/plan`),
+  // 在群里发言：触发组长调度（异步执行，过程通过 events 长连接推送）
   sendTeamMessage: (id, content) =>
     request(`/teams/${id}/messages`, { method: 'POST', body: JSON.stringify({ content }) }),
   // 任务与产物
@@ -205,15 +207,17 @@ export const api = {
   // 是否有调度在跑（刷新页面后判断要不要接续显示「进行中」）
   getTeamStatus: (id) => request(`/teams/${id}/status`),
   stopTeam: (id) => request(`/teams/${id}/stop`, { method: 'POST' }),
-  // 调整成员：权限 / 模型 / 是否启用
+  // 调整成员：模型 / 是否启用（权限已统一为「全部允许」，不再提供开关）
   updateTeamMember: (id, roleKey, patch) =>
     request(`/teams/${id}/members/${encodeURIComponent(roleKey)}`, {
       method: 'PATCH',
       body: JSON.stringify(patch),
     }),
-  // 查看某个角色的沙箱（前端「它的工作目录」入口）
-  getTeamSandbox: (id, roleKey) =>
-    request(`/teams/${id}/members/${encodeURIComponent(roleKey)}/sandbox`),
+  // 移除某个帮手（组长点名加错人、或用户不想让他参与）
+  removeTeamMember: (id, roleKey) =>
+    request(`/teams/${id}/members/${encodeURIComponent(roleKey)}`, { method: 'DELETE' }),
+  // 全群共享的工作目录（前端「看看他们的工作目录」入口）
+  getTeamFiles: (id) => request(`/teams/${id}/files`),
   archiveTeam: (id) => request(`/teams/${id}/archive`, { method: 'POST' }),
   unarchiveTeam: (id) => request(`/teams/${id}/unarchive`, { method: 'POST' }),
   // 导出群记录（zip）：直接给出下载地址，由浏览器接管下载

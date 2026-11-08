@@ -16,6 +16,7 @@ import com.deepseek.harness.business.team.TeamEventHub;
 import com.deepseek.harness.business.team.TeamExportService;
 import com.deepseek.harness.business.team.TeamGroupService;
 import com.deepseek.harness.business.team.TeamMessageService;
+import com.deepseek.harness.business.team.TeamPlanCodec;
 import com.deepseek.harness.business.team.TeamRoles;
 import com.deepseek.harness.common.ApiResult;
 import jakarta.servlet.http.HttpServletResponse;
@@ -40,11 +41,11 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 /**
- * 团队协作（项目群聊）REST API。
+ * 团队协作（群聊）REST API。
  *
  * <p>接口设计围绕一个判断：<b>用户只该做两件事——提需求、在关键节点确认</b>。
- * 因此这里没有「推进到下一步」「手动触发某个角色」之类的接口：
- * 派活由核心调度器决定，用户要插手就发消息说话（自然语言），不想让某个角色参与就停用它。
+ * 因此这里没有「推进到下一步」「手动触发某个成员」之类的接口：
+ * 派活由组长自己决定，用户要插手就发消息说话（自然语言），不想让某个成员参与就停用它。
  */
 @RestController
 @RequestMapping("/api/v1/teams")
@@ -67,11 +68,10 @@ public class TeamController {
      * 群列表。
      *
      * <p>列表里也带上 running：侧栏据此给「正在推进」的群点一个呼吸小圆点。
-     * 少了它，用户只能点进群才知道调度跑到哪了——而侧栏正是他扫一眼全局的地方。
+     * 少了它，用户只能点进群才知道跑到哪了——而侧栏正是他扫一眼全局的地方。
      *
-     * <p>同时带上 {@code sessions}（该群各角色的隐藏会话）：侧栏要在「项目群」栏目下
-     * 按群分组展示它们。放在这里而不是让前端逐群请求，是为了避免 N+1 请求——
-     * 成员表本来就要按群读一遍。
+     * <p>同时带上 {@code sessions}（该群各成员的隐藏会话）：侧栏要在「群」栏目下
+     * 按群分组展示它们。放在这里而不是让前端逐群请求，是为了避免 N+1 请求。
      */
     @GetMapping
     public ApiResult<ItemsVO<Map<String, Object>>> list() {
@@ -86,47 +86,36 @@ public class TeamController {
         return ApiResult.ok(new ItemsVO<>(items));
     }
 
-    /** 角色目录：9 个角色的定义（前端「新建群」时展示团队配置）。 */
+    /** 角色模板目录（新建群时给用户一个「这个组大概会有谁」的参考，不是固定成员）。 */
     @GetMapping("/roles")
     public ApiResult<ItemsVO<Map<String, Object>>> roles() {
         List<Map<String, Object>> items = new ArrayList<>();
         items.add(roleView(TeamRoles.MANAGER_ROLE));
-        TeamRoles.all().forEach(role -> items.add(roleView(role)));
+        TeamRoles.TEMPLATES.forEach(role -> items.add(roleView(role)));
         return ApiResult.ok(new ItemsVO<>(items));
     }
 
-    /** 新建项目群（建目录、建 9 个角色沙箱与隐藏会话）。 */
+    /** 新建群（建共享工作目录 + 组长就位；帮手等组长看清任务后再点人）。 */
     @PostMapping
     public ApiResult<Map<String, Object>> create(@Valid @RequestBody(required = false) CreateTeamGroupDTO dto) {
         TeamGroup group = groupService.create(dto == null ? null : dto.getTitle(), dto == null ? null : dto.getGoal());
-        messageService.saveSystem(
-                group.getId(), "项目群已创建。团队已就位：" + TeamRoles.all().size() + " 个角色。直接说出你的需求即可，我会安排合适的人来做。");
+        messageService.saveSystem(group.getId(), "群已建好，组长已就位。直接说你想做什么就行，他会安排。");
         return ApiResult.ok(groupView(group));
     }
 
-    /** 群详情（含成员、阶段、运行状态）。 */
+    /** 群详情（含成员、计划、运行状态）。 */
     @GetMapping("/{id}")
     public ApiResult<Map<String, Object>> detail(@PathVariable Long id) {
-        TeamGroup group = groupService.require(id);
-        Map<String, Object> view = groupView(group);
-        view.put("members", groupService.memberViews(id));
-        view.put("running", coordinator.isRunning(id));
-        view.put("stats", stats(id));
-        return ApiResult.ok(view);
+        return ApiResult.ok(detailView(groupService.require(id)));
     }
 
     /** 按 uuid 查群（URL 深链用）。 */
     @GetMapping("/by-uuid/{uuid}")
     public ApiResult<Map<String, Object>> detailByUuid(@PathVariable String uuid) {
-        TeamGroup group = groupService.requireByUuid(uuid);
-        Map<String, Object> view = groupView(group);
-        view.put("members", groupService.memberViews(group.getId()));
-        view.put("running", coordinator.isRunning(group.getId()));
-        view.put("stats", stats(group.getId()));
-        return ApiResult.ok(view);
+        return ApiResult.ok(detailView(groupService.requireByUuid(uuid)));
     }
 
-    /** 删除群（连带清理消息、任务、产物、隐藏会话与群目录）。 */
+    /** 删除群（连带清理消息、任务、产物、隐藏会话与工作目录）。 */
     @DeleteMapping("/{id}")
     public ApiResult<Void> delete(@PathVariable Long id) {
         coordinator.stop(id);
@@ -154,7 +143,14 @@ public class TeamController {
                 new ItemsVO<>(messages.stream().map(messageService::toView).toList()));
     }
 
-    /** 任务列表（前端任务面板）。 */
+    /** 当前计划（前端计划卡刷新用；群详情里也带一份，这里给独立轮询/局部刷新留个口）。 */
+    @GetMapping("/{id}/plan")
+    public ApiResult<Map<String, Object>> plan(@PathVariable Long id) {
+        TeamGroup group = groupService.require(id);
+        return ApiResult.ok(TeamPlanCodec.view(groupService.planOf(group)));
+    }
+
+    /** 任务列表（前端「正在做的事」面板）。 */
     @GetMapping("/{id}/tasks")
     public ApiResult<ItemsVO<Map<String, Object>>> tasks(@PathVariable Long id) {
         groupService.require(id);
@@ -185,16 +181,15 @@ public class TeamController {
     }
 
     /**
-     * 用户在群里发言：落库并触发核心调度。
+     * 用户在群里发言：落库并触发组长调度。
      *
      * <p>返回 204 而不是 SSE 流：调度过程通过 {@code /events} 这个长连接推送。
      * 拆成两个接口的原因——「发消息」必须立刻返回（否则浏览器会以为请求卡住），
      * 而过程推送需要一条常驻连接（用户刷新页面后还能接上）。
      *
-     * <p><b>已有调度在跑时不报错</b>：项目群一轮可能跑十几分钟，此时用户想补充一句是常态。
-     * 这条消息会作为「插话」处理（落库 + 注入正在干活的角色 + 排进调度队列），
+     * <p><b>已有调度在跑时不报错</b>：一轮可能跑十几分钟，此时用户想补充一句是常态。
+     * 这条消息会作为「插话」处理（落库 + 注入正在干活的成员 + 排进调度队列），
      * 返回体里用 {@code mode} 区分：{@code started} 开启新一轮、{@code supplement} 插入当前轮。
-     * 与单会话的 {@code /messages/supplement} 语义对齐，前端据此给出不同提示。
      */
     @PostMapping("/{id}/messages")
     public ApiResult<Map<String, Object>> send(@PathVariable Long id, @Valid @RequestBody SendTeamMessageDTO dto) {
@@ -210,7 +205,7 @@ public class TeamController {
     }
 
     /**
-     * 群事件流（常驻）：调度过程中的消息、成员状态、任务进度都从这里推。
+     * 群事件流（常驻）：调度过程中的消息、成员状态、计划、任务进度都从这里推。
      *
      * <p>与单会话的 SSE 不同，这条连接是<b>长期存在</b>的：群可能几分钟没事发生，
      * 也可能连续推十几条。前端进入群页就接上，离开就断开，断了重连会自动回放进行中的过程。
@@ -222,14 +217,14 @@ public class TeamController {
         response.setHeader("X-Accel-Buffering", "no");
         response.setHeader("Cache-Control", "no-cache");
         SseEmitter emitter = new SseEmitter(SSE_TIMEOUT);
-        emitter.onError(e -> log.debug("项目群 {} 的事件流连接异常: {}", id, e.getMessage()));
-        emitter.onCompletion(() -> log.debug("项目群 {} 的事件流连接关闭", id));
+        emitter.onError(e -> log.debug("群 {} 的事件流连接异常: {}", id, e.getMessage()));
+        emitter.onCompletion(() -> log.debug("群 {} 的事件流连接关闭", id));
         eventHub.attach(id, emitter);
         // 连上就立即告诉前端当前状态，避免「连上了但不知道有没有在跑」的空白期
         try {
             emitter.send(SseEmitter.event().name("hello").data(Map.of("running", coordinator.isRunning(id))));
         } catch (Exception e) {
-            log.debug("项目群 {} 的事件流首帧发送失败: {}", id, e.getMessage());
+            log.debug("群 {} 的事件流首帧发送失败: {}", id, e.getMessage());
         }
         return emitter;
     }
@@ -249,14 +244,21 @@ public class TeamController {
         return ApiResult.ok(Map.of("stopped", stopped));
     }
 
-    /** 调整成员（权限 / 模型 / 是否启用）。 */
+    /** 调整成员（模型 / 是否启用）。 */
     @PatchMapping("/{id}/members/{roleKey}")
     public ApiResult<Map<String, Object>> updateMember(
             @PathVariable Long id, @PathVariable String roleKey, @Valid @RequestBody UpdateTeamMemberDTO dto) {
         groupService.require(id);
-        TeamMember member =
-                groupService.updateMember(id, roleKey, dto.getPermission(), dto.getModel(), dto.getEnabled());
+        TeamMember member = groupService.updateMember(id, roleKey, dto.getModel(), dto.getEnabled());
         return ApiResult.ok(memberView(member));
+    }
+
+    /** 移除一个帮手（组长点错了人、或用户不想让他参与时）。 */
+    @DeleteMapping("/{id}/members/{roleKey}")
+    public ApiResult<Void> removeMember(@PathVariable Long id, @PathVariable String roleKey) {
+        groupService.require(id);
+        groupService.removeMember(id, roleKey);
+        return ApiResult.ok();
     }
 
     /** 封存群（只读）：封存后不再接受新消息触发调度，但记录仍可查阅。 */
@@ -264,7 +266,7 @@ public class TeamController {
     public ApiResult<Map<String, Object>> archive(@PathVariable Long id) {
         coordinator.stop(id);
         TeamGroup group = groupService.archive(id);
-        messageService.saveSystem(id, "该项目群已封存，转为只读。可随时导出记录归档。");
+        messageService.saveSystem(id, "这个群已封存，转为只读。可随时导出记录归档。");
         return ApiResult.ok(groupView(group));
     }
 
@@ -272,15 +274,15 @@ public class TeamController {
     @PostMapping("/{id}/unarchive")
     public ApiResult<Map<String, Object>> unarchive(@PathVariable Long id) {
         TeamGroup group = groupService.unarchive(id);
-        messageService.saveSystem(id, "该项目群已解封，可以继续推进。");
+        messageService.saveSystem(id, "群已解封，可以继续往下做。");
         return ApiResult.ok(groupView(group));
     }
 
     /**
-     * 导出群记录（zip：聊记录、任务、产物清单、共享区文件实体）。
+     * 导出群记录（zip：聊记录、任务、产物清单、工作目录里的文件实体）。
      *
      * <p>导出的是「给人看的归档」：markdown 为主，附一份机器可读的 JSON。
-     * 用户封存项目后拿这份 zip 就能离线查阅，不必再进系统。
+     * 用户封存任务后拿这份 zip 就能离线查阅，不必再进系统。
      */
     @GetMapping("/{id}/export")
     public void export(@PathVariable Long id, HttpServletResponse response) throws IOException {
@@ -304,19 +306,24 @@ public class TeamController {
         response.flushBuffer();
     }
 
-    /** 成员打开其沙箱的文件（前端「查看它的工作目录」入口用）。 */
-    @GetMapping("/{id}/members/{roleKey}/sandbox")
-    public ApiResult<Map<String, Object>> sandbox(@PathVariable Long id, @PathVariable String roleKey) {
-        TeamMember member = groupService.requireMember(id, roleKey);
-        Map<String, Object> view = memberView(member);
-        view.put("files", listSandbox(member));
+    /**
+     * 列出群工作目录里的文件（前端「看看他们的工作目录」入口用）。
+     *
+     * <p>不再按成员分沙箱：全群一个目录，所以这里只需要群 id。
+     */
+    @GetMapping("/{id}/files")
+    public ApiResult<Map<String, Object>> files(@PathVariable Long id) {
+        TeamGroup group = groupService.require(id);
+        Map<String, Object> view = new LinkedHashMap<>();
+        view.put("rootPath", group.getRootPath());
+        view.put("files", listGroupFiles(group));
         return ApiResult.ok(view);
     }
 
-    /** 列出沙箱顶层文件（最多 200 条；不做递归，避免大目录拖垮接口）。 */
-    private List<Map<String, Object>> listSandbox(TeamMember member) {
+    /** 列出工作目录顶层文件（最多 200 条；不做递归，避免大目录拖垮接口）。 */
+    private List<Map<String, Object>> listGroupFiles(TeamGroup group) {
         List<Map<String, Object>> files = new ArrayList<>();
-        String path = member.getSandboxPath();
+        String path = group.getRootPath();
         if (path == null || path.isBlank()) {
             return files;
         }
@@ -334,9 +341,19 @@ public class TeamController {
                 files.add(item);
             });
         } catch (IOException e) {
-            log.debug("列出沙箱 {} 失败: {}", path, e.getMessage());
+            log.debug("列出群 {} 的工作目录 {} 失败: {}", group.getId(), path, e.getMessage());
         }
         return files;
+    }
+
+    /** 群详情视图（列表/详情/深链共用一套字段）。 */
+    private Map<String, Object> detailView(TeamGroup group) {
+        Map<String, Object> view = groupView(group);
+        view.put("members", groupService.memberViews(group.getId()));
+        view.put("running", coordinator.isRunning(group.getId()));
+        view.put("plan", TeamPlanCodec.view(groupService.planOf(group)));
+        view.put("stats", stats(group.getId()));
+        return view;
     }
 
     /** 群视图。 */
@@ -346,48 +363,38 @@ public class TeamController {
         view.put("uuid", group.getUuid());
         view.put("title", group.getTitle());
         view.put("goal", group.getGoal());
-        view.put("stage", group.getCurrentStage());
-        view.put("stageLabel", TeamMessageService.stageLabel(group.getCurrentStage()));
         view.put("status", group.getStatus());
         view.put("rootPath", group.getRootPath());
+        view.put("planUpdatedAt", group.getPlanUpdatedAt());
         view.put("createdAt", group.getCreatedAt());
         view.put("updatedAt", group.getUpdatedAt());
-        view.put("roleCount", TeamRoles.all().size() + 1);
         return view;
     }
 
-    /** 角色定义视图。 */
+    /** 角色模板视图。 */
     private Map<String, Object> roleView(TeamRoles.Role role) {
         Map<String, Object> view = new LinkedHashMap<>();
         view.put("roleKey", role.roleKey());
         view.put("displayName", role.displayName());
         view.put("emoji", role.emoji());
-        view.put("stage", role.stage());
-        view.put("stageLabel", TeamMessageService.stageLabel(role.stage()));
         view.put("duty", role.duty());
-        view.put("defaultPermission", role.defaultPermission());
         view.put("isManager", role.isManager());
-        view.put("canWrite", TeamRoles.canWrite(role.roleKey()));
         return view;
     }
 
     /** 成员视图。 */
     private Map<String, Object> memberView(TeamMember member) {
-        TeamRoles.Role role = TeamRoles.find(member.getRoleKey()).orElse(null);
         Map<String, Object> view = new LinkedHashMap<>();
         view.put("id", member.getId());
         view.put("roleKey", member.getRoleKey());
+        view.put("roleKind", member.getRoleKind());
         view.put("displayName", member.getDisplayName());
         view.put("status", member.getStatus());
         view.put("enabled", member.available());
-        view.put("permission", member.getPermission());
         view.put("model", member.getModel());
-        view.put("sandboxPath", member.getSandboxPath());
-        view.put("emoji", role == null ? "" : role.emoji());
-        view.put("duty", role == null ? "" : role.duty());
-        view.put("stage", role == null ? null : role.stage());
-        view.put("isManager", role != null && role.isManager());
-        view.put("canWrite", role != null && TeamRoles.canWrite(role.roleKey()));
+        view.put("emoji", member.getEmoji() == null ? "" : member.getEmoji());
+        view.put("duty", member.getDuty() == null ? "" : member.getDuty());
+        view.put("isManager", member.isManager());
         return view;
     }
 
@@ -397,16 +404,30 @@ public class TeamController {
         view.put("id", artifact.getId());
         view.put("taskId", artifact.getTaskId());
         view.put("roleKey", artifact.getRoleKey());
-        view.put("roleName", messageService.roleDisplayName(artifact.getRoleKey()));
+        view.put("roleName", memberNameOf(artifact.getGroupId(), artifact.getRoleKey()));
         view.put("name", artifact.getName());
         view.put("path", artifact.getPath());
-        view.put("sharedPath", artifact.getSharedPath());
         view.put("size", artifact.getSizeBytes());
         // 正文随清单一起下发：前端点开预览时不必再发一次请求。
         // 长文本在入库时已按上限截断（见 TeamMessageService.readTextIfSmall），不会撑爆响应体。
         view.put("content", artifact.getContent());
         view.put("createdAt", artifact.getCreatedAt());
         return view;
+    }
+
+    /** 成员展示名（名字存在成员表里，查不到时退回 key，不让展示名拖垮整个列表接口）。 */
+    private String memberNameOf(Long groupId, String roleKey) {
+        if (groupId == null || roleKey == null || roleKey.isBlank()) {
+            return "";
+        }
+        if (TeamRoles.MANAGER.equals(roleKey)) {
+            return TeamRoles.MANAGER_ROLE.displayName();
+        }
+        try {
+            return groupService.requireMember(groupId, roleKey).getDisplayName();
+        } catch (Exception e) {
+            return roleKey;
+        }
     }
 
     /** 统计（前端头部展示）。 */
@@ -421,7 +442,7 @@ public class TeamController {
                                     .eq(TeamTask::getGroupId, groupId)));
             stats.put("artifacts", messageService.artifacts(groupId).size());
         } catch (Exception e) {
-            log.debug("统计项目群 {} 失败: {}", groupId, e.getMessage());
+            log.debug("统计群 {} 失败: {}", groupId, e.getMessage());
         }
         return stats;
     }

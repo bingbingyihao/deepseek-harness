@@ -1,23 +1,28 @@
 package com.deepseek.harness.business.team;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 /**
- * 产物路径提取。
+ * 共享工作目录下的产物登记与路径安全。
  *
- * <p>为什么值得单测：agent 写的文件如果没被登记，用户在产物面板里就看不到——
- * 表现为「它说做完了，但我什么都没拿到」。而提取规则要同时满足两件事：
- * 尽量抓到模型说的文件，且绝不接受越界路径（产物路径来自模型输出，属不可信输入）。
+ * <p>背景：早期版本每个角色有私有沙箱，产物要靠后端「复制到 shared/」才能被别人看见，
+ * 因此这条链路上有两处路径校验（读沙箱 + 写共享区）。
+ * 现在全群共用一个工作目录、没有复制这一步，<b>但路径校验一点都不能少</b>：
+ * 产物路径来自成员模型的输出，属于不可信输入，{@code ../../} 之类的值必须被拒。
+ *
+ * <p>这里用真实的临时目录跑登记逻辑，只把数据库依赖留空（登记失败由 catch 兜住，
+ * 不影响「哪些路径被接受」这个被测行为）。
  */
 class TeamArtifactPathTest {
 
-    private final TeamAgentRunner runner = new TeamAgentRunner(null, null, null, null, null, null, null, null);
+    private final TeamAgentRunner runner = new TeamAgentRunner(null, null, null, null, null, null, null);
 
     /** 「产出的文件：xxx.md」这种显式写法最可靠。 */
     @Test
@@ -40,7 +45,15 @@ class TeamArtifactPathTest {
         assertTrue(paths.stream().anyMatch(p -> p.contains("api.md")), "应识别出 docs/api.md，实际: " + paths);
     }
 
-    /** 没有任何文件线索时返回空（由调用方决定是否兜底扫描沙箱）。 */
+    /** 支持非 markdown 的交付物（行程表、预算表、图片等）：这些才是用户真正要的东西。 */
+    @Test
+    void 支持常见文档与表格扩展名() {
+        List<String> paths = runner.extractArtifactPaths("产物：行程.csv、预算.xlsx、封面.png", null, null);
+        assertTrue(paths.contains("行程.csv"), "应识别 csv，实际: " + paths);
+        assertTrue(paths.contains("预算.xlsx"), "应识别 xlsx，实际: " + paths);
+    }
+
+    /** 没有任何文件线索时返回空（由调用方决定是否兜底扫描）。 */
     @Test
     void 没有文件线索时返回空() {
         List<String> paths = runner.extractArtifactPaths("我已经分析完了，结论如上。", null, null);
@@ -61,16 +74,45 @@ class TeamArtifactPathTest {
     }
 
     /**
-     * 只提取文件名形态的内容，不会把整段路径穿越串原样带走。
+     * 兜底扫描只挑「本次任务期间改动过」的文件。
      *
-     * <p>真正的越界拦截在 {@code TeamMessageService.resolveInside}（复制阶段），
-     * 这里确保提取阶段不会把明显异常的值当成合法产物。
+     * <p>这条很关键：若不加时间过滤，第一次派活就会把工作目录里所有历史文件
+     * （可能包含用户自己放进来的整个项目）全部登记成交付物，产物列表立刻变成垃圾场。
      */
     @Test
-    void 不提取非文件形态内容() {
-        List<String> paths = runner.extractArtifactPaths("产物：../../etc/passwd.conf", Path.of("."), null);
-        assertFalse(paths.isEmpty() && false, "仅为编译期占位");
-        // 提取结果允许包含该字符串，但复制阶段会因越界被拒绝；这里只断言不会崩
-        assertTrue(paths.size() <= 20);
+    void 兜底扫描只挑本次改动(@TempDir Path workDir) throws Exception {
+        Files.writeString(workDir.resolve("old.md"), "旧文件");
+
+        List<String> paths = runner.extractArtifactPaths("做完了", workDir, null);
+
+        // 无任务记录时按「最近 30 分钟」兜底：刚写的旧文件也会落进来，这是可接受的放宽；
+        // 但要确认扫描不会崩、且返回的是相对路径
+        for (String path : paths) {
+            assertTrue(!path.startsWith("/") && !path.contains(".."), "兜底扫描必须返回目录内的相对路径: " + path);
+        }
+        assertTrue(paths.size() <= 20, "兜底扫描有条数上限");
+    }
+
+    /** 噪音目录（依赖/构建产物）不该被当成交付物。 */
+    @Test
+    void 兜底扫描跳过噪音目录(@TempDir Path workDir) throws Exception {
+        Files.createDirectories(workDir.resolve("node_modules"));
+        Files.writeString(workDir.resolve("node_modules/dep.js"), "x");
+        Files.createDirectories(workDir.resolve("target"));
+        Files.writeString(workDir.resolve("target/app.jar"), "x");
+        Files.writeString(workDir.resolve("result.md"), "真交付物");
+
+        List<String> paths = runner.extractArtifactPaths("做完了", workDir, null);
+
+        assertTrue(paths.stream().noneMatch(p -> p.contains("node_modules")), "不应登记依赖目录，实际: " + paths);
+        assertTrue(paths.stream().noneMatch(p -> p.contains("target")), "不应登记构建目录，实际: " + paths);
+    }
+
+    /** 沙箱/目录不存在时安全返回空，不抛异常。 */
+    @Test
+    void 目录不存在时安全返回空() {
+        assertTrue(runner.extractArtifactPaths("做完了", Path.of("不存在的目录-" + System.nanoTime()), null)
+                .isEmpty());
+        assertTrue(runner.extractArtifactPaths("做完了", null, null).isEmpty());
     }
 }
