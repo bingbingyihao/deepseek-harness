@@ -120,45 +120,6 @@ function closeSearch() {
 // 可选模型清单：让用户按活儿的轻重给不同成员配不同模型（后端 updateTeamMember 支持 model 字段）
 const modelOptions = ref([])
 
-// ---------- 群消息分页 ----------
-// 每页条数：群消息比单会话更容易堆积，首屏只取最近若干条
-const TEAM_MESSAGE_PAGE_SIZE = 50
-const hasEarlierMessages = ref(false)
-const earlierCursor = ref(null)
-const loadingEarlier = ref(false)
-
-/**
- * 往上游时加载更早的群消息，并保持当前阅读位置。
- *
- * <p>和会话侧同一套做法：插入前后各记一次滚动高度，把差值补回 scrollTop，
- * 否则用户刚才看的那段会被顶走。
- */
-async function loadEarlierMessages() {
-  const id = teamId.value
-  const before = earlierCursor.value
-  if (!id || before == null || loadingEarlier.value || !hasEarlierMessages.value) return
-  loadingEarlier.value = true
-  const el = listEl.value
-  const prevHeight = el ? el.scrollHeight : 0
-  const prevTop = el ? el.scrollTop : 0
-  try {
-    const page = await api.getTeamMessagesPage(id, { before, limit: TEAM_MESSAGE_PAGE_SIZE })
-    if (disposed || id !== teamId.value) return
-    const older = page?.items || []
-    if (older.length) {
-      messages.value = [...older, ...messages.value]
-      await nextTick()
-      if (el) el.scrollTop = prevTop + (el.scrollHeight - prevHeight)
-    }
-    hasEarlierMessages.value = !!page?.hasMore
-    earlierCursor.value = page?.nextBefore ?? null
-  } catch (e) {
-    showMessage(e.message || '加载更早的消息失败', 'error')
-  } finally {
-    loadingEarlier.value = false
-  }
-}
-
 // 事件流与定时器句柄：SSE 断开重连、调度结束后的防抖重拉
 let eventsAbort = null
 let reloadTimer = null
@@ -316,10 +277,6 @@ function onListScroll() {
   const gap = el.scrollHeight - el.scrollTop - el.clientHeight
   autoFollow.value = gap <= 60
   showJump.value = gap > 200
-  // 滚到接近顶部时预取更早的一页（真滚到 0 再加载会让用户先看到一段空白）
-  if (el.scrollTop < 120 && hasEarlierMessages.value && !loadingEarlier.value) {
-    loadEarlierMessages()
-  }
 }
 
 function jumpToBottom() {
@@ -350,14 +307,12 @@ async function loadAll() {
     plan.value = detail.plan || null
     running.value = !!detail.running
     const [msgRes, taskRes, artRes] = await Promise.all([
-      api.getTeamMessagesPage(detail.id, { limit: TEAM_MESSAGE_PAGE_SIZE }),
+      api.getTeamMessages(detail.id),
       api.getTeamTasks(detail.id),
       api.getTeamArtifacts(detail.id),
     ])
     if (disposed) return
     messages.value = msgRes.items || []
-    hasEarlierMessages.value = !!msgRes.hasMore
-    earlierCursor.value = msgRes.nextBefore ?? null
     tasks.value = taskRes.items || []
     artifacts.value = artRes.items || []
     syncWorkingMembers()
@@ -879,12 +834,9 @@ watch(
     team.value = null
     drawer.value = ''
     // 换群后旧的搜索命中已经不存在：关掉搜索条，免得残留一个「1 / 12」却什么都没高亮
-    // 分页状态也要复位：否则新群会带着上一群的游标去取更早的消息
     if (searchOpen.value) closeSearch()
-    hasEarlierMessages.value = false
-    earlierCursor.value = null
-    loadingEarlier.value = false
     draft.value = loadDraft()
+    await loadAll()
     await loadAll()
     connectEvents()
     nextTick(() => {
@@ -1053,17 +1005,6 @@ watch(
           </div>
 
           <div v-else class="stream-inner">
-            <!-- 更早的群消息按需加载：长群首屏不再一次拉全量 -->
-            <div v-if="hasEarlierMessages" class="earlier-hint">
-              <button
-                type="button"
-                class="earlier-btn"
-                :disabled="loadingEarlier"
-                @click="loadEarlierMessages"
-              >
-                {{ loadingEarlier ? '加载中…' : '加载更早的消息' }}
-              </button>
-            </div>
             <template v-for="item in renderedMessages" :key="item.message.id">
               <div v-if="item.divider" class="time-divider">
                 <span>{{ item.dividerLabel }}</span>
@@ -1508,38 +1449,6 @@ watch(
 .stream-inner {
   max-width: 820px;
   margin: 0 auto;
-}
-
-/* 「加载更早的消息」：贴在消息流顶部，样式克制 */
-.earlier-hint {
-  display: flex;
-  justify-content: center;
-  padding: 8px 0 4px;
-}
-
-.earlier-btn {
-  padding: 4px 14px;
-  border-radius: var(--dsw-radius-pill);
-  border: 1px solid var(--dsw-border);
-  background: none;
-  font-size: 12px;
-  color: var(--dsw-text-3);
-  cursor: pointer;
-  transition:
-    border-color 0.13s,
-    color 0.13s,
-    background 0.13s;
-}
-
-.earlier-btn:hover:not(:disabled) {
-  border-color: var(--dsw-border-accent);
-  color: var(--dsw-accent-hover);
-  background: var(--dsw-accent-softer);
-}
-
-.earlier-btn:disabled {
-  opacity: 0.6;
-  cursor: default;
 }
 
 .stream-hint,

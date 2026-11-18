@@ -74,15 +74,6 @@ const workspaces = ref([])
 // 项目群（团队协作）列表：与会话并列展示在侧栏，但走独立页面与独立事件流
 const teams = ref([])
 const messageList = ref([])
-// ---------- 消息分页 ----------
-// 每页条数：50 条足够填满一屏还有余量，同时把首屏响应体控制在可接受范围
-const MESSAGE_PAGE_SIZE = 50
-// 是否还有更早的消息（决定要不要显示「加载更早」）
-const hasEarlierMessages = ref(false)
-// 取更早一页的游标（后端返回的 nextBefore）
-const earlierCursor = ref(null)
-// 正在加载更早一页（防重复触发）
-const loadingEarlier = ref(false)
 const loading = ref(false)
 const sending = ref(false)
 const turnStopped = ref(false) // 本轮回合是否被用户手动停止
@@ -188,10 +179,6 @@ function onListScroll() {
   showJump.value = dist > JUMP_PX
   if (autoFollow.value) lastUserScroll = 0 // 回到底部后恢复跟随
   scheduleSyncActiveAnchor() // 右侧提问导航的「当前阅读位置」跟着滚动走
-  // 滚到接近顶部时预取更早的一页：等真滚到 0 再加载，用户会先看到一段空白
-  if (el.scrollTop < 120 && hasEarlierMessages.value && !loadingEarlier.value) {
-    loadEarlierMessages()
-  }
 }
 
 // 用户手动上滑（滚轮）时立刻解除跟随，不等 scroll 事件，避免下一帧被强制拉回底部
@@ -253,16 +240,37 @@ const userAnchors = computed(() =>
   (messageList.value || []).filter((m) => m?.role === 'user' && m?.content).map((m) => m.id)
 )
 
-/** 消息 id → 提问序号（1 起；非提问为 0），用于在 DOM 上打锚点标记。 */
+/**
+ * 消息 id → 提问序号（1 起；非提问为 0），用于在 DOM 上打锚点标记。
+ *
+ * <p>序号取自「全部提问」的导航数据，而不是当前已加载的消息：分页后首屏只有最近几条，
+ * 按已加载消息编号会让第 30 问显示成第 1 问，右侧高亮和悬浮卡里的序号全错位。
+ */
 const anchorIndexMap = computed(() => {
   const map = new Map()
+  const full = questionAnchors.value
+  if (full.length) {
+    full.forEach((a, i) => map.set(a.id, i + 1))
+    return map
+  }
   userAnchors.value.forEach((id, i) => map.set(id, i + 1))
   return map
 })
 
-/** 右侧导航条目：label 取首行前 40 字，excerpt 取整体前 120 字。 */
+/**
+ * 右侧导航数据源：整个会话的全部提问（由后端 /messages/questions 提供）。
+ *
+ * <p>为什么不从 messageList 现算：消息正文改成游标分页后首屏只有最近一页，
+ * 按已加载消息生成导航会让长会话只显示最后几条提问——这正是「导航没展示全部提问」的原因。
+ * 导航是「整场对话的地图」，必须覆盖全部提问，与当前加载到第几页无关。
+ *
+ * <p>接口拿不到时退回按已加载消息现算（至少不比之前更差）。
+ */
+const questionAnchors = ref([])
+/** 当前导航条目：优先用后端锚点，兜底按 messageList 现算。 */
 const railItems = computed(() => {
-  // 单次遍历生成：长会话里提问可能上百条，避免在 map 里反复 find（O(n²)）
+  if (questionAnchors.value.length) return questionAnchors.value
+  // 兜底：单次遍历生成，避免在 map 里反复 find（O(n²)）
   const out = []
   for (const msg of messageList.value || []) {
     if (msg?.role !== 'user' || !msg?.content) continue
@@ -282,7 +290,56 @@ const railItems = computed(() => {
 // 当前阅读到的提问序号（1 起；0 = 不在任何提问处）
 const railActiveIndex = ref(0)
 
-/** 滚动时刷新「当前阅读位置」：取最后一条顶部已越过判定线的提问。 */
+/**
+ * 发送瞬间把这条提问追加到导航里。
+ *
+ * <p>导航数据来自后端锚点（要等落库才有真实 id），但不补这一条的话，用户刚发完就问
+ * 「怎么导航里没有刚才那句」。这里用本地 id 占位，等服务端锚点拉回来时整体替换。
+ */
+function appendLocalQuestionAnchor(id, text) {
+  const content = String(text || '').trim()
+  if (!content) return
+  const localId = `local-q-${Date.now()}`
+  const firstLine = content.split('\n')[0].trim()
+  questionAnchors.value = [
+    ...questionAnchors.value,
+    {
+      id: localId,
+      index: questionAnchors.value.length + 1,
+      label: firstLine.length > 40 ? `${firstLine.slice(0, 40)}…` : firstLine,
+      excerpt: content.length > 120 ? `${content.slice(0, 120)}…` : content,
+      time: hhmm(),
+    },
+  ]
+  // 落库后重新拉一次，把本地占位换成真实锚点（否则点击本地 id 找不到 DOM）
+  setTimeout(() => refreshQuestionAnchors(id), 1500)
+}
+
+/**
+ * 拉取全部提问锚点。
+ *
+ * <p>失败只打日志并保留上一份：这是导航，不该因为它让对话主流程报错。
+ */
+async function refreshQuestionAnchors(id) {
+  if (!id) {
+    questionAnchors.value = []
+    return
+  }
+  try {
+    const list = await api.getQuestionAnchors(id)
+    // 期间切了会话：丢弃这次结果，避免把 A 会话的提问画到 B 会话上
+    if (id !== sessionId.value) return
+    // 保留还没落库的本地占位（否则刚发出去的那条会从导航里闪一下消失）
+    const pendingLocal = questionAnchors.value.filter(
+      (a) => typeof a.id === 'string' && a.id.startsWith('local-q-')
+    )
+    questionAnchors.value = [...(Array.isArray(list) ? list : []), ...pendingLocal]
+  } catch (e) {
+    console.warn('refreshQuestionAnchors failed:', e)
+  }
+}
+
+/** 同步「当前阅读到第几问」：取视口顶部第一条已滚过的提问序号。 */
 function syncActiveAnchor() {
   const el = listEl.value
   if (!el || !userAnchors.value.length) {
@@ -820,24 +877,24 @@ function hhmm() {
   return new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
 }
 /**
- * 首屏加载会话消息（只取最近一页）。
+ * 首屏加载会话消息（一次取全量）。
  *
- * <p>为什么不一次性拉全量：一轮工具密集的对话能产生几十条过程行，几十轮之后单次响应就是
- * 几 MB，用户点开老会话要等好几秒。这里先取最近 50 条，用户往上游到时再取更早的一页
- * （见 {@link loadEarlierMessages}）。
+ * <p>曾试过改成游标分页以缩小首屏响应体，但分页会牵出多处耦合问题
+ * （「加载更早」与消息列表的分支互斥、提问导航覆盖不全、跳转目标未加载等），
+ * 实际可用性反而下降。这里改回全量加载：逻辑最简单、行为最可预期。
  */
 async function loadMessages(id) {
   if (!id) return
   const seq = ++messageLoadSeq
   loading.value = true
   try {
-    const page = await api.getMessagesPage(id, { limit: MESSAGE_PAGE_SIZE })
+    const { items } = await api.getMessages(id)
     // 请求返回时若已切到其它会话（或又发起了更新的加载），本次结果直接丢弃：
     // 否则上一个会话的消息（如刚落库的压缩摘要卡片）会被写进当前会话，造成跨会话串数据
     if (seq !== messageLoadSeq || id !== sessionId.value) return
-    messageList.value = page?.items || []
-    hasEarlierMessages.value = !!page?.hasMore
-    earlierCursor.value = page?.nextBefore ?? null
+    messageList.value = items || []
+    // 提问导航要覆盖整个会话，独立拉一份轻量锚点（与消息加载互不依赖）
+    refreshQuestionAnchors(id)
     // 新加载的会话默认展示最新消息
     autoFollow.value = true
     showJump.value = false
@@ -855,8 +912,6 @@ async function loadMessages(id) {
     // 加载失败：清空并复位，避免残留上一会话的消息造成跨会话数据可见
     console.warn('loadMessages failed:', e)
     messageList.value = []
-    hasEarlierMessages.value = false
-    earlierCursor.value = null
     stopBgPoll()
     stopResume()
   } finally {
@@ -865,40 +920,6 @@ async function loadMessages(id) {
   }
 }
 
-/**
- * 往上游时加载更早的一页消息，并保持当前阅读位置不跳。
- *
- * <p>保持滚动位置是关键：直接往前插消息会让整屏内容"往下坠"，用户刚才看的那段跑了。
- * 做法是插入前后各记一次滚动高度，把差值补回 scrollTop。
- */
-async function loadEarlierMessages() {
-  const sid = sessionId.value
-  const before = earlierCursor.value
-  if (!sid || before == null || loadingEarlier.value || !hasEarlierMessages.value) return
-  loadingEarlier.value = true
-  const el = listEl.value
-  const prevHeight = el ? el.scrollHeight : 0
-  const prevTop = el ? el.scrollTop : 0
-  try {
-    const page = await api.getMessagesPage(sid, { before, limit: MESSAGE_PAGE_SIZE })
-    // 期间切了会话或又重载过：本次结果作废
-    if (sid !== sessionId.value) return
-    const older = page?.items || []
-    if (older.length) {
-      messageList.value = [...older, ...messageList.value]
-      // 补回高度差：让用户视线停在原来那条消息上，而不是被顶走
-      await nextTick()
-      if (el) el.scrollTop = prevTop + (el.scrollHeight - prevHeight)
-    }
-    hasEarlierMessages.value = !!page?.hasMore
-    earlierCursor.value = page?.nextBefore ?? null
-  } catch (e) {
-    console.warn('loadEarlierMessages failed:', e)
-    showMessage(`加载更早的消息失败：${e.message}`, 'error')
-  } finally {
-    loadingEarlier.value = false
-  }
-}
 // 为什么按消息 id 而不是按时间：同一会话可能有多轮、甚至一轮里多条过程行，
 // 只有消息 id 能精确表达「这条回复总共改了哪些文件」。快照提交时后端会把消息 id
 // 写进提交尾注（见 VersionControlService#endTurn），这里据此建立映射。
@@ -1339,10 +1360,8 @@ function resetToEmpty() {
   resetFindState() // 消息已清空：右侧导航与查找命中一并复位
   pendingPath.value = ''
   messageList.value = []
-  // 分页状态一并复位：否则空会话上还会残留「加载更早」的状态
-  hasEarlierMessages.value = false
-  earlierCursor.value = null
-  loadingEarlier.value = false
+  // 提问导航也清空：否则空会话上还挂着上一个会话那列小圆点
+  questionAnchors.value = []
   autoFollow.value = true
   showJump.value = false
   // 令仍在飞的会话消息加载请求作废，并收起「加载中」（否则它的收尾会被序号守卫拦下）
@@ -2258,6 +2277,9 @@ async function onSend(text) {
   applyLocalTitle(id, text)
   // 侧栏绿点立刻亮起：后端其实已经开跑，但本端不该等下一次轮询才显示「在生成」
   markSessionRunning(id, true)
+  // 新的提问要立刻出现在右侧导航里：翻页数据源是后端锚点，这里主动补一条本地锚点，
+  // 等服务端落库后再由 refreshQuestionAnchors 校正（拿到真实 id）。
+  appendLocalQuestionAnchor(id, text)
 
   // 创建助手占位消息，随 SSE 事件增量更新
   const assistant = reactive({
@@ -2718,18 +2740,6 @@ onBeforeUnmount(() => {
           <div class="message-column" :class="{ 'has-rail': railItems.length }">
             <div v-if="loading" class="loading-hint">加载中…</div>
 
-            <!-- 更早的消息按需加载：既不把首屏撑大，也不让用户以为会话"从头就这几条" -->
-            <div v-else-if="hasEarlierMessages" class="earlier-hint">
-              <button
-                type="button"
-                class="earlier-btn"
-                :disabled="loadingEarlier"
-                @click="loadEarlierMessages"
-              >
-                {{ loadingEarlier ? '加载中…' : '加载更早的消息' }}
-              </button>
-            </div>
-
             <!-- 空会话引导：新会话需先选择文件夹作为工作区 -->
             <div v-else-if="!messageList.length && needsFolder" class="ws-welcome">
               <div class="ws-welcome-icon">
@@ -2900,38 +2910,6 @@ onBeforeUnmount(() => {
   height: 100%;
   overflow-y: auto;
   overflow-x: hidden;
-}
-
-/* 「加载更早的消息」：贴在消息列顶部，样式克制，不抢对话内容的注意力 */
-.earlier-hint {
-  display: flex;
-  justify-content: center;
-  padding: 10px 0 4px;
-}
-
-.earlier-btn {
-  padding: 4px 14px;
-  border-radius: var(--dsw-radius-pill);
-  border: 1px solid var(--dsw-border);
-  background: none;
-  font-size: 12px;
-  color: var(--dsw-text-3);
-  cursor: pointer;
-  transition:
-    border-color 0.13s,
-    color 0.13s,
-    background 0.13s;
-}
-
-.earlier-btn:hover:not(:disabled) {
-  border-color: var(--dsw-border-accent);
-  color: var(--dsw-accent-hover);
-  background: var(--dsw-accent-softer);
-}
-
-.earlier-btn:disabled {
-  opacity: 0.6;
-  cursor: default;
 }
 
 /* 回到底部按钮 */

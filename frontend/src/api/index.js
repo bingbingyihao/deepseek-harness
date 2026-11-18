@@ -110,13 +110,8 @@ export const api = {
 
   // 消息
   getMessages: (id) => request(`/sessions/${id}/messages`),
-  // 分页读消息：不传 before 取最近一页；之后用它返回的 nextBefore 继续取更早的
-  getMessagesPage: (id, { before = null, limit = 50 } = {}) =>
-    request(
-      `/sessions/${id}/messages/page?limit=${encodeURIComponent(limit)}` +
-        (before != null ? `&before=${encodeURIComponent(before)}` : '')
-    ),
-  // 会话是否正在生成（刷新/重连后判断后台任务）
+  // 会话内全部提问的轻量锚点（右侧提问导航用）：独立于消息正文，覆盖全部提问
+  getQuestionAnchors: (id) => request(`/sessions/${id}/messages/questions`),
   getCurrentStatus: (id) => request(`/sessions/${id}/messages/current`),
   // 中断当前正在执行的生成任务（用户点击「停止」）
   stopChat: (id) => request(`/sessions/${id}/messages/stop`, { method: 'POST' }),
@@ -241,12 +236,6 @@ export const api = {
   // 群消息（limit 缺省取全量；长群可分页取最近 N 条）
   getTeamMessages: (id, limit = 0) =>
     request(`/teams/${id}/messages${limit ? `?limit=${encodeURIComponent(limit)}` : ''}`),
-  // 分页读群消息：不传 before 取最近一页；之后用它返回的 nextBefore 继续取更早的
-  getTeamMessagesPage: (id, { before = null, limit = 50 } = {}) =>
-    request(
-      `/teams/${id}/messages/page?limit=${encodeURIComponent(limit)}` +
-        (before != null ? `&before=${encodeURIComponent(before)}` : '')
-    ),
   // 当前计划（计划卡局部刷新用；群详情里也带一份）
   getTeamPlan: (id) => request(`/teams/${id}/plan`),
   // 在群里发言：触发组长调度（异步执行，过程通过 events 长连接推送）

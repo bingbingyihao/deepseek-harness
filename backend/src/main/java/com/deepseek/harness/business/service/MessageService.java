@@ -106,6 +106,54 @@ public class MessageService {
     }
 
     /**
+     * 会话里全部「用户提问」的轻量锚点列表（供右侧提问导航用）。
+     *
+     * <p>为什么需要单独一个接口：消息正文改成游标分页后，前端首屏只有最近一页，
+     * 而右侧提问导航是「整个会话的提问地图」——只按已加载的消息生成，
+     * 长会话就只会显示最后几条提问，用户根本翻不到前面问过什么。
+     *
+     * <p>只回 id / 首行摘要 / 时间，<b>不查 content 全文以外的字段</b>：
+     * 提问数再多也就是几十上百条短文本，比为了导航去加载全部消息便宜得多。
+     *
+     * @return 按 id 升序（即提问的时间顺序）排列的锚点
+     */
+    public List<Map<String, Object>> questionAnchors(Long sessionId) {
+        List<ChatMessage> rows = messageMapper.selectList(new LambdaQueryWrapper<ChatMessage>()
+                .select(ChatMessage::getId, ChatMessage::getContent, ChatMessage::getCreatedAt)
+                .eq(ChatMessage::getSessionId, sessionId)
+                .eq(ChatMessage::getRole, "user")
+                .orderByAsc(ChatMessage::getId));
+        List<Map<String, Object>> out = new ArrayList<>(rows.size());
+        int index = 0;
+        for (ChatMessage row : rows) {
+            // SQL 已按 role=user 过滤，这里再判一次：导航序号是「第几问」的展示依据，
+            // 一旦有非 user 行混进来，后面所有序号都会错位。
+            if (!"user".equals(row.getRole())) {
+                continue;
+            }
+            String text = row.getContent() == null ? "" : row.getContent().trim();
+            if (text.isEmpty()) {
+                continue;
+            }
+            index++;
+            String firstLine = text.lines().findFirst().orElse(text).trim();
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("id", row.getId());
+            item.put("index", index);
+            item.put("label", firstLine.length() > 40 ? firstLine.substring(0, 40) + "…" : firstLine);
+            item.put("excerpt", text.length() > 120 ? text.substring(0, 120) + "…" : text);
+            item.put("time", timeOf(row.getCreatedAt()));
+            out.add(item);
+        }
+        return out;
+    }
+
+    /** 提问导航里的时间文案（HH:mm；无时间时返回空串）。 */
+    private String timeOf(LocalDateTime time) {
+        return time == null ? "" : time.format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"));
+    }
+
+    /**
      * 分页读取会话消息（游标分页，从最新往更早翻）。
      *
      * <p>为什么不一次性全量返回：一轮工具密集的对话能产生几十条过程行，几十轮之后单次响应
@@ -140,15 +188,27 @@ public class MessageService {
                 .last("LIMIT " + fetch));
         List<ChatMessage> displayable =
                 rows.stream().filter(this::isDisplayable).toList();
-        boolean hasMore = displayable.size() > want;
+        // 还有没有更多，取决于「原始行」是否取满：若 displayable 不足一页但原始行取满了，
+        // 说明后面还有被过滤掉的过程行，仍然需要继续往前翻，否则用户会卡在「加载更早」点不动。
+        boolean hasMore = rows.size() >= fetch || displayable.size() > want;
         List<ChatMessage> page = displayable.subList(0, Math.min(want, displayable.size()));
-        // 结果集是倒序取的，对外统一升序（前端按时间正序渲染）；游标取本页最后一条（最早的那条）
+        // 结果集是倒序取的，对外统一升序（前端按时间正序渲染）
         List<MessageVO> items = new ArrayList<>();
         for (ChatMessage row : page) {
             items.add(toVO(row));
         }
         java.util.Collections.reverse(items);
-        Long nextBefore = page.isEmpty() ? null : page.get(page.size() - 1).getId();
+        // 游标取本页实际返回的最早一条；本页为空（整页都是过程行）时退回本批原始行的最早一条，
+        // 保证下一次还能继续往前翻，而不是拿到 null 就再也点不动。
+        Long nextBefore;
+        if (!page.isEmpty()) {
+            nextBefore = page.get(page.size() - 1).getId();
+        } else if (!rows.isEmpty()) {
+            nextBefore = rows.get(rows.size() - 1).getId();
+        } else {
+            hasMore = false;
+            nextBefore = null;
+        }
         return new PageVO<>(items, hasMore, nextBefore);
     }
 
