@@ -16,9 +16,11 @@ const props = defineProps({
   members: { type: Array, default: () => [] },
   teamId: { type: [Number, String], default: null },
   running: { type: Boolean, default: false },
+  // 可选模型清单（来自全局提供商配置）：让用户能按活儿的轻重给不同成员配不同模型
+  modelOptions: { type: Array, default: () => [] },
 })
 
-const emit = defineEmits(['toggle', 'remove'])
+const emit = defineEmits(['toggle', 'remove', 'model'])
 
 // 展开中的成员（点开才显示操作，避免一进页面就是一排按钮）
 const expanded = ref('')
@@ -50,6 +52,11 @@ function onToggle(member) {
 
 function onRemove(member) {
   emit('remove', member)
+}
+
+/** 换模型：空串表示回退到「跟随全局」。 */
+function onModelChange(member, model) {
+  emit('model', { member, model })
 }
 </script>
 
@@ -107,8 +114,20 @@ function onRemove(member) {
         />
       </button>
 
-      <!-- 展开区：启停与移除。默认收起，避免面板变成一排开关 -->
+      <!-- 展开区：模型、启停与移除。默认收起，避免面板变成一排开关 -->
       <div v-if="expanded === member.roleKey" class="member-extra">
+        <!-- 模型选择：便宜活交给小模型是这套分工最实际的用法（后端早已支持 roleKey+model） -->
+        <div class="extra-row">
+          <span class="extra-label">使用的模型</span>
+          <select
+            class="extra-select"
+            :value="member.model || ''"
+            @change="onModelChange(member, $event.target.value)"
+          >
+            <option value="">跟随全局</option>
+            <option v-for="m in modelOptions" :key="m" :value="m">{{ m }}</option>
+          </select>
+        </div>
         <div class="extra-row">
           <span class="extra-label">参与干活</span>
           <button class="switch" :class="{ on: member.enabled }" @click="onToggle(member)"></button>
@@ -331,6 +350,25 @@ function onRemove(member) {
 .extra-label {
   font-size: 12px;
   color: var(--dsw-text-2);
+}
+
+/* 模型下拉：与面板整体风格一致，不引入原生 select 的粗边框 */
+.extra-select {
+  flex: 1;
+  min-width: 0;
+  max-width: 170px;
+  padding: 3px 6px;
+  border-radius: var(--dsw-radius-sm);
+  border: 1px solid var(--dsw-border);
+  background: var(--dsw-bg-surface);
+  font-size: 11.5px;
+  color: var(--dsw-text-1);
+  outline: none;
+  cursor: pointer;
+}
+
+.extra-select:focus {
+  border-color: var(--dsw-border-accent);
 }
 
 .extra-remove {

@@ -20,6 +20,8 @@ const props = defineProps({
   // 当前会话绑定的远程服务器 id / 名称（null/空表示未绑定）
   sessionServerId: { type: Number, default: null },
   sessionServerName: { type: String, default: '' },
+  // 是否为临时会话：顶栏据此在标题旁打「临时」标记，说明产物在临时目录、删会话会一并清理
+  sessionTemp: { type: Boolean, default: false },
 })
 
 const pills = ref(null)
@@ -333,6 +335,12 @@ function emitAction(name, payload) {
         />
         <template v-else>
           <h1 class="header-title">{{ title }}</h1>
+          <span
+            v-if="sessionTemp"
+            class="title-temp-tag"
+            title="临时会话：产物在临时目录中，删除会话时一并清理"
+            >临时</span
+          >
           <button
             v-if="sessionId"
             class="icon-btn rename-btn"
@@ -370,6 +378,12 @@ function emitAction(name, payload) {
         />
         <template v-else>
           <h1 class="header-title">{{ title }}</h1>
+          <span
+            v-if="sessionTemp"
+            class="title-temp-tag"
+            title="临时会话：产物在临时目录中，删除会话时一并清理"
+            >临时</span
+          >
           <button
             v-if="sessionId"
             class="icon-btn rename-btn"
@@ -691,6 +705,18 @@ function emitAction(name, payload) {
   align-items: center;
   gap: 4px;
   min-width: 0;
+}
+
+/* 「临时会话」小标签：贴在标题右侧，不抢标题的省略号空间 */
+.title-temp-tag {
+  flex-shrink: 0;
+  padding: 0 5px;
+  border-radius: var(--dsw-radius-pill);
+  background: var(--dsw-bg-surface-2);
+  font-size: 10px;
+  line-height: 15px;
+  font-weight: 400;
+  color: var(--dsw-text-3);
 }
 
 .header-title {

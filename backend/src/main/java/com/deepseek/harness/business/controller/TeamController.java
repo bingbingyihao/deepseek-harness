@@ -184,6 +184,45 @@ public class TeamController {
     }
 
     /**
+     * 下载单个产物文件（二进制也能下，比如 xlsx / zip / 图片）。
+     *
+     * <p>此前只有「导出整个群 zip」这一个出口，用户想单独拿一份做好的表格，
+     * 只能先导出全部再自己挑——而产物面板本来就列着每个文件，点它就该能拿走。
+     *
+     * <p>路径来自 {@code team_artifact.path}（登记时已限定在群工作目录内），
+     * 但这里仍按「解析后必须仍在群目录内」再校验一次：登记逻辑将来若被改坏，
+     * 这一层能把路径穿越挡在文件系统之前。
+     */
+    @GetMapping("/{id}/artifacts/{artifactId}/download")
+    public void downloadArtifact(@PathVariable Long id, @PathVariable Long artifactId, HttpServletResponse response)
+            throws IOException {
+        TeamGroup group = groupService.require(id);
+        TeamArtifact artifact = messageService.requireArtifact(id, artifactId);
+        String root = group.getRootPath();
+        if (root == null || root.isBlank()) {
+            throw new com.deepseek.harness.common.BizException(400, "这个群没有工作目录，无法下载产物");
+        }
+        java.nio.file.Path base = java.nio.file.Path.of(root).toAbsolutePath().normalize();
+        java.nio.file.Path file = base.resolve(artifact.getPath()).normalize();
+        if (!file.startsWith(base)) {
+            throw new com.deepseek.harness.common.BizException(400, "产物路径越界，已拒绝下载");
+        }
+        if (!java.nio.file.Files.isRegularFile(file)) {
+            throw new com.deepseek.harness.common.BizException(404, "产物文件不存在（可能已被移动或删除）");
+        }
+        String name = artifact.getName() == null || artifact.getName().isBlank()
+                ? file.getFileName().toString()
+                : artifact.getName();
+        response.setContentType(MediaType.APPLICATION_OCTET_STREAM_VALUE);
+        response.setContentLengthLong(java.nio.file.Files.size(file));
+        response.setHeader("Content-Disposition", "attachment; filename*=UTF-8''" + encodeFileName(name));
+        try (java.io.InputStream in = java.nio.file.Files.newInputStream(file)) {
+            in.transferTo(response.getOutputStream());
+            response.flushBuffer();
+        }
+    }
+
+    /**
      * 用户在群里发言：落库并触发组长调度。
      *
      * <p>返回 204 而不是 SSE 流：调度过程通过 {@code /events} 这个长连接推送。

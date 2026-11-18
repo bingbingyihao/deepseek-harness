@@ -49,6 +49,71 @@ public class TeamEventHub {
      */
     private final List<SseEmitter> globalClients = new ArrayList<>();
 
+    /**
+     * SSE 心跳间隔（秒）。
+     *
+     * <p>群是「长期直播间」：一轮调度结束后可能几十分钟没有事件。而中间的网关 / Nginx /
+     * 企业代理普遍有空闲回收阈值（常见 60s，本项目 nginx 对普通 API 是 600s），
+     * 连接被上游掐断后前端只能反复重连，表现为「侧栏群进度隔一会儿跳一下」。
+     *
+     * <p>取 15s 与单会话的 {@code ChatStreamService.SSE_HEARTBEAT_SECONDS} 保持一致：
+     * 两处口径不同会让排查时误以为某一路没心跳。
+     */
+    private static final int HEARTBEAT_SECONDS = 15;
+
+    /** 心跳调度器：守护线程，应用关闭时随进程一起结束。 */
+    private static final java.util.concurrent.ScheduledExecutorService heartbeat =
+            java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "team-sse-heartbeat");
+                t.setDaemon(true);
+                return t;
+            });
+
+    private static final java.util.concurrent.atomic.AtomicBoolean heartbeatStarted =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    /** 首次接入时启动心跳（只启动一次）。 */
+    private void ensureHeartbeat() {
+        if (!heartbeatStarted.compareAndSet(false, true)) {
+            return;
+        }
+        heartbeat.scheduleWithFixedDelay(
+                this::beatOnce, HEARTBEAT_SECONDS, HEARTBEAT_SECONDS, java.util.concurrent.TimeUnit.SECONDS);
+    }
+
+    /**
+     * 给所有连接发一次心跳，顺带摘掉已经断掉的连接。
+     *
+     * <p>心跳事件名与单会话一致（{@code heartbeat}），前端都是「收到即忽略」，
+     * 但它能让中间层认为连接仍活跃，从而不会因空闲被回收。
+     */
+    private synchronized void beatOnce() {
+        try {
+            for (Channel channel : channels.values()) {
+                beatClients(channel.clients);
+            }
+            beatClients(globalClients);
+        } catch (Exception e) {
+            // 心跳是保活手段：失败不应影响任何业务逻辑，更不该让线程死掉
+            log.debug("群事件流心跳发送异常: {}", e.getMessage());
+        }
+    }
+
+    /** 给一组客户端发心跳，并把发失败的（页面已关闭）从列表里摘掉。 */
+    private void beatClients(List<SseEmitter> clients) {
+        if (clients.isEmpty()) {
+            return;
+        }
+        List<SseEmitter> alive = new ArrayList<>(clients.size());
+        for (SseEmitter emitter : clients) {
+            if (sendTo(emitter, "heartbeat", java.util.Map.of("ts", System.currentTimeMillis()))) {
+                alive.add(emitter);
+            }
+        }
+        clients.clear();
+        clients.addAll(alive);
+    }
+
     private Channel channel(Long groupId) {
         return channels.computeIfAbsent(groupId, k -> new Channel());
     }
@@ -60,6 +125,8 @@ public class TeamEventHub {
      * 历史消息会由前端重新拉取，这里只需要把「正在干什么」接上，避免出现「刷新后一片空白」。
      */
     public synchronized void attach(Long groupId, SseEmitter emitter) {
+        ensureHeartbeat();
+        ensureHeartbeat();
         Channel channel = channel(groupId);
         for (Event event : channel.log) {
             if (!sendTo(emitter, event.name(), event.data())) {
@@ -69,7 +136,6 @@ public class TeamEventHub {
         }
         channel.clients.add(emitter);
     }
-
     /** 记录事件并广播给该群所有存活客户端。 */
     public synchronized void publish(Long groupId, String name, Object data) {
         Channel channel = channel(groupId);
@@ -124,6 +190,7 @@ public class TeamEventHub {
      * 之后靠这里推的增量维持实时。
      */
     public synchronized void attachGlobal(SseEmitter emitter) {
+        ensureHeartbeat();
         globalClients.add(emitter);
     }
 

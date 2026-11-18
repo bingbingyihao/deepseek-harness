@@ -10,6 +10,8 @@ import com.deepseek.harness.business.pojo.vo.SessionVO;
 import com.deepseek.harness.business.service.SessionService;
 import com.deepseek.harness.common.ApiResult;
 import jakarta.validation.Valid;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -70,6 +72,24 @@ public class SessionController {
     @PostMapping("/{id}/workspace")
     public ApiResult<SessionVO> bindWorkspace(@PathVariable Long id, @Valid @RequestBody BindWorkspaceDTO dto) {
         return ApiResult.ok(sessionService.bindWorkspace(id, dto.getPath()));
+    }
+
+    /**
+     * 临时会话转正：把临时目录里的产物复制到指定项目文件夹，并改绑到该文件夹。
+     *
+     * <p>临时会话的产物本来是可弃的（删会话即清理目录），但用户常在临时会话里做出有价值的东西。
+     * 这个方法让它能原地变成项目会话，不必手动拷文件。原临时目录保持不动，
+     * 用户确认后再删那个临时会话即可。
+     */
+    @PostMapping("/{id}/promote")
+    public ApiResult<Map<String, Object>> promote(@PathVariable Long id, @Valid @RequestBody BindWorkspaceDTO dto) {
+        SessionService.PromoteResult result = sessionService.promoteTempSession(id, dto.getPath());
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("session", result.session());
+        body.put("copied", result.copied());
+        body.put("skipped", result.skipped());
+        body.put("targetPath", result.targetPath());
+        return ApiResult.ok(body);
     }
 
     /**

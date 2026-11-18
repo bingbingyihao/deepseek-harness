@@ -26,7 +26,45 @@ const props = defineProps({
 const emit = defineEmits(['open-version'])
 
 const copied = ref(false)
-const feedback = ref(null) // 'up' | 'down' | null
+
+// ---------- 赞 / 踩 ----------
+//
+// 为什么存 localStorage 而不是后端：这是一条「评价这条回复」，量小、只对自己有意义，
+// 而为此加一张表 + 一个接口，收益远小于成本。此前这两个按钮只改内存里的 ref，
+// 刷新页面就丢——用户点了半天以为留下了反馈，实际什么都没存。
+//
+// key 里带 message.id：后端落库消息有稳定 id；流式过程中的临时消息没有 id，
+// 用 message.time+内容长度兜一个稳定 key，保证同一轮里点了不会因为重渲染而丢。
+const FEEDBACK_PREFIX = 'dsw-feedback:'
+
+function feedbackKey() {
+  const m = props.message || {}
+  const stable = m.id != null ? `id-${m.id}` : `tmp-${m.time || ''}-${(m.content || '').length}`
+  return `${FEEDBACK_PREFIX}${stable}`
+}
+
+function loadFeedback() {
+  try {
+    const v = localStorage.getItem(feedbackKey())
+    return v === 'up' || v === 'down' ? v : null
+  } catch {
+    return null
+  }
+}
+
+const feedback = ref(loadFeedback())
+
+/** 点同一边取消，点另一边切换；结果落本地，刷新后仍是这个状态。 */
+function onFeedback(next) {
+  const value = feedback.value === next ? null : next
+  feedback.value = value
+  try {
+    if (value) localStorage.setItem(feedbackKey(), value)
+    else localStorage.removeItem(feedbackKey())
+  } catch {
+    /* 存储不可用（隐私模式）时只保留本次会话内的状态 */
+  }
+}
 
 const isUser = computed(() => props.message.role === 'user')
 const html = computed(() => renderMarkdown(props.message.content))
@@ -375,7 +413,10 @@ async function onCopySupplement(index, content) {
         <pre class="ssh-summary-pre">{{ message.sshSummary }}</pre>
       </div>
 
-      <!-- 操作行（过程轮次行精简，不重复展示） -->
+      <!-- 操作行（过程轮次行精简，不重复展示）
+           只保留真正有行为的按钮：复制、赞踩（本地持久化）。
+           「从此处分支 / 重新生成 / 更多操作」此前是空壳（没有 @click），
+           点了有视觉反馈却什么都不发生，比没有更伤信任——去掉，等真正实现后再加回来。 -->
       <div v-if="!roundRow" class="message-actions">
         <button
           class="msg-action"
@@ -385,31 +426,22 @@ async function onCopySupplement(index, content) {
         >
           <AppIcon :name="copied ? 'check' : 'copy'" :size="14" />
         </button>
-        <button class="msg-action" title="从此处分支">
-          <AppIcon name="git-branch" :size="14" />
-        </button>
         <span class="action-divider"></span>
         <button
           class="msg-action"
           :class="{ active: feedback === 'up' }"
-          title="赞"
-          @click="feedback = feedback === 'up' ? null : 'up'"
+          :title="feedback === 'up' ? '已标记有帮助（点击取消）' : '这条回复有帮助'"
+          @click="onFeedback('up')"
         >
           <AppIcon name="thumb-up" :size="14" />
         </button>
         <button
           class="msg-action"
           :class="{ active: feedback === 'down' }"
-          title="踩"
-          @click="feedback = feedback === 'down' ? null : 'down'"
+          :title="feedback === 'down' ? '已标记没帮助（点击取消）' : '这条回复没帮助'"
+          @click="onFeedback('down')"
         >
           <AppIcon name="thumb-down" :size="14" />
-        </button>
-        <button class="msg-action" title="重新生成">
-          <AppIcon name="refresh" :size="14" />
-        </button>
-        <button class="msg-action" title="更多操作">
-          <AppIcon name="more-horizontal" :size="14" />
         </button>
       </div>
 

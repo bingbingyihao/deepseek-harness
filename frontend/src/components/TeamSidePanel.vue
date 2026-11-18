@@ -12,14 +12,17 @@ export default {
 <script setup>
 import { computed, ref } from 'vue'
 import AppIcon from './AppIcon.vue'
+import { api } from '../api/index.js'
 import { showMessage } from '../utils/message.js'
-
 const props = defineProps({
   tasks: { type: Array, default: () => [] },
   artifacts: { type: Array, default: () => [] },
   teamId: { type: [Number, String], default: null },
   running: { type: Boolean, default: false },
 })
+
+// retry-task：请求把某个失败任务的情况交给组长重新安排（由父组件发消息跑调度）
+const emit = defineEmits(['retry-task'])
 
 const tab = ref('tasks') // 'tasks' | 'artifacts'
 
@@ -83,6 +86,11 @@ function openArtifact(artifact) {
   previewLoading.value = false
 }
 
+/** 单文件下载地址（后端按群工作目录解析并二次校验路径，二进制产物也能下）。 */
+function downloadUrl(artifact) {
+  return api.artifactDownloadUrl(props.teamId, artifact.id)
+}
+
 function closePreview() {
   previewing.value = null
   previewContent.value = ''
@@ -135,6 +143,21 @@ function closePreview() {
             <summary>看他交了什么</summary>
             <p>{{ task.summary }}</p>
           </details>
+          <!--
+            重派：不提供「指定某人重跑」的入口——平台的设计是「派活由组长决定」，
+            绕过组长直接命令某个成员会让计划失去一致性。这里做的是「把失败情况告诉组长」，
+            由它决定换人、换法还是先补前置条件。
+          -->
+          <button
+            v-if="task.status === 'failed'"
+            class="task-retry"
+            :disabled="running"
+            :title="running ? '这一轮还在跑，等它结束再重派' : '把失败情况交给组长，由它重新安排'"
+            @click="emit('retry-task', task)"
+          >
+            <AppIcon name="refresh" :size="12" />
+            让组长重新安排
+          </button>
         </div>
       </template>
 
@@ -156,6 +179,15 @@ function closePreview() {
               >{{ artifact.roleName }} · {{ formatSize(artifact.size) }}</span
             >
           </div>
+          <!-- 单文件下载：产物面板本来就列着每个文件，点它就该能直接拿走 -->
+          <a
+            class="artifact-download"
+            :href="downloadUrl(artifact)"
+            :title="`下载 ${artifact.name}`"
+            @click.stop
+          >
+            <AppIcon name="download" :size="13" />
+          </a>
           <AppIcon name="eye" :size="13" class="artifact-eye" />
         </button>
       </template>
@@ -376,6 +408,35 @@ function closePreview() {
   color: var(--dsw-red);
 }
 
+/* 失败任务的「让组长重新安排」：贴着错误信息出现，视觉上比普通按钮更克制 */
+.task-retry {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 7px;
+  padding: 3px 9px;
+  border-radius: var(--dsw-radius-sm);
+  border: 1px solid var(--dsw-border);
+  font-size: 11px;
+  color: var(--dsw-text-2);
+  cursor: pointer;
+  transition:
+    border-color 0.13s,
+    color 0.13s,
+    background 0.13s;
+}
+
+.task-retry:hover:not(:disabled) {
+  border-color: var(--dsw-border-accent);
+  color: var(--dsw-accent-hover);
+  background: var(--dsw-accent-softer);
+}
+
+.task-retry:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 .task-summary {
   margin-top: 6px;
 }
@@ -438,6 +499,32 @@ function closePreview() {
 .artifact-eye {
   flex-shrink: 0;
   color: var(--dsw-text-3);
+}
+
+/* 下载图标：hover 行时才显现，避免每行都挂两个图标显得吵 */
+.artifact-download {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+  border-radius: 4px;
+  color: var(--dsw-text-3);
+  opacity: 0;
+  transition:
+    opacity 0.13s,
+    background 0.13s,
+    color 0.13s;
+}
+
+.artifact-row:hover .artifact-download {
+  opacity: 1;
+}
+
+.artifact-download:hover {
+  background: var(--dsw-bg-surface-2);
+  color: var(--dsw-accent-hover);
 }
 
 /* 预览弹层 */

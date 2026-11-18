@@ -11,6 +11,7 @@ import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.conditions.Wrapper;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
+import com.deepseek.harness.business.config.HarnessProperties;
 import com.deepseek.harness.business.dao.TeamMemberMapper;
 import com.deepseek.harness.business.dao.WorkspaceMapper;
 import com.deepseek.harness.business.pojo.entity.Workspace;
@@ -48,7 +49,9 @@ class WorkspaceServiceSandboxFilterTest {
         }
         workspaceMapper = mock(WorkspaceMapper.class);
         teamMemberMapper = mock(TeamMemberMapper.class);
-        service = new WorkspaceService(workspaceMapper, teamMemberMapper);
+        // 工作区展示名现在会按「是否落在临时目录」改写（临时会话用可读名而非 uuid），
+        // 因此构造需要 TempSessionService；这里给它一个真实实例，配置为空时不会命中临时路径。
+        service = new WorkspaceService(workspaceMapper, teamMemberMapper, tempSessionService());
     }
 
     private Workspace workspace(long id, String name) {
@@ -106,5 +109,15 @@ class WorkspaceServiceSandboxFilterTest {
         when(workspaceMapper.selectList(any(Wrapper.class))).thenReturn(List.of(workspace(1L, "ws")));
 
         assertEquals(1, service.list().size());
+    }
+
+    /**
+     * 测试用的 TempSessionService：真实实例 + 空的临时目录配置。
+     *
+     * <p>不用 mock 是为了让 {@code isTempPath} 走真实判定逻辑——它正是被测代码依赖的行为；
+     * 配置留空时兜底到 {@code ~/.deepseek-harness/temp_dir}，而用例里的路径都在 /tmp 下，不会误判。
+     */
+    private TempSessionService tempSessionService() {
+        return new TempSessionService(new HarnessProperties());
     }
 }

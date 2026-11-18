@@ -28,7 +28,7 @@ public class WorkspaceService {
 
     private final WorkspaceMapper workspaceMapper;
     private final com.deepseek.harness.business.dao.TeamMemberMapper teamMemberMapper;
-
+    private final TempSessionService tempSessionService;
     /**
      * 工作区列表（按创建顺序）。
      *
@@ -199,6 +199,24 @@ public class WorkspaceService {
     }
 
     private WorkspaceVO toVO(Workspace w) {
-        return new WorkspaceVO(w.getId(), w.getName(), w.getPath());
+        String path = w.getPath();
+        String name = w.getName();
+        // 临时工作区的目录名必须是会话 uuid（删除时的安全判据只认它），
+        // 直接拿目录名当展示名就会在侧栏留下一串 uuid —— 这里统一改写成可读名。
+        // 早期版本已经落库的 uuid 名同样改写：不改写就只能对着 uuid 看。
+        boolean temp = tempSessionService.isTempPath(path);
+        if (temp) {
+            String readable = tempSessionService.readableName(path);
+            if (readable != null) {
+                name = readable;
+            }
+        } else if (tempSessionService.nameLooksLikeUuid(name)) {
+            // 名是 uuid 但路径已不在临时目录（用户把目录移走了）：仍是历史遗留的自动命名
+            String readable = tempSessionService.readableName(path);
+            if (readable != null) {
+                name = readable;
+            }
+        }
+        return new WorkspaceVO(w.getId(), name, path, temp);
     }
 }

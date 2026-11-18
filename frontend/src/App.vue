@@ -90,6 +90,8 @@ let messageLoadSeq = 0
 let stopFallbackTimer = null
 const pickerOpen = ref(false) // 文件夹选择器（新会话选择工作区用）
 const pendingPath = ref('') // 已选但尚未绑定到会话的文件夹路径
+// 正在转正的会话 id（非空表示这次打开文件夹选择器是为了「临时会话转正」而非选工作区）
+const promoteTarget = ref(null)
 const settingsOpen = ref(false) // 设置弹窗（右上角设置按钮）
 const exportTarget = ref(null)
 const exportOpen = ref(false)
@@ -562,8 +564,17 @@ const currentWorkspace = computed(() => {
 // 当前上下文是否缺少工作区文件夹（此时聊天框切换为“选择文件夹”）
 const folderPath = computed(() => currentWorkspace.value?.path || pendingPath.value || '')
 const needsFolder = computed(() => !folderPath.value)
-// 仅“已选未绑定”时可更换文件夹；绑定后工作区随会话固定、不可再改
-const folderChangeable = computed(() => !currentWorkspace.value && !!pendingPath.value)
+// 是否允许更换文件夹：
+//   · 已选未绑定（草稿态）：直接换掉待绑定的路径；
+//   · 已有绑定会话：允许更换（后端 POST /sessions/{id}/workspace 支持改绑）。
+//     此前这里只放开草稿态，导致「选错文件夹就只能重建会话重聊」——而选错目录是常事；
+//   · 临时会话例外：它的路径由后端生成，换文件夹的语义应走「转正」（Composer 里的独立入口），
+//     否则用户会把临时会话直接指到项目目录，看起来像转正但产物并没搬过去。
+const folderChangeable = computed(() => {
+  if (!folderPath.value) return false
+  if (currentSession.value?.temp) return false
+  return true
+})
 
 // ---------- 文件编辑器页路由：/editor（新标签页打开，?root= 带入工作区目录） ----------
 // 它是真正独立的一页：有自己的 monaco 实例与编辑态，不该被对话页的框架与状态机包住，
@@ -628,16 +639,40 @@ async function openTeam(uuid) {
 }
 
 /**
- * 退出群聊回到对话区（默认回到最近一条会话，没有会话则回到新建草稿）。
+ * 退出群聊回到对话区。
  *
- * <p>退出后地址栏由 openSession / resetToEmpty 负责改成 /session/{uuid} 或 /，
- * 所以用户按后退键能正常回到刚才那个群，而不是被卡在 /team/{uuid} 上。
+ * <p>回到「进入群聊前停留的那个会话」，而不是列表里最新的一条：
+ * 进群时会刻意保留 sessionId（见 openTeam），就是为了退出时能原地返回。
+ * 若退回「最新会话」，用户从会话 A 进群再退出会莫名落到另一个会话上，
+ * 原本的对话上下文当场丢失，只能自己在侧栏里重新找回来。
+ *
+ * <p>原会话已不可用（被删 / 后端查不到）时才退回最新会话，再不行回到新建草稿。
+ * 退出后地址栏由 openSession / resetToEmpty 改成 /session/{uuid} 或 /，
+ * 所以用户按后退键仍能回到刚才那个群。
  */
-function closeTeam() {
+async function closeTeam() {
   if (!activeTeamUuid.value) return
   activeTeamUuid.value = ''
+  const back = sessionId.value
+  if (back != null) {
+    const local = sessions.value.find((s) => s.id === back)
+    if (local) {
+      await openSession(local)
+      return
+    }
+    // 角色会话不在主列表里：按 id 取一次，取不到再走兜底
+    try {
+      const fetched = await api.getSession(back)
+      if (fetched) {
+        await openSession(fetched)
+        return
+      }
+    } catch (e) {
+      console.warn('closeTeam: 恢复原会话失败，回退到最新会话:', e)
+    }
+  }
   const latest = sessions.value[0]
-  if (latest) openSession(latest)
+  if (latest) await openSession(latest)
   else resetToEmpty()
 }
 
@@ -1240,6 +1275,61 @@ async function refreshSessions() {
   }
 }
 
+// ---------- 会话运行状态兜底轮询 ----------
+//
+// 侧栏的「正在生成」小绿点读的是后端下发的 running 字段，而切换会话本身不会中断后台生成：
+// 用户切走后，本端既没有那条 SSE 也没有轮询，绿点就会一直停在切走那一刻。
+// 这里与项目群的兜底轮询同一套思路——只要还有会话在跑就定时重拉列表，全停下自动收手；
+// 代价是一次轻量 GET，换来「哪个会话还在干活」始终准确。
+const SESSION_POLL_MS = 4000
+let sessionPollTimer = null
+
+/** 是否还有任意一个会话在后台生成（决定兜底轮询要不要继续跑）。 */
+function anySessionRunning() {
+  return sessions.value.some((s) => !!s.running)
+}
+
+function stopSessionPoll() {
+  if (sessionPollTimer) {
+    clearInterval(sessionPollTimer)
+    sessionPollTimer = null
+  }
+}
+
+function startSessionPoll() {
+  if (sessionPollTimer) return
+  sessionPollTimer = setInterval(async () => {
+    if (document.hidden) return // 后台标签页不轮询，回来时由 visibilitychange 补一次
+    await refreshSessions()
+    if (!anySessionRunning()) stopSessionPoll() // 全部跑完：自行收手
+  }, SESSION_POLL_MS)
+}
+
+/**
+ * 有会话开始生成就启动轮询，全部停下就停止。
+ *
+ * <p>本端自己发消息时要立刻置位（见 markSessionRunning），否则要等一次后端往返
+ * 才会亮起绿点；本端结束后同样立刻清除，不必等下一次轮询。
+ */
+watch(anySessionRunning, (running) => {
+  if (running) startSessionPoll()
+  else stopSessionPoll()
+})
+
+/**
+ * 本地即时更新某个会话的「正在生成」标记。
+ *
+ * <p>只改内存里的列表项：真正的权威状态在后端，下一次 refreshSessions 会覆盖它。
+ * 这样做是为了让绿点在点击发送的瞬间就亮起/熄灭，而不是等 4 秒轮询。
+ */
+function markSessionRunning(id, running) {
+  if (id == null) return
+  const target = sessions.value.find((s) => s.id === id)
+  if (target) target.running = !!running
+  const opened = openedSession.value
+  if (opened && opened.id === id) opened.running = !!running
+}
+
 /**
  * 按后端同样的规则生成标题（首行、最多 20 字）：用于发送瞬间即时更新侧栏标题，
  * 不必等这一轮回复结束（后端在收到消息时就已完成命名，见 SessionService#onMessage）。
@@ -1354,7 +1444,9 @@ watch(anyTeamRunning, (running) => {
  * 但用户切回来的第一眼必须是新数据，不能让他盯着离开时的旧进度猜。
  */
 function onVisibilityChange() {
-  if (!document.hidden && anyTeamRunning()) refreshTeams()
+  if (document.hidden) return
+  if (anyTeamRunning()) refreshTeams()
+  if (anySessionRunning()) refreshSessions()
 }
 
 // ---------- 全局群事件流：侧栏进度不再依赖「用户正看着哪个群」 ----------
@@ -1766,10 +1858,67 @@ function onOpenPicker() {
   pickerOpen.value = true
 }
 
-/** 文件夹选择完成：仅暂存路径，待发首条消息时随会话创建/绑定。 */
-function onFolderPick(path) {
-  pendingPath.value = path
+/**
+ * 文件夹选择完成。
+ *
+ * <p>三种用途共用一个选择器：
+ * <ul>
+ *   <li>临时会话转正（promoteTarget 非空）：拿到路径立刻执行，用户点「转为项目」时
+ *       已经在心里选好了目标，多一步确认反而啰嗦；
+ *   <li>已有绑定会话「更换文件夹」：立刻改绑并提示，不必等用户发下一条消息才发现生效；
+ *   <li>新会话草稿：仅暂存路径，等首条消息时随会话创建一起绑。
+ * </ul>
+ */
+async function onFolderPick(path) {
   pickerOpen.value = false
+  const promoteId = promoteTarget.value
+  if (promoteId != null) {
+    promoteTarget.value = null
+    await runPromote(promoteId, path)
+    return
+  }
+  // 已有绑定会话：换目录要立刻生效，否则界面显示新路径、实际还在写老目录
+  const sid = sessionId.value
+  const current = currentWorkspace.value?.path || ''
+  if (sid != null && current && path && path !== current) {
+    try {
+      const updated = await api.bindSessionWorkspace(sid, path)
+      if (updated) openedSession.value = updated
+      pendingPath.value = ''
+      await Promise.all([refreshSessions(), refreshWorkspaces()])
+      showMessage('已更换工作区文件夹')
+    } catch (e) {
+      console.warn('bindSessionWorkspace failed:', e)
+      showMessage(`更换文件夹失败：${e.message}`, 'error')
+    }
+    return
+  }
+  pendingPath.value = path
+}
+
+/**
+ * 执行临时会话转正。
+ *
+ * <p>失败时保留会话原样并如实说明原因（目录不可访问、复制失败等）：
+ * 这是「把东西搬到别的地方」，失败绝不能留下半截状态或悄悄改绑。
+ */
+async function runPromote(id, path) {
+  if (!id || !path) return
+  try {
+    const res = await api.promoteSession(id, path)
+    if (res?.session) await openSession(res.session)
+    await Promise.all([refreshSessions(), refreshWorkspaces()])
+    const copied = res?.copied ?? 0
+    const skipped = res?.skipped ?? 0
+    if (skipped > 0) {
+      showMessage(`已转为项目会话，复制 ${copied} 个文件（${skipped} 个同名文件已跳过，未覆盖）`)
+    } else {
+      showMessage(`已转为项目会话，复制 ${copied} 个文件到 ${res?.targetPath || path}`)
+    }
+  } catch (e) {
+    console.warn('promoteSession failed:', e)
+    showMessage(`转为项目会话失败：${e.message}`, 'error')
+  }
 }
 
 /** 删除单个会话；若删除的是当前会话则回到空会话。 */
@@ -1903,6 +2052,19 @@ async function onHandoff() {
   showMessage(`已把「${source?.title || '新会话'}」的对话正文导入新会话，可继续聊`)
 }
 
+/**
+ * 临时会话转正：选一个项目文件夹，把产物复制过去并改绑到该文件夹。
+ *
+ * <p>只做「搬」这件事：原临时目录完全不动，用户可以对照着看，确认无误后再自己删掉那个临时会话
+ * （删除时按既有规则清理临时目录）。跳过同名文件而不是覆盖——目标目录里可能正是用户自己的代码。
+ */
+async function onPromoteTemp() {
+  const sid = sessionId.value
+  if (!sid) return
+  promoteTarget.value = sid
+  pickerOpen.value = true
+}
+
 /** 批量删除会话；若包含当前会话则回到空会话。 */
 async function onDeleteSessions(ids) {
   closeNav()
@@ -1931,7 +2093,10 @@ async function onDeleteSessions(ids) {
  */
 async function ensureSession() {
   if (sessionId.value) {
-    if (!currentWorkspace.value && pendingPath.value) {
+    // pendingPath 与当前绑定路径不同，说明用户「换了文件夹」：改绑。
+    // 仅判断「没有工作区」会把换目录这件事悄悄吞掉——用户以为换了，实际仍旧写在老目录里。
+    const current = currentWorkspace.value?.path || ''
+    if (pendingPath.value && pendingPath.value !== current) {
       await api.bindSessionWorkspace(sessionId.value, pendingPath.value)
       pendingPath.value = ''
       await Promise.all([refreshSessions(), refreshWorkspaces()])
@@ -1999,6 +2164,8 @@ async function onSend(text) {
   // 侧栏标题即时更新：未命名会话先按首条消息在本地命名（与后端同一规则），
   // 首个 SSE 事件到达后再拉一次服务端标题与活跃时间，不必等这一轮回复结束
   applyLocalTitle(id, text)
+  // 侧栏绿点立刻亮起：后端其实已经开跑，但本端不该等下一次轮询才显示「在生成」
+  markSessionRunning(id, true)
 
   // 创建助手占位消息，随 SSE 事件增量更新
   const assistant = reactive({
@@ -2363,6 +2530,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onGlobalKeydown)
   document.removeEventListener('visibilitychange', onVisibilityChange)
   stopTeamPoll() // 群进度兜底轮询：组件销毁后不该继续打后端
+  stopSessionPoll() // 会话运行状态兜底轮询：同上
   disconnectAllTeamEvents() // 全局群事件流
   clearContextRefresh()
 
@@ -2439,6 +2607,7 @@ onBeforeUnmount(() => {
         :sheet="sheet"
         :session-server-id="currentSession?.serverId || null"
         :session-server-name="currentSession?.serverName || ''"
+        :session-temp="currentSession?.temp || false"
         @update:sheet="sheet = $event"
         @open-editor="openEditor"
         @open-settings="settingsOpen = true"
@@ -2534,6 +2703,7 @@ onBeforeUnmount(() => {
         :needs-folder="needsFolder"
         :folder-path="folderPath"
         :folder-changeable="folderChangeable"
+        :session-temp="currentSession?.temp || false"
         :is-mobile="isMobile"
         :sheet="sheet"
         @update:sheet="sheet = $event"
@@ -2543,6 +2713,7 @@ onBeforeUnmount(() => {
         @pick-folder="onOpenPicker"
         @handoff="onHandoff"
         @compress="onCompress"
+        @promote="onPromoteTemp"
       />
     </main>
     <DirectoryPicker v-model="pickerOpen" @select="onFolderPick" />

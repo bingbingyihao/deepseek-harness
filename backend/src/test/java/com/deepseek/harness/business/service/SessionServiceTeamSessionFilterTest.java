@@ -56,9 +56,9 @@ class SessionServiceTeamSessionFilterTest {
         teamMemberMapper = mock(TeamMemberMapper.class);
         MessageMapper messageMapper = mock(MessageMapper.class);
         workspaceMapper = mock(WorkspaceMapper.class);
-        WorkspaceService workspaceService = new WorkspaceService(workspaceMapper, teamMemberMapper);
-        RemoteServerService remoteServerService = mock(RemoteServerService.class);
         TempSessionService tempSessionService = mock(TempSessionService.class);
+        WorkspaceService workspaceService = new WorkspaceService(workspaceMapper, teamMemberMapper, tempSessionService);
+        RemoteServerService remoteServerService = mock(RemoteServerService.class);
         ObjectProvider<ChatStreamService> chatStreamProvider = mock(ObjectProvider.class);
 
         service = new SessionService(

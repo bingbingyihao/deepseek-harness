@@ -5,6 +5,9 @@ import com.deepseek.harness.common.BizException;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.Comparator;
 import java.util.stream.Stream;
 import lombok.RequiredArgsConstructor;
@@ -39,6 +42,16 @@ public class TempSessionService {
 
     /** 数据目录未配置时的兜底根目录（与 CryptoService 的密钥文件位置保持一致）。 */
     private static final String DEFAULT_DATA_DIR = ".deepseek-harness";
+
+    /** 临时工作区的展示名前缀（后接创建时间）。 */
+    private static final String DEFAULT_READABLE_NAME = "临时会话";
+
+    /** 可读名里的时间格式：只到分钟，够区分同一天的多次尝试。 */
+    private static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern("MM-dd HH:mm");
+
+    /** 会话 uuid 的形态：工作区名若是它，说明是早期版本按目录名自动命名的临时工作区。 */
+    private static final java.util.regex.Pattern UUID_LIKE = java.util.regex.Pattern.compile(
+            "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
 
     private final HarnessProperties props;
 
@@ -147,6 +160,44 @@ public class TempSessionService {
         } catch (Exception e) {
             return false;
         }
+    }
+
+    /**
+     * 临时会话工作区的可读名称（非临时路径返回 null）。
+     *
+     * <p>为什么需要它：临时目录名必须是会话 uuid（删除时的安全判据只认 UUID 目录名），
+     * 而工作区名默认取目录名——侧栏就会出现一串 {@code 9f3c8a1e-4b2d-…} 这样的分组头，
+     * 用户完全看不出那是什么，也分不清哪个是「刚才随手试的」。
+     *
+     * <p>时间取目录的最后修改时间（目录刚建时即创建时间）：不额外查库，也不会因为
+     * 会话改名而漂移。取不到时间时退回固定文案，<b>绝不返回 uuid</b>。
+     */
+    public String readableName(String path) {
+        if (!isTempPath(path)) {
+            return null;
+        }
+        String stamp = null;
+        try {
+            Path dir = Path.of(path.trim()).toAbsolutePath().normalize();
+            if (Files.exists(dir)) {
+                LocalDateTime time =
+                        LocalDateTime.ofInstant(Files.getLastModifiedTime(dir).toInstant(), ZoneId.systemDefault());
+                stamp = time.format(TIME_FORMAT);
+            }
+        } catch (Exception e) {
+            log.debug("读取临时目录 {} 的时间失败: {}", path, e.getMessage());
+        }
+        return stamp == null ? DEFAULT_READABLE_NAME : DEFAULT_READABLE_NAME + " · " + stamp;
+    }
+
+    /**
+     * 工作区名是否只是一个 uuid。
+     *
+     * <p>用于把早期版本留下的临时工作区（名就是会话 uuid）在展示时改写成可读名：
+     * 那些数据已经落库，不重命名就只能对着 uuid 看。
+     */
+    public boolean nameLooksLikeUuid(String name) {
+        return StringUtils.hasText(name) && UUID_LIKE.matcher(name.trim()).matches();
     }
 
     /** 校验会话 uuid：只接受 UUID 形态，避免任何形式的路径拼接注入。 */

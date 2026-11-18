@@ -64,7 +64,9 @@ export const api = {
   // 为已存在但尚未绑定工作区的会话绑定文件夹
   bindSessionWorkspace: (id, path) =>
     request(`/sessions/${id}/workspace`, { method: 'POST', body: JSON.stringify({ path }) }),
-  // 删除会话及其全部消息（此前本行被误删，导致侧栏删除会话整体失效）
+  // 临时会话转正：把临时目录产物复制到指定项目文件夹并改绑（原临时目录保持不动）
+  promoteSession: (id, path) =>
+    request(`/sessions/${id}/promote`, { method: 'POST', body: JSON.stringify({ path }) }),
   deleteSession: (id) => request(`/sessions/${id}`, { method: 'DELETE' }),
   // 绑定/解绑会话的远程服务器（serverId 传 null 表示解绑；服务器身份由用户指定，模型无法更改）
   bindSessionServer: (id, serverId) =>
@@ -219,8 +221,9 @@ export const api = {
   // 全群共享的工作目录（前端「看看他们的工作目录」入口）
   getTeamFiles: (id) => request(`/teams/${id}/files`),
   archiveTeam: (id) => request(`/teams/${id}/archive`, { method: 'POST' }),
-  unarchiveTeam: (id) => request(`/teams/${id}/unarchive`, { method: 'POST' }),
-  // 导出群记录（zip）：直接给出下载地址，由浏览器接管下载
+  exportTeamUrl: (id) => `${BASE}/teams/${id}/export`,
+  // 单个群产物的下载地址（浏览器直链下载，走 GET 而不是 fetch）
+  artifactDownloadUrl: (id, artifactId) => `${BASE}/teams/${id}/artifacts/${artifactId}/download`,
   exportTeamUrl: (id) => `${BASE}/teams/${id}/export`,
 
   // ---- 设置-模型提供商 ----
@@ -328,6 +331,9 @@ async function readEventStream(res, handlers) {
     } catch {
       return
     }
+    // heartbeat 只是保活（让 nginx/网关不把长连接当空闲回收），没有业务含义：
+    // 统一在这里吞掉，调用方不必每条流都写一个空 handler。
+    if (event === 'heartbeat') return
     handlers[event]?.(data)
   }
 

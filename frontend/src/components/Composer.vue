@@ -31,6 +31,8 @@ const props = defineProps({
   isMobile: { type: Boolean, default: false },
   // 移动端当前打开的底部抽屉（''/'actions'/'status'/'composer'）：由父组件持有，保证互斥
   sheet: { type: String, default: '' },
+  // 是否为临时会话：临时会话的产物可弃，因此多一个「转正」入口（搬到项目文件夹并改绑）
+  sessionTemp: { type: Boolean, default: false },
 })
 const emit = defineEmits([
   'send',
@@ -39,6 +41,7 @@ const emit = defineEmits([
   'pick-folder',
   'handoff',
   'compress',
+  'promote',
   'update:sheet',
 ])
 
@@ -458,7 +461,22 @@ function formatSize(bytes) {
       <!-- 当前工作区路径（绑定后只读；已选未绑定可更换） -->
       <div v-if="folderPath" class="folder-chip">
         <AppIcon name="folder" :size="13" class="folder-chip-icon" />
+        <!-- 临时会话标记：先让用户知道「这里的东西是可弃的」，再让他决定要不要转正 -->
+        <span
+          v-if="sessionTemp"
+          class="folder-chip-temp"
+          title="临时工作区：产物在临时目录中，删除会话时一并清理"
+          >临时</span
+        >
         <span class="folder-chip-path" :title="folderPath">{{ folderPath }}</span>
+        <button
+          v-if="sessionTemp"
+          class="folder-chip-change"
+          title="把这个临时会话的产物搬到项目文件夹，并继续作为项目会话使用"
+          @click="emit('promote')"
+        >
+          转为项目
+        </button>
         <button
           v-if="folderChangeable"
           class="folder-chip-change"
@@ -607,9 +625,6 @@ function formatSize(bytes) {
                   </div>
                 </transition>
               </div>
-              <button class="composer-icon-btn" title="语音输入">
-                <AppIcon name="mic" :size="16" />
-              </button>
             </div>
 
             <!-- 上下文占用条 -->
@@ -700,13 +715,6 @@ function formatSize(bytes) {
           <AppIcon name="folder-open" :size="17" />
           <span class="sheet-item-label">上传整个目录</span>
         </button>
-
-        <button class="sheet-item" @click="closeSheetThen(() => showMessage('语音输入即将支持'))">
-          <AppIcon name="mic" :size="17" />
-          <span class="sheet-item-label">语音输入</span>
-          <span class="sheet-item-note">即将支持</span>
-        </button>
-
         <!-- 上下文占用与压缩：触屏看不到占用条的 tooltip，因此把口径说明直接写在这里 -->
         <div class="sheet-section">
           <div class="sheet-section-head">

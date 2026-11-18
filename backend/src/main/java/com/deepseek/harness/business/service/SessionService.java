@@ -10,6 +10,8 @@ import com.deepseek.harness.business.pojo.entity.ChatSession;
 import com.deepseek.harness.business.pojo.entity.Workspace;
 import com.deepseek.harness.business.pojo.vo.SessionVO;
 import com.deepseek.harness.common.BizException;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.LocalDateTime;
@@ -162,6 +164,127 @@ public class SessionService {
             cleanupWorkspaceIfOrphan(oldWorkspaceId);
         }
         return toVO(session);
+    }
+
+    /**
+     * 临时会话「转正」：把临时目录里的产物复制到用户指定的项目文件夹，并改绑到该文件夹。
+     *
+     * <p>解决的是这一条实际路径：用户开临时会话随手问了句，结果里面做出了有用的东西，
+     * 而临时目录删会话就没了、也不能当项目继续用——此前只能自己手动拷文件。
+     *
+     * <p><b>为什么是复制而不是移动</b>：复制失败可以重来，移动失败会留下半截目录；
+     * 而且用户可能想「先转正看看，不行再回临时会话」。原临时目录保持原样，
+     * 用户确认无误后再自己删掉那个临时会话即可（删除时按既有规则清理临时目录）。
+     *
+     * <p>同名文件的处理是<b>不覆盖</b>：目标目录里已有的文件可能正是用户自己的代码，
+     * 转正只是把「临时产出」搬进来，没有理由去覆盖用户已有内容。跳过哪些会在返回里说明。
+     *
+     * @param id 会话 id
+     * @param path 目标项目文件夹（必须已存在）
+     */
+    public PromoteResult promoteTempSession(Long id, String path) {
+        ChatSession session = require(id);
+        Long oldWorkspaceId = session.getWorkspaceId();
+        String oldPath = workspacePathOf(oldWorkspaceId);
+        if (!tempSessionService.isTempPath(oldPath)) {
+            throw new BizException(400, "只有临时会话可以转正；当前会话已经是项目会话");
+        }
+        if (path == null || path.isBlank()) {
+            throw new BizException(400, "请选择要转正到的项目文件夹");
+        }
+        Path target;
+        try {
+            target = Path.of(path.trim()).toAbsolutePath().normalize();
+        } catch (Exception e) {
+            throw new BizException(400, "无效的路径: " + path);
+        }
+        if (!Files.isDirectory(target)) {
+            throw new BizException(400, "目录不存在或不可访问: " + target);
+        }
+        Path source = Path.of(oldPath);
+        if (target.equals(source)) {
+            throw new BizException(400, "目标文件夹不能就是临时目录本身");
+        }
+
+        CopyOutcome outcome;
+        try {
+            outcome = copyTree(source, target);
+        } catch (IOException e) {
+            throw new BizException(500, "复制产物失败: " + e.getMessage());
+        }
+
+        Long newWorkspaceId = resolveWorkspaceId(target.toString());
+        session.setWorkspaceId(newWorkspaceId);
+        session.setUpdatedAt(LocalDateTime.now());
+        sessionMapper.updateById(session);
+        if (oldWorkspaceId != null && !oldWorkspaceId.equals(newWorkspaceId)) {
+            cleanupWorkspaceIfOrphan(oldWorkspaceId);
+        }
+        log.info("临时会话 {} 已转正到 {}：复制 {} 个文件，跳过 {} 个同名文件", id, target, outcome.copied(), outcome.skipped());
+        return new PromoteResult(toVO(session), outcome.copied(), outcome.skipped(), target.toString());
+    }
+
+    /** 转正结果：新会话视图 + 复制/跳过的文件数（供前端如实说明搬了什么）。 */
+    public record PromoteResult(SessionVO session, int copied, int skipped, String targetPath) {}
+
+    /** 一次递归复制的计数（局部返回，不使用共享可变状态：同一时刻可能有多个转正在跑）。 */
+    private record CopyOutcome(int copied, int skipped) {}
+
+    /**
+     * 递归复制目录内容（不含顶层目录本身），跳过同名文件与噪音目录。
+     *
+     * <p>不做覆盖：目标目录里已有的文件可能正是用户自己的代码，
+     * 转正只是把「临时产出」搬进来，没有理由去覆盖用户已有内容。
+     */
+    private CopyOutcome copyTree(Path source, Path target) throws IOException {
+        if (!Files.isDirectory(source)) {
+            return new CopyOutcome(0, 0);
+        }
+        int copied = 0;
+        int skipped = 0;
+        try (java.util.stream.Stream<Path> walk = Files.walk(source)) {
+            for (Path file : walk.toList()) {
+                if (file.equals(source)) {
+                    continue;
+                }
+                Path rel = source.relativize(file);
+                if (isCopyNoise(rel)) {
+                    continue;
+                }
+                Path dest = target.resolve(rel);
+                if (Files.isDirectory(file)) {
+                    Files.createDirectories(dest);
+                    continue;
+                }
+                if (Files.exists(dest)) {
+                    skipped++;
+                    continue;
+                }
+                Path parent = dest.getParent();
+                if (parent != null) {
+                    Files.createDirectories(parent);
+                }
+                Files.copy(file, dest, java.nio.file.StandardCopyOption.COPY_ATTRIBUTES);
+                copied++;
+            }
+        }
+        return new CopyOutcome(copied, skipped);
+    }
+
+    /** 转正时是否跳过该条目（版本库、依赖与构建产物等噪音不搬）。 */
+    private boolean isCopyNoise(Path rel) {
+        for (Path part : rel) {
+            String name = part.toString();
+            if ("node_modules".equals(name)
+                    || "target".equals(name)
+                    || "dist".equals(name)
+                    || "build".equals(name)
+                    || "__pycache__".equals(name)
+                    || ".git".equals(name)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -464,7 +587,27 @@ public class SessionService {
                 serverId,
                 serverName,
                 relativeTime(session.getUpdatedAt()),
-                session.getUpdatedAt());
+                session.getUpdatedAt(),
+                isRunning(session.getId()),
+                tempSessionService.isTempPath(workspacePath));
+    }
+
+    /**
+     * 会话是否正在后台生成。
+     *
+     * <p>取不到 ChatStreamService（启动早期或循环依赖尚未解析）时一律按「没在跑」处理：
+     * 这只是侧栏的一个状态点，不该因为它让整个会话列表接口失败。
+     */
+    private boolean isRunning(Long sessionId) {
+        if (sessionId == null) {
+            return false;
+        }
+        try {
+            ChatStreamService chatStreamService = chatStreamProvider.getIfAvailable();
+            return chatStreamService != null && chatStreamService.isRunning(sessionId);
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     /** 相对时间展示文本（刚刚 / N 分钟前 / N 小时前 / N 天前 / 上周）。 */

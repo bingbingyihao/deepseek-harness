@@ -44,6 +44,27 @@ public class SessionVO {
 
     private LocalDateTime updatedAt;
 
+    /**
+     * 该会话此刻是否有后台生成任务在跑。
+     *
+     * <p>侧栏靠它在会话项上点一个呼吸小圆点：切换会话不会中断后端生成，
+     * 若列表里不体现，用户切走之后完全不知道哪个会话还在干活，只能逐个点回去看。
+     * 数据来自内存中的运行表，不额外查库。
+     */
+    private boolean running;
+
+    /**
+     * 是否为临时会话（工作区落在临时父目录内）。
+     *
+     * <p>前端据此在侧栏与顶栏打「临时」标记：临时会话的工作区名是自动生成的可读名，
+     * 用户需要能一眼分辨「这是我随便试的」还是「这是我真正的项目」——两者的产物去留完全不同
+     * （删临时会话会连目录一起清掉）。
+     *
+     * <p>判据取自路径（{@code TempSessionService#isTempPath}）而不是新增一个标记列：
+     * 与删除时的清理判据保持同一把尺子，避免「显示是临时、删除却不清理」这类错位。
+     */
+    private boolean temp;
+
     /** 兼容既有构造（无工作区路径、无服务器绑定）。 */
     public SessionVO(
             Long id,
@@ -53,6 +74,6 @@ public class SessionVO {
             Long workspaceId,
             String time,
             LocalDateTime updatedAt) {
-        this(id, uuid, title, permission, workspaceId, null, null, null, time, updatedAt);
+        this(id, uuid, title, permission, workspaceId, null, null, null, time, updatedAt, false, false);
     }
 }

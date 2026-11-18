@@ -46,6 +46,46 @@ const emit = defineEmits([
 const keyword = ref('')
 // 批量删除选择模式
 const selectionMode = ref(false)
+
+// ---------- 会话置顶 ----------
+//
+// 为什么存本地而不是落库：置顶是「我这台机器上想先看到哪几个会话」的个人视图偏好，
+// 与后端数据模型无关；而给 chat_session 加一列会让没有执行迁移语句的旧库直接报错，
+// 影响面远大于收益（会话列表是首屏，读失败整页不可用）。
+const PIN_KEY = 'dsw-pinned-sessions'
+const pinnedIds = ref(loadPinned())
+
+function loadPinned() {
+  try {
+    const raw = localStorage.getItem(PIN_KEY)
+    const list = raw ? JSON.parse(raw) : []
+    return Array.isArray(list) ? list.map(Number).filter((x) => Number.isFinite(x)) : []
+  } catch {
+    return []
+  }
+}
+
+function savePinned() {
+  try {
+    localStorage.setItem(PIN_KEY, JSON.stringify(pinnedIds.value))
+  } catch {
+    /* 存储不可用（隐私模式）时只在本次会话内生效 */
+  }
+}
+
+function isPinned(id) {
+  return pinnedIds.value.includes(Number(id))
+}
+
+/** 切换置顶：仅在本地生效，不改后端。 */
+function togglePin(s) {
+  const id = Number(s?.id)
+  if (!Number.isFinite(id)) return
+  pinnedIds.value = isPinned(id)
+    ? pinnedIds.value.filter((x) => x !== id)
+    : [...pinnedIds.value, id]
+  savePinned()
+}
 const selectedIds = ref([])
 // 各工作区分组的**展开**状态（key = 工作区 id 或 'orphan'）
 //
@@ -128,6 +168,13 @@ const groups = computed(() => {
       orphans.push(s)
     }
   }
+  // 置顶的排到所属分组最前面：分组内顺序本就按最近活跃倒序，
+  // 但「我常看的那几个」不该被新会话一直挤下去
+  const pinSort = (items) => {
+    const pinned = items.filter((s) => isPinned(s.id))
+    if (!pinned.length) return items
+    return [...pinned, ...items.filter((s) => !isPinned(s.id))]
+  }
   const out = []
   for (const w of props.workspaces) {
     const items = byWs.get(w.id) || []
@@ -135,9 +182,9 @@ const groups = computed(() => {
     // 项目群每个角色都有一个沙箱工作区，若照常渲染，每建一个群就会多出十几个同名空分组头，
     // 与「项目群」栏目里的角色会话重复。真正的会话列表只该出现「有东西可点」的分组。
     if (!items.length) continue
-    out.push({ key: w.id, ws: w, items })
+    out.push({ key: w.id, ws: w, items: pinSort(items) })
   }
-  if (orphans.length) out.push({ key: 'orphan', ws: null, items: orphans })
+  if (orphans.length) out.push({ key: 'orphan', ws: null, items: pinSort(orphans) })
   return out
 })
 
@@ -423,6 +470,26 @@ async function onDeleteTeam(team) {
       </div>
     </div>
 
+    <!-- 搜索：按会话标题 / 项目群名 / 角色名过滤（过滤规则见 groups 与 teamViews） -->
+    <div class="sidebar-search">
+      <AppIcon name="search" :size="14" />
+      <input
+        v-model="keyword"
+        type="text"
+        placeholder="搜索会话、项目群"
+        aria-label="搜索会话、项目群"
+        @keydown.esc.prevent="keyword = ''"
+      />
+      <button
+        v-if="keyword"
+        type="button"
+        class="search-clear"
+        title="清空搜索"
+        @click="keyword = ''"
+      >
+        <AppIcon name="x" :size="12" />
+      </button>
+    </div>
     <!-- 项目群（团队协作）：与会话并列但默认收起——它是另一条工作线，
          一进页面就铺开会把会话列表挤到下面去；点分组头展开，展开状态在本次会话内保持 -->
     <div v-if="teams.length" class="team-group">
@@ -516,8 +583,19 @@ async function onDeleteTeam(team) {
           <div class="nav-group-title" :title="g.ws?.path || ''">
             <button type="button" class="nav-group-toggle" @click="toggleGroup(g.key)">
               <AppIcon :name="isCollapsed(g.key) ? 'chevron-right' : 'chevron-down'" :size="14" />
-              <AppIcon name="folder" :size="14" class="ws-header-icon" />
+              <AppIcon
+                name="folder"
+                :size="14"
+                class="ws-header-icon"
+                :class="{ temp: g.ws?.temp }"
+              />
               <span class="nav-group-label">{{ g.ws ? g.ws.name : '未关联工作区' }}</span>
+              <span
+                v-if="g.ws?.temp"
+                class="ws-temp-tag"
+                title="临时工作区：产物在临时目录中，删除会话时一并清理"
+                >临时</span
+              >
               <span class="nav-group-count">{{ g.items.length }}</span>
             </button>
             <button
@@ -569,7 +647,30 @@ async function onDeleteTeam(team) {
                 </span>
                 <AppIcon v-else name="message" :size="15" class="nav-item-icon" />
                 <span class="nav-item-label">{{ s.title || '新会话' }}</span>
+                <!-- 临时会话标记：产物在临时目录里，删会话会连目录一起清，需要能一眼分辨 -->
+                <span
+                  v-if="!selectionMode && s.temp"
+                  class="nav-item-temp"
+                  title="临时会话：产物在临时目录中，删除会话时一并清理"
+                  >临时</span
+                >
+                <!-- 正在后台生成：切走不会中断任务，但必须能看见「还有谁在跑」 -->
+                <span
+                  v-if="!selectionMode && s.running"
+                  class="nav-item-running"
+                  title="正在生成"
+                ></span>
                 <span v-if="!selectionMode" class="nav-item-time">{{ s.time }}</span>
+                <!-- 置顶：常看的会话钉在分组最上面（本地偏好，不影响其他人/其它机器） -->
+                <span
+                  v-if="!selectionMode"
+                  class="nav-item-pin"
+                  :class="{ pinned: isPinned(s.id) }"
+                  :title="isPinned(s.id) ? '取消置顶' : '置顶这个会话'"
+                  @click.stop="togglePin(s)"
+                >
+                  <AppIcon name="pin" :size="13" />
+                </span>
                 <span
                   v-if="!selectionMode"
                   class="nav-item-rename"
@@ -712,6 +813,28 @@ async function onDeleteTeam(team) {
 
 .sidebar-search input::placeholder {
   color: var(--dsw-text-3);
+}
+/* 清空按钮：只在有关键词时出现，点击后恢复完整列表 */
+.search-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  border: none;
+  border-radius: 4px;
+  background: none;
+  color: var(--dsw-text-3);
+  cursor: pointer;
+  transition:
+    background 0.13s,
+    color 0.13s;
+}
+
+.search-clear:hover {
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-1);
 }
 
 /* 导航 */
@@ -1064,6 +1187,21 @@ button.team-item-caret:hover {
   flex-shrink: 0;
 }
 
+/* 临时工作区：图标与标签都用中性色，与真实项目文件夹的琥珀色区分开 */
+.ws-header-icon.temp {
+  color: var(--dsw-text-3);
+}
+
+.ws-temp-tag {
+  flex-shrink: 0;
+  padding: 0 4px;
+  border-radius: var(--dsw-radius-pill);
+  background: var(--dsw-bg-surface-2);
+  font-size: 9.5px;
+  line-height: 14px;
+  color: var(--dsw-text-3);
+}
+
 .nav-group-label {
   flex: 1;
   min-width: 0;
@@ -1152,6 +1290,69 @@ button.team-item-caret:hover {
   font-size: 11px;
   color: var(--dsw-text-3);
   flex-shrink: 0;
+}
+
+/* 置顶按钮：已置顶的常显（便于看出「为什么它在上面」），未置顶的 hover 才出现 */
+.nav-item-pin {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  color: var(--dsw-text-3);
+  opacity: 0;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition:
+    opacity 0.13s,
+    color 0.13s,
+    background 0.13s;
+}
+
+.nav-item:hover .nav-item-pin {
+  opacity: 1;
+}
+
+.nav-item-pin.pinned {
+  opacity: 1;
+  color: var(--dsw-accent-hover);
+}
+
+.nav-item-pin:hover {
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-accent-hover);
+}
+
+/* 临时会话小标签：与会话标题抢宽度，因此只有两字、且不换行 */
+.nav-item-temp {
+  flex-shrink: 0;
+  padding: 0 4px;
+  border-radius: var(--dsw-radius-pill);
+  background: var(--dsw-bg-surface-2);
+  font-size: 9.5px;
+  line-height: 14px;
+  color: var(--dsw-text-3);
+}
+
+/* 正在生成：与会话项的选中态、群的运行点用同一套视觉语言（绿色呼吸点） */
+.nav-item-running {
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--dsw-green);
+  animation: nav-item-pulse 1.3s infinite;
+}
+
+@keyframes nav-item-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.3;
+  }
 }
 
 /* 单选删除按钮：悬浮显示 */

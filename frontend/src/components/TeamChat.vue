@@ -57,10 +57,58 @@ const inputEl = ref(null)
 const autoFollow = ref(true)
 const showJump = ref(false)
 
+// 可选模型清单：让用户按活儿的轻重给不同成员配不同模型（后端 updateTeamMember 支持 model 字段）
+const modelOptions = ref([])
+
+// 事件流与定时器句柄：SSE 断开重连、调度结束后的防抖重拉
 let eventsAbort = null
 let reloadTimer = null
 let reconnectTimer = null
 let disposed = false
+
+// ---------- 群名就地重命名 ----------
+const renaming = ref(false)
+const renameText = ref('')
+const renameEl = ref(null)
+
+/** 进入重命名态：预填当前群名并聚焦全选。 */
+async function startRename() {
+  if (!team.value || isArchived.value) return
+  renaming.value = true
+  renameText.value = team.value.title || ''
+  await nextTick()
+  renameEl.value?.focus()
+  renameEl.value?.select()
+}
+
+function cancelRename() {
+  renaming.value = false
+  renameText.value = ''
+}
+
+/**
+ * 提交群名：空内容或未改动视为取消。
+ *
+ * <p>成功后同步更新本地 team 与侧栏（notifyTeamUpdate）：侧栏那条读的是 App 里的 teams，
+ * 不主动上报就会停在旧名字上，用户只能刷新整页才能看到新名。
+ */
+async function commitRename() {
+  if (!renaming.value) return
+  const id = teamId.value
+  const next = renameText.value.trim()
+  const current = (team.value?.title || '').trim()
+  renaming.value = false
+  renameText.value = ''
+  if (!id || !next || next === current) return
+  try {
+    const updated = await api.renameTeam(id, next)
+    if (updated) team.value = { ...team.value, ...updated }
+    notifyTeamUpdate()
+    showMessage('已重命名这个群')
+  } catch (e) {
+    showMessage(e.message || '重命名失败', 'error')
+  }
+}
 
 const teamId = computed(() => team.value?.id || null)
 const isArchived = computed(() => team.value?.status === 'archived')
@@ -219,10 +267,25 @@ async function loadAll() {
   }
 }
 
-/** 追加一条消息（带 id 去重：SSE 推送与主动刷新可能重复到同一条）。 */
+/**
+ * 追加一条消息（带 id 去重：SSE 推送与主动刷新可能重复到同一条）。
+ *
+ * <p>若本地已有同内容的「乐观回显」用户消息，用这条真实消息替换它而不是再追加一条：
+ * 否则用户发一句话会在消息流里看到两遍（一遍本地占位、一遍后端推回）。
+ */
 function appendMessage(message) {
   if (!message || message.id == null) return
   if (messages.value.some((m) => m.id === message.id)) return
+  if (message.role === 'user') {
+    const pendingIndex = messages.value.findIndex(
+      (m) => m.pending && m.role === 'user' && m.content === message.content
+    )
+    if (pendingIndex !== -1) {
+      messages.value.splice(pendingIndex, 1, message)
+      if (autoFollow.value) scrollToBottom()
+      return
+    }
+  }
   messages.value.push(message)
   // 计划卡自带最新计划快照：把它同步到头部，用户不必往上翻
   if (message.role === 'plan' && message.meta?.plan) {
@@ -428,6 +491,18 @@ async function onSend() {
   draft.value = ''
   saveDraft('')
   autoFollow.value = true
+  // 乐观回显：立刻把这条用户消息摆进消息流，不等后端 SSE 推回来。
+  // 此前要等一轮往返（慢网络下能感觉到 1 秒空白），用户会以为没发出去而重复发送。
+  // pending: true 只是本地标记，后端推回同内容的消息后由 appendMessage 替换掉。
+  const pendingId = `pending-${Date.now()}`
+  messages.value.push({
+    id: pendingId,
+    role: 'user',
+    content,
+    senderName: '我',
+    createdAt: new Date().toISOString(),
+    pending: true,
+  })
   scrollToBottom()
   const wasRunning = running.value
   try {
@@ -447,11 +522,46 @@ async function onSend() {
       }
     }, 1500)
   } catch (e) {
+    // 发送失败：撤掉乐观回显，并把内容放回输入框，避免用户以为已经发出去了
+    messages.value = messages.value.filter((m) => m.id !== pendingId)
     draft.value = content
+    saveDraft(content)
     showMessage(e.message || '发送失败', 'error')
   } finally {
     sending.value = false
     nextTick(() => inputEl.value?.focus())
+  }
+}
+
+/**
+ * 把某个失败任务交给组长重新安排。
+ *
+ * <p>为什么不直接「重跑这个任务」：平台里派活是组长的职责，绕过它命令某个成员会让计划
+ * 与执行脱节（它可能已经改了方向）。这里只是替用户把「这件事没做成 + 原因」说清楚，
+ * 由组长决定换人、换做法还是先补前置条件。
+ */
+async function onRetryTask(task) {
+  const id = teamId.value
+  if (!id || !task || running.value) return
+  const who = task.roleName || '成员'
+  const reason = (task.error || '').trim()
+  const content = [
+    `「${who}」这件事没做成${reason ? `：${reason}` : '。'}`,
+    task.instruction ? `原任务：${String(task.instruction).slice(0, 300)}` : '',
+    '麻烦你重新安排一下：可以换个人，也可以换个做法，必要时先补前置条件。',
+  ]
+    .filter(Boolean)
+    .join('\n')
+  sending.value = true
+  try {
+    await api.sendTeamMessage(id, content)
+    running.value = true
+    notifyTeamUpdate()
+    showMessage('已把失败情况交给组长，它会重新安排')
+  } catch (e) {
+    showMessage(e.message || '重派失败', 'error')
+  } finally {
+    sending.value = false
   }
 }
 
@@ -493,6 +603,29 @@ async function onToggleMember(member) {
     await reload()
   } catch (e) {
     showMessage(e.message || '调整失败', 'error')
+  }
+}
+
+/**
+ * 给某个成员换模型（空串 = 跟随全局）。
+ *
+ * <p>就地更新本地那一条而不是整体 reload：换模型不影响群消息与任务列表，
+ * 整页重拉会让抽屉闪一下，还可能把正在展开的成员收起。
+ */
+async function onMemberModel({ member, model }) {
+  const id = teamId.value
+  if (!id || !member?.roleKey) return
+  try {
+    const updated = await api.updateTeamMember(id, member.roleKey, { model })
+    if (updated) Object.assign(member, updated)
+    showMessage(
+      model
+        ? `已让「${member.displayName}」使用 ${model}`
+        : `「${member.displayName}」已改为跟随全局模型`
+    )
+  } catch (e) {
+    showMessage(e.message || '切换模型失败', 'error')
+    await reload()
   }
 }
 
@@ -564,10 +697,28 @@ function useSuggestion(text) {
   })
 }
 
+/**
+ * 拉一次可选模型清单（供成员面板的模型下拉用）。
+ *
+ * <p>失败只打日志：模型清单是「锦上添花」的配置能力，拿不到时下拉只剩「跟随全局」，
+ * 群聊本身必须照常可用。
+ */
+async function loadModelOptions() {
+  try {
+    const res = await api.getProviders()
+    const list = res?.items || []
+    modelOptions.value = [
+      ...new Set(list.map((p) => p.model).filter((m) => !!m && String(m).trim())),
+    ]
+  } catch (e) {
+    console.warn('loadModelOptions failed:', e)
+  }
+}
+
 onMounted(async () => {
   draft.value = loadDraft()
   window.addEventListener('keydown', onWindowKeydown)
-  await loadAll()
+  await Promise.all([loadAll(), loadModelOptions()])
   if (teamId.value) connectEvents()
   nextTick(autoGrow)
 })
@@ -639,7 +790,26 @@ watch(
       <div class="head-avatar">🧭</div>
       <div class="head-main">
         <div class="head-title-row">
-          <span class="head-title">{{ team?.title || '群聊' }}</span>
+          <!-- 群名支持就地重命名：群名默认取自第一条消息的截断，起错了此前只能重建群 -->
+          <input
+            v-if="renaming"
+            ref="renameEl"
+            v-model="renameText"
+            class="head-title-input"
+            maxlength="100"
+            placeholder="群名称"
+            @keydown.enter.prevent="commitRename"
+            @keydown.esc.prevent="cancelRename"
+            @blur="commitRename"
+          />
+          <template v-else>
+            <span class="head-title" :title="team?.title || '群聊'">{{
+              team?.title || '群聊'
+            }}</span>
+            <button v-if="!isArchived" class="title-edit" title="重命名这个群" @click="startRename">
+              <AppIcon name="pencil" :size="12" />
+            </button>
+          </template>
           <span v-if="isArchived" class="head-badge">已封存</span>
           <span v-else-if="running" class="head-badge running">
             <i class="head-dot"></i>
@@ -650,6 +820,16 @@ watch(
           <span class="head-stage">{{ plan?.current || team?.goal || '随时可以把事交给他' }}</span>
           <span v-if="plan?.total" class="head-progress"
             >· {{ plan.doneCount }}/{{ plan.total }} 步</span
+          >
+          <!--
+            群内权限说明：群里所有成员一律「全部允许」，删文件/跑命令都不会逐条弹审批。
+            这是刻意的设计（全组共用同一工作目录，逐条卡在谁身上都会让任务交不出文件），
+            但用户必须能看见——否则会以为和普通会话一样有审批，出事后才发现没有。
+          -->
+          <span
+            class="head-auto"
+            title="群内所有 agent 都在共享工作目录里自动执行，写文件/跑命令不会逐条向你确认；只想审慎操作请改用普通会话"
+            >· 群内自动执行</span
           >
         </div>
       </div>
@@ -838,8 +1018,10 @@ watch(
               :members="members"
               :team-id="teamId"
               :running="running"
+              :model-options="modelOptions"
               @toggle="onToggleMember"
               @remove="onRemoveMember"
+              @model="onMemberModel"
             />
             <TeamSidePanel
               v-else
@@ -847,6 +1029,7 @@ watch(
               :artifacts="artifacts"
               :team-id="teamId"
               :running="running"
+              @retry-task="onRetryTask"
             />
           </div>
         </aside>
@@ -865,8 +1048,10 @@ watch(
         :members="members"
         :team-id="teamId"
         :running="running"
+        :model-options="modelOptions"
         @toggle="onToggleMember"
         @remove="onRemoveMember"
+        @model="onMemberModel"
       />
       <TeamSidePanel
         v-else
@@ -874,6 +1059,7 @@ watch(
         :artifacts="artifacts"
         :team-id="teamId"
         :running="running"
+        @retry-task="onRetryTask"
       />
     </BottomSheet>
   </div>
@@ -951,6 +1137,47 @@ watch(
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
+}
+
+/* 群名重命名：按钮平时几乎隐形，hover 群名行时才出现，避免顶栏多一排图标 */
+.title-edit {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  border-radius: 4px;
+  color: var(--dsw-text-3);
+  opacity: 0;
+  cursor: pointer;
+  transition:
+    opacity 0.13s,
+    color 0.13s,
+    background 0.13s;
+}
+
+.head-title-row:hover .title-edit {
+  opacity: 1;
+}
+
+.title-edit:hover {
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-1);
+}
+
+.head-title-input {
+  min-width: 160px;
+  max-width: 320px;
+  padding: 2px 7px;
+  border-radius: var(--dsw-radius-sm);
+  border: 1px solid var(--dsw-border-accent);
+  background: var(--dsw-bg-surface);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--dsw-text-1);
+  outline: none;
 }
 
 .head-badge {
@@ -1003,6 +1230,13 @@ watch(
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 「群内自动执行」提示：弱化的等宽小字，常驻但不抢主文案的注意力 */
+.head-auto {
+  flex-shrink: 0;
+  color: var(--dsw-text-3);
+  cursor: help;
 }
 
 .head-progress {
