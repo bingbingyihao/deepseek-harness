@@ -67,19 +67,6 @@ public class MessageController {
         return ApiResult.ok(messageService.pageBySession(sessionId, before, limit));
     }
 
-    /**
-     * 会话内全部「用户提问」的锚点清单（右侧提问导航用）。
-     *
-     * <p>消息正文改成游标分页后，前端首屏只有最近一页；若提问导航仍按已加载消息生成，
-     * 长会话就只能显示最后几条提问。这个接口一次给出全部提问的轻量摘要，
-     * 与正文分页相互独立。
-     */
-    @GetMapping("/questions")
-    public ApiResult<List<Map<String, Object>>> questions(@PathVariable Long sessionId) {
-        sessionService.require(sessionId);
-        return ApiResult.ok(messageService.questionAnchors(sessionId));
-    }
-
     /** 会话是否正在生成（重连/刷新后用于判断后台任务状态）。 */
     @GetMapping("/current")
     public ApiResult<Map<String, Boolean>> current(@PathVariable Long sessionId) {

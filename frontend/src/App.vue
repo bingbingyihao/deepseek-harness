@@ -240,37 +240,25 @@ const userAnchors = computed(() =>
   (messageList.value || []).filter((m) => m?.role === 'user' && m?.content).map((m) => m.id)
 )
 
-/**
- * 消息 id → 提问序号（1 起；非提问为 0），用于在 DOM 上打锚点标记。
- *
- * <p>序号取自「全部提问」的导航数据，而不是当前已加载的消息：分页后首屏只有最近几条，
- * 按已加载消息编号会让第 30 问显示成第 1 问，右侧高亮和悬浮卡里的序号全错位。
- */
+/** 消息 id → 提问序号（1 起；非提问为 0），用于在 DOM 上打锚点标记。 */
 const anchorIndexMap = computed(() => {
   const map = new Map()
-  const full = questionAnchors.value
-  if (full.length) {
-    full.forEach((a, i) => map.set(a.id, i + 1))
-    return map
-  }
   userAnchors.value.forEach((id, i) => map.set(id, i + 1))
   return map
 })
 
 /**
- * 右侧导航数据源：整个会话的全部提问（由后端 /messages/questions 提供）。
+ * 右侧导航条目：直接由消息列表派生。
  *
- * <p>为什么不从 messageList 现算：消息正文改成游标分页后首屏只有最近一页，
- * 按已加载消息生成导航会让长会话只显示最后几条提问——这正是「导航没展示全部提问」的原因。
- * 导航是「整场对话的地图」，必须覆盖全部提问，与当前加载到第几页无关。
+ * <p>为什么不再单独维护一份「提问锚点」：消息已全量加载，messageList 本身就是完整且
+ * 与 DOM 一一对应的数据源。之前那套独立锚点会引入更麻烦的问题——新提问先以本地占位 id
+ * 进入导航（此时 DOM 上还没有对应节点），等落库后才换成真实 id，中间这段时间
+ * 导航末尾会挂着一个点了没反应的幽灵圆点，而且序号也会整体错位。
  *
- * <p>接口拿不到时退回按已加载消息现算（至少不比之前更差）。
+ * <p>直接派生则不存在同步问题：消息一进列表，导航立刻就有，且 id 必然是真实的。
  */
-const questionAnchors = ref([])
-/** 当前导航条目：优先用后端锚点，兜底按 messageList 现算。 */
 const railItems = computed(() => {
-  if (questionAnchors.value.length) return questionAnchors.value
-  // 兜底：单次遍历生成，避免在 map 里反复 find（O(n²)）
+  // 单次遍历生成：长会话里提问可能上百条，避免在 map 里反复 find（O(n²)）
   const out = []
   for (const msg of messageList.value || []) {
     if (msg?.role !== 'user' || !msg?.content) continue
@@ -289,55 +277,6 @@ const railItems = computed(() => {
 
 // 当前阅读到的提问序号（1 起；0 = 不在任何提问处）
 const railActiveIndex = ref(0)
-
-/**
- * 发送瞬间把这条提问追加到导航里。
- *
- * <p>导航数据来自后端锚点（要等落库才有真实 id），但不补这一条的话，用户刚发完就问
- * 「怎么导航里没有刚才那句」。这里用本地 id 占位，等服务端锚点拉回来时整体替换。
- */
-function appendLocalQuestionAnchor(id, text) {
-  const content = String(text || '').trim()
-  if (!content) return
-  const localId = `local-q-${Date.now()}`
-  const firstLine = content.split('\n')[0].trim()
-  questionAnchors.value = [
-    ...questionAnchors.value,
-    {
-      id: localId,
-      index: questionAnchors.value.length + 1,
-      label: firstLine.length > 40 ? `${firstLine.slice(0, 40)}…` : firstLine,
-      excerpt: content.length > 120 ? `${content.slice(0, 120)}…` : content,
-      time: hhmm(),
-    },
-  ]
-  // 落库后重新拉一次，把本地占位换成真实锚点（否则点击本地 id 找不到 DOM）
-  setTimeout(() => refreshQuestionAnchors(id), 1500)
-}
-
-/**
- * 拉取全部提问锚点。
- *
- * <p>失败只打日志并保留上一份：这是导航，不该因为它让对话主流程报错。
- */
-async function refreshQuestionAnchors(id) {
-  if (!id) {
-    questionAnchors.value = []
-    return
-  }
-  try {
-    const list = await api.getQuestionAnchors(id)
-    // 期间切了会话：丢弃这次结果，避免把 A 会话的提问画到 B 会话上
-    if (id !== sessionId.value) return
-    // 保留还没落库的本地占位（否则刚发出去的那条会从导航里闪一下消失）
-    const pendingLocal = questionAnchors.value.filter(
-      (a) => typeof a.id === 'string' && a.id.startsWith('local-q-')
-    )
-    questionAnchors.value = [...(Array.isArray(list) ? list : []), ...pendingLocal]
-  } catch (e) {
-    console.warn('refreshQuestionAnchors failed:', e)
-  }
-}
 
 /** 同步「当前阅读到第几问」：取视口顶部第一条已滚过的提问序号。 */
 function syncActiveAnchor() {
@@ -893,8 +832,7 @@ async function loadMessages(id) {
     // 否则上一个会话的消息（如刚落库的压缩摘要卡片）会被写进当前会话，造成跨会话串数据
     if (seq !== messageLoadSeq || id !== sessionId.value) return
     messageList.value = items || []
-    // 提问导航要覆盖整个会话，独立拉一份轻量锚点（与消息加载互不依赖）
-    refreshQuestionAnchors(id)
+    // 提问导航由 messageList 直接派生（见 railItems），这里无需额外同步
     // 新加载的会话默认展示最新消息
     autoFollow.value = true
     showJump.value = false
@@ -1360,8 +1298,7 @@ function resetToEmpty() {
   resetFindState() // 消息已清空：右侧导航与查找命中一并复位
   pendingPath.value = ''
   messageList.value = []
-  // 提问导航也清空：否则空会话上还挂着上一个会话那列小圆点
-  questionAnchors.value = []
+  autoFollow.value = true
   autoFollow.value = true
   showJump.value = false
   // 令仍在飞的会话消息加载请求作废，并收起「加载中」（否则它的收尾会被序号守卫拦下）
@@ -2277,9 +2214,6 @@ async function onSend(text) {
   applyLocalTitle(id, text)
   // 侧栏绿点立刻亮起：后端其实已经开跑，但本端不该等下一次轮询才显示「在生成」
   markSessionRunning(id, true)
-  // 新的提问要立刻出现在右侧导航里：翻页数据源是后端锚点，这里主动补一条本地锚点，
-  // 等服务端落库后再由 refreshQuestionAnchors 校正（拿到真实 id）。
-  appendLocalQuestionAnchor(id, text)
 
   // 创建助手占位消息，随 SSE 事件增量更新
   const assistant = reactive({

@@ -106,54 +106,6 @@ public class MessageService {
     }
 
     /**
-     * 会话里全部「用户提问」的轻量锚点列表（供右侧提问导航用）。
-     *
-     * <p>为什么需要单独一个接口：消息正文改成游标分页后，前端首屏只有最近一页，
-     * 而右侧提问导航是「整个会话的提问地图」——只按已加载的消息生成，
-     * 长会话就只会显示最后几条提问，用户根本翻不到前面问过什么。
-     *
-     * <p>只回 id / 首行摘要 / 时间，<b>不查 content 全文以外的字段</b>：
-     * 提问数再多也就是几十上百条短文本，比为了导航去加载全部消息便宜得多。
-     *
-     * @return 按 id 升序（即提问的时间顺序）排列的锚点
-     */
-    public List<Map<String, Object>> questionAnchors(Long sessionId) {
-        List<ChatMessage> rows = messageMapper.selectList(new LambdaQueryWrapper<ChatMessage>()
-                .select(ChatMessage::getId, ChatMessage::getContent, ChatMessage::getCreatedAt)
-                .eq(ChatMessage::getSessionId, sessionId)
-                .eq(ChatMessage::getRole, "user")
-                .orderByAsc(ChatMessage::getId));
-        List<Map<String, Object>> out = new ArrayList<>(rows.size());
-        int index = 0;
-        for (ChatMessage row : rows) {
-            // SQL 已按 role=user 过滤，这里再判一次：导航序号是「第几问」的展示依据，
-            // 一旦有非 user 行混进来，后面所有序号都会错位。
-            if (!"user".equals(row.getRole())) {
-                continue;
-            }
-            String text = row.getContent() == null ? "" : row.getContent().trim();
-            if (text.isEmpty()) {
-                continue;
-            }
-            index++;
-            String firstLine = text.lines().findFirst().orElse(text).trim();
-            Map<String, Object> item = new LinkedHashMap<>();
-            item.put("id", row.getId());
-            item.put("index", index);
-            item.put("label", firstLine.length() > 40 ? firstLine.substring(0, 40) + "…" : firstLine);
-            item.put("excerpt", text.length() > 120 ? text.substring(0, 120) + "…" : text);
-            item.put("time", timeOf(row.getCreatedAt()));
-            out.add(item);
-        }
-        return out;
-    }
-
-    /** 提问导航里的时间文案（HH:mm；无时间时返回空串）。 */
-    private String timeOf(LocalDateTime time) {
-        return time == null ? "" : time.format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"));
-    }
-
-    /**
      * 分页读取会话消息（游标分页，从最新往更早翻）。
      *
      * <p>为什么不一次性全量返回：一轮工具密集的对话能产生几十条过程行，几十轮之后单次响应

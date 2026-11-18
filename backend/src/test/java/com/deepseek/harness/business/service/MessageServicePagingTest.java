@@ -21,7 +21,6 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -147,39 +146,5 @@ class MessageServicePagingTest {
         assertTrue(page.getItems().isEmpty());
         assertNull(page.getNextBefore());
         assertFalse(page.isHasMore());
-    }
-
-    /**
-     * 提问导航必须覆盖全部提问，且序号按时间顺序连续。
-     *
-     * <p>这是「右侧导航没展示全部提问」的回归点：导航数据必须来自全量查询，
-     * 不能受正文分页影响；序号也必须连续，否则悬浮卡里的 #N 与实际第几问对不上。
-     */
-    @Test
-    void 提问锚点覆盖全部提问且序号连续() {
-        List<ChatMessage> rows = new ArrayList<>();
-        rows.add(userRow(1));
-        // 助手回答不该进导航
-        ChatMessage assistant = new ChatMessage();
-        assistant.setId(2L);
-        assistant.setSessionId(1L);
-        assistant.setRole("assistant");
-        assistant.setContent("回答");
-        rows.add(assistant);
-        rows.add(userRow(3));
-        // 空内容的 user 行（如仅附件的占位）跳过，不占序号
-        ChatMessage empty = userRow(4);
-        empty.setContent("   ");
-        rows.add(empty);
-        rows.add(userRow(5));
-        when(messageMapper.selectList(any(Wrapper.class))).thenReturn(rows);
-
-        List<Map<String, Object>> anchors = service.questionAnchors(1L);
-
-        assertEquals(3, anchors.size(), "三条有内容的提问都应出现");
-        assertEquals(1, anchors.get(0).get("index"));
-        assertEquals(3L, anchors.get(1).get("id"));
-        assertEquals(3, anchors.get(2).get("index"), "序号必须连续：跳过空提问后仍是 1,2,3");
-        assertEquals(5L, anchors.get(2).get("id"));
     }
 }
