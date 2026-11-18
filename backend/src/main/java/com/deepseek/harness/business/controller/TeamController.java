@@ -10,6 +10,7 @@ import com.deepseek.harness.business.pojo.entity.TeamMember;
 import com.deepseek.harness.business.pojo.entity.TeamMessage;
 import com.deepseek.harness.business.pojo.entity.TeamTask;
 import com.deepseek.harness.business.pojo.vo.ItemsVO;
+import com.deepseek.harness.business.pojo.vo.PageVO;
 import com.deepseek.harness.business.team.TeamAgentRunner;
 import com.deepseek.harness.business.team.TeamCoordinator;
 import com.deepseek.harness.business.team.TeamEventHub;
@@ -144,6 +145,21 @@ public class TeamController {
                 limit == null || limit <= 0 ? messageService.list(id) : messageService.listRecent(id, limit);
         return ApiResult.ok(
                 new ItemsVO<>(messages.stream().map(messageService::toView).toList()));
+    }
+
+    /**
+     * 分页读取群消息（游标分页，从最新往更早翻）。
+     *
+     * <p>长群里一次拉全量会明显卡顿；前端首屏走这个接口，往上游时用 nextBefore 取更早的。
+     * 保留上面的全量接口：导出与「封存后归档」等场景仍需要完整记录。
+     */
+    @GetMapping("/{id}/messages/page")
+    public ApiResult<PageVO<Map<String, Object>>> messagesPage(
+            @PathVariable Long id,
+            @RequestParam(required = false) Long before,
+            @RequestParam(required = false, defaultValue = "50") int limit) {
+        groupService.require(id);
+        return ApiResult.ok(messageService.pageByGroup(id, before, limit));
     }
 
     /** 当前计划（前端计划卡刷新用；群详情里也带一份，这里给独立轮询/局部刷新留个口）。 */

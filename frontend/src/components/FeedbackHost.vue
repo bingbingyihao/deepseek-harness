@@ -1,8 +1,9 @@
 <script setup>
 // 全局反馈层：确认弹窗 + 轻提示，在 App 根节点挂载一次
 import { onMounted, onBeforeUnmount } from 'vue'
+import AppIcon from './AppIcon.vue'
 import { modalState, closeConfirmDialog } from '../utils/modal.js'
-import { messageState } from '../utils/message.js'
+import { messageState, dismissMessage } from '../utils/message.js'
 
 function confirm() {
   closeConfirmDialog(true)
@@ -42,11 +43,21 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
       </div>
     </Transition>
 
-    <!-- 轻提示 -->
+    <!-- 轻提示：错误类常驻并带关闭按钮（一闪而过的错误等于没说） -->
     <div class="toast-wrap">
       <TransitionGroup name="toast">
         <div v-for="t in messageState" :key="t.id" class="toast" :class="t.type">
-          {{ t.text }}
+          <span class="toast-text">{{ t.text }}</span>
+          <span v-if="t.count > 1" class="toast-count">×{{ t.count }}</span>
+          <button
+            v-if="t.type === 'error'"
+            type="button"
+            class="toast-close"
+            title="关闭"
+            @click="dismissMessage(t.id)"
+          >
+            <AppIcon name="x" :size="12" />
+          </button>
         </div>
       </TransitionGroup>
     </div>
@@ -89,6 +100,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
   line-height: 1.7;
   margin-bottom: 18px;
   word-break: break-word;
+  /* 提示里可能有换行（如删除临时会话时分行说明会删掉多少文件）：
+     保留换行才有层次，挤成一段会读不清 */
+  white-space: pre-line;
 }
 
 .modal-actions {
@@ -181,6 +195,52 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  /* 一行内左文右按钮：错误提示要能点关闭，计数贴在文字后面 */
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.toast-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 同类提示合并了 N 次：用一个小角标说明，而不是把同样的句子堆成两行 */
+.toast-count {
+  flex-shrink: 0;
+  padding: 0 5px;
+  border-radius: var(--dsw-radius-pill);
+  background: var(--dsw-bg-hover);
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--dsw-text-3);
+}
+
+/* 错误提示的关闭按钮：错误不自动消失，必须留一个「我知道了」的出口 */
+.toast-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  border: none;
+  border-radius: 4px;
+  background: none;
+  color: var(--dsw-text-3);
+  cursor: pointer;
+  /* toast-wrap 是 pointer-events: none（不挡页面），这里要单独开回来 */
+  pointer-events: auto;
+  transition:
+    background 0.13s,
+    color 0.13s;
+}
+
+.toast-close:hover {
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-1);
 }
 
 .toast.success {
@@ -190,6 +250,8 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 .toast.error {
   border-left-color: var(--dsw-red);
   color: var(--dsw-red);
+  /* 错误要读全文，不被省略号截断 */
+  white-space: normal;
 }
 
 .toast-enter-active,

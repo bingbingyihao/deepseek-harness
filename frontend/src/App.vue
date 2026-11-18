@@ -66,12 +66,23 @@ watch(isMobile, (mobile) => {
 
 const listEl = ref(null)
 const composerEl = ref(null)
+// 侧栏实例：Ctrl+K 聚焦搜索框要用它的 focusSearch（见 onGlobalKeydown）
+const sidebarEl = ref(null)
 const sessionId = ref(null) // 当前会话 id；未创建会话（空会话草稿）时为 null
 const sessions = ref([])
 const workspaces = ref([])
 // 项目群（团队协作）列表：与会话并列展示在侧栏，但走独立页面与独立事件流
 const teams = ref([])
 const messageList = ref([])
+// ---------- 消息分页 ----------
+// 每页条数：50 条足够填满一屏还有余量，同时把首屏响应体控制在可接受范围
+const MESSAGE_PAGE_SIZE = 50
+// 是否还有更早的消息（决定要不要显示「加载更早」）
+const hasEarlierMessages = ref(false)
+// 取更早一页的游标（后端返回的 nextBefore）
+const earlierCursor = ref(null)
+// 正在加载更早一页（防重复触发）
+const loadingEarlier = ref(false)
 const loading = ref(false)
 const sending = ref(false)
 const turnStopped = ref(false) // 本轮回合是否被用户手动停止
@@ -177,6 +188,10 @@ function onListScroll() {
   showJump.value = dist > JUMP_PX
   if (autoFollow.value) lastUserScroll = 0 // 回到底部后恢复跟随
   scheduleSyncActiveAnchor() // 右侧提问导航的「当前阅读位置」跟着滚动走
+  // 滚到接近顶部时预取更早的一页：等真滚到 0 再加载，用户会先看到一段空白
+  if (el.scrollTop < 120 && hasEarlierMessages.value && !loadingEarlier.value) {
+    loadEarlierMessages()
+  }
 }
 
 // 用户手动上滑（滚轮）时立刻解除跟随，不等 scroll 事件，避免下一帧被强制拉回底部
@@ -475,16 +490,47 @@ function scheduleSearchRefresh() {
   }, 400)
 }
 
-// Ctrl/Cmd+F 打开会话内搜索：接管浏览器自带查找（它搜不到折叠内容且没有计数）
+// 全局快捷键：都限定「没有其他修饰键」，避免与浏览器/系统快捷键打架
 function onGlobalKeydown(e) {
   const key = String(e.key || '').toLowerCase()
-  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && key === 'f') {
+  const mod = (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey
+
+  // Ctrl/Cmd+F：打开会话内搜索（接管浏览器自带查找，它搜不到折叠内容且没有计数）
+  if (mod && key === 'f') {
     if (isEditorRoute.value) return // 编辑器页有 Monaco 自己的查找
-    // 群聊视图下没有会话内的搜索条：此时拦下浏览器默认查找更糟（用户会以为查找坏了），
-    // 直接放行为浏览器原生查找即可——群消息同样是页面上可见的文本。
+    // 群聊视图下有群内搜索条（见 TeamChat），这里不再抢；交给团队侧处理
     if (inTeamView.value) return
     e.preventDefault()
     openSearch()
+    return
+  }
+
+  // Ctrl/Cmd+K：聚焦侧栏搜索框（会话多时比用鼠标去点快得多）
+  if (mod && key === 'k') {
+    if (isEditorRoute.value) return
+    e.preventDefault()
+    sidebarEl.value?.focusSearch?.()
+    return
+  }
+
+  // Ctrl/Cmd+N：新建会话（浏览器默认是开新标签页，这里拦下来更符合「在这个应用里工作」的预期）。
+  // 只在对话视图生效：编辑器页整页是新标签，不该被抢。
+  if (mod && key === 'n') {
+    if (isEditorRoute.value) return
+    e.preventDefault()
+    onNewSession()
+    return
+  }
+
+  // Esc：逐层收起浮层（搜索条 → 侧栏抽屉 → 设置等弹窗各自的 Esc 由组件自理）
+  if (key === 'escape') {
+    if (searchOpen.value) {
+      closeSearch()
+      return
+    }
+    if (navOpen.value) {
+      closeNav()
+    }
   }
 }
 // ---------- 展开/折叠内容后重打标记 ----------
@@ -773,17 +819,25 @@ async function restoreLastView() {
 function hhmm() {
   return new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
 }
-
+/**
+ * 首屏加载会话消息（只取最近一页）。
+ *
+ * <p>为什么不一次性拉全量：一轮工具密集的对话能产生几十条过程行，几十轮之后单次响应就是
+ * 几 MB，用户点开老会话要等好几秒。这里先取最近 50 条，用户往上游到时再取更早的一页
+ * （见 {@link loadEarlierMessages}）。
+ */
 async function loadMessages(id) {
   if (!id) return
   const seq = ++messageLoadSeq
   loading.value = true
   try {
-    const { items } = await api.getMessages(id)
+    const page = await api.getMessagesPage(id, { limit: MESSAGE_PAGE_SIZE })
     // 请求返回时若已切到其它会话（或又发起了更新的加载），本次结果直接丢弃：
     // 否则上一个会话的消息（如刚落库的压缩摘要卡片）会被写进当前会话，造成跨会话串数据
     if (seq !== messageLoadSeq || id !== sessionId.value) return
-    messageList.value = items
+    messageList.value = page?.items || []
+    hasEarlierMessages.value = !!page?.hasMore
+    earlierCursor.value = page?.nextBefore ?? null
     // 新加载的会话默认展示最新消息
     autoFollow.value = true
     showJump.value = false
@@ -801,6 +855,8 @@ async function loadMessages(id) {
     // 加载失败：清空并复位，避免残留上一会话的消息造成跨会话数据可见
     console.warn('loadMessages failed:', e)
     messageList.value = []
+    hasEarlierMessages.value = false
+    earlierCursor.value = null
     stopBgPoll()
     stopResume()
   } finally {
@@ -809,8 +865,40 @@ async function loadMessages(id) {
   }
 }
 
-// ---------- 本轮文件变更：把版本快照按「助手消息 id」挂到对应回复下 ----------
-//
+/**
+ * 往上游时加载更早的一页消息，并保持当前阅读位置不跳。
+ *
+ * <p>保持滚动位置是关键：直接往前插消息会让整屏内容"往下坠"，用户刚才看的那段跑了。
+ * 做法是插入前后各记一次滚动高度，把差值补回 scrollTop。
+ */
+async function loadEarlierMessages() {
+  const sid = sessionId.value
+  const before = earlierCursor.value
+  if (!sid || before == null || loadingEarlier.value || !hasEarlierMessages.value) return
+  loadingEarlier.value = true
+  const el = listEl.value
+  const prevHeight = el ? el.scrollHeight : 0
+  const prevTop = el ? el.scrollTop : 0
+  try {
+    const page = await api.getMessagesPage(sid, { before, limit: MESSAGE_PAGE_SIZE })
+    // 期间切了会话或又重载过：本次结果作废
+    if (sid !== sessionId.value) return
+    const older = page?.items || []
+    if (older.length) {
+      messageList.value = [...older, ...messageList.value]
+      // 补回高度差：让用户视线停在原来那条消息上，而不是被顶走
+      await nextTick()
+      if (el) el.scrollTop = prevTop + (el.scrollHeight - prevHeight)
+    }
+    hasEarlierMessages.value = !!page?.hasMore
+    earlierCursor.value = page?.nextBefore ?? null
+  } catch (e) {
+    console.warn('loadEarlierMessages failed:', e)
+    showMessage(`加载更早的消息失败：${e.message}`, 'error')
+  } finally {
+    loadingEarlier.value = false
+  }
+}
 // 为什么按消息 id 而不是按时间：同一会话可能有多轮、甚至一轮里多条过程行，
 // 只有消息 id 能精确表达「这条回复总共改了哪些文件」。快照提交时后端会把消息 id
 // 写进提交尾注（见 VersionControlService#endTurn），这里据此建立映射。
@@ -1251,6 +1339,10 @@ function resetToEmpty() {
   resetFindState() // 消息已清空：右侧导航与查找命中一并复位
   pendingPath.value = ''
   messageList.value = []
+  // 分页状态一并复位：否则空会话上还会残留「加载更早」的状态
+  hasEarlierMessages.value = false
+  earlierCursor.value = null
+  loadingEarlier.value = false
   autoFollow.value = true
   showJump.value = false
   // 令仍在飞的会话消息加载请求作废，并收起「加载中」（否则它的收尾会被序号守卫拦下）
@@ -2567,6 +2659,7 @@ onBeforeUnmount(() => {
   <div v-else class="app" :class="{ 'nav-open': navOpen }">
     <!-- 移动端：侧栏抽屉遮罩（桌面端侧栏常驻，不渲染遮罩） -->
     <Sidebar
+      ref="sidebarEl"
       class="app-sidebar"
       :active-session-id="sessionId"
       :sessions="sessions"
@@ -2624,6 +2717,18 @@ onBeforeUnmount(() => {
         <div ref="listEl" class="message-list" @scroll.passive="onListScroll">
           <div class="message-column" :class="{ 'has-rail': railItems.length }">
             <div v-if="loading" class="loading-hint">加载中…</div>
+
+            <!-- 更早的消息按需加载：既不把首屏撑大，也不让用户以为会话"从头就这几条" -->
+            <div v-else-if="hasEarlierMessages" class="earlier-hint">
+              <button
+                type="button"
+                class="earlier-btn"
+                :disabled="loadingEarlier"
+                @click="loadEarlierMessages"
+              >
+                {{ loadingEarlier ? '加载中…' : '加载更早的消息' }}
+              </button>
+            </div>
 
             <!-- 空会话引导：新会话需先选择文件夹作为工作区 -->
             <div v-else-if="!messageList.length && needsFolder" class="ws-welcome">
@@ -2795,6 +2900,38 @@ onBeforeUnmount(() => {
   height: 100%;
   overflow-y: auto;
   overflow-x: hidden;
+}
+
+/* 「加载更早的消息」：贴在消息列顶部，样式克制，不抢对话内容的注意力 */
+.earlier-hint {
+  display: flex;
+  justify-content: center;
+  padding: 10px 0 4px;
+}
+
+.earlier-btn {
+  padding: 4px 14px;
+  border-radius: var(--dsw-radius-pill);
+  border: 1px solid var(--dsw-border);
+  background: none;
+  font-size: 12px;
+  color: var(--dsw-text-3);
+  cursor: pointer;
+  transition:
+    border-color 0.13s,
+    color 0.13s,
+    background 0.13s;
+}
+
+.earlier-btn:hover:not(:disabled) {
+  border-color: var(--dsw-border-accent);
+  color: var(--dsw-accent-hover);
+  background: var(--dsw-accent-softer);
+}
+
+.earlier-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 /* 回到底部按钮 */

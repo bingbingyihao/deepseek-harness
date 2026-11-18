@@ -577,6 +577,12 @@ public class SessionService {
                 log.debug("解析会话 {} 的服务器名称失败: {}", session.getId(), e.getMessage());
             }
         }
+        // 临时目录的产物统计：删除前要告诉用户「会连多少文件一起删」。
+        // 只在确实是临时路径时才走一次目录遍历，普通会话零开销。
+        // 兜底：万一实现返回 null（如被替换/被 mock），按「没有文件」处理——
+        // 这只是确认框里的一句补充说明，不该让整个会话列表接口崩掉。
+        long[] stats = tempSessionService.statWorkDir(workspacePath);
+        long[] tempStats = stats == null ? new long[] {0, 0} : stats;
         return new SessionVO(
                 session.getId(),
                 session.getUuid(),
@@ -589,7 +595,9 @@ public class SessionService {
                 relativeTime(session.getUpdatedAt()),
                 session.getUpdatedAt(),
                 isRunning(session.getId()),
-                tempSessionService.isTempPath(workspacePath));
+                tempSessionService.isTempPath(workspacePath),
+                tempStats[0],
+                tempStats[1]);
     }
 
     /**

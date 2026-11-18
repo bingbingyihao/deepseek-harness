@@ -44,6 +44,8 @@ const emit = defineEmits([
   'close-nav',
 ])
 const keyword = ref('')
+// 搜索框元素引用：供 Ctrl+K 快捷键聚焦（见 defineExpose 的 focusSearch）
+const searchEl = ref(null)
 // 批量删除选择模式
 const selectionMode = ref(false)
 
@@ -143,13 +145,49 @@ onMounted(() => {
     if (document.hidden) return // 页面不可见时不探测
     checkHealth()
   }, 12000)
+  // 相对时间（「3 分钟前」）会随时间失真：页面开着不动半小时，仍显示「3 分钟前」。
+  // 这里每分钟推进一次「当前时刻」，让展示文案跟着走。
+  timeTickTimer = setInterval(() => {
+    if (!document.hidden) nowTick.value = Date.now()
+  }, 60000)
 })
 onBeforeUnmount(() => {
   if (healthTimer) {
     clearInterval(healthTimer)
     healthTimer = null
   }
+  if (timeTickTimer) {
+    clearInterval(timeTickTimer)
+    timeTickTimer = null
+  }
 })
+
+// ---------- 相对时间展示 ----------
+
+/** 当前时刻（每分钟推进一次，用于重算相对时间文案）。 */
+const nowTick = ref(Date.now())
+let timeTickTimer = null
+
+/**
+ * 会话的时间文案：优先用 updatedAt 现算，拿不到时退回后端下发的 time 字符串。
+ *
+ * <p>算法与后端 SessionService#relativeTime 保持一致：两端口径不同会让
+ * 「刷新前 5 分钟前、刷新后 4 分钟前」这类抖动变得莫名其妙。
+ */
+function timeLabel(s) {
+  const raw = s?.updatedAt
+  if (!raw) return s?.time || ''
+  const d = new Date(String(raw).replace(' ', 'T'))
+  if (Number.isNaN(d.getTime())) return s?.time || ''
+  const minutes = Math.floor((nowTick.value - d.getTime()) / 60000)
+  if (minutes < 1) return '刚刚'
+  if (minutes < 60) return `${minutes} 分钟前`
+  const hours = Math.floor(minutes / 60)
+  if (hours < 24) return `${hours} 小时前`
+  const days = Math.floor(hours / 24)
+  if (days < 7) return `${days} 天前`
+  return '上周'
+}
 
 /** 按工作区分组的会话：工作区为只读分组头，会话挂在各自工作区下。 */
 const groups = computed(() => {
@@ -196,6 +234,17 @@ const groups = computed(() => {
  * 只看 sessions.length 会在这些情况下显示「暂无会话」，与用户的认知冲突。
  */
 const hasAnySession = computed(() => groups.value.length > 0)
+
+/**
+ * 搜索是否真的什么都没命中（会话与项目群两条线合起来看）。
+ *
+ * <p>为什么要和「暂无会话」分开：搜索无命中时若沿用「暂无会话 / 点右上角新建」的引导，
+ * 用户搜一个记错字的词就会以为自己的会话被删了——这是会真实吓到人的误导。
+ * 无命中只该说「没搜到」，并给一个清空搜索的出口。
+ */
+const searchMissed = computed(
+  () => !!keyword.value.trim() && !hasAnySession.value && !teamViews.value.length
+)
 
 /**
  * 当前会话落在哪个分组（工作区 id 或 'orphan'；没有会话时为空串）。
@@ -283,15 +332,42 @@ function onItemClick(s) {
   emit('select', s.id)
 }
 
+/**
+ * 删除单个会话的确认。
+ *
+ * <p>临时会话要额外说清楚「会连目录里的文件一起删」：它的产物只在临时目录里，
+ * 删会话就真的没了。只说「删除后不可恢复」等于没说清删的是什么。
+ */
 async function onSingleDelete(s) {
   const name = s.title || '新会话'
   const ok = await confirmDialog({
     title: '删除会话',
-    message: `删除会话「${name}」？删除后不可恢复。`,
+    message: deleteMessage(s, name),
     danger: true,
     confirmText: '删除',
   })
   if (ok) emit('delete', s.id)
+}
+
+/** 删除确认文案：临时会话补上「会一并删掉多少文件」。 */
+function deleteMessage(s, name) {
+  const base = `删除会话「${name}」？删除后不可恢复。`
+  if (!s?.temp) return base
+  const count = Number(s.tempFileCount) || 0
+  const bytes = Number(s.tempTotalBytes) || 0
+  if (!count) {
+    return `${base}\n\n这是临时会话：它的工作目录会一并被清理（目前目录里没有文件）。`
+  }
+  return `${base}\n\n这是临时会话：它的工作目录会一并被删除，其中 ${count} 个文件（共 ${formatBytes(bytes)}）将一起消失。如需保留产物，请先点输入区上方的「转为项目」。`
+}
+
+/** 字节数转可读文本（删除提示里只需粗略量级）。 */
+function formatBytes(bytes) {
+  if (!bytes || bytes <= 0) return '0 B'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+  return `${(bytes / 1024 / 1024 / 1024).toFixed(1)} GB`
 }
 
 // ---------- 会话重命名（会话项内就地编辑） ----------
@@ -421,6 +497,21 @@ async function onDeleteTeam(team) {
   })
   if (ok) emit('delete-team', team)
 }
+
+/**
+ * 聚焦侧栏搜索框（App 的 Ctrl+K 快捷键调用）。
+ *
+ * <p>移动端侧栏是抽屉：聚焦前得先让抽屉出来，否则输入焦点落在一个不可见的元素上。
+ * 这里通过 open-nav 事件交给父组件打开抽屉，再由下一次 tick 聚焦。
+ */
+async function focusSearch() {
+  emit('close-nav') // 桌面端无副作用；移动端避免"抽屉关着却聚焦"的错位
+  await nextTick()
+  searchEl.value?.focus()
+  searchEl.value?.select()
+}
+
+defineExpose({ focusSearch })
 </script>
 
 <template>
@@ -474,6 +565,7 @@ async function onDeleteTeam(team) {
     <div class="sidebar-search">
       <AppIcon name="search" :size="14" />
       <input
+        ref="searchEl"
         v-model="keyword"
         type="text"
         placeholder="搜索会话、项目群"
@@ -571,7 +663,15 @@ async function onDeleteTeam(team) {
 
     <!-- 按工作区分组的会话 -->
     <nav class="sidebar-nav">
-      <div v-if="!hasAnySession" class="sidebar-empty">
+      <!-- 搜索无命中：只说明「没搜到」，不要复用「暂无会话」的引导（会被误读成会话被删了） -->
+      <div v-if="searchMissed" class="sidebar-empty">
+        <AppIcon name="search" :size="20" class="sidebar-empty-icon" />
+        <span>没有匹配「{{ keyword.trim() }}」的会话</span>
+        <span class="sidebar-empty-sub">换个关键词试试</span>
+        <button type="button" class="sidebar-empty-btn" @click="keyword = ''">清空搜索</button>
+      </div>
+
+      <div v-else-if="!hasAnySession" class="sidebar-empty">
         <AppIcon name="message" :size="20" class="sidebar-empty-icon" />
         <span>暂无会话</span>
         <span class="sidebar-empty-sub">点击右上角 + 新建会话，先选择一个文件夹作为工作区</span>
@@ -660,7 +760,7 @@ async function onDeleteTeam(team) {
                   class="nav-item-running"
                   title="正在生成"
                 ></span>
-                <span v-if="!selectionMode" class="nav-item-time">{{ s.time }}</span>
+                <span v-if="!selectionMode" class="nav-item-time">{{ timeLabel(s) }}</span>
                 <!-- 置顶：常看的会话钉在分组最上面（本地偏好，不影响其他人/其它机器） -->
                 <span
                   v-if="!selectionMode"
@@ -1472,6 +1572,28 @@ button.team-item-caret:hover {
 .sidebar-empty-sub {
   font-size: 11.5px;
   line-height: 1.6;
+}
+
+/* 空状态里的动作（如「清空搜索」）：低干扰的小按钮，但要点得到 */
+.sidebar-empty-btn {
+  margin-top: 2px;
+  padding: 4px 12px;
+  border-radius: var(--dsw-radius-sm);
+  border: 1px solid var(--dsw-border);
+  background: none;
+  font-size: 12px;
+  color: var(--dsw-text-2);
+  cursor: pointer;
+  transition:
+    border-color 0.13s,
+    color 0.13s,
+    background 0.13s;
+}
+
+.sidebar-empty-btn:hover {
+  border-color: var(--dsw-border-accent);
+  color: var(--dsw-accent-hover);
+  background: var(--dsw-accent-softer);
 }
 
 /* 批量删除操作栏 */

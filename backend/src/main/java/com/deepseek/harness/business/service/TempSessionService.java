@@ -211,4 +211,45 @@ public class TempSessionService {
         }
         return uuid;
     }
+
+    /**
+     * 统计某个临时目录里有多少文件、占用多少字节（删除前向用户说明后果）。
+     *
+     * <p>临时会话删掉就连目录一起清，而用户往往不知道里面已经攒了多少产物。
+     * 删除确认框若只说「删除后不可恢复」，等于没说清楚删的是什么。
+     *
+     * @return {文件数, 总字节数}；路径不是临时目录或不存在时返回 {0, 0}
+     */
+    public long[] statWorkDir(String path) {
+        if (!isTempPath(path)) {
+            return new long[] {0, 0};
+        }
+        Path dir;
+        try {
+            dir = Path.of(path.trim()).toAbsolutePath().normalize();
+        } catch (Exception e) {
+            return new long[] {0, 0};
+        }
+        if (!Files.isDirectory(dir)) {
+            return new long[] {0, 0};
+        }
+        long files = 0;
+        long bytes = 0;
+        try (Stream<Path> walk = Files.walk(dir)) {
+            for (Path p : walk.toList()) {
+                if (!Files.isRegularFile(p)) {
+                    continue;
+                }
+                files++;
+                try {
+                    bytes += Files.size(p);
+                } catch (IOException ignored) {
+                    // 单个文件读不到大小就只计数，不影响整体统计
+                }
+            }
+        } catch (Exception e) {
+            log.debug("统计临时目录 {} 失败: {}", dir, e.getMessage());
+        }
+        return new long[] {files, bytes};
+    }
 }

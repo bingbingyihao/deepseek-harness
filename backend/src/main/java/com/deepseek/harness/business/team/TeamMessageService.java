@@ -7,6 +7,7 @@ import com.deepseek.harness.business.dao.TeamMessageMapper;
 import com.deepseek.harness.business.pojo.entity.TeamArtifact;
 import com.deepseek.harness.business.pojo.entity.TeamMember;
 import com.deepseek.harness.business.pojo.entity.TeamMessage;
+import com.deepseek.harness.business.pojo.vo.PageVO;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -69,6 +70,39 @@ public class TeamMessageService {
         List<TeamMessage> asc = new ArrayList<>(desc);
         java.util.Collections.reverse(asc);
         return asc;
+    }
+
+    /**
+     * 分页读取群消息（游标分页，从最新往更早翻）。
+     *
+     * <p>群消息比单会话更容易堆积（几个人轮流发言、每批派活都落好几条），
+     * 一次拉全量在长群里会明显卡顿。这里只取最近 N 条，往上游时再用 before 取更早的。
+     *
+     * <p>游标用 id 而不是 offset：调度过程中新消息不断追加，offset 会让翻页重叠或跳空。
+     *
+     * @param groupId 群 id
+     * @param beforeId 只取 id 小于它的消息；null 表示从最新开始
+     * @param limit 本页条数（1..200）
+     */
+    public PageVO<Map<String, Object>> pageByGroup(Long groupId, Long beforeId, int limit) {
+        int want = Math.min(Math.max(limit, 1), 200);
+        // 多取一条用于判断「还有没有更早的」
+        int fetch = want + 1;
+        List<TeamMessage> desc = messageMapper.selectList(new LambdaQueryWrapper<TeamMessage>()
+                .eq(TeamMessage::getGroupId, groupId)
+                .lt(beforeId != null, TeamMessage::getId, beforeId)
+                .orderByDesc(TeamMessage::getId)
+                .last("LIMIT " + fetch));
+        boolean hasMore = desc.size() > want;
+        List<TeamMessage> page = hasMore ? desc.subList(0, want) : desc;
+        Long nextBefore = page.isEmpty() ? null : page.get(page.size() - 1).getId();
+        List<Map<String, Object>> items = new ArrayList<>();
+        for (TeamMessage m : page) {
+            items.add(toView(m));
+        }
+        // 倒序取出、升序返回：前端按时间正序渲染
+        java.util.Collections.reverse(items);
+        return new PageVO<>(items, hasMore, nextBefore);
     }
 
     /** 落一条用户消息。 */

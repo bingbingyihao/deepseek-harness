@@ -6,6 +6,7 @@ import com.deepseek.harness.business.pojo.dto.SupplementDTO;
 import com.deepseek.harness.business.pojo.dto.ToolDecisionDTO;
 import com.deepseek.harness.business.pojo.vo.ItemsVO;
 import com.deepseek.harness.business.pojo.vo.MessageVO;
+import com.deepseek.harness.business.pojo.vo.PageVO;
 import com.deepseek.harness.business.service.ChatStreamService;
 import com.deepseek.harness.business.service.CommandExplainService;
 import com.deepseek.harness.business.service.MessageService;
@@ -26,6 +27,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
@@ -46,6 +48,23 @@ public class MessageController {
     @GetMapping
     public ApiResult<ItemsVO<MessageVO>> list(@PathVariable Long sessionId) {
         return ApiResult.ok(new ItemsVO<>(messageService.listBySession(sessionId)));
+    }
+
+    /**
+     * 分页读取会话消息（游标分页，从最新往更早翻）。
+     *
+     * <p>不传 before 时返回最近一页；之后用响应里的 nextBefore 继续取更早的。
+     * 前端首屏走这个接口，长会话不再一次性拉全量。
+     *
+     * <p>保留上面的全量接口：导出、统计、以及「续播后与服务端对齐」等场景仍需要完整列表。
+     */
+    @GetMapping("/page")
+    public ApiResult<PageVO<MessageVO>> page(
+            @PathVariable Long sessionId,
+            @RequestParam(required = false) Long before,
+            @RequestParam(required = false, defaultValue = "50") int limit) {
+        sessionService.require(sessionId);
+        return ApiResult.ok(messageService.pageBySession(sessionId, before, limit));
     }
 
     /** 会话是否正在生成（重连/刷新后用于判断后台任务状态）。 */

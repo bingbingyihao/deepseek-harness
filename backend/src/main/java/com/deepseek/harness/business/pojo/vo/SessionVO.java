@@ -65,7 +65,18 @@ public class SessionVO {
      */
     private boolean temp;
 
-    /** 兼容既有构造（无工作区路径、无服务器绑定）。 */
+    /**
+     * 临时会话的工作目录里现有多少文件 / 共多少字节。
+     *
+     * <p>只对临时会话有值（非临时会话恒为 0）：删除临时会话会连目录一起递归清理，
+     * 前端据此在确认框里说清「会一并删掉 N 个文件（约 M）」，而不是一句空泛的
+     * 「删除后不可恢复」——用户根本不知道自己删的是什么。
+     */
+    private long tempFileCount;
+
+    private long tempTotalBytes;
+
+    /** 兼容既有构造（无工作区路径、无服务器绑定、非临时会话）。 */
     public SessionVO(
             Long id,
             String uuid,
@@ -74,6 +85,6 @@ public class SessionVO {
             Long workspaceId,
             String time,
             LocalDateTime updatedAt) {
-        this(id, uuid, title, permission, workspaceId, null, null, null, time, updatedAt, false, false);
+        this(id, uuid, title, permission, workspaceId, null, null, null, time, updatedAt, false, false, 0, 0);
     }
 }

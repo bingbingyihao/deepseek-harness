@@ -17,8 +17,10 @@ import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { api, streamTeamEvents } from '../api/index.js'
 import { showMessage } from '../utils/message.js'
 import { confirmDialog } from '../utils/modal.js'
+import { findAndHighlight, clearFind, scrollToHit } from '../utils/finder.js'
 import AppIcon from './AppIcon.vue'
 import BottomSheet from './BottomSheet.vue'
+import ChatSearchBar from './ChatSearchBar.vue'
 import TeamMemberPanel from './TeamMemberPanel.vue'
 import TeamMessageItem from './TeamMessageItem.vue'
 import TeamSidePanel from './TeamSidePanel.vue'
@@ -57,8 +59,105 @@ const inputEl = ref(null)
 const autoFollow = ref(true)
 const showJump = ref(false)
 
+// ---------- 群内搜索（Ctrl/Cmd+F）----------
+//
+// 群消息往往比单会话更长（谁说了什么、预算多少），更需要搜索；此前这里刻意放行给浏览器
+// 原生查找，结果是「同一个应用里会话能搜、群不能搜」。复用会话侧同一套 finder 与搜索条，
+// 标记逻辑（只标可见节点、编号按文档顺序）完全一致。
+const searchOpen = ref(false)
+const searchKeyword = ref('')
+const searchTotal = ref(0)
+const searchCurrent = ref(0) // 1 起；0 = 尚未定位
+const searchBarEl = ref(null)
+
+/** 执行一次搜索：清旧标记 → 打新标记 → 定位到第 1 个命中。 */
+function runTeamSearch(query) {
+  const root = listEl.value
+  if (!root) return
+  const q = String(query || '').trim()
+  searchKeyword.value = q
+  if (!q) {
+    clearFind(root)
+    searchTotal.value = 0
+    searchCurrent.value = 0
+    return
+  }
+  const { total } = findAndHighlight(root, q)
+  searchTotal.value = total
+  if (!total) {
+    searchCurrent.value = 0
+    return
+  }
+  searchCurrent.value = 1
+  scrollToHit(root, 1)
+}
+
+/** 上一个 / 下一个命中（循环）。 */
+function stepTeamSearch(step) {
+  const root = listEl.value
+  const total = searchTotal.value
+  if (!root || !total) return
+  const next = ((searchCurrent.value - 1 + step + total) % total) + 1
+  searchCurrent.value = next
+  scrollToHit(root, next)
+}
+
+/** 打开搜索条（Ctrl+F 或顶栏按钮）。 */
+function openSearch() {
+  searchOpen.value = true
+  nextTick(() => searchBarEl.value?.focus?.())
+}
+
+/** 关闭搜索条：顺手清掉所有高亮，避免留在页面上。 */
+function closeSearch() {
+  searchOpen.value = false
+  searchKeyword.value = ''
+  searchTotal.value = 0
+  searchCurrent.value = 0
+  if (listEl.value) clearFind(listEl.value)
+}
+
 // 可选模型清单：让用户按活儿的轻重给不同成员配不同模型（后端 updateTeamMember 支持 model 字段）
 const modelOptions = ref([])
+
+// ---------- 群消息分页 ----------
+// 每页条数：群消息比单会话更容易堆积，首屏只取最近若干条
+const TEAM_MESSAGE_PAGE_SIZE = 50
+const hasEarlierMessages = ref(false)
+const earlierCursor = ref(null)
+const loadingEarlier = ref(false)
+
+/**
+ * 往上游时加载更早的群消息，并保持当前阅读位置。
+ *
+ * <p>和会话侧同一套做法：插入前后各记一次滚动高度，把差值补回 scrollTop，
+ * 否则用户刚才看的那段会被顶走。
+ */
+async function loadEarlierMessages() {
+  const id = teamId.value
+  const before = earlierCursor.value
+  if (!id || before == null || loadingEarlier.value || !hasEarlierMessages.value) return
+  loadingEarlier.value = true
+  const el = listEl.value
+  const prevHeight = el ? el.scrollHeight : 0
+  const prevTop = el ? el.scrollTop : 0
+  try {
+    const page = await api.getTeamMessagesPage(id, { before, limit: TEAM_MESSAGE_PAGE_SIZE })
+    if (disposed || id !== teamId.value) return
+    const older = page?.items || []
+    if (older.length) {
+      messages.value = [...older, ...messages.value]
+      await nextTick()
+      if (el) el.scrollTop = prevTop + (el.scrollHeight - prevHeight)
+    }
+    hasEarlierMessages.value = !!page?.hasMore
+    earlierCursor.value = page?.nextBefore ?? null
+  } catch (e) {
+    showMessage(e.message || '加载更早的消息失败', 'error')
+  } finally {
+    loadingEarlier.value = false
+  }
+}
 
 // 事件流与定时器句柄：SSE 断开重连、调度结束后的防抖重拉
 let eventsAbort = null
@@ -217,6 +316,10 @@ function onListScroll() {
   const gap = el.scrollHeight - el.scrollTop - el.clientHeight
   autoFollow.value = gap <= 60
   showJump.value = gap > 200
+  // 滚到接近顶部时预取更早的一页（真滚到 0 再加载会让用户先看到一段空白）
+  if (el.scrollTop < 120 && hasEarlierMessages.value && !loadingEarlier.value) {
+    loadEarlierMessages()
+  }
 }
 
 function jumpToBottom() {
@@ -247,12 +350,14 @@ async function loadAll() {
     plan.value = detail.plan || null
     running.value = !!detail.running
     const [msgRes, taskRes, artRes] = await Promise.all([
-      api.getTeamMessages(detail.id),
+      api.getTeamMessagesPage(detail.id, { limit: TEAM_MESSAGE_PAGE_SIZE }),
       api.getTeamTasks(detail.id),
       api.getTeamArtifacts(detail.id),
     ])
     if (disposed) return
     messages.value = msgRes.items || []
+    hasEarlierMessages.value = !!msgRes.hasMore
+    earlierCursor.value = msgRes.nextBefore ?? null
     tasks.value = taskRes.items || []
     artifacts.value = artRes.items || []
     syncWorkingMembers()
@@ -732,13 +837,29 @@ onBeforeUnmount(() => {
 })
 
 /**
- * Esc：只负责收起抽屉。
+ * 窗口级快捷键。
  *
- * <p>不在这里顺手「退出群聊」：Esc 在浏览器里语义很轻（关个浮层、取消输入），
- * 用它把用户从群里踢回会话区太粗暴；退出群聊走顶栏返回按钮或点侧栏会话。
+ * <p>Ctrl/Cmd+F：打开群内搜索。此前这里刻意放行给浏览器原生查找（那时没有搜索条），
+ * 但结果是「会话能搜、群不能搜」——群消息往往更长，反而更需要搜索。
+ * 现在有搜索条了，接管它才是一致的做法。
+ *
+ * <p>Esc：逐层收起（搜索条 → 抽屉）。不顺手「退出群聊」：Esc 在浏览器里语义很轻，
+ * 用它把用户从群里踢回会话区太粗暴；退出走顶栏返回按钮或点侧栏会话。
  */
 function onWindowKeydown(e) {
-  if (e.key === 'Escape' && (drawer.value || sheet.value)) closePanels()
+  const key = String(e.key || '').toLowerCase()
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && key === 'f') {
+    e.preventDefault()
+    openSearch()
+    return
+  }
+  if (e.key === 'Escape') {
+    if (searchOpen.value) {
+      closeSearch()
+      return
+    }
+    if (drawer.value || sheet.value) closePanels()
+  }
 }
 
 // 输入内容实时落到「本群」的草稿槽位：切群 / 刷新都不丢半截指令
@@ -757,7 +878,12 @@ watch(
     workingMembers.value = []
     team.value = null
     drawer.value = ''
-    sheet.value = ''
+    // 换群后旧的搜索命中已经不存在：关掉搜索条，免得残留一个「1 / 12」却什么都没高亮
+    // 分页状态也要复位：否则新群会带着上一群的游标去取更早的消息
+    if (searchOpen.value) closeSearch()
+    hasEarlierMessages.value = false
+    earlierCursor.value = null
+    loadingEarlier.value = false
     draft.value = loadDraft()
     await loadAll()
     connectEvents()
@@ -880,6 +1006,15 @@ watch(
           <AppIcon name="list" :size="16" />
           <span class="head-btn-label">产出</span>
         </button>
+        <!-- 群内搜索：Ctrl/Cmd+F 的等价入口，触屏用户没有键盘也点得到 -->
+        <button
+          class="head-btn"
+          :class="{ active: searchOpen }"
+          title="在群里查找（Ctrl+F）"
+          @click="searchOpen ? closeSearch() : openSearch()"
+        >
+          <AppIcon name="search" :size="16" />
+        </button>
         <button
           class="head-btn"
           :title="isArchived ? '解封' : '封存（转为只读）'"
@@ -918,6 +1053,17 @@ watch(
           </div>
 
           <div v-else class="stream-inner">
+            <!-- 更早的群消息按需加载：长群首屏不再一次拉全量 -->
+            <div v-if="hasEarlierMessages" class="earlier-hint">
+              <button
+                type="button"
+                class="earlier-btn"
+                :disabled="loadingEarlier"
+                @click="loadEarlierMessages"
+              >
+                {{ loadingEarlier ? '加载中…' : '加载更早的消息' }}
+              </button>
+            </div>
             <template v-for="item in renderedMessages" :key="item.message.id">
               <div v-if="item.divider" class="time-divider">
                 <span>{{ item.dividerLabel }}</span>
@@ -963,6 +1109,17 @@ watch(
             <AppIcon name="chevron-down" :size="18" />
           </button>
         </transition>
+
+        <!-- 群内搜索条：Ctrl/Cmd+F 或顶栏放大镜打开，与会话内搜索同一套交互 -->
+        <ChatSearchBar
+          ref="searchBarEl"
+          v-model="searchOpen"
+          :total="searchTotal"
+          :current="searchCurrent"
+          @search="runTeamSearch"
+          @step="stepTeamSearch"
+          @close="closeSearch"
+        />
 
         <!-- 输入区：与对话页输入区的观感保持一致（圆角框 + 右下角发送） -->
         <div class="team-composer">
@@ -1351,6 +1508,38 @@ watch(
 .stream-inner {
   max-width: 820px;
   margin: 0 auto;
+}
+
+/* 「加载更早的消息」：贴在消息流顶部，样式克制 */
+.earlier-hint {
+  display: flex;
+  justify-content: center;
+  padding: 8px 0 4px;
+}
+
+.earlier-btn {
+  padding: 4px 14px;
+  border-radius: var(--dsw-radius-pill);
+  border: 1px solid var(--dsw-border);
+  background: none;
+  font-size: 12px;
+  color: var(--dsw-text-3);
+  cursor: pointer;
+  transition:
+    border-color 0.13s,
+    color 0.13s,
+    background 0.13s;
+}
+
+.earlier-btn:hover:not(:disabled) {
+  border-color: var(--dsw-border-accent);
+  color: var(--dsw-accent-hover);
+  background: var(--dsw-accent-softer);
+}
+
+.earlier-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 .stream-hint,

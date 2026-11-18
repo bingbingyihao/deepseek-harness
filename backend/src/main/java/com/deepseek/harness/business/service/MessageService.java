@@ -6,6 +6,7 @@ import com.deepseek.harness.business.dao.MessageMapper;
 import com.deepseek.harness.business.pojo.entity.ChatMessage;
 import com.deepseek.harness.business.pojo.vo.ContextVO;
 import com.deepseek.harness.business.pojo.vo.MessageVO;
+import com.deepseek.harness.business.pojo.vo.PageVO;
 import com.deepseek.harness.business.tool.BuiltinWorkflows;
 import com.deepseek.harness.common.DbRetry;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -102,6 +103,53 @@ public class MessageService {
                 .filter(this::isDisplayable)
                 .map(this::toVO)
                 .toList();
+    }
+
+    /**
+     * 分页读取会话消息（游标分页，从最新往更早翻）。
+     *
+     * <p>为什么不一次性全量返回：一轮工具密集的对话能产生几十条过程行，几十轮之后单次响应
+     * 就是几 MB，用户点开老会话要等好几秒、切回来又要再等一次。这里只取「最近 N 条」，
+     * 用户往上游到时再取更早的一页。
+     *
+     * <p><b>游标用 id 而不是 offset</b>：生成过程中新消息会不断追加，用 offset 翻页会让
+     * 第 2 页与第 1 页出现重叠或跳空；id 是单调递增的，{@code beforeId} 永远是稳定的边界。
+     *
+     * <p>展示过滤（{@link #isDisplayable}）发生在取数之后，因此这里多取一些再截断：
+     * 否则被过滤掉的过程行会占掉配额，导致某一页「看起来只返回了几条」。
+     *
+     * @param sessionId 会话 id
+     * @param beforeId 只取 id 小于它的消息；null 表示从最新开始
+     * @param limit 期望返回的展示条数（1..200）
+     * @return 按 id 升序排列的一页消息
+     */
+    public PageVO<MessageVO> pageBySession(Long sessionId, Long beforeId, int limit) {
+        int want = Math.min(Math.max(limit, 1), 200);
+        // 多取一些以抵消展示过滤造成的损耗（过程行占比较高时也不至于一页只剩两三条）
+        int fetch = Math.min(want * 3, 600);
+        // LIMIT 只能拼字符串（MyBatis-Plus 的 last 不支持占位符），入参已强制为 int，无注入面
+        List<ChatMessage> rows = messageMapper.selectList(new LambdaQueryWrapper<ChatMessage>()
+                .eq(ChatMessage::getSessionId, sessionId)
+                .lt(beforeId != null, ChatMessage::getId, beforeId)
+                .and(w -> w.eq(ChatMessage::getRole, "user")
+                        .or()
+                        .eq(ChatMessage::getRole, "assistant")
+                        .or()
+                        .eq(ChatMessage::getRole, ROLE_SUMMARY))
+                .orderByDesc(ChatMessage::getId)
+                .last("LIMIT " + fetch));
+        List<ChatMessage> displayable =
+                rows.stream().filter(this::isDisplayable).toList();
+        boolean hasMore = displayable.size() > want;
+        List<ChatMessage> page = displayable.subList(0, Math.min(want, displayable.size()));
+        // 结果集是倒序取的，对外统一升序（前端按时间正序渲染）；游标取本页最后一条（最早的那条）
+        List<MessageVO> items = new ArrayList<>();
+        for (ChatMessage row : page) {
+            items.add(toVO(row));
+        }
+        java.util.Collections.reverse(items);
+        Long nextBefore = page.isEmpty() ? null : page.get(page.size() - 1).getId();
+        return new PageVO<>(items, hasMore, nextBefore);
     }
 
     /**

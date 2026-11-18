@@ -3,15 +3,51 @@
 
 const BASE = '/api/v1'
 
+/**
+ * 把底层异常翻译成用户能看懂的话。
+ *
+ * <p>直接抛出 {@code e.message} 会让界面出现「Failed to fetch」「Unexpected token < in JSON」
+ * 这类前端术语——用户既不知道发生了什么，也不知道该做什么。
+ *
+ * <p>映射原则：后端已经给了中文业务提示（如「会话不存在」）就原样保留；
+ * 只有「根本没连上」「认证失效」「服务内部错误」这类技术性失败才统一改写。
+ */
+function friendlyMessage(status, serverMessage) {
+  // 后端业务错误的 message 是中文且具体，直接用
+  if (serverMessage && /[\u4e00-\u9fa5]/.test(serverMessage)) return serverMessage
+  if (status === 0) return '连不上后端服务，请确认服务正在运行、地址和端口正确'
+  if (status === 401 || status === 403) return '没有访问权限：请检查访问令牌是否已配置且正确'
+  if (status === 404) return '要访问的资源不存在（可能已被删除）'
+  if (status === 413) return '内容太大，超出了服务端允许的上限'
+  if (status === 429) return '请求太频繁，请稍等一会儿再试'
+  if (status >= 500) return '服务端出错了，请稍后重试；若持续出现请查看后端日志'
+  if (serverMessage) return serverMessage
+  return `请求失败（HTTP ${status}）`
+}
+
+/** 统一的 fetch 封装：网络层异常也转成带 status 的 Error，便于上层提示。 */
+async function safeFetch(url, options) {
+  try {
+    return await fetch(url, options)
+  } catch (e) {
+    // fetch 只在网络层失败时 reject（断网、服务未启动、跨域被拒等）
+    const err = new Error(friendlyMessage(0, null))
+    err.code = 0
+    err.status = 0
+    err.cause = e
+    throw err
+  }
+}
+
 async function request(path, options = {}) {
-  const res = await fetch(`${BASE}${path}`, {
+  const res = await safeFetch(`${BASE}${path}`, {
     headers: { 'Content-Type': 'application/json' },
     ...options,
   })
   // 空 body / 非 JSON 响应视为无数据，不抛出难懂的 JSON 解析错误
   const body = await res.json().catch(() => null)
   if (!res.ok || !body || body.code !== 0) {
-    const err = new Error(body?.message || `请求失败（${res.status}）`)
+    const err = new Error(friendlyMessage(res.status, body?.message))
     err.code = body?.code ?? res.status
     err.status = res.status
     throw err
@@ -21,10 +57,10 @@ async function request(path, options = {}) {
 
 /** multipart 上传：浏览器自动设置 Content-Type（含 boundary），失败时抛出带 code 的错误。 */
 async function uploadForm(path, formData) {
-  const res = await fetch(`${BASE}${path}`, { method: 'POST', body: formData })
+  const res = await safeFetch(`${BASE}${path}`, { method: 'POST', body: formData })
   const body = await res.json().catch(() => null)
   if (!res.ok || !body || body.code !== 0) {
-    const err = new Error(body?.message || `请求失败（${res.status}）`)
+    const err = new Error(friendlyMessage(res.status, body?.message))
     err.code = body?.code ?? res.status
     err.status = res.status
     throw err
@@ -74,6 +110,12 @@ export const api = {
 
   // 消息
   getMessages: (id) => request(`/sessions/${id}/messages`),
+  // 分页读消息：不传 before 取最近一页；之后用它返回的 nextBefore 继续取更早的
+  getMessagesPage: (id, { before = null, limit = 50 } = {}) =>
+    request(
+      `/sessions/${id}/messages/page?limit=${encodeURIComponent(limit)}` +
+        (before != null ? `&before=${encodeURIComponent(before)}` : '')
+    ),
   // 会话是否正在生成（刷新/重连后判断后台任务）
   getCurrentStatus: (id) => request(`/sessions/${id}/messages/current`),
   // 中断当前正在执行的生成任务（用户点击「停止」）
@@ -196,8 +238,15 @@ export const api = {
     request(`/teams/${id}`, { method: 'PATCH', body: JSON.stringify({ title }) }),
   deleteTeam: (id) => request(`/teams/${id}`, { method: 'DELETE' }),
   // 群消息（limit 缺省取全量；长群可分页取最近 N 条）
+  // 群消息（limit 缺省取全量；长群可分页取最近 N 条）
   getTeamMessages: (id, limit = 0) =>
     request(`/teams/${id}/messages${limit ? `?limit=${encodeURIComponent(limit)}` : ''}`),
+  // 分页读群消息：不传 before 取最近一页；之后用它返回的 nextBefore 继续取更早的
+  getTeamMessagesPage: (id, { before = null, limit = 50 } = {}) =>
+    request(
+      `/teams/${id}/messages/page?limit=${encodeURIComponent(limit)}` +
+        (before != null ? `&before=${encodeURIComponent(before)}` : '')
+    ),
   // 当前计划（计划卡局部刷新用；群详情里也带一份）
   getTeamPlan: (id) => request(`/teams/${id}/plan`),
   // 在群里发言：触发组长调度（异步执行，过程通过 events 长连接推送）
@@ -224,7 +273,6 @@ export const api = {
   exportTeamUrl: (id) => `${BASE}/teams/${id}/export`,
   // 单个群产物的下载地址（浏览器直链下载，走 GET 而不是 fetch）
   artifactDownloadUrl: (id, artifactId) => `${BASE}/teams/${id}/artifacts/${artifactId}/download`,
-  exportTeamUrl: (id) => `${BASE}/teams/${id}/export`,
 
   // ---- 设置-模型提供商 ----
   getProviders: () => request('/settings/providers'),
@@ -378,10 +426,8 @@ async function readEventStream(res, handlers) {
   if (handlerError) throw handlerError
 }
 
-// 发送消息并消费 SSE 事件流。handlers 形如 { [eventName]: (data) => void }
-// options.signal 可用于主动中断本次读取（AbortController）
 export async function streamChat(sessionId, content, handlers, options = {}) {
-  const res = await fetch(`${BASE}/sessions/${sessionId}/messages`, {
+  const res = await safeFetch(`${BASE}/sessions/${sessionId}/messages`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ content }),
@@ -389,7 +435,7 @@ export async function streamChat(sessionId, content, handlers, options = {}) {
   })
   if (!res.ok) {
     const err = await res.json().catch(() => null)
-    throw new Error(err?.message || `发送失败（${res.status}）`)
+    throw new Error(friendlyMessage(res.status, err?.message))
   }
   await readEventStream(res, handlers)
 }
@@ -397,12 +443,12 @@ export async function streamChat(sessionId, content, handlers, options = {}) {
 // 续播：若该会话有正在后台生成的回合，接入其事件流（先回放已产生事件，再继续实时增量）；
 // 无进行中任务时立即空流结束。返回的 Promise 在流结束后 resolve。
 export async function resumeChat(sessionId, handlers, options = {}) {
-  const res = await fetch(`${BASE}/sessions/${sessionId}/messages/resume`, {
+  const res = await safeFetch(`${BASE}/sessions/${sessionId}/messages/resume`, {
     signal: options.signal,
   })
   if (!res.ok) {
     const err = await res.json().catch(() => null)
-    throw new Error(err?.message || `续播失败（${res.status}）`)
+    throw new Error(friendlyMessage(res.status, err?.message))
   }
   await readEventStream(res, handlers)
 }
@@ -410,10 +456,10 @@ export async function resumeChat(sessionId, handlers, options = {}) {
 // handlers 形如 { hello, message, member, task, task_start, stage, notice, done }
 // 与单会话 SSE 的区别：这条连接长期存在（群可能很久没事件），断开重连会自动回放进行中的过程。
 export async function streamTeamEvents(teamId, handlers, options = {}) {
-  const res = await fetch(`${BASE}/teams/${teamId}/events`, { signal: options.signal })
+  const res = await safeFetch(`${BASE}/teams/${teamId}/events`, { signal: options.signal })
   if (!res.ok) {
     const err = await res.json().catch(() => null)
-    throw new Error(err?.message || `事件流连接失败（${res.status}）`)
+    throw new Error(friendlyMessage(res.status, err?.message))
   }
   await readEventStream(res, handlers)
 }
@@ -422,10 +468,10 @@ export async function streamTeamEvents(teamId, handlers, options = {}) {
 // 侧栏需要在同一屏展示全部群的进度，因此单独接这条，不依赖用户当前在哪个群。
 // 每条事件都包成 { groupId, name, data }，handler 按 name 分派（见 App.vue）。
 export async function streamAllTeamEvents(handlers, options = {}) {
-  const res = await fetch(`${BASE}/teams/events/all`, { signal: options.signal })
+  const res = await safeFetch(`${BASE}/teams/events/all`, { signal: options.signal })
   if (!res.ok) {
     const err = await res.json().catch(() => null)
-    throw new Error(err?.message || `群事件总流连接失败（${res.status}）`)
+    throw new Error(friendlyMessage(res.status, err?.message))
   }
   await readEventStream(res, handlers)
 }
