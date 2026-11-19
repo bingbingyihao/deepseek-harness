@@ -176,10 +176,73 @@ const showJump = ref(false)
 let lastUserScroll = 0 // 用户最近一次手动滚动的时刻，用于避免与自动滚动互抢
 let listElReady = null
 
+/** 到底部后，等待中的「高度校正」观察器句柄与超时兜底。 */
+let settleObserver = null
+let settleTimer = null
+
+/**
+ * 停止正在进行的「到底部校正」。
+ *
+ * <p>切换会话、用户手动滚动时都要先停掉它：否则上一次会话的校正会在
+ * 新会话里继续把滚动条往下拽，把用户正在看的位置抢走。
+ */
+function stopBottomSettle() {
+  if (settleObserver) {
+    settleObserver.disconnect()
+    settleObserver = null
+  }
+  if (settleTimer) {
+    clearTimeout(settleTimer)
+    settleTimer = null
+  }
+}
+
+/**
+ * 滚到消息列表底部，并在布局稳定后重新校正。
+ *
+ * <p><b>为什么设一次 scrollTop 不够</b>：消息节点用了
+ * {@code content-visibility: auto}（见 MessageItem 的样式说明），离屏内容的高度
+ * 是 {@code contain-intrinsic-size} 给的<b>估算值</b>。因此设 scrollTop 的那一刻，
+ * {@code scrollHeight} 是按估算值算出来的；浏览器随后才把视口附近真正渲染出来，
+ * 实际高度往往更大，而 scrollTop 不会自动跟着变——于是就停在离底部一段距离的地方。
+ * 来回切会话时每次都是全新节点，这个偏差每次都会出现，只是随内容长短而不同，
+ * 看起来就像「有时离底部有点距离」。
+ *
+ * <p><b>为什么不用固定 setTimeout 补偿</b>：需要等多久取决于内容量与设备性能，
+ * 猜短了还是会偏、猜长了又会让用户看到一次迟到的跳动。这里改用 ResizeObserver
+ * 观测内容区高度：每次高度变化都重新贴到底部，直到高度不再变化为止。
+ *
+ * <p>只在原本就「跟随底部」时校正（{@code autoFollow}）：用户主动往上翻时不能抢滚动条。
+ */
 function scrollToBottom() {
+  stopBottomSettle()
   nextTick(() => {
     const el = listEl.value
-    if (el) el.scrollTop = el.scrollHeight
+    if (!el) return
+    el.scrollTop = el.scrollHeight
+    // 高度稳定前持续校正。用 ResizeObserver 监听内容容器而不是列表本身：
+    // 列表高度由布局决定，内容高度才是「离屏消息真正渲染出来」时会变的那一侧。
+    const content = el.firstElementChild
+    if (!content || typeof ResizeObserver === 'undefined') return
+    settleObserver = new ResizeObserver(() => {
+      // 校正期间用户可能自己滚上去了：跟随已解除，就不该再拽回底部
+      if (!autoFollow.value) {
+        stopBottomSettle()
+        return
+      }
+      const box = listEl.value
+      if (!box) {
+        stopBottomSettle()
+        return
+      }
+      // 只在确实离底部有距离时补，避免无谓的赋值触发额外滚动事件
+      const gap = box.scrollHeight - box.scrollTop - box.clientHeight
+      if (gap > 1) box.scrollTop = box.scrollHeight
+    })
+    settleObserver.observe(content)
+    // 兜底：内容极高时浏览器可能持续上报尺寸变化（懒加载图片等），
+    // 不能让观察器一直挂着——800ms 后无论是否稳定都收掉，之后再变就交给用户操作触发。
+    settleTimer = setTimeout(stopBottomSettle, 800)
   })
 }
 
@@ -187,7 +250,10 @@ function onListScroll() {
   const el = listEl.value
   if (!el) return
   const dist = el.scrollHeight - el.scrollTop - el.clientHeight
-  autoFollow.value = dist <= FOLLOW_PX
+  const following = dist <= FOLLOW_PX
+  // 从「跟随」变为「不跟随」= 用户自己滚走了：收掉校正，别再抢滚动条
+  if (autoFollow.value && !following) stopBottomSettle()
+  autoFollow.value = following
   showJump.value = dist > JUMP_PX
   if (autoFollow.value) lastUserScroll = 0 // 回到底部后恢复跟随
   scheduleSyncActiveAnchor() // 右侧提问导航的「当前阅读位置」跟着滚动走
@@ -195,7 +261,12 @@ function onListScroll() {
 
 // 用户手动上滑（滚轮）时立刻解除跟随，不等 scroll 事件，避免下一帧被强制拉回底部
 function onListWheel(e) {
-  if (e.deltaY < 0) autoFollow.value = false
+  if (e.deltaY < 0) {
+    autoFollow.value = false
+    // 用户开始上翻：立即收掉「到底部校正」，否则它会在下一次尺寸变化时
+    // 把滚动条拽回底部，变成「滚上去又被弹下来」
+    stopBottomSettle()
+  }
   lastUserScroll = Date.now()
 }
 
@@ -2658,6 +2729,8 @@ onBeforeUnmount(() => {
 
   stopBgPoll()
   stopResume()
+  // 「到底部校正」的 ResizeObserver / 定时器：组件销毁后不该继续持有
+  stopBottomSettle()
   // 查找相关的定时器 / 帧回调：不清理会在组件销毁后继续跑
   if (searchRaf) {
     clearTimeout(searchRaf)
