@@ -197,6 +197,25 @@ textarea {
   color: var(--dsw-text-1);
 }
 
+/* 破坏性操作（清空会话记录、彻底删除等）：悬停时显红。
+   必要性：顶栏图标密集，纯灰图标之间没有视觉差别，
+   「清空会话记录」这类不可恢复的操作很容易被误点；
+   红色悬停让它在手要落下去的那一刻被看见。 */
+.icon-btn.danger:hover {
+  background: var(--dsw-red-soft);
+  color: var(--dsw-red);
+}
+
+/* 图标按钮组内的分组分隔：把「作用于当前会话」与「跨会话/全局」的入口断开。
+   用一条极淡的竖线，只做视觉断句，不抢注意力。 */
+.action-divider {
+  width: 1px;
+  height: 16px;
+  flex-shrink: 0;
+  margin: 0 2px;
+  background: var(--dsw-border);
+}
+
 .icon-btn svg {
   width: 16px;
   height: 16px;

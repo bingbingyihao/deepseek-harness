@@ -10,7 +10,8 @@
     "lint": "eslint . --ext .vue,.js,.jsx,.cjs --fix",
     "format": "prettier --write src/",
     "check:sfc": "node check-sfc-bindings.cjs",
-    "test:unit": "node scripts/streamRows.test.mjs && node scripts/liveMarkdown.test.mjs"
+    "check:icons": "node scripts/check-icons.mjs",
+    "test:unit": "node scripts/streamRows.test.mjs && node scripts/liveMarkdown.test.mjs && node scripts/check-icons.mjs"
   },
   "dependencies": {
     "dompurify": "^3.4.15",

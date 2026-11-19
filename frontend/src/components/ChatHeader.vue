@@ -447,10 +447,13 @@ function emitAction(name, payload) {
         >
           <AppIcon name="gauge" />
         </button>
+        <!-- 清空会话记录：破坏性且不可恢复。加 danger 类让它在悬停时显红，
+             与右边的「最近删除」（可恢复）在视觉上彻底区分开——
+             两个按钮挨在一起，若都只是灰图标，误点一次就丢光对话。 -->
         <button
           v-if="sessionId"
-          class="icon-btn"
-          title="清空会话记录（保留会话与工作区）"
+          class="icon-btn danger"
+          title="清空本会话的全部消息（不可恢复）"
           @click="emit('clear-messages')"
         >
           <AppIcon name="trash" />
@@ -464,9 +467,18 @@ function emitAction(name, payload) {
         >
           <AppIcon name="server" />
         </button>
-        <!-- 最近删除：删掉的会话还能从这里恢复（删除是软删除） -->
-        <button class="icon-btn" title="最近删除（恢复误删的会话）" @click="emit('open-deleted')">
-          <AppIcon name="trash" />
+        <!-- 分组分隔：左边是「作用于当前会话」的操作，右边是「跨会话/全局」的入口。
+             视觉上断一下，可以减少「想点最近删除却点到清空」这类误触。 -->
+        <span class="action-divider" aria-hidden="true"></span>
+        <!-- 最近删除：删掉的会话还能从这里恢复（删除是软删除）。
+             图标用 trash-restore（带返回箭头）而不是 trash：与「清空会话记录」
+             语义完全相反（一个可恢复、一个不可恢复），图标必须区分开。 -->
+        <button
+          class="icon-btn"
+          title="最近删除（删掉的会话可在这里恢复）"
+          @click="emit('open-deleted')"
+        >
+          <AppIcon name="trash-restore" />
         </button>
         <button class="icon-btn" title="设置" @click="emit('open-settings')">
           <AppIcon name="settings" />
@@ -592,7 +604,7 @@ function emitAction(name, payload) {
         <span class="sheet-item-note">保留会话与工作区</span>
       </button>
       <button class="sheet-item" @click="emitAction('open-deleted')">
-        <AppIcon name="trash" :size="17" />
+        <AppIcon name="trash-restore" :size="17" />
         <span class="sheet-item-label">最近删除</span>
         <span class="sheet-item-note">恢复误删的会话</span>
       </button>

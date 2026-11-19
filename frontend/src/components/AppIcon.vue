@@ -85,6 +85,13 @@ const paths = {
   moon: '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>',
   trash:
     '<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/>',
+  // 回收站（带返回箭头）：表示「已删除但还能拿回来」，专用于「最近删除」入口。
+  // 必须与 trash 区分开——两者语义相反：trash 是「我要删掉它」，
+  // 这个是「删掉的还在，可以恢复」。此前顶栏两个按钮都用 trash，
+  // 一个是「清空会话记录」（不可恢复），一个是「最近删除」（可恢复），
+  // 图标一模一样、功能完全相反，只能靠悬停提示分辨。
+  trashRestore:
+    '<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><path d="M9.5 13 12 10.5 14.5 13"/><path d="M12 10.5V17"/>',
   checkSquare:
     '<path d="m9 11 3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/>',
   fileCode:
@@ -140,6 +147,8 @@ const strokeMap = {
   'gauge-circle': 'gauge',
   'box-package': 'box',
   'check-square': 'checkSquare',
+  // 回收站（带返回箭头）：与 trash 区分，表示「可恢复的已删除内容」
+  'trash-restore': 'trashRestore',
 }
 
 const resolved = (n) => strokeMap[n] || n
