@@ -17,6 +17,7 @@ import Composer from './components/Composer.vue'
 import DirectoryPicker from './components/DirectoryPicker.vue'
 import FeedbackHost from './components/FeedbackHost.vue'
 import SettingsDialog from './components/SettingsDialog.vue'
+import DeletedSessionsDialog from './components/DeletedSessionsDialog.vue'
 import WorkspaceExportDialog from './components/WorkspaceExportDialog.vue'
 import SessionStatsDialog from './components/SessionStatsDialog.vue'
 import AppIcon from './components/AppIcon.vue'
@@ -24,6 +25,15 @@ import ConversationRail from './components/ConversationRail.vue'
 import ChatSearchBar from './components/ChatSearchBar.vue'
 import { api, streamChat, resumeChat, streamAllTeamEvents } from './api/index.js'
 import { showMessage } from './utils/message.js'
+import {
+  appendText,
+  appendThink,
+  appendTool,
+  closeLastRow,
+  ensureOpenRow,
+  insertSupplementRow,
+  isEmptyRow,
+} from './utils/streamRows.js'
 import { confirmDialog } from './utils/modal.js'
 import { useIsMobile } from './utils/device.js'
 import {
@@ -95,6 +105,8 @@ const pendingPath = ref('') // 已选但尚未绑定到会话的文件夹路径
 // 正在转正的会话 id（非空表示这次打开文件夹选择器是为了「临时会话转正」而非选工作区）
 const promoteTarget = ref(null)
 const settingsOpen = ref(false) // 设置弹窗（右上角设置按钮）
+// 最近删除弹窗（回收站）：删除是软删除，这里可以恢复或彻底删除
+const deletedOpen = ref(false)
 const exportTarget = ref(null)
 const exportOpen = ref(false)
 // 版本历史弹窗（顶栏 history 入口）：查看每轮对话前后的文件变更快照。
@@ -1093,39 +1105,49 @@ function listSignature(list) {
 }
 
 // ---------- 直播过程行：按 SSE round_start 把每轮模型增量归组成一行（思考/播报/工具） ----------
-// 使直播与落库后的“过程式消息”结构一致：每行 = 本轮思考 → 播报正文 → 本轮工具卡
-function ensureStreamRow(m) {
-  if (!Array.isArray(m.rows)) m.rows = []
-  let row = m.rows[m.rows.length - 1]
-  if (!row || row.closed) {
-    row = reactive({ closed: false, think: [], text: '', tools: [] })
-    m.rows.push(row)
-  }
-  return row
+// 归组规则本身在 utils/streamRows.js 里（含四条不变量），这里只负责把它接到响应式数组上。
+
+/** 行的稳定 key 生成器：单调递增，保证同一行自始至终不变。
+ *
+ * <p>不能用数组下标：插入补充行会让下标整体位移，Vue 按 key 复用 DOM 时
+ * 就会把「新第 3 行」接到「旧第 3 行」的节点上，于是思考块的展开状态、滚动位置
+ * 甚至文本都会串位（补充说明重叠就是这么来的）。
+ */
+let streamRowSeq = 0
+function nextRowKey() {
+  streamRowSeq += 1
+  return `row-${streamRowSeq}`
 }
 
-// 每轮模型调用开始前：收束上一轮的行，新一轮事件进新行
+// 以下四个包装只做「拿到 rows 数组」这一步，其余逻辑全在 streamRows.js。
+// 保留包装而不是在调用点直接调模块：rows 需要懒初始化（首条事件到达时才建），
+// 把这段样板收在这里，调用点就只剩一行、也更容易看出「这一行在做什么」。
+
+function rowsOf(m) {
+  if (!Array.isArray(m.rows)) m.rows = []
+  return m.rows
+}
+
+function ensureStreamRow(m) {
+  return ensureOpenRow(rowsOf(m), nextRowKey)
+}
+
 function beginStreamRound(m) {
-  if (Array.isArray(m.rows) && m.rows.length) m.rows[m.rows.length - 1].closed = true
-  ensureStreamRow(m)
+  closeLastRow(rowsOf(m))
+  ensureOpenRow(rowsOf(m), nextRowKey)
 }
 
 function pushThinkLine(m, line) {
-  if (!line) return
-  ensureStreamRow(m).think.push(line)
+  appendThink(rowsOf(m), nextRowKey, line)
 }
 
 function pushStreamText(m, text) {
-  ensureStreamRow(m).text += text
+  appendText(rowsOf(m), nextRowKey, text)
 }
 
 function pushStreamTool(m, tool) {
-  const row = ensureStreamRow(m)
-  const i = row.tools.findIndex((t) => String(t.id) === String(tool.id))
-  if (i >= 0) row.tools.splice(i, 1, { ...row.tools[i], ...tool })
-  else row.tools.push(tool)
+  appendTool(rowsOf(m), nextRowKey, tool)
 }
-
 async function syncIfChanged(sid, preSig) {
   if (!sid || sid !== sessionId.value) return false
   try {
@@ -1205,6 +1227,11 @@ async function startResume(sid) {
     },
     // 心跳仅保活，界面无需呈现
     heartbeat: () => {},
+    // 续播缓冲被环形上限截断：本地拼出来的内容已缺少开头一段，
+    // 直接与服务端对齐（拉一次全量消息），而不是继续用不完整的过程行往下拼
+    log_truncated: () => {
+      logTruncatedAlign(sid)
+    },
     // 非致命提示（如输出被长度上限截断）
     notice: (d) => {
       if (ph && d?.message) pushStreamText(ph, `\n\n> ${d.message}`)
@@ -1410,6 +1437,33 @@ async function syncMessagesToServer(sid) {
   } catch (e) {
     console.warn('syncMessagesToServer failed:', e)
   }
+}
+
+/**
+ * 后端续播缓冲被环形上限截断时的对齐。
+ *
+ * <p>为什么需要「对齐」而不是简单忽略：{@code log_truncated} 表示本轮产生的事件数超过了
+ * 进程内事件日志的上限，更早的那些事件在断线重连时<b>不会</b>再被回放。直播时看不出问题
+ * （事件是逐条推来的，本地状态是完整的），但用户一刷新，拼出来的过程就少了开头一段——
+ * 表现为「刚才明明看到一大段思考和一串工具卡，刷新后没了」。
+ *
+ * <p>处理方式是拉一次全量消息：进程内事件日志只是续播用的临时缓冲，
+ * 真正持久化的始终是 {@code chat_message}，以它为准即可对齐。
+ *
+ * <p>不打断正在进行的直播：只在直播之外把列表替换成服务端版本，随后的增量事件
+ * 仍会正常追加到最新的那条消息上。每个会话每次运行最多触发一次，因为后端也只通知一次。
+ */
+function logTruncatedAlign(sid) {
+  if (!sid || sid !== sessionId.value) return
+  // 本轮已经有本地的流式占位行：此时整体替换会打断正在显示的直播内容，
+  // 因此只在「当前没有流式占位」时直接替换；有占位时留到本轮结束由 syncMessagesToServer 收尾。
+  const streaming = messageList.value.some((m) => m.streaming)
+  if (streaming) {
+    // 让用户知道「更早的过程不会再回放」，不必去反复刷新排查
+    showMessage('本轮内容较多，较早的过程已不再用于断线续播；如需完整内容请查看会话记录')
+    return
+  }
+  syncMessagesToServer(sid)
 }
 
 async function refreshWorkspaces() {
@@ -1980,7 +2034,8 @@ async function onDeleteSession(id) {
     showMessage(`删除失败：${e.message}`, 'error')
     return
   }
-  showMessage(`已删除会话「${session?.title || '新会话'}」`)
+  // 说明「可恢复」：用户以为删了就没了，就不会想到去最近删除里找
+  showMessage(`已删除会话「${session?.title || '新会话'}」，可在「最近删除」里恢复`)
   composerEl.value?.discardDraft(id)
   if (id === sessionId.value) resetToEmpty()
   await refreshSessions()
@@ -1993,6 +2048,16 @@ async function onDeleteSession(id) {
  * <p>单字段幂等更新，不影响会话消息与生成状态；成功后本地展示与列表同步刷新。
  * 失败时回滚本地标题并重新拉取列表，避免界面上留下未落库的标题。
  */
+/**
+ * 从「最近删除」恢复了会话：刷新侧栏并给出提示。
+ *
+ * <p>不自动打开恢复的那个会话：用户可能一次恢复好几个，
+ * 每次恢复都跳转会让界面反复横跳。它已经出现在侧栏里，点一下即可。
+ */
+async function onSessionsRestored() {
+  await refreshSessions()
+}
+
 async function onRenameSession(id, title) {
   const next = String(title || '').trim()
   if (!id || !next) return
@@ -2124,7 +2189,7 @@ async function onDeleteSessions(ids) {
     return
   }
   ids.forEach((id) => composerEl.value?.discardDraft(id))
-  showMessage(`已删除 ${ids.length} 个会话`)
+  showMessage(`已删除 ${ids.length} 个会话，可在「最近删除」里恢复`)
   if (ids.includes(sessionId.value)) resetToEmpty()
   await refreshSessions()
   await refreshWorkspaces() // 工作区随会话清理
@@ -2286,6 +2351,12 @@ async function onSend(text) {
         notice: (d) => {
           if (d?.message) pushStreamText(assistant, `\n\n> ${d.message}`)
         },
+        // 事件缓冲被截断：本轮过程超出续播上限。直播视角看到的仍是完整的（事件是逐条推来的），
+        // 但断线重连的回放会缺开头；这里主动与后端对齐一次，保证刷新前看到的内容
+        // 与刷新后拉到的内容一致。不打断直播，只是把已落库的部分同步过来。
+        log_truncated: () => {
+          logTruncatedAlign(id)
+        },
         done: () => {
           settledBy = 'done'
           assistant.streaming = false
@@ -2436,17 +2507,6 @@ function streamingAssistant() {
   return null
 }
 
-/** 过程行是否为空（刚开轮次时会有占位行，插入补充前要清掉，避免留下空行）。 */
-function isEmptyStreamRow(row) {
-  if (!row) return true
-  return (
-    !row.supplement &&
-    !(row.think && row.think.length) &&
-    !row.text &&
-    !(row.tools && row.tools.length)
-  )
-}
-
 /**
  * 把补充内容插进当前直播中的助手回复「当时那个位置」，而不是追加到消息列表末尾。
  *
@@ -2461,21 +2521,19 @@ function isEmptyStreamRow(row) {
 function insertLiveSupplement(content) {
   const target = streamingAssistant()
   if (!target) {
-    // 没有直播中的回复（例如后台续播尚未建立占位）：退化为一条独立消息
-    messageList.value.push({ id: `u-${Date.now()}`, role: 'user', time: hhmm(), content })
-    autoFollow.value = true
-    scrollToBottom()
+    // 没有直播中的回复（如后台轮询态、或续播占位尚未建立）：
+    // 不能在这里再 push 一条本地 user 消息——后端 supplement() 已经把它落库了，
+    // 本地再加一份就会出现「同一条补充显示两遍」（本地副本 + 拉回来的 DB 副本），
+    // 而且本地副本没有 id，后续按 id 去重也拦不住它。
+    // 这里改为直接与后端对齐，让补充以它真实的落库位置出现。
+    if (sessionId.value) {
+      syncMessagesToServer(sessionId.value)
+    }
     return
   }
-  if (!Array.isArray(target.rows)) target.rows = []
-  // 丢掉末尾尚未产出内容的空行，避免补充上方留一段空白
-  while (target.rows.length && isEmptyStreamRow(target.rows[target.rows.length - 1])) {
-    target.rows.pop()
-  }
-  // 收束当前行：后续增量会开新行，从而排在补充之后
-  const last = target.rows[target.rows.length - 1]
-  if (last) last.closed = true
-  target.rows.push(reactive({ closed: true, supplement: { content, time: hhmm() } }))
+  // 收束当前行 + 插入补充行（含「先清掉末尾空占位」的处理），细节见 utils/streamRows.js
+  // 补充行只承载用户那句话：若复用当前行，后续模型正文会写进气泡里，视觉上就叠在一起了。
+  insertSupplementRow(rowsOf(target), nextRowKey, { content, time: hhmm() })
   autoFollow.value = true
   scrollToBottom()
 }
@@ -2511,6 +2569,22 @@ async function onSupplement(text) {
  * <p>绑定本身由 ChatHeader 调接口完成，这里只做同步：重新拉取会话详情，
  * 让 currentSession.serverName 立即更新，不必刷新整页。
  */
+/**
+ * 导出当前会话的对话记录（markdown）。
+ *
+ * <p>为什么不走 api.request + Blob：对话可能很长，走 fetch 要把整份内容读进内存
+ * 再拼 Blob，浏览器还拿不到下载进度；直接用直链交给浏览器下载即可，
+ * 后端已经设好 Content-Disposition 与编码后的文件名。
+ */
+function onExportSession() {
+  const sid = sessionId.value
+  if (!sid) {
+    showMessage('新会话还没有可导出的内容', 'error')
+    return
+  }
+  window.location.href = api.exportSessionUrl(sid)
+}
+
 async function onServerChanged() {
   const sid = sessionId.value
   if (!sid) return
@@ -2660,7 +2734,9 @@ onBeforeUnmount(() => {
         @update:sheet="sheet = $event"
         @open-editor="openEditor"
         @open-settings="settingsOpen = true"
+        @open-deleted="deletedOpen = true"
         @export-workspace="onOpenExport"
+        @export-session="onExportSession"
         @clear-messages="onClearMessages"
         @permission-changed="refreshSessions"
         @server-changed="onServerChanged"
@@ -2767,6 +2843,12 @@ onBeforeUnmount(() => {
     </main>
     <DirectoryPicker v-model="pickerOpen" @select="onFolderPick" />
     <SettingsDialog v-model="settingsOpen" />
+    <!-- 最近删除：软删除的会话在这里恢复或彻底删除 -->
+    <DeletedSessionsDialog
+      :open="deletedOpen"
+      @close="deletedOpen = false"
+      @restored="onSessionsRestored"
+    />
     <WorkspaceExportDialog
       v-model="exportOpen"
       :root="exportTarget?.path || ''"

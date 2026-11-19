@@ -103,7 +103,16 @@ export const api = {
   // 临时会话转正：把临时目录产物复制到指定项目文件夹并改绑（原临时目录保持不动）
   promoteSession: (id, path) =>
     request(`/sessions/${id}/promote`, { method: 'POST', body: JSON.stringify({ path }) }),
+  // 删除会话：软删除，移入「最近删除」（可恢复，消息不会被立刻销毁）
   deleteSession: (id) => request(`/sessions/${id}`, { method: 'DELETE' }),
+  // 「最近删除」列表：只含已软删除的会话
+  getDeletedSessions: () => request('/sessions/deleted'),
+  // 从最近删除恢复会话
+  restoreSession: (id) => request(`/sessions/${id}/restore`, { method: 'POST' }),
+  // 彻底删除（不可恢复）：只对已软删除的会话生效
+  purgeSession: (id) => request(`/sessions/${id}/purge`, { method: 'DELETE' }),
+  // 导出该会话的对话记录为 markdown：浏览器直链下载（走 GET，不经 fetch 包装）
+  exportSessionUrl: (id) => `${BASE}/sessions/${id}/export`,
   // 绑定/解绑会话的远程服务器（serverId 传 null 表示解绑；服务器身份由用户指定，模型无法更改）
   bindSessionServer: (id, serverId) =>
     request(`/sessions/${id}/server`, { method: 'POST', body: JSON.stringify({ serverId }) }),

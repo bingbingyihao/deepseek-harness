@@ -53,8 +53,10 @@ public class SessionService {
      * （见 {@code TeamGroupService#sessionViews}）。
      */
     public List<SessionVO> list(Long workspaceId) {
-        LambdaQueryWrapper<ChatSession> wrapper =
-                new LambdaQueryWrapper<ChatSession>().orderByDesc(ChatSession::getUpdatedAt);
+        LambdaQueryWrapper<ChatSession> wrapper = new LambdaQueryWrapper<ChatSession>()
+                // 已软删除的会话不进主列表：它们在「最近删除」里单独可见
+                .isNull(ChatSession::getDeletedAt)
+                .orderByDesc(ChatSession::getUpdatedAt);
         if (workspaceId != null) {
             wrapper.eq(ChatSession::getWorkspaceId, workspaceId);
         }
@@ -439,6 +441,66 @@ public class SessionService {
      */
     public void delete(Long id) {
         ChatSession session = require(id);
+        stopGenerationIfRunning(id);
+        session.setDeletedAt(LocalDateTime.now());
+        session.setUpdatedAt(LocalDateTime.now());
+        sessionMapper.updateById(session);
+        log.info("会话 {} 已移入最近删除（可恢复）", id);
+    }
+
+    /**
+     * 恢复一个被软删除的会话。
+     *
+     * <p>工作区与消息都没有被动过，因此恢复只是把 {@code deleted_at} 清空。
+     * 少数情况下工作区可能已被别处清理，此时会话仍可恢复，只是退化成
+     * 「未绑定工作区」，用户可以重新选文件夹。
+     */
+    public SessionVO restore(Long id) {
+        ChatSession session = sessionMapper.selectById(id);
+        if (session == null) {
+            throw new BizException(404, "会话不存在");
+        }
+        if (session.getDeletedAt() == null) {
+            // 已经恢复过（例如连点两次）：直接返回当前状态，不报错
+            return toVO(session);
+        }
+        session.setDeletedAt(null);
+        session.setUpdatedAt(LocalDateTime.now());
+        sessionMapper.updateById(session);
+        log.info("会话 {} 已从最近删除中恢复", id);
+        return toVO(session);
+    }
+
+    /**
+     * 「最近删除」列表（按删除时间倒序）。
+     *
+     * <p>复用 SessionVO：前端可以拿同一套组件渲染，不必为回收站再写一套数据结构。
+     */
+    public List<SessionVO> listDeleted() {
+        List<ChatSession> rows = sessionMapper.selectList(new LambdaQueryWrapper<ChatSession>()
+                .isNotNull(ChatSession::getDeletedAt)
+                .orderByDesc(ChatSession::getDeletedAt));
+        Map<Long, String> pathByWorkspace = workspacePathsOf(rows);
+        return rows.stream()
+                .map(s -> toVO(s, s.getWorkspaceId() == null ? null : pathByWorkspace.get(s.getWorkspaceId())))
+                .toList();
+    }
+
+    /**
+     * 彻底删除（不可恢复）：物理删除会话与全部消息，并按既有规则清理孤立工作区与临时目录。
+     *
+     * <p>危险操作必须由用户明确表达，而不是藏在一个普通删除按钮后面，
+     * 因此<b>只允许彻底删除已软删除的会话</b>：否则一个误发的请求就能跳过回收站直接毁掉数据。
+     */
+    public void purge(Long id) {
+        ChatSession session = sessionMapper.selectById(id);
+        if (session == null) {
+            // 已被彻底删除：幂等返回，避免前端重复点击时报错
+            return;
+        }
+        if (session.getDeletedAt() == null) {
+            throw new BizException(409, "该会话不在最近删除中，请先删除再彻底删除");
+        }
         Long workspaceId = session.getWorkspaceId();
         String workspacePath = workspacePathOf(workspaceId);
         stopGenerationIfRunning(id);
@@ -451,8 +513,8 @@ public class SessionService {
                 tempSessionService.deleteWorkDir(fileNameOf(workspacePath));
             }
         }
+        log.info("会话 {} 已彻底删除（不可恢复）", id);
     }
-
     /**
      * 批量取「工作区 id → 根目录」映射。
      *
@@ -556,7 +618,9 @@ public class SessionService {
 
     public ChatSession require(Long id) {
         ChatSession session = sessionMapper.selectById(id);
-        if (session == null) {
+        // 已软删除也视作不存在：软删除对使用者应当完全等价于删除——
+        // 否则删掉会话后用旧链接仍能继续对话，删除就只是改了个列表可见性。
+        if (session == null || session.getDeletedAt() != null) {
             throw new BizException(404, "会话不存在");
         }
         return session;

@@ -5,15 +5,26 @@ import com.deepseek.harness.business.pojo.dto.BindWorkspaceDTO;
 import com.deepseek.harness.business.pojo.dto.CreateSessionDTO;
 import com.deepseek.harness.business.pojo.dto.RenameSessionDTO;
 import com.deepseek.harness.business.pojo.dto.SessionPermissionDTO;
+import com.deepseek.harness.business.pojo.entity.ChatSession;
+import com.deepseek.harness.business.pojo.entity.Workspace;
 import com.deepseek.harness.business.pojo.vo.ItemsVO;
 import com.deepseek.harness.business.pojo.vo.SessionVO;
+import com.deepseek.harness.business.service.MessageService;
+import com.deepseek.harness.business.service.SessionExportService;
 import com.deepseek.harness.business.service.SessionService;
+import com.deepseek.harness.business.service.WorkspaceService;
 import com.deepseek.harness.common.ApiResult;
+import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.HttpHeaders;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PatchMapping;
@@ -32,6 +43,9 @@ import org.springframework.web.bind.annotation.RestController;
 public class SessionController {
 
     private final SessionService sessionService;
+    private final MessageService messageService;
+    private final WorkspaceService workspaceService;
+    private final SessionExportService sessionExportService;
 
     /** 会话列表（按更新时间倒序，可选的按工作区过滤）。 */
     @GetMapping
@@ -123,6 +137,87 @@ public class SessionController {
     @PostMapping("/{id}/server")
     public ApiResult<SessionVO> bindServer(@PathVariable Long id, @RequestBody BindServerDTO dto) {
         return ApiResult.ok(sessionService.bindServer(id, dto.getServerId()));
+    }
+
+    /**
+     * 「最近删除」列表（软删除的会话，按删除时间倒序）。
+     *
+     * <p>单独一个端点而不是给主列表加 {@code ?deleted=true}：两者的默认语义完全相反
+     * （一个只看未删除、一个只看已删除），混在一个接口里容易在调用方漏传参数时把
+     * 回收站内容当正常会话渲染出来。
+     */
+    @GetMapping("/deleted")
+    public ApiResult<ItemsVO<SessionVO>> listDeleted() {
+        return ApiResult.ok(new ItemsVO<>(sessionService.listDeleted()));
+    }
+
+    /** 从「最近删除」恢复一个会话。 */
+    @PostMapping("/{id}/restore")
+    public ApiResult<SessionVO> restore(@PathVariable Long id) {
+        return ApiResult.ok(sessionService.restore(id));
+    }
+
+    /**
+     * 彻底删除（不可恢复）：只对已软删除的会话生效。
+     *
+     * <p>用独立的 {@code /purge} 而不是给 DELETE 加参数：这是两件危险程度完全不同的事，
+     * 让它们在 URL 上就分开，读代码和读访问日志时都不会混淆。
+     */
+    @DeleteMapping("/{id}/purge")
+    public ApiResult<Void> purge(@PathVariable Long id) {
+        sessionService.purge(id);
+        return ApiResult.ok();
+    }
+
+    /**
+     * 导出该会话的对话记录为 markdown（浏览器直接下载）。
+     *
+     * <p>为什么用 GET 直出而不是先返回 JSON 再让前端拼文件：对话可能很长，
+     * 走 JSON 要经历「序列化 → 前端解析 → 再拼字符串」两次全量搬运，
+     * 而这里直接写出，浏览器接管下载与进度，前端只需要一个链接。
+     *
+     * <p>文件名用会话标题（净化后），并按 RFC 5987 走 {@code filename*}：
+     * 中文标题在 Content-Disposition 里必须编码，否则老客户端会拿到乱码或解析失败。
+     */
+    @GetMapping("/{id}/export")
+    public void export(@PathVariable Long id, HttpServletResponse response) throws IOException {
+        ChatSession session = sessionService.require(id);
+        Workspace workspace = null;
+        if (session.getWorkspaceId() != null) {
+            // 工作区可能已被删除（历史数据）：导出不该因此失败，路径一栏省略即可
+            try {
+                workspace = workspaceService.require(session.getWorkspaceId());
+            } catch (Exception e) {
+                log.debug("会话 {} 的工作区 {} 已不存在，导出时省略路径", id, session.getWorkspaceId());
+            }
+        }
+        String markdown = sessionExportService.toMarkdown(session, workspace, messageService.listRawBySession(id));
+        String fileName = sessionExportService.fileName(session);
+
+        response.setStatus(HttpServletResponse.SC_OK);
+        // 用 text/markdown 而不是 text/plain：编辑器与浏览器可据此正确识别格式
+        response.setContentType("text/markdown;charset=UTF-8");
+        response.setHeader(
+                HttpHeaders.CONTENT_DISPOSITION,
+                "attachment; filename=\"" + asciiFallback(fileName) + "\"; filename*=UTF-8''" + urlEncode(fileName));
+        try (OutputStream out = response.getOutputStream()) {
+            sessionExportService.write(markdown, out);
+        }
+        log.info("会话 {} 的对话记录已导出（{} 字符）", id, markdown.length());
+    }
+
+    /** 下载文件名的 ASCII 兜底：非 ASCII 字符统一替换为下划线，避免老客户端解析头部失败。 */
+    private static String asciiFallback(String name) {
+        StringBuilder sb = new StringBuilder(name.length());
+        for (char c : name.toCharArray()) {
+            sb.append(c >= 0x20 && c < 0x7f && c != '"' && c != '\\' ? c : '_');
+        }
+        return sb.toString();
+    }
+
+    /** 按 RFC 5987 编码下载文件名（中文/空格等走 filename*，保证浏览器拿到正确名字）。 */
+    private static String urlEncode(String name) {
+        return URLEncoder.encode(name, StandardCharsets.UTF_8).replace("+", "%20");
     }
 
     /** 删除会话及其全部消息。 */

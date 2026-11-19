@@ -35,7 +35,9 @@ const theme = ref(getTheme())
 const emit = defineEmits([
   'open-editor',
   'open-settings',
+  'open-deleted',
   'export-workspace',
+  'export-session',
   'clear-messages',
   'permission-changed',
   'rename',
@@ -428,6 +430,15 @@ function emitAction(name, payload) {
         >
           <AppIcon :name="theme === 'dark' ? 'moon' : 'sun'" />
         </button>
+        <!-- 导出对话记录：把这个会话的提问与回复导成一份 markdown（与工作区 ZIP 是两件事） -->
+        <button
+          class="icon-btn"
+          :disabled="!sessionId"
+          :title="sessionId ? '导出对话记录（markdown）' : '新会话还没有可导出的内容'"
+          @click="emit('export-session')"
+        >
+          <AppIcon name="file-text" />
+        </button>
         <button
           class="icon-btn"
           :disabled="!sessionId"
@@ -452,6 +463,10 @@ function emitAction(name, payload) {
           @click="openGmssh"
         >
           <AppIcon name="server" />
+        </button>
+        <!-- 最近删除：删掉的会话还能从这里恢复（删除是软删除） -->
+        <button class="icon-btn" title="最近删除（恢复误删的会话）" @click="emit('open-deleted')">
+          <AppIcon name="trash" />
         </button>
         <button class="icon-btn" title="设置" @click="emit('open-settings')">
           <AppIcon name="settings" />
@@ -561,6 +576,11 @@ function emitAction(name, payload) {
         <span class="sheet-item-label">切换主题</span>
         <span class="sheet-item-note">{{ theme === 'dark' ? '当前深色' : '当前浅色' }}</span>
       </button>
+      <button class="sheet-item" :disabled="!sessionId" @click="emitAction('export-session')">
+        <AppIcon name="file-text" :size="17" />
+        <span class="sheet-item-label">导出对话记录</span>
+        <span class="sheet-item-note">{{ sessionId ? 'markdown' : '暂无可导出内容' }}</span>
+      </button>
       <button class="sheet-item" :disabled="!sessionId" @click="emitAction('open-stats')">
         <AppIcon name="gauge" :size="17" />
         <span class="sheet-item-label">会话统计</span>
@@ -570,6 +590,11 @@ function emitAction(name, payload) {
         <AppIcon name="trash" :size="17" />
         <span class="sheet-item-label">清空会话记录</span>
         <span class="sheet-item-note">保留会话与工作区</span>
+      </button>
+      <button class="sheet-item" @click="emitAction('open-deleted')">
+        <AppIcon name="trash" :size="17" />
+        <span class="sheet-item-label">最近删除</span>
+        <span class="sheet-item-note">恢复误删的会话</span>
       </button>
       <button class="sheet-item" @click="emitAction('open-settings')">
         <AppIcon name="settings" :size="17" />

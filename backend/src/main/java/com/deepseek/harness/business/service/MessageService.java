@@ -106,6 +106,19 @@ public class MessageService {
     }
 
     /**
+     * 该会话的全部原始消息行（按 id 升序），不做任何展示过滤。
+     *
+     * <p>与 {@link #listBySession} 的分工：那个服务于界面渲染（剔除纯工具调用行等不可见内容），
+     * 这个服务于导出与统计——它们需要完整脉络，由调用方自己决定哪些要展示。
+     * 包含 tool 消息：导出侧会把它们折叠成「调用了什么」的一行摘要，而不是丢弃。
+     */
+    public List<ChatMessage> listRawBySession(Long sessionId) {
+        return messageMapper.selectList(new LambdaQueryWrapper<ChatMessage>()
+                .eq(ChatMessage::getSessionId, sessionId)
+                .orderByAsc(ChatMessage::getId));
+    }
+
+    /**
      * 分页读取会话消息（游标分页，从最新往更早翻）。
      *
      * <p>为什么不一次性全量返回：一轮工具密集的对话能产生几十条过程行，几十轮之后单次响应
