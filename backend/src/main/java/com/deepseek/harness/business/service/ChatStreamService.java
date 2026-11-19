@@ -8,19 +8,14 @@ import com.deepseek.harness.business.pojo.entity.ChatMessage;
 import com.deepseek.harness.business.pojo.entity.ChatSession;
 import com.deepseek.harness.business.pojo.entity.Skill;
 import com.deepseek.harness.business.pojo.entity.Workspace;
-import com.deepseek.harness.business.tool.BuiltinWorkflowTool;
 import com.deepseek.harness.business.tool.CommandMask;
-import com.deepseek.harness.business.tool.FunctionalTestTool;
-import com.deepseek.harness.business.tool.GitCommitCheckTool;
 import com.deepseek.harness.business.tool.RecognizeImageTool;
 import com.deepseek.harness.business.tool.RemoteRisk;
 import com.deepseek.harness.business.tool.RemoteTool;
-import com.deepseek.harness.business.tool.SecurityScanTool;
 import com.deepseek.harness.business.tool.Tool;
 import com.deepseek.harness.business.tool.ToolContext;
 import com.deepseek.harness.business.tool.ToolRegistry;
 import com.deepseek.harness.business.tool.ToolResult;
-import com.deepseek.harness.business.tool.UnitTestTool;
 import com.deepseek.harness.common.BizException;
 import com.deepseek.harness.common.Utf8;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -209,6 +204,17 @@ public class ChatStreamService {
     @Autowired(required = false)
     private VersionControlService versionControlService;
 
+    /**
+     * 工作目录路径解析器。<b>字段注入而非构造参数</b>：
+     *
+     * <p>本类的构造器签名被多处单测直接 new 使用（见 ChatStreamServiceToolPermissionTest 等），
+     * 加一个构造参数会让它们全部编译失败——而那些测试关心的是权限门控与轮次上限，
+     * 与路径解析毫无关系。这里沿用本类已有的 {@code versionControlService} 做法：
+     * 允许为空，为空时直接退化为「没有工作区」，把这些附加能力与主流程解耦。
+     */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private WorkspacePathResolver workspacePathResolver;
+
     /** 会话 → 当前活跃运行。保证同一会话并发安全（并发请求直接拒绝）。 */
     private final Map<Long, Run> activeRuns = new ConcurrentHashMap<>();
 
@@ -388,6 +394,14 @@ public class ChatStreamService {
         private final List<Client> clients = new ArrayList<>();
         private final List<SseEvent> log = new ArrayList<>();
 
+        /**
+         * 本轮事件日志是否已被环形上限截断过（只用于「截断通知」去重）。
+         *
+         * <p>超限之后每来一条事件都会触发裁剪，若每条都通知前端，等于把用户刷屏一遍；
+         * 而前端只要收到一次就会整体重拉消息列表，第二次通知没有增量价值。
+         */
+        private boolean logTruncated;
+
         /** Ask 审批：askId → 挂起的批准请求；由 run 线程 await，外部线程 decide 完成。 */
         final Map<Long, PendingAsk> pendingAsks = new ConcurrentHashMap<>();
 
@@ -512,9 +526,28 @@ public class ChatStreamService {
         /** 记录事件并广播给所有存活客户端（同一会话仅一个执行线程写入）。 */
         synchronized void recordAndSend(String name, Object data) {
             log.add(new SseEvent(name, data));
-            // 环形上限：超长回合只保留最近的事件，避免内存与断线重连回放成本无界增长
+            // 环形上限：超长回合只保留最近的事件，避免内存与断线重连回放成本无界增长。
+            //
+            // 截断必须让前端知道：回放只覆盖尾部，若某个回合的事件数超过上限（长回合、
+            // 大批工具调用时很常见），刷新/重连后拼出来的内容就会比实际发生的少一截——
+            // 观感是「刷新前看到的一大段思考与工具卡，刷新后不见了」。
+            // 广播 log_truncated 让前端收到就整体重拉一次消息列表，以服务端为准对齐
+            // （进程内的事件日志只是「续播用的临时缓冲」，持久化的真相始终在 chat_message）。
             if (log.size() > ChatStreamService.MAX_LOG_EVENTS) {
-                log.subList(0, log.size() - ChatStreamService.MAX_LOG_EVENTS).clear();
+                int dropped = log.size() - ChatStreamService.MAX_LOG_EVENTS;
+                log.subList(0, dropped).clear();
+                if (!logTruncated) {
+                    logTruncated = true;
+                    broadcast(
+                            "log_truncated",
+                            Map.of(
+                                    "dropped",
+                                    dropped,
+                                    "kept",
+                                    ChatStreamService.MAX_LOG_EVENTS,
+                                    "reason",
+                                    "本次回合的事件过多，较早的过程已不再用于断线回放"));
+                }
             }
             broadcast(name, data);
         }
@@ -1047,38 +1080,21 @@ public class ChatStreamService {
     }
 
     /**
-     * 一轮对话结束后打一次本地版本快照（工作区无变更时不产生提交）。
+     * 取会话所属工作区的绝对路径；未绑定或不可用时返回 null。
      *
-     * <p>为什么放在 {@code handle} 的 finally 而不是正常收尾分支：用户中断、模型报错、落库失败
-     * 这些路径下文件很可能已经被改了一半——恰恰是最需要留档的时候。
-     *
-     * <p>整个方法自己兜住全部异常（包括解析会话/工作区时的 DB 异常），调用方无需关心。
+     * <p>委托给 {@link WorkspacePathResolver}：这段「按 workspaceId 查路径」的逻辑在
+     * 多处都要用，收在一个只依赖 WorkspaceMapper 的类里比留在本服务中更好找、更好测。
+     * 与原实现的语义差异只有一处且更严格：原实现走 {@code workspaceService.require()}，
+     * 工作区记录缺失时会抛异常；这里返回 null，让调用方按「没有工作区」处理——
+     * 打快照、导出都是附加能力，不该因为一条历史脏数据把对话流程打断。
      */
-    private void snapshotAfterTurn(Long sessionId) {
-        VersionControlService service = this.versionControlService;
-        if (service == null || sessionId == null) {
-            return;
-        }
-        try {
-            ChatSession session = sessionService.require(sessionId);
-            String workspacePath = workspacePathOf(session);
-            if (workspacePath == null) {
-                return;
-            }
-            service.endTurn(sessionId, session.getTitle(), workspacePath);
-        } catch (Exception e) {
-            log.warn("会话 {} 的版本快照未能生成（不影响对话）: {}", sessionId, e.getMessage());
-        }
-    }
-
-    /** 取会话所属工作区的绝对路径；未绑定或不可用时返回 null。 */
     private String workspacePathOf(ChatSession session) {
-        if (session == null || session.getWorkspaceId() == null) {
+        WorkspacePathResolver resolver = this.workspacePathResolver;
+        if (resolver == null || session == null || session.getWorkspaceId() == null) {
+            // 单测直接 new 出来的实例没有注入解析器：按「没有工作区」处理即可
             return null;
         }
-        Workspace workspace = workspaceService.require(session.getWorkspaceId());
-        String path = workspace.getPath();
-        return path == null || path.isBlank() ? null : path;
+        return resolver.resolve(session);
     }
 
     /**
@@ -1912,107 +1928,84 @@ public class ChatStreamService {
         return "";
     }
 
-    /** 生成工具卡标题（含关键参数）。 */
-    private String toolTitle(String name, String arguments) {
-        if (mcpManager.isMcpTool(name)) {
-            return "调用 MCP 工具 " + mcpToolDisplayName(name);
-        }
-        String shortArgs = "";
-        if (arguments != null) {
-            try {
-                JsonNode node = objectMapper.readTree(arguments);
-                if (node.has("path")) {
-                    shortArgs = node.get("path").asText();
-                } else if (node.has("command")) {
-                    String cmd = node.get("command").asText();
-                    shortArgs = cmd.length() > 40 ? cmd.substring(0, 40) + "…" : cmd;
-                } else if (node.has("pid")) {
-                    shortArgs = "pid " + node.get("pid").asText();
-                } else if (node.has("keyword")) {
-                    shortArgs = "「" + node.get("keyword").asText() + "」";
-                } else if (node.has("pattern")) {
-                    shortArgs = "「" + node.get("pattern").asText() + "」";
-                } else if (node.has("from")) {
-                    shortArgs =
-                            node.get("from").asText() + " → " + node.path("to").asText("");
-                } else if (node.has("commands")) {
-                    JsonNode commands = node.get("commands");
-                    shortArgs = commands.isArray() ? "共 " + commands.size() + " 条命令" : "";
-                } else if (node.has("action")) {
-                    shortArgs = node.path("id").asText("");
-                } else if (node.has("images")) {
-                    JsonNode images = node.get("images");
-                    if (images.isArray() && !images.isEmpty()) {
-                        shortArgs = images.size() > 1
-                                ? "共 " + images.size() + " 张"
-                                : imageLabel(images.get(0).asText(""));
-                    }
-                }
-            } catch (Exception ignored) {
-                // 忽略解析失败
-            }
-        }
-        return switch (name) {
-            case "read_file" -> "读取 " + shortArgs;
-            case "list_files" -> "列出目录 " + shortArgs;
-            case "search_files" -> "搜索 " + shortArgs;
-            case "glob_files" -> "查找文件 " + shortArgs;
-            case "file_info" -> "查看文件信息 " + shortArgs;
-            case "edit_file" -> "修改 " + shortArgs;
-            case "write_file" -> "写入 " + shortArgs;
-            case "edit_lines" -> "按行编辑 " + shortArgs;
-            case "apply_patch" -> "批量修改（" + countEdits(arguments) + " 处）";
-            case "move_path" -> "移动 " + shortArgs;
-            case "delete_path" -> "删除 " + shortArgs;
-            case "create_directory" -> "创建目录 " + shortArgs;
-            case "run_command" -> "执行 " + shortArgs;
-            case "git_status" -> "查看 git 状态";
-            case "git_diff" -> "查看 git 改动";
-            case "git_log" -> "查看 git 历史";
-            case "todo_write" -> "更新任务清单";
-            case SecurityScanTool.NAME -> "安全检查 " + shortArgs;
-            case GitCommitCheckTool.NAME -> "提交前检查";
-            case UnitTestTool.NAME -> "执行单元测试";
-            case FunctionalTestTool.NAME -> "执行功能测试";
-            case BuiltinWorkflowTool.NAME -> "查询内置能力";
-            case "process_status" -> shortArgs.isEmpty() ? "查询后台进程列表" : "查询后台进程 " + shortArgs;
-            case "process_stop" -> "停止后台进程 " + shortArgs;
-            case "session_info" -> "查询会话信息";
-            case RecognizeImageTool.NAME -> "识别图片 " + shortArgs;
-            default -> name;
-        };
-    }
-
     /**
-     * 图片参数的展示标签：data URL 只显示「内联图片」（避免把巨量 base64 塞进工具卡标题），
-     * 其余取路径末段并截断。
+     * 工具卡标题（委托给 {@link ToolTitleFormatter}）。
+     *
+     * <p>保留这个薄封装而不是在调用点直接调静态方法：MCP 工具的判定需要
+     * {@code mcpManager}，把它挡在这里比让每个调用点都自己判断更省事。
      */
+    private String toolTitle(String name, String arguments) {
+        return ToolTitleFormatter.format(
+                name, arguments, objectMapper, mcpManager.isMcpTool(name), this::mcpToolDisplayName);
+    }
+
+    /** 统计计算（委托给 {@link ChatStatsCalculator}）。 */
+    private Map<String, Object> buildStats(
+            long inputTokens,
+            long outputTokens,
+            long cacheHit,
+            long cacheMiss,
+            boolean cacheKnown,
+            long start,
+            long firstTokenAt,
+            int steps,
+            int rounds,
+            long toolMs,
+            long totalMs) {
+        return ChatStatsCalculator.buildStats(
+                inputTokens,
+                outputTokens,
+                cacheHit,
+                cacheMiss,
+                cacheKnown,
+                start,
+                firstTokenAt,
+                steps,
+                rounds,
+                toolMs,
+                totalMs);
+    }
+
+    /** usage 里的 long 值（委托）。 */
+    private long longOf(Map<String, Object> usage, String key) {
+        return ChatStatsCalculator.longOf(usage, key);
+    }
+
+    /** 缓存命中/未命中 token 数（委托）。 */
+    private long[] cacheTokensOf(Map<String, Object> usage, long promptTokens) {
+        return ChatStatsCalculator.cacheTokensOf(usage, promptTokens);
+    }
+
+    /** 取可空 long（委托）。 */
+    private Long nullableLongOf(Map<String, Object> map, String key) {
+        return ChatStatsCalculator.nullableLongOf(map, key);
+    }
+
+    /** token 数格式化（委托）。 */
+    private String formatK(long tokens) {
+        return ChatStatsCalculator.formatK(tokens);
+    }
+
+    /** 毫秒格式化（委托）。 */
+    private String formatSec(long ms) {
+        return ChatStatsCalculator.formatSec(ms);
+    }
+
+    /** 图片参数展示标签（委托）。 */
     private String imageLabel(String image) {
-        if (image == null || image.isBlank()) {
-            return "";
-        }
-        String value = image.trim();
-        if (value.startsWith("data:")) {
-            return "内联图片";
-        }
-        int slash = Math.max(value.lastIndexOf('/'), value.lastIndexOf('\\'));
-        String name = slash >= 0 ? value.substring(slash + 1) : value;
-        return name.length() > 60 ? name.substring(0, 60) + "…" : name;
+        return ToolTitleFormatter.imageLabel(image);
     }
 
-    /** apply_patch 的编辑条数（解析失败时返回 0）。 */
+    /** apply_patch 编辑条数（委托）。 */
     private int countEdits(String arguments) {
-        if (arguments == null || arguments.isBlank()) {
-            return 0;
-        }
-        try {
-            JsonNode node = objectMapper.readTree(arguments).get("edits");
-            return node != null && node.isArray() ? node.size() : 0;
-        } catch (Exception e) {
-            return 0;
-        }
+        return ToolTitleFormatter.countEdits(arguments, objectMapper);
     }
 
+    private static Map<String, Object> castMap(Map<?, ?> map) {
+        @SuppressWarnings("unchecked")
+        Map<String, Object> out = (Map<String, Object>) map;
+        return out;
+    }
     /**
      * 写类工具的审批预览（Ask 模式展示给用户）：调用工具自身的只读 {@link Tool#preview}。
      *
@@ -2308,98 +2301,6 @@ public class ChatStreamService {
         int index = steps.size();
         steps.add(Map.of("title", title, "detail", line));
         send(run, "reasoning_step", Map.of("index", index, "title", title, "detail", line));
-    }
-
-    /** 依据累积 usage 与耗时生成会话统计。 */
-    private Map<String, Object> buildStats(
-            long inputTokens,
-            long outputTokens,
-            long cacheHit,
-            long cacheMiss,
-            boolean cacheKnown,
-            long start,
-            long firstTokenAt,
-            int steps,
-            int rounds,
-            long toolMs,
-            long totalMs) {
-        double totalSec = Math.max(totalMs, 1) / 1000.0;
-        long firstTokenMs = firstTokenAt > 0 ? firstTokenAt - start : totalMs;
-        // 模型未上报任何缓存字段时口径未知，显示占位符而非误导性的 0%
-        String cacheHitPct = !cacheKnown ? "—" : Math.round(cacheHit * 100.0 / Math.max(cacheHit + cacheMiss, 1)) + "%";
-
-        Map<String, Object> stats = new LinkedHashMap<>();
-        stats.put("turns", rounds);
-        stats.put("steps", steps);
-        stats.put("llmTime", formatSec(totalMs));
-        stats.put("toolTime", String.format("%.1fs", toolMs / 1000.0));
-        stats.put("firstToken", formatSec(firstTokenMs));
-        stats.put("tokPerSec", String.format("%.1f", outputTokens / totalSec));
-        stats.put("cacheHit", cacheHitPct);
-        stats.put("inputTokens", formatK(inputTokens));
-        stats.put("outputTokens", formatK(outputTokens));
-        return stats;
-    }
-
-    private long longOf(Map<String, Object> usage, String key) {
-        if (usage == null) {
-            return 0;
-        }
-        Object value = usage.get(key);
-        return value instanceof Number num ? num.longValue() : 0;
-    }
-
-    /**
-     * 从单轮 usage 中解析缓存命中 / 未命中的 prompt token 数。
-     *
-     * <p>各家 OpenAI 兼容接口口径不一：DeepSeek 直接给 {@code prompt_cache_hit_tokens} 与
-     * {@code prompt_cache_miss_tokens}；OpenAI / 火山 / 硅基流动等只给
-     * {@code prompt_tokens_details.cached_tokens}，此时用 {@code prompt_tokens - cached} 推导未命中量。
-     * 一个字段都没有（厂商不上报或本轮无 usage）时返回 {@code null}，表示口径未知，
-     * 不能按 0 计入统计。
-     *
-     * @return {@code [命中 tokens, 未命中 tokens]}，未知时为 null
-     */
-    private long[] cacheTokensOf(Map<String, Object> usage, long promptTokens) {
-        if (usage == null) {
-            return null;
-        }
-        Long hit = nullableLongOf(usage, "prompt_cache_hit_tokens");
-        if (hit == null) {
-            hit = nullableLongOf(usage, "cache_read_input_tokens");
-        }
-        if (hit == null) {
-            Object details = usage.get("prompt_tokens_details");
-            if (details instanceof Map<?, ?> map) {
-                hit = nullableLongOf(castMap(map), "cached_tokens");
-            }
-        }
-        if (hit == null) {
-            return null;
-        }
-        Long miss = nullableLongOf(usage, "prompt_cache_miss_tokens");
-        if (miss == null) {
-            miss = Math.max(promptTokens - hit, 0);
-        }
-        return new long[] {hit, miss};
-    }
-
-    private Long nullableLongOf(Map<String, Object> map, String key) {
-        Object value = map.get(key);
-        return value instanceof Number num ? num.longValue() : null;
-    }
-
-    @SuppressWarnings("unchecked")
-    private Map<String, Object> castMap(Map<?, ?> map) {
-        return (Map<String, Object>) map;
-    }
-
-    private String formatK(long tokens) {
-        return String.format("%.1fk", tokens / 1000.0);
-    }
-
-    private String formatSec(long ms) {
-        return String.format("%.1fs", ms / 1000.0);
     }
 
     /**
