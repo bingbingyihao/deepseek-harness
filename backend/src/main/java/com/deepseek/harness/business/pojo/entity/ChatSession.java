@@ -33,6 +33,15 @@ public class ChatSession {
      */
     private Long serverId;
 
+    /**
+     * 软删除时间（null = 未删除）。
+     *
+     * <p>删除会话时只写这一列，消息原样保留：误删之后对话文字就真的没了，
+     * 而文件还能从版本快照里找回——两者代价严重不对等，所以对话必须留一条退路。
+     * 清空「最近删除」或超过保留期时才真正物理删除。
+     */
+    private LocalDateTime deletedAt;
+
     private LocalDateTime createdAt;
 
     private LocalDateTime updatedAt;

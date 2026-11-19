@@ -27,11 +27,15 @@ CREATE TABLE IF NOT EXISTS chat_session (
     title        VARCHAR(100) NOT NULL DEFAULT '' COMMENT '会话标题（空字符串表示未命名）',
     permission   VARCHAR(32)  NULL COMMENT '会话级权限覆盖（空=跟随全局配置）',
     server_id    BIGINT       NULL COMMENT '会话绑定的远程服务器 id（remote_server.id；空=未绑定，ssh 工具拒绝执行）',
+    deleted_at   DATETIME     NULL COMMENT '软删除时间（NULL=未删除）：移入「最近删除」，可恢复或彻底删除',
     created_at   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     updated_at   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '更新时间',
     PRIMARY KEY (id),
     UNIQUE KEY uk_uuid (uuid),
-    KEY idx_workspace_id (workspace_id)
+    KEY idx_workspace_id (workspace_id),
+    -- 列表默认只看未删除的会话（deleted_at IS NULL）并按活跃时间倒序，
+    -- 这条联合索引让「过滤 + 排序」一次走完，不必再对全表排序。
+    KEY idx_deleted_updated (deleted_at, updated_at)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='会话表';
 
 -- 消息表：reasoning / tools / stats / deliverables 以 JSON 字符串存储
@@ -58,7 +62,11 @@ CREATE TABLE IF NOT EXISTS chat_message (
     deliverables MEDIUMTEXT   NULL COMMENT '交付文件 JSON 数组',
     created_at   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     PRIMARY KEY (id),
-    KEY idx_session_id (session_id)
+    -- (session_id, id) 联合索引而不是两个单列索引：会话内分页的查询条件是
+    -- `session_id = ? AND id < ? ORDER BY id DESC`，联合索引能直接有序扫描并顺势截断，
+    -- 免掉单列索引还要回表排序的 filesort；而单列 session_id 是它的前缀，
+    -- 所有按会话过滤的查询照旧走得上，因此不需要单独再建一个。
+    KEY idx_session_id_id (session_id, id)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='消息表';
 
 -- 应用配置表（当前只保留一行全局配置，首次访问由应用自动创建）
@@ -408,6 +416,19 @@ CREATE TABLE IF NOT EXISTS team_artifact (
 --     MODIFY COLUMN tool_calls MEDIUMTEXT NULL COMMENT 'OpenAI tool_calls JSON（含工具参数，可能很大，使用 MEDIUMTEXT）',
 --     MODIFY COLUMN stats MEDIUMTEXT NULL COMMENT '会话统计 JSON',
 --     MODIFY COLUMN deliverables MEDIUMTEXT NULL COMMENT '交付文件 JSON 数组';
+
+-- 历史库补索引：chat_message 的会话内分页（session_id = ? AND id < ? ORDER BY id DESC）。
+-- 幂等：同一索引重复创建会报 Duplicate key name，可安全忽略后重复执行其余语句。
+-- 说明：建好联合索引后，原单列索引 idx_session_id 已冗余（它是联合索引的最左前缀），
+-- 可择机删除以省写放大：ALTER TABLE chat_message DROP INDEX idx_session_id;
+-- ALTER TABLE chat_message ADD KEY idx_session_id_id (session_id, id);
+
+-- 历史库补列 + 索引：会话软删除（移入「最近删除」而不是立刻物理删除）
+-- 幂等：列已存在时 MySQL 会报 Duplicate column name / Duplicate key name，
+-- 可安全忽略该错误后重复执行其余语句。
+-- ALTER TABLE chat_session
+    -- ADD COLUMN deleted_at DATETIME NULL COMMENT '软删除时间（NULL=未删除）：移入「最近删除」，可恢复或彻底删除',
+    -- ADD KEY idx_deleted_updated (deleted_at, updated_at);
 
 -- 迁移后可用以下语句确认列类型已生效：
 -- SELECT COLUMN_NAME, DATA_TYPE FROM information_schema.COLUMNS

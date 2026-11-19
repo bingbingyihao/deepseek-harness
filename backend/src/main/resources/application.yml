@@ -11,6 +11,26 @@ spring:
     driver-class-name: com.mysql.cj.jdbc.Driver
     username: ${DB_USERNAME:root}
     password: ${DB_PASSWORD:123456}
+    # 连接池必须与两处并发上限对齐，否则会出现「任务在跑、但一直卡在等连接」——
+    # 表象是模型不吐字、命令不返回，日志里却没有任何报错，最难排查。
+    #
+    #   单会话并发生成：ChatStreamService.MAX_CONCURRENT_RUNS = 16
+    #   单群并行成员：  harness.team-max-parallel       = 10
+    #
+    # 两批同时打满时最多 26 个执行线程各自取连接，所以池子按 30 给：
+    # 留几个余量给心跳、SSE 断连清理、前端轮询（会话列表/上下文占用）这些零散查询。
+    # 注意 MySQL 的 max_connections 默认 151，30 远在其下；若你调大了上面两个并发上限，
+    # 这里要同步调大（经验值：并发上限之和 + 5）。
+    hikari:
+      maximum-pool-size: ${DB_POOL_SIZE:30}
+      minimum-idle: 5
+      # 取连接超时：给足排队时间，宁可慢一点也不要直接报「无法获取连接」
+      connection-timeout: 30000
+      # 空闲连接与最长存活都远短于 MySQL 的 wait_timeout（默认 8h），
+      # 避免从池里拿到一个已被服务端掐断的死连接
+      idle-timeout: 600000
+      max-lifetime: 1200000
+      pool-name: harness-pool
   jackson:
     date-format: yyyy-MM-dd HH:mm:ss
     time-zone: Asia/Shanghai
