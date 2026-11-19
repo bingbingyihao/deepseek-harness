@@ -290,10 +290,52 @@ function onPrimaryAction() {
 }
 
 // ---------- 上传附件（上传到对象存储 OSS，发送时携带文件名+链接） ----------
+
+// 上传前的大小上限：与后端 spring.servlet.multipart 的配置保持一致（单文件 200MB）。
+// 为什么要在前端先拦：超限时后端会返回 413，但那是「整个文件已经传完」之后——
+// 用户白白等了几分钟（大文件在慢网络上更久），最后只得到一句「内容太大」。
+// 提前拦下来，能立刻告诉用户「这个文件不能传」，错误成本从几分钟降到零。
+const MAX_ATTACHMENT_BYTES = 200 * 1024 * 1024
+
+/**
+/**
+ * 附件准入判定：返回 null 表示可以传，否则返回给用户看的原因。
+ *
+ * <p>只拦「传上去也没用」的情况：空文件、超限文件。**不按扩展名做白名单**——
+ * 用户可能确实需要把一个不常见后缀的日志或配置交给模型看，
+ * 而类型风险已由后端在下载侧收敛（非图片一律强制下载，见 AttachmentController）。
+ */
+function rejectReason(file) {
+  if (!file) return '不是有效的文件'
+  if (!file.size) return '文件是空的'
+  if (file.size > MAX_ATTACHMENT_BYTES) {
+    return `文件 ${formatSize(file.size)} 超过单文件上限 ${formatSize(MAX_ATTACHMENT_BYTES)}`
+  }
+  return null
+}
 async function addAttachment(e) {
   const picked = Array.from(e.target.files || [])
   e.target.value = ''
-  for (const file of picked) {
+  enqueueAttachments(picked)
+}
+
+/**
+ * 把一批文件排进上传队列（文件选择器与拖拽共用同一条路径）。
+ *
+ * <p>为什么合并成一个函数：拖拽和点选最终要做的事完全一样（校验 → 建占位 → 上传），
+ * 分成两份实现就会出现「拖进来的文件没做大小校验」这种不对称的坑。
+ */
+function enqueueAttachments(files) {
+  const list = Array.from(files || [])
+  if (!list.length) return
+  // 一次只提示一条汇总信息：拖进 10 个文件时有 3 个超限，逐条弹 3 次只会把界面刷乱
+  const rejected = []
+  for (const file of list) {
+    const reason = rejectReason(file)
+    if (reason) {
+      rejected.push(`${file.name}：${reason}`)
+      continue
+    }
     const item = reactive({
       id: uid(),
       name: file.name,
@@ -305,6 +347,64 @@ async function addAttachment(e) {
     attachments.value.push(item)
     uploadOneAttachment(item, file)
   }
+  if (rejected.length) {
+    // 错误类型不自动消失：用户需要看清是哪个文件、为什么不行
+    showMessage(`有 ${rejected.length} 个文件未上传 —— ${rejected.join('；')}`, 'error')
+  }
+}
+
+// ---------- 拖拽上传：把文件拖进输入区即作为附件 ----------
+//
+// 为什么需要它：桌面端把截图/日志拖进对话框是最顺手的动作，
+// 而此前的唯一入口是「点回形针 → 在系统文件对话框里翻目录找到它」——
+// 用户往往手已经在拖了，看到没有反应就以为不支持。
+//
+// 实现要点：
+// 1. 只有真正带着文件（dragover 事件里有 Files）才进入拖拽态：
+//    拖选文本、拖动页面内元素也都会触发 dragenter/dragover，不加判定会满屏高亮；
+// 2. dragenter/dragleave 会在子元素之间反复触发（每穿过一个子节点就一对），
+//    因此用计数器而不是布尔量，否则鼠标一动高亮就闪；
+// 3. 默认行为必须 preventDefault：不拦的话浏览器会直接打开被拖入的文件，
+//    当前页面（连同未发送的草稿）就被替换掉了。
+const dragDepth = ref(0)
+const dragActive = computed(() => dragDepth.value > 0)
+
+/** 本次拖拽里是否包含文件（而不是文本或页面内元素）。 */
+function hasFiles(e) {
+  const types = e?.dataTransfer?.types
+  if (!types) return false
+  // types 是类数组（DOMStringList 或数组），统一按 Array 处理
+  return Array.from(types).includes('Files')
+}
+
+function onDragEnter(e) {
+  if (!hasFiles(e)) return
+  e.preventDefault()
+  dragDepth.value += 1
+}
+
+function onDragOver(e) {
+  if (!hasFiles(e)) return
+  // 必须持续阻止默认行为，否则 drop 事件不会触发（浏览器认为这里不接受放置）
+  e.preventDefault()
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
+}
+
+function onDragLeave(e) {
+  if (!hasFiles(e)) return
+  e.preventDefault()
+  // 计数器归零前都算「还在区域内」：子元素间的抖动不会让高亮闪断
+  dragDepth.value = Math.max(0, dragDepth.value - 1)
+}
+
+function onDrop(e) {
+  if (!hasFiles(e)) return
+  e.preventDefault()
+  dragDepth.value = 0
+  const files = Array.from(e.dataTransfer?.files || [])
+  if (!files.length) return
+  // 走与「点回形针选文件」完全相同的准入与上传路径（见 enqueueAttachments）
+  enqueueAttachments(files)
 }
 
 // ---------- 上传文件/目录到工作区（支持单/多文件、目录，覆盖需确认） ----------
@@ -452,7 +552,20 @@ function formatSize(bytes) {
       <button class="folder-pick-btn" @click="emit('pick-folder')">选择文件夹…</button>
     </div>
 
-    <div v-else class="composer">
+    <div
+      v-else
+      class="composer"
+      :class="{ 'is-drag-over': dragActive }"
+      @dragenter="onDragEnter"
+      @dragover="onDragOver"
+      @dragleave="onDragLeave"
+      @drop="onDrop"
+    >
+      <!-- 拖拽提示：只在真正拖着文件进来时出现，避免平时占位 -->
+      <div v-if="dragActive" class="composer-drop-hint">
+        <AppIcon name="paperclip" :size="16" />
+        <span>松开即可添加为附件</span>
+      </div>
       <!-- 隐藏的原生文件选择器：桌面与移动端共用。
            必须放在 isMobile 分支之外——桌面工具栏在移动端不渲染，
            若把它留在桌面分支里，手机上点「上传文件到工作区 / 上传整个目录」会静默无反应。 -->
@@ -787,9 +900,34 @@ function formatSize(bytes) {
   position: relative;
 }
 
+/* 拖拽悬停：用虚线描边 + 淡底提示「这里可以放」，比只改颜色更明确。
+   不用 transform/scale：输入区在布局里占位固定，缩放会带动整页重排。 */
+.composer.is-drag-over {
+  border-color: var(--dsw-border-accent);
+  background: var(--dsw-accent-softer);
+}
+
+.composer-drop-hint {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  border-radius: inherit;
+  background: var(--dsw-accent-softer);
+  /* 遮罩不吃鼠标事件：否则 dragleave/drop 会落在它身上，计数器就乱了 */
+  pointer-events: none;
+  font-size: 13px;
+  color: var(--dsw-accent-hover);
+}
 .composer {
   max-width: 760px;
   margin: 0 auto;
+  /* 拖拽提示遮罩用 absolute inset:0 覆盖整个输入区，因此这里必须是定位上下文；
+     否则它会去覆盖整个 .composer-wrap（连输入区上方的留白一起遮住）。 */
+  position: relative;
   border: 1px solid var(--dsw-border-strong);
   border-radius: var(--dsw-radius-xl);
   background: var(--dsw-bg-input);

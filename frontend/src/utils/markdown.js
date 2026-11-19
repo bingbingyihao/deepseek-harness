@@ -2,6 +2,7 @@ import { marked } from 'marked'
 import hljs from 'highlight.js'
 import DOMPurify from 'dompurify'
 import markedKatex from 'marked-katex-extension'
+import { allowRemoteImages } from './imagePrefs.js'
 import 'katex/dist/katex.min.css'
 
 // 渲染器：自定义代码块（带语言标签 + 复制按钮）
@@ -106,14 +107,33 @@ export function renderMarkdown(text) {
       a.setAttribute('rel', 'noopener noreferrer')
     }
   })
+  const remoteAllowed = allowRemoteImages()
   host.querySelectorAll('img[src]').forEach((img) => {
     const src = (img.getAttribute('src') || '').trim()
-    if (!/^(https?:|data:image\/)/i.test(src)) {
+    // data:image 是内嵌资源，不产生任何网络请求，任何设置下都放行
+    const inline = /^data:image\//i.test(src)
+    const remote = /^https?:/i.test(src)
+    if (!inline && !remote) {
+      // 协议不明或相对路径：保留原行为（移除 src，不加载）
       img.removeAttribute('src')
-    } else {
-      // 外链图片可能用于追踪：不让请求携带来源信息
-      img.setAttribute('referrerpolicy', 'no-referrer')
+      return
     }
+    if (remote && !remoteAllowed) {
+      // 用户关闭了外链图片：替换成一个可点击的链接，内容仍可主动查看。
+      // 这比留一个「裂图」好——用户至少知道这里原本有张图、也知道它指向哪里。
+      const link = document.createElement('a')
+      const alt = (img.getAttribute('alt') || '图片').trim() || '图片'
+      link.href = src
+      link.target = '_blank'
+      link.rel = 'noopener noreferrer'
+      link.className = 'md-img-blocked'
+      link.textContent = `[外链图片已拦截] ${alt}`
+      link.title = '你已在设置中关闭外链图片加载，点击可手动打开'
+      img.replaceWith(link)
+      return
+    }
+    // 外链图片可能用于追踪：不让请求携带来源信息
+    img.setAttribute('referrerpolicy', 'no-referrer')
   })
   // 宽表格（列多/单元格长）在窄屏会被压到不可读：套一层横向滚动容器，
   // 让表格保持自身宽度、由容器滚动，而不是撑破整条消息或裁掉右侧列
