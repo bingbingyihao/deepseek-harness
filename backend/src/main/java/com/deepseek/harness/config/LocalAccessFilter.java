@@ -25,7 +25,8 @@ import org.springframework.web.util.UriUtils;
  *
  * <p>判定方向是「默认校验，仅豁免显式声明的路径前缀」而非「命中 /api 前缀才校验」：
  * 后者会被 URL 编码绕过——Tomcat 在路由阶段把 {@code %61pi} 解码为 {@code api} 并正常分发，
- * 过滤器若用未解码的 {@code getRequestURI()} 判前缀就会整体放行（详见 docs/review-report.md P0-1）。
+ * 过滤器若用未解码的 {@code getRequestURI()} 判前缀就会整体放行——这是一条真实存在过的
+ * 提权通道：给路径加上编码即可跳过令牌、Host、Origin 三道防线，直接调用文件读写与命令执行接口。
  *
  * <ul>
  *   <li>令牌校验：{@code harness.auth-token}（HARNESS_TOKEN）配置后，请求必须携带等值
@@ -66,7 +67,7 @@ public class LocalAccessFilter implements Filter {
         // 此前是「用 getRequestURI() 判断是否 /api/ 前缀，命中才校验」，而 Tomcat 在路由阶段
         // 会解码 %61 这类转义：过滤器看到 /%61pi/v1/... 判定为非 /api 而整体放行，
         // 控制器却按解码后的 /api/v1/... 正常路由，导致 Token/Host/Origin 三道防线同时被跳过。
-        // 现改为不依赖「路径长什么样」来决定是否设防，从根上消除该绕过（见 docs/review-report.md P0-1）。
+        // 现改为不依赖「路径长什么样」来决定是否设防，从根上消除该绕过。
         if (isExemptPath(normalizedPath(req))) {
             chain.doFilter(request, response);
             return;

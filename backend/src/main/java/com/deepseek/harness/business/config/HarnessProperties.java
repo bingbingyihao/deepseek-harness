@@ -151,8 +151,6 @@ public class HarnessProperties {
 
     /**
      * GMSSH 的访问地址（环境变量 {@code HARNESS_GMSSH_URL}），形如 {@code http://127.0.0.1:8081}。
-     * /**
-     * GMSSH 的访问地址（环境变量 {@code HARNESS_GMSSH_URL}），形如 {@code http://127.0.0.1:8081}。
      *
      * <p>留空表示<b>没有部署 GMSSH</b>，前端不显示「打开 GMSSH」入口。这是一个纯跳转地址：
      * 后端不代理它、也不探测它的可达性——GMSSH 是独立进程，前端只做一次整页跳转。
