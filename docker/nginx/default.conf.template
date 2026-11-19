@@ -46,6 +46,27 @@ server {
     charset utf-8;
     client_max_body_size ${CLIENT_MAX_BODY_SIZE};
 
+    # ---------- 安全响应头 ----------
+    #
+    # 为什么放在 nginx 而不是只靠前端：index.html 里的 CSP 是 <meta http-equiv> 形式，
+    # 而 frame-ancestors、report-uri 这类指令在 meta 中是**无效**的（规范明确禁止），
+    # 也就是说「禁止本站被别的页面用 iframe 套起来」这件事此前没有任何防线。
+    # 只有响应头形式才能真正生效，而响应头只能由 nginx / 后端来发。
+    #
+    # nosniff：阻止浏览器「猜」内容类型。附件下载侧已经设了它（AttachmentController），
+    # 这里对全站兜底，避免将来某处漏设就被当成 HTML 执行。
+    # X-Frame-Options 与 CSP frame-ancestors 同时给：前者照顾老浏览器，后者是新标准。
+    # 后端没有同源之外的使用场景，SAMEORIGIN / 'self' 足够，不必禁用嵌入。
+    # Referrer-Policy 用 industry default：跨站时不泄露完整路径，站内仍能看到来源。
+    #
+    # 注意（易踩的坑）：nginx 的 add_header 是「就近继承」——只要某个 location 自己写了
+    # 任何一条 add_header，server 块里这些就会**全部失效**。因此下面 /assets/ 与 / 两个
+    # location 都把这几条重复写了一遍，改动时请成组同步。
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options        "SAMEORIGIN" always;
+    add_header Content-Security-Policy "frame-ancestors 'self'" always;
+    add_header Referrer-Policy        "strict-origin-when-cross-origin" always;
+
     # 单张附件最大 200MB，上传大文件时给足超时
     client_body_timeout  300s;
     client_header_timeout 60s;
@@ -147,6 +168,11 @@ server {
     location /assets/ {
         expires 30d;
         add_header Cache-Control "public, immutable";
+        # 以下四条与 server 块保持一致：本 location 自身有 add_header，会覆盖掉继承的那一组
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options        "SAMEORIGIN" always;
+        add_header Content-Security-Policy "frame-ancestors 'self'" always;
+        add_header Referrer-Policy        "strict-origin-when-cross-origin" always;
         try_files $uri =404;
     }
 
@@ -156,6 +182,11 @@ server {
 
         # index.html 不缓存，保证发版后能立刻拿到新版本
         add_header Cache-Control "no-cache, no-store, must-revalidate";
+        # 同样要重复安全头：见 server 块里关于 add_header 覆盖继承的说明
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options        "SAMEORIGIN" always;
+        add_header Content-Security-Policy "frame-ancestors 'self'" always;
+        add_header Referrer-Policy        "strict-origin-when-cross-origin" always;
     }
 
     # 隐藏文件与备份文件一律拒绝

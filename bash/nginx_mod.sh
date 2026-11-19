@@ -63,6 +63,14 @@ http {
 
         client_max_body_size 5M;
 
+        # 安全响应头（与 docker/nginx/default.conf.template 保持同一口径）。
+        # 必要性：index.html 里的 CSP 是 <meta http-equiv> 形式，而 frame-ancestors
+        # 在 meta 中是无效指令，所以「禁止本站被 iframe 套用」只能靠响应头。
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options        "SAMEORIGIN" always;
+        add_header Content-Security-Policy "frame-ancestors 'self'" always;
+        add_header Referrer-Policy        "strict-origin-when-cross-origin" always;
+
         location / {
             try_files $uri $uri/ /index.html;
             limit_req zone=frontend burst=20 nodelay;

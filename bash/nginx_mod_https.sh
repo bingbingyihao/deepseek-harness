@@ -116,9 +116,14 @@ http {
 
         # HSTS 安全头（建议开启）
         add_header Strict-Transport-Security "max-age=63072000; includeSubDomains; preload" always;
-        add_header X-Frame-Options DENY;
-        add_header X-Content-Type-Options nosniff;
-        add_header X-XSS-Protection "1; mode=block";
+        # X-Frame-Options 用 SAMEORIGIN 而不是 DENY：与 HTTP 版、Docker 版保持同一口径，
+        # 将来若需要把某个页面嵌入本域内的 iframe（如文件预览）不至于直接被拦掉。
+        add_header X-Frame-Options        "SAMEORIGIN" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Content-Security-Policy "frame-ancestors 'self'" always;
+        add_header Referrer-Policy        "strict-origin-when-cross-origin" always;
+        # 注：不再设置 X-XSS-Protection。现代浏览器已移除 XSS Auditor，该头只剩两种后果：
+        # 老浏览器上误报拦截正常内容，或给出一层「以为有保护」的错觉——防护应靠 CSP 与转义。
 
         location / {
             try_files \$uri \$uri/ /index.html;
