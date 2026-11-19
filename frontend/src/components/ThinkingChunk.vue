@@ -1,7 +1,8 @@
 <script setup>
 import { ref, computed, watch, nextTick } from 'vue'
 import AppIcon from './AppIcon.vue'
-import { renderMarkdown, copyText } from '../utils/markdown.js'
+import { copyText } from '../utils/markdown.js'
+import { useLiveMarkdown } from '../utils/liveMarkdown.js'
 
 const props = defineProps({
   // 本段思考的原始文本行（按行累积，渲染时以 markdown 展示）
@@ -23,7 +24,20 @@ watch(
   { immediate: true }
 )
 
-const html = computed(() => renderMarkdown(props.lines.filter(Boolean).join('\n')))
+/**
+ * 思考正文的 HTML。
+ *
+ * <p>节流渲染而非 computed：思考是按行持续追加的，每追加一行就让 computed 失效、
+ * 把整段重跑一遍 marked + highlight + DOMPurify，累计是平方级开销——
+ * 长思考在后半段会明显拖慢界面。详见 utils/liveMarkdown.js。
+ *
+ * <p>「是否流式中」用 autoOpen 判断：它正是「本段正在被追加」的标志（见 props 注释），
+ * 追加结束（生成完成）后它会变为 false，此时立刻做一次完整渲染收尾。
+ */
+const html = useLiveMarkdown(
+  () => props.lines.filter(Boolean).join('\n'),
+  () => props.autoOpen
+)
 
 // 思考内容持续追加时，让展开区跟随滚动到底部（保持看到最新思考）
 watch(

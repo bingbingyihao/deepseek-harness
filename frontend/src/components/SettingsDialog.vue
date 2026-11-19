@@ -1,6 +1,7 @@
 <script setup>
 import { ref, computed, watch } from 'vue'
 import AppIcon from './AppIcon.vue'
+import GeneralPanel from './settings/GeneralPanel.vue'
 import { api } from '../api/index.js'
 import { showMessage } from '../utils/message.js'
 import { confirmDialog } from '../utils/modal.js'
@@ -27,6 +28,7 @@ const TABS = [
   { key: 'memory', label: '记忆', icon: 'brain' },
   { key: 'vision', label: '图片识别', icon: 'image' },
   { key: 'storage', label: '对象存储', icon: 'archive' },
+  { key: 'general', label: '通用', icon: 'settings' },
 ]
 
 /** 当前页签的中文名（找不到时留空，不显示多余的面包屑）。 */
@@ -1760,6 +1762,9 @@ const headersFieldPlaceholder = computed(() =>
             </div>
 
             <!-- ================= 对象存储 ================= -->
+            <!-- 通用：本机显示与隐私偏好。独立组件，状态完全自包含（见 settings/GeneralPanel.vue） -->
+            <GeneralPanel v-if="tab === 'general'" />
+
             <div v-if="tab === 'storage'" class="set-panel">
               <template v-if="storage">
                 <div class="panel-head">
@@ -2237,6 +2242,7 @@ const headersFieldPlaceholder = computed(() =>
   border-radius: 8px;
   padding: 8px 10px;
 }
+
 .panel-tip code {
   font-family: var(--dsw-font-mono);
   color: var(--dsw-accent-hover);

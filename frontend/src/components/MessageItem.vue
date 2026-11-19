@@ -4,7 +4,8 @@ import AppIcon from './AppIcon.vue'
 import ToolCallCard from './ToolCallCard.vue'
 import ThinkingChunk from './ThinkingChunk.vue'
 import TurnChangesCard from './TurnChangesCard.vue'
-import { renderMarkdown, copyText } from '../utils/markdown.js'
+import { copyText } from '../utils/markdown.js'
+import { useLiveMarkdown, useLiveMarkdownList } from '../utils/liveMarkdown.js'
 
 const props = defineProps({
   message: { type: Object, required: true },
@@ -67,7 +68,16 @@ function onFeedback(next) {
 }
 
 const isUser = computed(() => props.message.role === 'user')
-const html = computed(() => renderMarkdown(props.message.content))
+
+// ---------- 正文渲染（流式期间节流） ----------
+// 不能写成 computed(() => renderMarkdown(content))：流式时每个 delta 都会让它重算，
+// 而单次渲染代价随文本线性增长，累计是 O(n²)，长回复后半段会明显掉帧。
+// 这里改为节流渲染：内容几乎实时（120ms），但渲染次数与文本长度无关。详见 utils/liveMarkdown.js。
+const isStreaming = computed(() => !!props.message.streaming)
+const html = useLiveMarkdown(
+  () => props.message.content,
+  () => isStreaming.value
+)
 
 // ---------- 上下文压缩点（role=summary）：展示为「上下文已压缩」卡片 ----------
 const isSummary = computed(() => props.message.role === 'summary')
@@ -102,8 +112,27 @@ const hasRows = computed(
 const lastRowIndex = computed(() =>
   Array.isArray(props.message.rows) ? props.message.rows.length - 1 : -1
 )
-function mdFor(text) {
-  return renderMarkdown(text || '')
+// 直播过程行正文：按轮次整体节流渲染。
+// 这个过程行里的每一段都可能被追加，但一次 delta 只会动最后一段；
+// 整组一起重算既简单，也保证「某段被替换/清空」时不会漏渲染。
+const rowTexts = computed(() =>
+  Array.isArray(props.message.rows) ? props.message.rows.map((r) => r.text || '') : []
+)
+const rowHtml = useLiveMarkdownList(readRowTexts, () => isStreaming.value)
+
+/**
+ * 读取过程行文本。
+ *
+ * <p>单独抽成函数而不是直接把 computed 传给 useLiveMarkdownList：
+ * 这个 getter 会被 watch 追踪，读取 {@code props.message.rows[i].text} 才能形成依赖。
+ */
+function readRowTexts() {
+  return rowTexts.value
+}
+
+/** 取第 i 段过程行正文的 HTML（越界时返回空串，避免渲染到别人的内容）。 */
+function rowHtmlAt(i) {
+  return rowHtml.value[i] || ''
 }
 const hasBlocks = computed(
   () =>
@@ -207,15 +236,20 @@ async function onCopyMessage() {
 }
 
 // 生成过程中插入的补充说明：它在流式行里，不在 message.content 上，单独记一份反馈状态
-const supplementCopied = ref(-1)
+// 记录「哪一行的复制按钮刚被点过」。
+// 存行的稳定 key 而不是数组下标：插入/删除行会让下标位移，
+// 用下标会出现「刚复制的是这行，高亮却跑到下一行」。
+const supplementCopied = ref('')
 let supplementCopyTimer = null
 
-async function onCopySupplement(index, content) {
+async function onCopySupplement(rowKey, content) {
   const ok = await copyText(content || '')
   if (!ok) return
-  supplementCopied.value = index
+  supplementCopied.value = rowKey
   if (supplementCopyTimer) clearTimeout(supplementCopyTimer)
-  supplementCopyTimer = setTimeout(() => (supplementCopied.value = -1), 1500)
+  // 复位成空串而不是 -1：supplementCopied 现在存的是行 key（字符串），
+  // 与 -1 这类数字永远不相等，会让「已复制」高亮一直不消失。
+  supplementCopyTimer = setTimeout(() => (supplementCopied.value = ''), 1500)
 }
 </script>
 
@@ -285,7 +319,7 @@ async function onCopySupplement(index, content) {
 
       <!-- ===== 直播/续播：按轮次过程行实时渲染（与落库后的过程式消息一致） ===== -->
       <template v-if="hasRows">
-        <div v-for="(row, ri) in message.rows" :key="ri" class="live-round">
+        <div v-for="(row, ri) in message.rows" :key="row.key || ri" class="live-round">
           <!-- 用户在生成过程中插入的补充说明：按插入位置就地展示，不落到列表末尾 -->
           <div v-if="row.supplement" class="live-supplement">
             <div class="user-bubble">
@@ -297,11 +331,14 @@ async function onCopySupplement(index, content) {
               <span class="msg-time">{{ row.supplement.time }}</span>
               <button
                 class="msg-action user-copy"
-                :class="{ active: supplementCopied === ri }"
-                :title="supplementCopied === ri ? '已复制' : '复制这条补充'"
-                @click="onCopySupplement(ri, row.supplement.content)"
+                :class="{ active: supplementCopied === (row.key || ri) }"
+                :title="supplementCopied === (row.key || ri) ? '已复制' : '复制这条补充'"
+                @click="onCopySupplement(row.key || ri, row.supplement.content)"
               >
-                <AppIcon :name="supplementCopied === ri ? 'check' : 'copy'" :size="13" />
+                <AppIcon
+                  :name="supplementCopied === (row.key || ri) ? 'check' : 'copy'"
+                  :size="13"
+                />
               </button>
             </div>
           </div>
@@ -312,7 +349,7 @@ async function onCopySupplement(index, content) {
           />
           <div v-if="row.text" class="assistant-body">
             <!-- eslint-disable-next-line vue/no-v-html -->
-            <div class="md" @click="onContentClick" v-html="mdFor(row.text)"></div>
+            <div class="md" @click="onContentClick" v-html="rowHtmlAt(ri)"></div>
             <span v-if="message.streaming && ri === lastRowIndex" class="stream-cursor">▍</span>
           </div>
           <div v-if="row.tools && row.tools.length" class="round-tools">
@@ -474,6 +511,21 @@ async function onCopySupplement(index, content) {
 .message {
   padding: 18px 0;
   animation: msg-in 0.25s ease both;
+  /* 长会话的渲染成本：让浏览器跳过「离屏消息」的布局与绘制。
+   *
+   * 元素仍在 DOM 里——会话内查找的 TreeWalker 与提问导航的 querySelector
+   * 都能照常找到它，因此这两项依赖 DOM 的功能不受影响；只是不在视口内时
+   * 不做 layout/paint，长会话首屏与滚动都明显更轻。
+   *
+   * contain-intrinsic-size 是「离屏时的估算高度」，用于撑出滚动条长度；
+   * 滚到附近浏览器会自动渲染并按真实高度校正。取 220px 大致是一条带正文的
+   * 助手回复的高度，估得准不准只影响滚动条的瞬时手感，不影响最终渲染。
+   *
+   * 为什么不用虚拟滚动：那要自己维护高度缓存、滚动锚定与「跳到未渲染消息」
+   * 的补偿，而本项目有两个强依赖 DOM 存在的功能（会话内查找、提问导航），
+   * 改动面与回归风险都远大于收益。 */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 220px;
 }
 
 @keyframes msg-in {
