@@ -42,6 +42,7 @@ import {
   highlightHit,
   scrollToHit,
   scrollIntoContainer,
+  cancelScrollSettle,
   cssEscape,
 } from './utils/finder.js'
 
@@ -267,14 +268,18 @@ function onListWheel(e) {
     // 把滚动条拽回底部，变成「滚上去又被弹下来」
     stopBottomSettle()
   }
+  // 手动滚动优先于程序化的落点校正：否则跳转动画还在跑时用户滚不回去
+  cancelScrollSettle()
   lastUserScroll = Date.now()
 }
 
 function onListTouchStart() {
+  cancelScrollSettle()
   lastUserScroll = Date.now()
 }
 
 function onListPointerDown() {
+  cancelScrollSettle()
   lastUserScroll = Date.now()
 }
 
@@ -282,6 +287,8 @@ function jumpToBottom() {
   autoFollow.value = true
   showJump.value = false
   lastUserScroll = Date.now()
+  // 与「跳转到某条提问」的落点校正互斥：两套滚动同时跑会互相拉扯
+  cancelScrollSettle()
   nextTick(() => {
     const el = listEl.value
     if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
@@ -408,7 +415,13 @@ function flashAnchor(id) {
   })
 }
 
-/** 点击右侧小点：滚到对应提问并高亮闪烁。 */
+/**
+ * 点击右侧小点：滚到对应提问并高亮闪烁。
+ *
+ * <p>滚动本身交给 {@code scrollIntoContainer}，它会逐帧重新测量目标位置并逼近
+ * （原因见 utils/finder.js 里「落点校正」的说明）：历史会话刚加载时目标上方那些
+ * 消息的真实高度还没算出来，一次性算出的落点必然偏上，且偏多少不固定。
+ */
 function onJumpToQuestion(item) {
   const el = listEl.value
   if (!el || !item?.id) return
@@ -418,6 +431,8 @@ function onJumpToQuestion(item) {
   autoFollow.value = false
   showJump.value = true
   lastUserScroll = Date.now()
+  // 关掉可能在跑的「到底部校正」，否则它会把滚动条往底部拽
+  stopBottomSettle()
   scrollIntoContainer(el, target, { align: 'start', smooth: true })
   flashAnchor(item.id)
   railActiveIndex.value = item.index
@@ -535,6 +550,8 @@ function onSearch(query) {
   // 手动跳到命中处：解除自动跟随，避免被流式输出拉回底部
   autoFollow.value = false
   lastUserScroll = Date.now()
+  // 关掉可能在跑的「到底部校正」，避免两套滚动互相拉扯
+  stopBottomSettle()
   scrollToHit(el, 1)
 }
 
@@ -550,6 +567,8 @@ function onSearchStep(step) {
   searchCurrent.value = next
   autoFollow.value = false
   lastUserScroll = Date.now()
+  // 同上：先收掉「到底部校正」，否则查找定位会被拽回底部
+  stopBottomSettle()
   scrollToHit(el, next)
 }
 

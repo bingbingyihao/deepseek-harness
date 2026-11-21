@@ -203,11 +203,108 @@ function isScrollableBox(el, root) {
   return oy === 'auto' || oy === 'scroll' || oy === 'overlay'
 }
 
+// ===== 落点校正（滚动到底后逐帧重新测量并逼近）=====
+//
+// 为什么一次算准不够：消息节点是 `content-visibility: auto` +
+// `contain-intrinsic-size: auto 220px`（见 MessageItem 的样式说明），离屏消息只按
+// 220px 的<b>估算高度</b>撑开滚动条，而它的真实高度（带工具卡、代码块、图片的回复）
+// 常常远大于这个估算值。于是「目标的 offsetTop」是按偏小的估算值算出来的：真实位置
+// 还在更下面，落点就会<b>偏上</b>；偏多少取决于目标上方那些消息的实际高度，所以每次
+// 都不一样 —— 这正是「跳过去总是偏上一点、有时又不太准」的来源。
+//
+// 做法：不信任任何一次性算出的数值，改为逐帧重新测量目标位置、按比例逼近
+// （天然得到缓出效果），连续若干帧稳定才收手。逼近途中目标上方的内容被真正渲染、
+// 高度得到校正后，下一帧的测量会立刻把新位置算进去，因此最终落点与内容多少、
+// 是否首次渲染都无关。
+const SETTLE_EASE = 0.3 // 每帧走掉剩余距离的比例：越小越柔和，也越慢
+const SETTLE_EPS_PX = 1 // 剩余距离小于它即视为到位
+const SETTLE_STABLE_FRAMES = 3 // 连续这么多帧都到位才算稳定（内容可能下一帧又长高）
+const SETTLE_DEADLINE_MS = 1500 // 兜底上限：图片等外部资源可能迟迟不回来
+const START_OFFSET_PX = 12 // align=start 时目标距容器顶部的留白
+
+let settleRaf = 0
+
+/** 取消正在进行的落点校正（用户自己滚动、切换会话、改用其它滚动策略时必须调用）。 */
+export function cancelScrollSettle() {
+  if (settleRaf) cancelAnimationFrame(settleRaf)
+  settleRaf = 0
+}
+
+/** 系统开启「减少动态效果」时不做缓动：直接落到目标，随后仅确认一次。 */
+function preferInstantScroll() {
+  try {
+    return (
+      typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches
+    )
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 目标相对「应该所在位置」的偏移量（px，正数=还要往下滚）。
+ *
+ * @param align 'start' 贴顶（跳转到某条消息）/ 'center' 居中（查找命中）
+ */
+function settleDelta(container, el, align) {
+  const cRect = container.getBoundingClientRect()
+  const eRect = el.getBoundingClientRect()
+  if (align === 'start') return eRect.top - cRect.top - START_OFFSET_PX
+  return eRect.top + eRect.height / 2 - (cRect.top + container.clientHeight / 2)
+}
+
+/** 逐帧逼近目标位置，直到稳定、超时、或元素已不在文档里。 */
+function settleScrollTo(container, el, align) {
+  cancelScrollSettle()
+  const ease = preferInstantScroll() ? 1 : SETTLE_EASE
+  const deadline = Date.now() + SETTLE_DEADLINE_MS
+  let stable = 0
+  let lastHeight = -1
+  const step = () => {
+    settleRaf = 0
+    // 切会话/换视图会把节点整块换掉：旧节点上的校正必须立刻停手
+    if (!container.isConnected || !el.isConnected) return
+    if (Date.now() > deadline) return
+    // 内容高度还在变（离屏消息陆续渲染、图片回来、工具卡展开…）时不能算收敛：
+    // 只要总高度变了，就说明目标位置可能又移动了，重新开始计数。
+    const height = container.scrollHeight
+    if (height !== lastHeight) {
+      lastHeight = height
+      stable = 0
+    }
+    const delta = settleDelta(container, el, align)
+    if (Math.abs(delta) <= SETTLE_EPS_PX) {
+      stable += 1
+      if (stable >= SETTLE_STABLE_FRAMES) return // 收敛
+      settleRaf = requestAnimationFrame(step)
+      return
+    }
+    // 按比例走：剩余越多走得越快，天然缓出。但**每帧至少走 1px**——否则剩余
+    // 1~2px 时步长会小于 0.5px，被下面的「没动」判断误当成已到滚动边界而提前收手，
+    // 落点就会固定差那么一两像素。
+    const before = container.scrollTop
+    const wanted = delta * ease
+    const stepPx = Math.abs(wanted) < 1 ? Math.sign(delta) : wanted
+    const max = Math.max(0, container.scrollHeight - container.clientHeight)
+    const next = Math.min(Math.max(before + stepPx, 0), max)
+    // 一点都动不了 = 已经贴在滚动两端（目标在文档最末一段），再算也是同一个值
+    if (Math.abs(next - before) <= 0.5) return
+    container.scrollTop = next
+    stable = 0
+    settleRaf = requestAnimationFrame(step)
+  }
+  settleRaf = requestAnimationFrame(step)
+}
+
 /**
  * 把元素滚到某个滚动容器的可视位置。
  *
  * <p>先逐层滚动元素与外层容器之间的**中间滚动容器**（由内向外），
  * 让它在自己的小窗口里可见；最后再滚动最外层消息列表。
+ *
+ * <p>外层容器不使用浏览器的 {@code behavior: 'smooth'}：那是「先算出终点、再动画过去」，
+ * 动画期间目标上方的内容一旦被真正渲染、高度变大，终点就已经过期了。这里改用
+ * {@link settleScrollTo} 逐帧重新测量，落点才不会随内容量漂移。
  */
 function scrollWithin(container, el, { align = 'center', smooth = true } = {}) {
   // 1) 由内向外处理中间滚动容器：把目标滚进每一个小窗口
@@ -224,25 +321,27 @@ function scrollWithin(container, el, { align = 'center', smooth = true } = {}) {
     const offset = Math.max(0, (box.clientHeight - eRect.height) / 2)
     const raw = box.scrollTop + (eRect.top - bRect.top) - offset
     const max = Math.max(0, box.scrollHeight - box.clientHeight)
-    // 内层一律即时滚动：若也用 smooth，会和外层的平滑滚动并行跑，
+    // 内层一律即时滚动：若也做成动画，会和外层的逼近并行跑，
     // 外层读取位置时内层还没到位，最终落点就偏了。内层先瞬时到位，
-    // 外层再平滑滚动到「已经就位」的位置，视觉上也更自然。
+    // 外层再逼近到「已经就位」的位置，视觉上也更自然。
     box.scrollTo({ top: Math.min(Math.max(raw, 0), max), behavior: 'auto' })
   })
 
   // 2) 再滚动最外层容器（中间容器已就位，这里拿到的是滚动后的位置）
-  const cRect = container.getBoundingClientRect()
-  const eRect = el.getBoundingClientRect()
-  const offset = align === 'start' ? 12 : Math.max(0, (container.clientHeight - eRect.height) / 2)
-  const raw = container.scrollTop + (eRect.top - cRect.top) - offset
+  if (smooth) {
+    settleScrollTo(container, el, align)
+    return
+  }
   const max = Math.max(0, container.scrollHeight - container.clientHeight)
-  container.scrollTo({ top: Math.min(Math.max(raw, 0), max), behavior: smooth ? 'smooth' : 'auto' })
+  const raw = container.scrollTop + settleDelta(container, el, align)
+  container.scrollTo({ top: Math.min(Math.max(raw, 0), max), behavior: 'auto' })
 }
 
 /**
  * 把容器内的某个元素滚到可视位置（只滚动该容器，不带动整页）。
  *
  * <p>会自动逐层滚动中间的滚动容器（思考块 / 工具详情等 max-height 区域）。
+ * 平滑滚动由 {@link settleScrollTo} 逐帧校正，落点不会因离屏内容高度变化而偏上。
  *
  * @param container 最外层滚动容器
  * @param el 目标元素
