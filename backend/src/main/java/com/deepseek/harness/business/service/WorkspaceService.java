@@ -1,6 +1,7 @@
 package com.deepseek.harness.business.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.deepseek.harness.business.dao.WorkspaceMapper;
 import com.deepseek.harness.business.pojo.dto.UpdateWorkspaceDTO;
 import com.deepseek.harness.business.pojo.entity.Workspace;
@@ -163,7 +164,20 @@ public class WorkspaceService {
         }
         // path 传空字符串表示清空，传 null 表示不修改
         if (dto.getPath() != null) {
-            workspace.setPath(dto.getPath().isBlank() ? null : dto.getPath().trim());
+            String path = dto.getPath().isBlank() ? null : dto.getPath().trim();
+            workspace.setPath(path);
+            if (path == null) {
+                // 清空必须显式 SET NULL：updateById 受 NOT_NULL 字段策略约束，会跳过值为 null 的
+                // 字段，于是「清空目录」实际什么都没改，工作区仍旧指向原路径（文件类工具继续在那
+                // 个目录里读写用户以为已经解绑的项目）。故这条走显式 UPDATE 补写。
+                workspaceMapper.update(
+                        null,
+                        new LambdaUpdateWrapper<Workspace>()
+                                .eq(Workspace::getId, id)
+                                .set(Workspace::getPath, null)
+                                .set(Workspace::getName, workspace.getName()));
+                return toVO(workspace);
+            }
         }
         workspaceMapper.updateById(workspace);
         return toVO(workspace);

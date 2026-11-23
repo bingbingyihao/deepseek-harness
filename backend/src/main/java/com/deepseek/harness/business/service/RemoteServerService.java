@@ -1,6 +1,7 @@
 package com.deepseek.harness.business.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.deepseek.harness.business.dao.RemoteServerMapper;
 import com.deepseek.harness.business.pojo.dto.RemoteServerSaveDTO;
 import com.deepseek.harness.business.pojo.entity.RemoteServer;
@@ -101,11 +102,29 @@ public class RemoteServerService {
         if (StringUtils.hasText(dto.getAuthType())) {
             server.setAuthType(normalizeAuthType(dto.getAuthType()));
         }
+        // 「要置空」的列单独收集：updateById 受 MyBatis-Plus 默认的 NOT_NULL 字段策略约束，
+        // 生成的 SET 子句里每个字段都包着 <if test="xx != null">，值为 null 的字段会被整段跳过。
+        // 于是「清空备注 / 清空私钥路径 / 换目标后清指纹」都会静默失效——库里仍留着旧值，
+        // 接口却已经把清空后的 VO 返回给前端，用户看到的是假象。
+        // 其中指纹清不掉是安全缺陷：连接目标（host/port/username）已变却沿用旧指纹，
+        // 等于把 host key 校验关掉，中间人可直接放行。故这些列改用显式 UPDATE 补写。
+        LambdaUpdateWrapper<RemoteServer> clearNulls = new LambdaUpdateWrapper<>();
+        boolean needClear = false;
         if (dto.getKeyPath() != null) {
-            server.setKeyPath(trimToNull(dto.getKeyPath()));
+            String keyPath = trimToNull(dto.getKeyPath());
+            server.setKeyPath(keyPath);
+            if (keyPath == null) {
+                clearNulls.set(RemoteServer::getKeyPath, null);
+                needClear = true;
+            }
         }
         if (dto.getRemark() != null) {
-            server.setRemark(trimToNull(dto.getRemark()));
+            String remark = trimToNull(dto.getRemark());
+            server.setRemark(remark);
+            if (remark == null) {
+                clearNulls.set(RemoteServer::getRemark, null);
+                needClear = true;
+            }
         }
         if (dto.getEnabled() != null) {
             server.setEnabled(dto.getEnabled() ? 1 : 0);
@@ -118,10 +137,17 @@ public class RemoteServerService {
         if (targetChanged && StringUtils.hasText(server.getHostKeyFp())) {
             log.info("服务器 {} 的连接目标已变更，已清除 host key 指纹，需重新确认", server.getName());
             server.setHostKeyFp(null);
+            clearNulls.set(RemoteServer::getHostKeyFp, null);
+            needClear = true;
         }
         validateAuth(server);
         server.setUpdatedAt(LocalDateTime.now());
         mapper.updateById(server);
+        if (needClear) {
+            // 与上面的 updateById 分开执行而不是合并：合并会让整条 UPDATE 都走字符串列名的
+            // 手写 SET，反而更容易漏提字段；两条各管一段，语义更清楚，失败也能定位到是哪一类。
+            mapper.update(null, clearNulls.eq(RemoteServer::getId, id));
+        }
         return RemoteServerVO.of(server);
     }
 

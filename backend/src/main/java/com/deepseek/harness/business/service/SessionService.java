@@ -1,6 +1,7 @@
 package com.deepseek.harness.business.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.deepseek.harness.business.config.Permissions;
 import com.deepseek.harness.business.dao.MessageMapper;
 import com.deepseek.harness.business.dao.SessionMapper;
@@ -400,9 +401,18 @@ public class SessionService {
                 throw new BizException(400, "该服务器已停用，请先在设置中启用");
             }
         }
+        LocalDateTime now = LocalDateTime.now();
+        // serverId 为 null 表示「解绑」，必须显式 SET 成 NULL：updateById 会因 NOT_NULL
+        // 字段策略跳过 null 字段，导致解绑请求变成空写，会话仍然绑在旧服务器上——
+        // ssh_* 工具于是继续对着那台机器执行命令。这是安全问题，不只是显示问题。
+        sessionMapper.update(
+                null,
+                new LambdaUpdateWrapper<ChatSession>()
+                        .eq(ChatSession::getId, id)
+                        .set(ChatSession::getServerId, serverId)
+                        .set(ChatSession::getUpdatedAt, now));
         session.setServerId(serverId);
-        session.setUpdatedAt(LocalDateTime.now());
-        sessionMapper.updateById(session);
+        session.setUpdatedAt(now);
         log.info("会话 {} 的远程服务器绑定变更为 {}", id, serverId == null ? "（解绑）" : serverId);
         return toVO(session);
     }
@@ -424,9 +434,19 @@ public class SessionService {
         if (!value.isEmpty() && !Permissions.isValid(value)) {
             throw new BizException(400, "非法权限值: " + value);
         }
-        session.setPermission(value.isEmpty() ? null : value);
-        session.setUpdatedAt(LocalDateTime.now());
-        sessionMapper.updateById(session);
+        String next = value.isEmpty() ? null : value;
+        LocalDateTime now = LocalDateTime.now();
+        // 空值表示「清除覆盖、回退到全局」，同样必须显式 SET NULL：
+        // updateById 会跳过 null 字段，导致清除请求变成空写，会话仍被旧权限锁着——
+        // 用户以为已经改回跟随全局，实际仍在按更严/更松的旧覆盖执行。
+        sessionMapper.update(
+                null,
+                new LambdaUpdateWrapper<ChatSession>()
+                        .eq(ChatSession::getId, id)
+                        .set(ChatSession::getPermission, next)
+                        .set(ChatSession::getUpdatedAt, now));
+        session.setPermission(next);
+        session.setUpdatedAt(now);
         return toVO(session);
     }
 
@@ -464,9 +484,25 @@ public class SessionService {
             // 已经恢复过（例如连点两次）：直接返回当前状态，不报错
             return toVO(session);
         }
+        LocalDateTime now = LocalDateTime.now();
+        // 必须用 UpdateWrapper 把 deleted_at 显式 SET 成 NULL，不能走 updateById：
+        // MyBatis-Plus 默认字段策略是 NOT_NULL，updateById 生成的 SET 子句里每个字段都包着
+        // <if test="xx != null">，值为 null 的字段会被整段跳过。于是「把 deleted_at 置空」这条
+        // UPDATE 在 SQL 层面压根不含 deleted_at 列，恢复变成一次什么都没改的空写——
+        // 现象是：点了恢复、提示成功、会话却依旧留在最近删除里（前端先行把它从列表里抹掉，
+        // 下次打开弹窗又出现），而侧栏永远等不到它。
+        int updated = sessionMapper.update(
+                null,
+                new LambdaUpdateWrapper<ChatSession>()
+                        .eq(ChatSession::getId, id)
+                        .set(ChatSession::getDeletedAt, null)
+                        .set(ChatSession::getUpdatedAt, now));
+        if (updated == 0) {
+            // 读出来之后、更新之前被彻底删掉了（并发 purge）：如实告知，不返回幽灵会话
+            throw new BizException(404, "会话不存在");
+        }
         session.setDeletedAt(null);
-        session.setUpdatedAt(LocalDateTime.now());
-        sessionMapper.updateById(session);
+        session.setUpdatedAt(now);
         log.info("会话 {} 已从最近删除中恢复", id);
         return toVO(session);
     }
