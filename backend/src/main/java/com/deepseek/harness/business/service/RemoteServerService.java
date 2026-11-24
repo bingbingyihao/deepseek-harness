@@ -204,6 +204,34 @@ public class RemoteServerService {
         return server == null ? null : server.getName();
     }
 
+    /**
+     * 批量取「服务器 id → 名称」映射（列表接口用，避免逐行 selectById 的 N+1）。
+     *
+     * <p>查不到或已被删除的 id 不会出现在 Map 里，调用方按 null 处理即可。
+     */
+    public java.util.Map<Long, String> namesOf(java.util.Collection<Long> serverIds) {
+        java.util.Map<Long, String> out = new java.util.HashMap<>();
+        if (serverIds == null || serverIds.isEmpty()) {
+            return out;
+        }
+        java.util.List<Long> ids =
+                serverIds.stream().filter(java.util.Objects::nonNull).distinct().toList();
+        if (ids.isEmpty()) {
+            return out;
+        }
+        try {
+            for (RemoteServer server : mapper.selectBatchIds(ids)) {
+                if (server.getId() != null && server.getName() != null) {
+                    out.put(server.getId(), server.getName());
+                }
+            }
+        } catch (Exception e) {
+            // 列表展示只是附带信息：查不到就让名称为空，不能让整个列表接口失败
+            log.debug("批量读取服务器名称失败: {}", e.getMessage());
+        }
+        return out;
+    }
+
     private void validateAuth(RemoteServer server) {
         if (AUTH_KEY.equals(server.getAuthType())) {
             if (!StringUtils.hasText(server.getKeyPath())) {

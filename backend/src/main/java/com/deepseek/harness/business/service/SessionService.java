@@ -511,14 +511,49 @@ public class SessionService {
      * 「最近删除」列表（按删除时间倒序）。
      *
      * <p>复用 SessionVO：前端可以拿同一套组件渲染，不必为回收站再写一套数据结构。
+     *
+     * <p><b>为什么不复用 {@link #toVO}</b>：那个方法会为每一行做两件在回收站里纯属浪费的事——
+     * <ul>
+     *   <li>{@code tempSessionService.statWorkDir(path)}：递归遍历临时目录统计文件数与字节数。
+     *       会话已经删进回收站，这个统计只为「删除前告诉用户会连多少文件一起删」服务，
+     *       在回收站里既没有展示位、也永远没人用；而目录里可能已经攒了上万个产物文件，
+     *       一次 walk 就是几百毫秒到数秒，:几十个回收站条目叠加起来就是「打开很慢」；</li>
+     *   <li>{@code remoteServerService.nameOf(serverId)}：逐行一次 selectById（N+1）。
+     *       回收站界面只显示标题与删除时间，服务器名根本用不到。</li>
+     * </ul>
+     * 这里改成「只查真的需要的字段」：一次 selectList + 一次 selectBatchIds + 零次目录遍历。
+     * 临时标记仍按路径算（纯字符串判断，开销可忽略），但文件统计一律回 0。
      */
     public List<SessionVO> listDeleted() {
         List<ChatSession> rows = sessionMapper.selectList(new LambdaQueryWrapper<ChatSession>()
                 .isNotNull(ChatSession::getDeletedAt)
                 .orderByDesc(ChatSession::getDeletedAt));
         Map<Long, String> pathByWorkspace = workspacePathsOf(rows);
+        Map<Long, String> nameByServer = remoteServerService.namesOf(rows.stream()
+                .map(ChatSession::getServerId)
+                .filter(java.util.Objects::nonNull)
+                .toList());
         return rows.stream()
-                .map(s -> toVO(s, s.getWorkspaceId() == null ? null : pathByWorkspace.get(s.getWorkspaceId())))
+                .map(s -> {
+                    String workspacePath = s.getWorkspaceId() == null ? null : pathByWorkspace.get(s.getWorkspaceId());
+                    return new SessionVO(
+                            s.getId(),
+                            s.getUuid(),
+                            s.getTitle(),
+                            s.getPermission(),
+                            s.getWorkspaceId(),
+                            workspacePath,
+                            s.getServerId(),
+                            s.getServerId() == null ? null : nameByServer.get(s.getServerId()),
+                            relativeTime(s.getDeletedAt() == null ? s.getUpdatedAt() : s.getDeletedAt()),
+                            s.getUpdatedAt(),
+                            false,
+                            // 临时标记只看路径（纯字符串判断），不遍历目录
+                            tempSessionService.isTempPath(workspacePath),
+                            // 回收站不展示「会删多少文件」，一律回 0：省掉每个条目一次目录遍历
+                            0,
+                            0);
+                })
                 .toList();
     }
 

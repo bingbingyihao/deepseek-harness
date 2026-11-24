@@ -66,10 +66,16 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 
 <style scoped>
 /* ===== 确认弹窗 ===== */
+/*
+ * 层级必须高于所有业务弹窗（组件里常见 100 / 120 / 1200）。
+ * 确认框常常是「在某个弹窗之上再问一句」——典型场景就是回收站里点「彻底删除」。
+ * 原先这里取 100，而回收站自身是 1200，于是确认框被它的遮罩盖住：
+ * 用户只看到界面变暗、按钮点不动，也就是「层级不对」。
+ */
 .modal-mask {
   position: fixed;
   inset: 0;
-  z-index: 100;
+  z-index: 2000;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -169,12 +175,16 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 }
 
 /* ===== 轻提示 ===== */
+/*
+ * 轻提示要浮在确认框（2000）之上：确认框里的报错/成功提示（如「彻底删除失败」）
+ * 若被遮罩盖住，用户会以为按钮没反应。
+ */
 .toast-wrap {
   position: fixed;
   top: 18px;
   left: 50%;
   transform: translateX(-50%);
-  z-index: 200;
+  z-index: 2100;
   display: flex;
   flex-direction: column;
   align-items: center;
