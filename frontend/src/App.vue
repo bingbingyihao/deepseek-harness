@@ -99,6 +99,17 @@ let resumeAbort = null
 let sendSeq = 0
 // 消息列表加载序号：切会话/重新拉取都会自增，过期请求的返回结果直接丢弃，避免跨会话写串
 let messageLoadSeq = 0
+/**
+ * 各会话在本端「已经收到哪个事件」的游标（形如 `<runId>-<seq>`）。
+ *
+ * <p>为什么必须记：后端为本轮每条业务事件分配了序号，续播时按游标只补缺失片段；
+ * 不带游标就是「整轮重放」，会与刚从库里拉下来的过程行重叠（用户看到的那次重叠）。
+ * 按会话分开存：切走的会话可能还在后台跑，回来时要用它自己那份游标。
+ *
+ * <p>只存内存：刷新页面后拿不到它，此时后端按「新客户端」回放全量，
+ * 而刷新后本地列表本来就是干净的，全量回放刚好合适。
+ */
+const streamCursors = new Map()
 // 「停止」的兜底定时器句柄：重发/切会话/删除时须先清除，避免误杀新请求
 let stopFallbackTimer = null
 const pickerOpen = ref(false) // 文件夹选择器（新会话选择工作区用）
@@ -942,8 +953,10 @@ async function loadMessages(id) {
     scrollToBottom()
     // 消息就绪（含后台任务结束后的重新拉取）：同步一次上下文占用
     refreshContextNow()
-    // 尝试续播该会话的后台生成任务（页面刷新/断线重连场景）
-    startResume(id)
+    // 尝试续播该会话的后台生成任务（页面刷新 / 切会话回来）。
+    // 传 true：本次 messageList 刚由 loadMessages 用库内容重建，后端应从「已落库水位」续播，
+    // 否则会把整轮事件从头重放，与库内过程行叠成两份。
+    startResume(id, true)
     // 消息就绪后同步该会话的版本快照：让「本轮改动」提示与回复一起出现，
     // 而不是等用户去点顶栏历史才发现有变更
     refreshTurnCommits()
@@ -1271,46 +1284,65 @@ function ensureResumePlaceholder() {
   return ph
 }
 
-async function startResume(sid) {
+/**
+ * 续播某个会话正在后台跑的回合。
+ *
+ * @param {number} sid 会话 id
+ * @param {boolean} [loadedFromDb] 调用方是否刚拉过该会话的消息列表。
+ *   切走又切回时 messageList 已经是库内内容，此时必须传 true：后端据此从「已落库水位」
+ *   续播，只补还没落库的那一段；否则会把整轮事件从头重放，与库内过程行叠成两份
+ *   （就是「输出增量之后又把全量会话记录输出一遍」）。
+ */
+async function startResume(sid, loadedFromDb = false) {
   stopResume()
   stopBgPoll()
   if (!sid || sending.value) return
   resumeActive.value = true
   const preSig = listSignature(messageList.value)
+  // 本端已经收到哪个事件：带上它，后端只补缺失的那一段，而不是整轮重放
+  const cursor = streamCursors.get(sid) || ''
   let ph = null
   let settled = false
   const ac = new AbortController()
   resumeAbort = ac
 
+  const ensurePh = () => {
+    if (!ph) ph = ensureResumePlaceholder()
+    return ph
+  }
+
   const handlers = {
+    // 游标：后端每条业务事件都带 id（<runId>-<seq>），收到就记下来，
+    // 下次断线/切会话回来时只补缺口。
+    __cursor: (id) => streamCursors.set(sid, id),
     round_start: () => {
-      if (!ph) ph = ensureResumePlaceholder()
-      beginStreamRound(ph)
+      beginStreamRound(ensurePh())
       scheduleContextRefresh()
     },
     reasoning_start: (d) => {
-      if (!ph) ph = ensureResumePlaceholder()
-      ph.reasoning = { summary: d.summary }
+      ensurePh().reasoning = { summary: d.summary }
     },
     reasoning_step: (d) => {
-      if (!ph) ph = ensureResumePlaceholder()
-      pushThinkLine(ph, d.detail)
+      pushThinkLine(ensurePh(), d.detail)
       scheduleContextRefresh()
     },
     tool: (d) => {
-      if (!ph) ph = ensureResumePlaceholder()
-      pushStreamTool(ph, d)
+      pushStreamTool(ensurePh(), d)
       scheduleContextRefresh()
     },
     message_delta: (d) => {
-      if (!ph) ph = ensureResumePlaceholder()
-      pushStreamText(ph, d.text)
+      pushStreamText(ensurePh(), d.text)
       scheduleContextRefresh()
+    },
+    // 生成过程中追加的补充说明：由后端广播（带内容），直播与续播都走这里插入。
+    // 以前这句只有「发送方本地插一行」，一旦切走会话就再也找不到，只能等本轮结束做全量同步。
+    supplement: (d) => {
+      if (!d?.content) return
+      insertSupplementInto(ensurePh(), d.content)
     },
     // 远程操作总结（断线续播时同样要能看到）
     ssh_summary: (d) => {
-      if (!ph) ph = ensureResumePlaceholder()
-      if (d?.summary) ph.sshSummary = d.summary
+      if (d?.summary) ensurePh().sshSummary = d.summary
     },
     stats: (d) => {
       if (ph) ph.stats = d
@@ -1322,6 +1354,12 @@ async function startResume(sid) {
     log_truncated: () => {
       logTruncatedAlign(sid)
     },
+    // 断线期间的游标已不在服务端的回放缓冲里：缺口内容只能以库为准。
+    // 此时若还没有直播占位，直接拉一次全量；有占位则等本轮结束由收尾同步对齐。
+    replay_gap: (d) => {
+      console.warn('resume gap:', d)
+      logTruncatedAlign(sid)
+    },
     // 非致命提示（如输出被长度上限截断）
     notice: (d) => {
       if (ph && d?.message) pushStreamText(ph, `\n\n> ${d.message}`)
@@ -1329,6 +1367,7 @@ async function startResume(sid) {
     done: () => {
       settled = true
       if (ph) ph.streaming = false
+      streamCursors.delete(sid) // 本轮结束：游标作废，下一轮从头开始
     },
     stopped: () => {
       settled = true
@@ -1336,18 +1375,20 @@ async function startResume(sid) {
         ph.streaming = false
         ph.stopped = true
       }
+      streamCursors.delete(sid)
     },
-    error: (d) => {
+error: (d) => {
       settled = true
       if (ph) {
         ph.streaming = false
         ph.content += `\n\n> 出错了：${d.message}`
       }
+      streamCursors.delete(sid)
     },
   }
 
   try {
-    await resumeChat(sid, handlers, { signal: ac.signal })
+    await resumeChat(sid, handlers, { signal: ac.signal, cursor, loaded: loadedFromDb })
   } catch (e) {
     // 连接被中止或后端不支持续播：退回轮询兜底
     if (resumeAbort === ac) startBgPoll(sid)
@@ -1369,12 +1410,16 @@ async function startResume(sid) {
       refreshTurnCommits()
       return
     }
-    // 异常收尾（如被取消/断连）：稍等后端落库后与 DB 对齐，仍未落库则轮询兜底
-    setTimeout(() => {
+    // 异常收尾（如被取消/断连）：先强制与库对齐。
+    //
+    // 为什么从「syncIfChanged 有条件替换」改成「对齐优先」：续播占位里的内容与库里
+    // 本轮已落库的过程行是两份来源，一旦连接异常结束、而库里内容恰好没变化，
+    // 有条件替换不会触发，屏幕上就留着两份并存的内容——正是「重叠」最难消失的形态。
+    setTimeout(async () => {
       if (sid !== sessionId.value) return
-      syncIfChanged(sid, preSig).then((replaced) => {
-        if (!replaced) startBgPoll(sid)
-      })
+      await syncMessagesToServer(sid)
+      const stillRunning = await currentRunning(sid)
+      if (stillRunning) startBgPoll(sid)
     }, 300)
   }
 }
@@ -1421,6 +1466,8 @@ function resetToEmpty() {
   // 令仍在飞的会话消息加载请求作废，并收起「加载中」（否则它的收尾会被序号守卫拦下）
   messageLoadSeq += 1
   loading.value = false
+  // 回到空会话草稿：清掉游标缓存，避免同一会话后来新一轮时误用旧游标
+  streamCursors.clear()
   navigateTo(null)
 }
 
@@ -2390,6 +2437,9 @@ async function onSend(text) {
   streamAbort = ac
   let settledBy = '' // 收到 done/stopped 事件时记录，决定结束后是否用服务端消息替换占位
   let sideSynced = false // 首个事件到达时同步一次侧栏（标题/排序），而不是等回复结束
+  // 新一轮开始：清掉上一轮留下的游标。后端每轮重新取 runId，
+  // 带着旧游标续播只会被判为「跨轮」而回放全量，留着没有意义还多一次分支判断。
+  streamCursors.delete(id)
   /** 首个 SSE 事件到达即拉取会话列表：此时用户消息已落库、标题已由后端命名。 */
   const syncSidebarEarly = () => {
     if (sideSynced) return
@@ -2402,6 +2452,8 @@ async function onSend(text) {
       id,
       text,
       {
+        // 每个事件的游标记下来：中途切走再回来时带上它，后端只补缺口，不整轮重放
+        __cursor: (cid) => streamCursors.set(id, cid),
         round_start: () => {
           syncSidebarEarly()
           scheduleContextRefresh()
@@ -2424,6 +2476,11 @@ async function onSend(text) {
         message_delta: (d) => {
           pushStreamText(assistant, d.text)
           scheduleContextRefresh()
+        },
+        // 用户追加的补充说明：由后端广播（带内容），这里按事件插入到本轮过程行里。
+        // 与续播路径共用同一个插入函数，保证两条通路落点一致、不会重复显示。
+        supplement: (d) => {
+          if (d?.content) insertSupplementInto(assistant, d.content)
         },
         // 补充说明已被 agent 接收（在后端轮次边界注入，前端只需提示）
         supplement_applied: (d) => {
@@ -2487,7 +2544,9 @@ async function onSend(text) {
       if (running) {
         assistant.streaming = true
         showMessage('连接中断，正在从后台继续接收本轮回复…')
-        startResume(id)
+        // 这里传 false：本地占位是本次刚流出来的内容，不是从库里拉回来的，
+        // 后端仍需把「已落库区间」之外的内容补齐，不能跳过。
+        startResume(id, false)
       } else {
         showMessage('连接中断，本轮生成已结束，请查看最新内容', 'error')
         await syncMessagesToServer(id)
@@ -2610,17 +2669,27 @@ function streamingAssistant() {
  */
 function insertLiveSupplement(content) {
   const target = streamingAssistant()
-  if (!target) {
-    // 没有直播中的回复（如后台轮询态、或续播占位尚未建立）：
-    // 不能在这里再 push 一条本地 user 消息——后端 supplement() 已经把它落库了，
-    // 本地再加一份就会出现「同一条补充显示两遍」（本地副本 + 拉回来的 DB 副本），
-    // 而且本地副本没有 id，后续按 id 去重也拦不住它。
-    // 这里改为直接与后端对齐，让补充以它真实的落库位置出现。
-    if (sessionId.value) {
-      syncMessagesToServer(sessionId.value)
-    }
+  if (target) {
+    insertSupplementInto(target, content)
     return
   }
+  // 没有直播中的回复（如后台轮询态、或续播占位尚未建立）：
+  // 不能在这里再 push 一条本地 user 消息——后端 supplement() 已经把它落库了，
+  // 本地再加一份就会出现「同一条补充显示两遍」（本地副本 + 拉回来的 DB 副本），
+  // 而且本地副本没有 id，后续按 id 去重也拦不住它。
+  // 这里改为直接与后端对齐，让补充以它真实的落库位置出现。
+  if (sessionId.value) {
+    syncMessagesToServer(sessionId.value)
+  }
+}
+
+/**
+ * 把一条补充说明插进指定消息的过程行里（直播与续播共用）。
+ *
+ * <p>两条通路的插入位置规则必须一致，否则同一句话在「发送方视角」和「切回来之后」
+ * 会落在不同位置，看起来就像重复/错位。
+ */
+function insertSupplementInto(target, content) {
   // 收束当前行 + 插入补充行（含「先清掉末尾空占位」的处理），细节见 utils/streamRows.js
   // 补充行只承载用户那句话：若复用当前行，后续模型正文会写进气泡里，视觉上就叠在一起了。
   insertSupplementRow(rowsOf(target), nextRowKey, { content, time: hhmm() })
@@ -2631,8 +2700,12 @@ function insertLiveSupplement(content) {
 /**
  * 生成过程中追加补充说明：不中断本轮，后端会在下一个轮次边界注入模型上下文。
  *
- * <p>补完立刻插到当前回复的位置里，用户能看到自己说了什么、也能确认没白说；
- * 若当前没有在跑的任务，提示用户直接正常发送即可。
+ * <p>本地不再直接插行：这句话由后端广播成一条带内容 {@code supplement} 事件
+ * （见 ChatStreamService#supplement），发送方与续播方都按事件插入。
+ * 好处是「用户补了什么」不再依赖本地状态——切走会话、刷新页面之后依然能看到它，
+ * 也不会因为本地插一份、拉库又回来一份而重复显示。
+ *
+ * <p>若当前没有在跑的任务，提示用户直接正常发送即可。
  */
 async function onSupplement(text) {
   const sid = sessionId.value
@@ -2641,7 +2714,6 @@ async function onSupplement(text) {
   try {
     const res = await api.supplement(sid, content)
     if (res?.applied) {
-      insertLiveSupplement(content)
       showMessage('已补充，agent 会在下一步看到')
     } else {
       showMessage('当前没有正在执行的任务，请直接发送', 'error')

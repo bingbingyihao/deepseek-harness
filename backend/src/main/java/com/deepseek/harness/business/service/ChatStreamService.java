@@ -150,7 +150,15 @@ public class ChatStreamService {
             });
 
     /** Run 事件日志环形上限：超过后丢弃最早事件，控制断线重连回放的内存与耗时。 */
-    private static final int MAX_LOG_EVENTS = 2000;
+    static final int MAX_LOG_EVENTS = 2000;
+
+    /**
+     * 运行 id 生成器：每次 {@link Run} 构造时取号。
+     *
+     * <p>用途见 {@link Run#runId}——续播游标是 {@code (runId, seq)} 二元组，
+     * 只有 runId 对得上时 seq 才有比较意义。
+     */
+    static final java.util.concurrent.atomic.AtomicLong RUN_ID_SEQ = new java.util.concurrent.atomic.AtomicLong(0);
 
     /**
      * reasoning / tools / tool_calls 等 JSON 字段存库的兜底上限（其中 reasoning 的兜底在
@@ -349,7 +357,14 @@ public class ChatStreamService {
      * <p>包内可见（而非 private）以便同包单测直接驱动权限门控（见 ChatStreamServiceToolPermissionTest）。
      */
     static final class Run {
-        private record SseEvent(String name, Object data) {}
+        /**
+         * 一条已下发（或待回放）的业务事件。
+         *
+         * <p>{@code seq} 是本轮内单调递增的序号（从 1 开始）：它同时是 SSE 帧的 {@code id:} 字段
+         * 和前端续播时携带的游标。没有它就只能「从头整轮回放」，于是重连后前端会看到
+         * 「增量之后又整轮重放一遍」的重叠（本类曾经正是如此，见 {@link #attach}）。
+         */
+        private record SseEvent(long seq, String name, Object data) {}
 
         private static final class Client {
             final SseEmitter emitter;
@@ -360,8 +375,19 @@ public class ChatStreamService {
         }
 
         final Long sessionId;
+
+        /**
+         * 本次运行的唯一标识（进程内单调递增）。
+         *
+         * <p><b>为什么需要它</b>：{@code seq} 只在单个 Run 内有意义，换一轮就会从 1 重新开始。
+         * 若游标只带 {@code seq}，客户端拿「上一轮的第 120 号」来续播新一轮时，
+         * 后端会把「新一轮 1..120 号」当成已收到而跳过——内容静默丢失。
+         * 因此续播游标由 {@code (runId, seq)} 二元组构成：runId 不一致即视为新客户端，
+         * 从头回放本轮的可用事件，再由 {@code replay_gap}/{@code log_truncated} 引导对齐。
+         */
+        final long runId = ChatStreamService.RUN_ID_SEQ.incrementAndGet();
+
         final DeepSeekClient.CancelToken token = new DeepSeekClient.CancelToken();
-        /** 本次运行生效的权限（会话级覆盖全局，缺省取全局配置；见 effectivePermission）。 */
         volatile String effectivePermission;
         /**
          * 无头运行的收尾通知（团队协作等没有 SSE 客户端的调用方据此阻塞等待）。
@@ -393,6 +419,39 @@ public class ChatStreamService {
         private final AtomicBoolean completed = new AtomicBoolean(false);
         private final List<Client> clients = new ArrayList<>();
         private final List<SseEvent> log = new ArrayList<>();
+
+        /**
+         * 本轮事件序号：{@link #recordAndSend} 每下发一条业务事件自增一次（心跳不占号）。
+         *
+         * <p>只在 {@link #recordAndSend}（synchronized）与 {@link #attach}（synchronized）
+         * 内读写，与 {@code log} 共用同一把锁，因此不需要额外同步。
+         */
+        private long seq;
+
+        /**
+         * 已「落库到」的事件序号：该序号及之前的事件，其内容都已经写进 {@code chat_message}。
+         *
+         * <p><b>为什么需要它</b>：前端切回会话时会先 {@code loadMessages} 拉一遍库内消息，
+         * 此时它手上<b>已经有</b>落库部分的内容。若续播仍从头回放整轮事件，
+         * 同一段思考/工具卡就会出现两遍——这正是用户反馈的「增量之后又整轮重放」。
+         * 带着这个水位续播，就只补「尚未落库」的那一段。
+         *
+         * <p>更新点是每一次消息落库（过程行、工具结果、最终正文、补充说明）：
+         * 那些调用都发生在对应事件发出之后，所以「当前 seq 都已落库」是成立的。
+         */
+        private long persistedThroughSeq;
+
+        /**
+         * 标记「截至当前序号的事件都已落库」。
+         *
+         * <p>故意取「当前序号」而不是精确的逐事件水位：事件与落库是一对多关系
+         * （一条过程行承载一轮的思考与工具卡），精确水位既难维护也容易算漏。
+         * 略微保守地少回放一点，比回放多了在界面上重复更可取——重复的内容库里都有，
+         * 而缺的那一点会在本轮收尾的 {@code syncMessagesToServer} 里补齐。
+         */
+        synchronized void markPersisted() {
+            persistedThroughSeq = seq;
+        }
 
         /**
          * 本轮事件日志是否已被环形上限截断过（只用于「截断通知」去重）。
@@ -505,16 +564,73 @@ public class ChatStreamService {
             pendingAsks.clear();
         }
 
-        /** 附加新客户端：先回放已产生的事件，随后的广播自动推送给该客户端。 */
-        synchronized void attach(SseEmitter emitter) {
+        /**
+         * 附加新客户端：按游标回放缺失的事件，随后的广播自动推送给该客户端。
+         *
+         * <p><b>为什么要游标</b>：这里的原实现是无条件 {@code for (SseEvent ev : log)} 全量重放。
+         * 而前端往往在 {@code loadMessages} 之后才接入续播、此时界面上已经有从 {@code chat_message}
+         * 拉下来的本轮过程行，于是「整轮回放」与「已落库内容」两份并存，
+         * 观感就是「输出增量之后又把全量会话记录输出了一遍」。
+         * 带上游标之后，客户端只需要补齐自己没收到的那一段。
+         *
+         * <p>五种入参语义：
+         * <ul>
+         *   <li>{@code runId} 与本轮一致且 {@code afterSeq > 0}：只回放 {@code seq > afterSeq} 的事件；</li>
+         *   <li>同上但 {@code afterSeq} 早于日志起点（已被环形上限裁掉）：先下发 {@code replay_gap}
+         *       说明缺口，再回放现有全部事件——前端据此与库对齐，而不是自己猜「少了哪一段」；</li>
+         *   <li>无游标 + {@code hasPersistedContent=false}（发送方首次接入）：回放全部可用事件
+         *       ——它手上什么都没有，必须从头发一遍；</li>
+         *   <li>无游标 + {@code hasPersistedContent=true}（切走后又切回来）：<b>从已落库水位开始</b>。
+         *       此时前端刚 {@code loadMessages} 拿到了库里的本轮过程行，若再从头发一遍就是重复；</li>
+         *   <li>{@code runId} 与本轮不一致（带的是上一轮游标）：seq 不可比，按无游标处理。</li>
+         * </ul>
+         *
+         * @param emitter 客户端连接
+         * @param cursorRunId 游标所属的运行 id（0 表示没有游标）
+         * @param afterSeq 该运行内客户端已收到的最大事件序号（0 表示没有）
+         * @param hasPersistedContent 客户端是否已通过拉取消息列表拿到了本轮已落库的内容
+         */
+        synchronized void attach(SseEmitter emitter, long cursorRunId, long afterSeq, boolean hasPersistedContent) {
             if (completed.get()) {
                 completeQuiet(emitter);
                 return;
             }
             Client client = new Client(emitter);
+            // 只有 runId 对得上，seq 才有可比性；跨轮带过来的序号必须当作「没有游标」
+            boolean cursorMatches = cursorRunId == runId && afterSeq > 0;
+            long from;
+            if (cursorMatches) {
+                from = afterSeq;
+            } else if (hasPersistedContent) {
+                // 前端手里已有库内内容：从「已落库水位」接着播，避免与库内过程行重复。
+                // 它是本端的保守下界——宁可少回放一点（收尾有全量同步补齐），也不要在界面上叠两份。
+                from = persistedThroughSeq;
+            } else {
+                from = 0L;
+            }
+            if (cursorMatches) {
+                long oldest = log.isEmpty() ? seq + 1 : log.get(0).seq();
+                if (from < oldest - 1) {
+                    // 缺口：客户端手上的游标早于日志起点，中间那一段已经不在内存里了。
+                    // 先告诉它缺了多少（前端据此重拉消息列表对齐），回放仍从现有起点开始，不丢后续增量。
+                    Map<String, Object> gap = new LinkedHashMap<>();
+                    gap.put("from", from);
+                    gap.put("oldest", oldest);
+                    gap.put("dropped", oldest - from - 1);
+                    gap.put("reason", "断线期间的事件已超出回放缓冲，缺口部分请以会话记录为准");
+                    if (!sendTo(client, 0L, "replay_gap", gap)) {
+                        completeQuiet(emitter);
+                        return;
+                    }
+                    from = oldest - 1;
+                }
+            }
             clients.add(client);
             for (SseEvent ev : log) {
-                if (!sendTo(client, ev.name(), ev.data())) {
+                if (ev.seq() <= from) {
+                    continue;
+                }
+                if (!sendTo(client, ev.seq(), ev.name(), ev.data())) {
                     clients.remove(client);
                     completeQuiet(emitter);
                     logClientDisconnected(1);
@@ -523,9 +639,15 @@ public class ChatStreamService {
             }
         }
 
+        /** 附加新客户端（不带任何上下文信息）：按「新客户端」处理，回放全部可用事件。 */
+        synchronized void attach(SseEmitter emitter) {
+            attach(emitter, 0L, 0L, false);
+        }
+
         /** 记录事件并广播给所有存活客户端（同一会话仅一个执行线程写入）。 */
         synchronized void recordAndSend(String name, Object data) {
-            log.add(new SseEvent(name, data));
+            long seq = ++this.seq;
+            log.add(new SseEvent(seq, name, data));
             // 环形上限：超长回合只保留最近的事件，避免内存与断线重连回放成本无界增长。
             //
             // 截断必须让前端知道：回放只覆盖尾部，若某个回合的事件数超过上限（长回合、
@@ -538,6 +660,8 @@ public class ChatStreamService {
                 log.subList(0, dropped).clear();
                 if (!logTruncated) {
                     logTruncated = true;
+                    // keptFrom 一并下发：前端知道「从哪个序号开始还能续播」，
+                    // 配合 replay_gap 就能把「缺的是哪一段」讲清楚，而不是只能整轮重拉
                     broadcast(
                             "log_truncated",
                             Map.of(
@@ -545,11 +669,13 @@ public class ChatStreamService {
                                     dropped,
                                     "kept",
                                     ChatStreamService.MAX_LOG_EVENTS,
+                                    "keptFrom",
+                                    log.isEmpty() ? seq + 1 : log.get(0).seq(),
                                     "reason",
                                     "本次回合的事件过多，较早的过程已不再用于断线回放"));
                 }
             }
-            broadcast(name, data);
+            broadcast(seq, name, data);
         }
 
         /**
@@ -567,12 +693,27 @@ public class ChatStreamService {
             return broadcast("heartbeat", Map.of("ts", System.currentTimeMillis()));
         }
 
-        /** 把一条事件广播给所有存活客户端，并剔除发送失败的连接；返回是否还有存活客户端。 */
+        /** 把一条业务事件（带序号）广播给所有存活客户端，并剔除发送失败的连接。 */
+        private boolean broadcast(long seq, String name, Object data) {
+            return broadcastToAll(c -> sendTo(c, seq, name, data));
+        }
+
+        /**
+         * 把一条不占序号的事件（心跳、截断通知等控制帧）广播给所有存活客户端。
+         *
+         * <p>控制帧不进事件日志、也不占用 {@link #seq}：它们不参与「从哪一条继续」的语义，
+         * 一旦占号，客户端的游标推进就会与实际可回放范围错位。
+         */
         private boolean broadcast(String name, Object data) {
+            return broadcastToAll(c -> sendTo(c, 0L, name, data));
+        }
+
+        /** 广播的公共部分：逐个发送、剔除失败连接，并返回是否还有存活客户端。 */
+        private boolean broadcastToAll(java.util.function.Predicate<Client> sender) {
             int dropped = 0;
             List<Client> alive = new ArrayList<>(clients.size());
             for (Client c : clients) {
-                if (sendTo(c, name, data)) {
+                if (sender.test(c)) {
                     alive.add(c);
                 } else {
                     dropped++;
@@ -600,9 +741,25 @@ public class ChatStreamService {
             clients.clear();
         }
 
-        private static boolean sendTo(Client c, String name, Object data) {
+        /**
+         * 向单个客户端发送一帧。
+         *
+         * <p>{@code seq > 0} 时把这帧的游标写成 SSE 的 {@code id:} 字段，格式为
+         * {@code <runId>-<seq>}：浏览器端 {@code readEventStream} 会把它记为游标，
+         * 重连时带回来，从而只补缺口而不重复回放。带上 runId 是必要的——
+         * 单看 seq 无法区分「本轮第 120 条」和「上一轮第 120 条」，跨轮续播会把内容误判为已收到。
+         *
+         * <p>控制帧（心跳 / 截断通知 / 缺口通知）不写 id，避免客户端把游标推进到
+         * 一个实际不可回放的位置。
+         */
+        private boolean sendTo(Client c, long seq, String name, Object data) {
             try {
-                c.emitter.send(SseEmitter.event().name(name).data(data));
+                SseEmitter.SseEventBuilder builder =
+                        SseEmitter.event().name(name).data(data);
+                if (seq > 0) {
+                    builder.id(runId + "-" + seq);
+                }
+                c.emitter.send(builder);
                 return true;
             } catch (Exception e) {
                 // 客户端连接已断开：移除该客户端，后台生成不受影响
@@ -787,7 +944,8 @@ public class ChatStreamService {
             completeEmitter(run);
             throw e;
         }
-        run.attach(emitter);
+        // 发送方首次接入：用自己的 emitter 接入事件流，从第一条开始回放（此时通常还没有事件）
+        run.attach(emitter, 0L, 0L, false);
         run.startHeartbeat();
         try {
             executor.execute(() -> handle(run));
@@ -806,17 +964,44 @@ public class ChatStreamService {
     }
 
     /**
-     * 续播：会话存在进行中的生成任务时接入其事件流（先回放已产生事件，再继续实时增量）；
+     * 续播：会话存在进行中的生成任务时接入其事件流（按游标回放缺失事件，再继续实时增量）；
      * 无进行中任务时立即返回空流结束。
+     *
+     * <p>等价于 {@code resume(sessionId, 0, 0)}：不带游标时按「新客户端」处理，回放当前可用的全部事件。
      */
     public SseEmitter resume(Long sessionId) {
+        return resume(sessionId, 0L, 0L);
+    }
+
+    /**
+     * 带游标的续播：只回放客户端尚未收到的部分。
+     *
+     * @param sessionId 会话 id
+     * @param cursorRunId 客户端游标所属的运行 id（0/不一致表示「新客户端」，回放本轮全部可用事件）。
+     *                    仅靠 seq 不够：seq 在本轮内才有意义，跨轮比较会把内容误判为已收到。
+     * @param afterSeq 该运行内客户端已收到的最大事件序号（0 表示没有）
+     */
+    public SseEmitter resume(Long sessionId, long cursorRunId, long afterSeq) {
+        return resume(sessionId, cursorRunId, afterSeq, false);
+    }
+
+    /**
+     * 带游标与「已持有库内内容」标志的续播。
+     *
+     * @param sessionId 会话 id
+     * @param cursorRunId 客户端游标所属的运行 id（0/不一致表示没有可用游标）
+     * @param afterSeq 该运行内客户端已收到的最大事件序号（0 表示没有）
+     * @param hasPersistedContent 客户端是否已通过消息列表拿到本轮已落库的内容。
+     *        切走再切回时为 true：此时从「已落库水位」续播，避免与库内过程行在界面上叠成两份。
+     */
+    public SseEmitter resume(Long sessionId, long cursorRunId, long afterSeq, boolean hasPersistedContent) {
         SseEmitter emitter = createSseEmitter(sessionId);
         Run run = activeRuns.get(sessionId);
         if (run == null) {
             Run.completeQuiet(emitter);
             return emitter;
         }
-        run.attach(emitter);
+        run.attach(emitter, cursorRunId, Math.max(afterSeq, 0L), hasPersistedContent);
         // 续播方接入：确保心跳在运行（此前可能因客户端全部断开而被停掉）
         run.startHeartbeat();
         return emitter;
@@ -931,8 +1116,16 @@ public class ChatStreamService {
      * 让它停下来、丢掉已经跑完的探测结果、再重新组织一句话，代价远大于收益。
      * 这里改成「把补充内容挂到后续轮次」，agent 在下一轮就能看到并调整方向。
      *
-     * <p>边界条件：本方法只做入队 + 落库，<b>不改动正在进行的这次模型调用</b>——
+     * <p>边界条件：本方法只做入队 + 落库 + 广播，<b>不改动正在进行的这次模型调用</b>——
      * 中途改 messages 会影响 tool_calls/tool 的配对，直接把整轮请求弄坏。
+     *
+     * <p><b>为什么要广播 {@code supplement} 事件</b>：原实现只落库、只回一个不含内容的
+     * {@code supplement_applied}（仅 count），于是「用户补了什么」在直播时完全依赖前端本地插行。
+     * 一旦用户中途切走会话，本地插行丢失，这句话就只能等本轮结束做一次全量同步才重新出现
+     * （正是用户反馈的「追加的提问不见了，过一会儿切一下才出来」）。
+     * 广播成一条带内容的业务事件后，它会进事件日志、拿到序号，直播 / 续播回放 / 刷新后拉库
+     * 三条路径就都指向同一份内容。事件在落库之后发：前端收到时库里已经有了，
+     * 此时若发生对齐（{@code replay_gap} / {@code log_truncated}），拉回来的顺序也是对的。
      *
      * @return 实际入队的补充条数（0 表示无任务在跑，由调用方决定是否提示用户）
      */
@@ -956,7 +1149,15 @@ public class ChatStreamService {
         run.pendingSupplements.add(text);
         // 落库：用户能在界面上看到自己补了什么，刷新后也还在（顺序即真实发生顺序）
         messageService.save(sessionId, "user", text, null, null, null, null, null, null, null);
+        // 这句已进库：此后切回该会话的客户端拉消息列表就能拿到它，续播不必再回放一次
+        run.markPersisted();
         log.info("会话 {} 收到补充说明（第 {} 条，{} 字符），将在下一轮注入", sessionId, used + 1, text.length());
+        // 广播给所有在线客户端（含刚接入的续播方）：内容随事件下发，前端不再依赖本地插行。
+        // seq 之外带上 index，便于前端在同一轮里保持顺序（并发补充时 order 由服务端定）。
+        Map<String, Object> event = new LinkedHashMap<>();
+        event.put("content", text);
+        event.put("index", used + 1);
+        send(run, "supplement", event);
         return 1;
     }
 
@@ -1439,6 +1640,9 @@ public class ChatStreamService {
                 if (processRow != null && !roundCards.isEmpty()) {
                     fitAndUpdateTools(run, processRow.getId(), roundCards);
                 }
+                // 本轮过程行（思考 + 工具卡）已落库：推进「已落库水位」，
+                // 使切走再回来的客户端从库内容之后接着播，而不是把这一整轮重放一遍。
+                run.markPersisted();
             }
 
             // 轮次耗尽：模型始终没有收敛到「直接给正文」。这里必须明确告知用户——

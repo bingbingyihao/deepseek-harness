@@ -26,6 +26,7 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -81,16 +82,69 @@ public class MessageController {
     }
 
     /**
-     * 续播：接入当前正在后台生成的回合（回放已产生事件 + 实时增量），无任务则空流结束。
+     * 续播：接入当前正在后台生成的回合（按游标回放缺失事件 + 实时增量），无任务则空流结束。
      *
      * <p>显式设置 {@code X-Accel-Buffering: no} 响应头：nginx 读到该头会自动关闭对该响应的
      * 缓冲，即便部署环境的反代没配 {@code proxy_buffering off} 也能保持流式透传
      * （该头是响应头，由上游设置、nginx 读取）。
+     *
+     * <p><b>游标来源有两处，取其一</b>：
+     * <ul>
+     *   <li>查询参数 {@code cursor}（形如 {@code <runId>-<seq>}）：前端上一次收到的最大事件游标；
+     *   <li>请求头 {@code Last-Event-ID}：浏览器 {@code EventSource} 的标准续播语义，
+     *       用 fetch 手写解析的客户端不会自动带，但留着可与标准实现互通。
+     * </ul>
+     * 都不带（或格式不合法）时按「新客户端」处理，回放当前可用的全部事件，保持旧行为不变。
+     *
+     * <p>{@code loaded=true} 表示调用方<b>刚刚拉过该会话的消息列表</b>（切走又切回的典型路径）：
+     * 它手上已经有本轮已落库的过程行，续播应从「已落库水位」开始，否则同一段思考与工具卡
+     * 会在界面上出现两遍（这正是「输出增量之后又整轮重放」的成因）。
      */
     @GetMapping(value = "/resume", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public SseEmitter resume(@PathVariable Long sessionId, HttpServletResponse response) {
+    public SseEmitter resume(
+            @PathVariable Long sessionId,
+            @RequestParam(required = false) String cursor,
+            @RequestParam(required = false, defaultValue = "false") boolean loaded,
+            @RequestHeader(value = "Last-Event-ID", required = false) String lastEventId,
+            HttpServletResponse response) {
         disableProxyBuffering(response);
-        return chatStreamService.resume(sessionId);
+        long[] parsed = parseCursor(cursor == null || cursor.isBlank() ? lastEventId : cursor);
+        return chatStreamService.resume(sessionId, parsed[0], parsed[1], loaded);
+    }
+
+    /**
+     * 解析续播游标 {@code <runId>-<seq>}。
+     *
+     * <p>为什么游标要带 runId：seq 只在单轮内单调，换一轮就从 1 重新开始；
+     * 若只带 seq，客户端拿「上一轮第 120 号」来续播新一轮时，后端会把新一轮前 120 条当成已收到而跳过。
+     *
+     * <p>兼容三种写法：{@code <runId>-<seq>}（当前格式）、纯数字（旧客户端/标准 Last-Event-ID 的 seq）、
+     * 其他非法值——后两者一律按「没有游标」处理（返回 {0,0}），回放全部可用事件，
+     * 宁可多回放一段再由前端去重，也不能因为解析失败让续播完全不可用。
+     */
+    private static long[] parseCursor(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return new long[] {0L, 0L};
+        }
+        String value = raw.trim();
+        int dash = value.lastIndexOf('-');
+        try {
+            if (dash > 0) {
+                long runId = Long.parseLong(value.substring(0, dash));
+                long seq = Long.parseLong(value.substring(dash + 1));
+                if (runId > 0 && seq > 0) {
+                    return new long[] {runId, seq};
+                }
+                return new long[] {0L, 0L};
+            }
+            long seq = Long.parseLong(value);
+            // 只有序号没有 runId：无法判断是否属于本轮，交给 Run.attach 按「跨轮」处理
+            return new long[] {0L, Math.max(seq, 0L)};
+        } catch (NumberFormatException e) {
+            // 非数字（如上游写的别的东西）：当作没有游标，回放全部，不至于让续播直接失败
+            log.debug("忽略无法解析的续播游标: {}", raw);
+            return new long[] {0L, 0L};
+        }
     }
 
     /** 发送消息：返回 SSE 事件流（text/event-stream）。 */

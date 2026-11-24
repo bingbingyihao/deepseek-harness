@@ -353,7 +353,15 @@ export const api = {
   },
 }
 
-/** 消费 SSE 响应体，按帧解析后分发到 handlers（形如 { [eventName]: (data) => void }）。 */
+/**
+ * 消费 SSE 响应体，按帧解析后分发到 handlers（形如 { [eventName]: (data) => void }）。
+ *
+ * <p>解析 {@code id:} 字段并回调 {@code handlers.__cursor(id)}：后端为每条业务事件分配了
+ * {@code <runId>-<seq>} 游标，前端把它记下来，断线/切会话回来后只补缺失的那一段，
+ * 而不是让后端整轮重放（重放会与已经从库里拉到的内容重叠）。
+ *
+ * <p>游标回调放在分派<b>之前</b>：即使某个 handler 抛错，已经收到的位置也不该被丢掉。
+ */
 async function readEventStream(res, handlers) {
   if (!res.body) throw new Error('当前环境不支持流式响应')
 
@@ -365,9 +373,11 @@ async function readEventStream(res, handlers) {
   const dispatchFrame = (frame) => {
     if (!frame) return
     let event = 'message'
+    let cursor = ''
     const dataLines = []
     for (const line of frame.split('\n')) {
       if (line.startsWith('event:')) event = line.slice(6).trim()
+      else if (line.startsWith('id:')) cursor = line.slice(3).trim()
       else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim())
     }
     if (!dataLines.length) return
@@ -379,7 +389,9 @@ async function readEventStream(res, handlers) {
     }
     // heartbeat 只是保活（让 nginx/网关不把长连接当空闲回收），没有业务含义：
     // 统一在这里吞掉，调用方不必每条流都写一个空 handler。
+    // 它的帧上没有 id（后端刻意不占号），因此不会推进游标。
     if (event === 'heartbeat') return
+    if (cursor) handlers.__cursor?.(cursor)
     handlers[event]?.(data)
   }
 
@@ -438,10 +450,18 @@ export async function streamChat(sessionId, content, handlers, options = {}) {
   await readEventStream(res, handlers)
 }
 
-// 续播：若该会话有正在后台生成的回合，接入其事件流（先回放已产生事件，再继续实时增量）；
+// 续播：若该会话有正在后台生成的回合，接入其事件流（按游标回放缺失事件，再继续实时增量）；
 // 无进行中任务时立即空流结束。返回的 Promise 在流结束后 resolve。
+//
+// options.cursor：上一次收到的最大事件游标（形如 <runId>-<seq>）。带上它就只补缺失的那一段。
+// options.loaded：调用方刚拉过该会话的消息列表（切走又切回）。此时后端从「已落库水位」续播，
+//                 避免与刚拉到的库内过程行在界面上叠成两份。
 export async function resumeChat(sessionId, handlers, options = {}) {
-  const res = await safeFetch(`${BASE}/sessions/${sessionId}/messages/resume`, {
+  const params = new URLSearchParams()
+  if (options.cursor) params.set('cursor', options.cursor)
+  if (options.loaded) params.set('loaded', 'true')
+  const query = params.toString() ? `?${params}` : ''
+  const res = await safeFetch(`${BASE}/sessions/${sessionId}/messages/resume${query}`, {
     signal: options.signal,
   })
   if (!res.ok) {
