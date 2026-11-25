@@ -194,6 +194,33 @@ function openGmssh() {
   window.open(gmsshUrl.value, '_blank', 'noopener')
 }
 
+/**
+ * 切换「清除已保存的密码」。
+ *
+ * <p>打开时清空输入框：开关的语义是「这次保存后不再有密码」，
+ * 如果输入框里还留着刚敲的内容，界面说的和保存后实际发生的就不是一回事。
+ * （输入框不置灰：开错了直接键入新密码即可，见 onServerPasswordInput）
+ */
+function toggleServerClearPassword() {
+  const f = serverForm.value
+  if (!f) return
+  f.clearPassword = !f.clearPassword
+  if (f.clearPassword) f.password = ''
+}
+
+/**
+ * 密码框键入新值时自动取消「清除」。
+ *
+ * <p>用户打开清除后又改主意、直接填了新密码：此时按「改密码」走才符合直觉，
+ * 否则提交上去既要求清空又带着新密码，语义自相矛盾。
+ */
+function onServerPasswordInput() {
+  const f = serverForm.value
+  if (f && f.clearPassword && f.password) {
+    f.clearPassword = false
+  }
+}
+
 function editServer(row) {
   serverForm.value = {
     ...emptyServerForm(),
@@ -224,9 +251,23 @@ async function saveServer() {
     showMessage('请填写名称、主机地址与用户名', 'error')
     return
   }
-  if (!f.id && !f.password.trim() && f.authType === 'password') {
-    showMessage('密码认证需要填写密码', 'error')
-    return
+  // 密码认证下「有没有可用密码」要分三种情况判断：
+  //   新增 / 已有密码但没填新的 → 靠已保存的密码；两者都没有才是真的缺密码；
+  //   显式清除 → 保存后库里的密码会被删掉，这次就不再有可用密码，必须当场拦住，
+  //   否则保存看似成功、连接时才报「该服务器未保存密码」。
+  if (f.authType === 'password') {
+    const typed = (f.password || '').trim()
+    if (f.clearPassword && !typed) {
+      showMessage(
+        '已开启「清除已保存的密码」：密码认证需要密码，请填写新密码或改用私钥认证',
+        'error'
+      )
+      return
+    }
+    if (!typed && !(f.id && f.passwordConfigured)) {
+      showMessage('密码认证需要填写密码', 'error')
+      return
+    }
   }
   if (f.authType === 'key' && !f.keyPath.trim()) {
     showMessage('私钥认证需要填写私钥文件路径', 'error')
@@ -244,9 +285,11 @@ async function saveServer() {
       remark: f.remark.trim(),
       enabled: f.enabled,
     }
-    // 密码语义与模型提供商一致：留空表示保持原值，显式清除用 clearPassword
+    // 密码语义与模型提供商一致：留空=保持原值，填写=覆盖，clearPassword=显式清空。
+    // 两者互斥地提交：带上新密码就不再带 clearPassword —— 一起发的话服务端会按「清空」处理，
+    // 刚填的新密码被静默丢弃，接着报「密码认证需要填写密码」，指向一个明明已经填过的字段。
     if (f.password) payload.password = f.password
-    if (f.clearPassword) payload.clearPassword = true
+    else if (f.clearPassword) payload.clearPassword = true
     if (f.id) await api.updateServer(f.id, payload)
     else await api.createServer(payload)
     serverForm.value = null
@@ -1478,40 +1521,56 @@ const headersFieldPlaceholder = computed(() =>
                       <option value="key">私钥文件</option>
                     </select>
                   </label>
+                  <!-- 密码 + 「清除已保存的密码」同属一个字段：
+                       拆成两个 span2 字段时，开关那格没有输入框撑着，标题占一行、开关占一行，
+                       中间还夹着 grid 的 12px 间距，看上去像两块互不相干的控件。
+                       这里让清除成为密码框的附属操作（与 API Key 的「清除已配置」同一形态）：
+                       开关并入标题行右侧，解释文字挂在输入框下方，视觉上归为一组。 -->
                   <label v-if="serverForm.authType === 'key'" class="field span2">
                     <span>私钥路径 <em>*</em></span>
                     <input v-model="serverForm.keyPath" placeholder="如 C:\Users\me\.ssh\id_rsa" />
                   </label>
-                  <label v-else class="field span2">
-                    <span>
-                      密码
-                      <template v-if="serverForm.id && serverForm.passwordConfigured">
-                        （已保存，留空则保持不变）
-                      </template>
-                      <em v-else>*</em>
+                  <div v-else class="field span2">
+                    <span class="field-label-row">
+                      <span>
+                        密码
+                        <template v-if="serverForm.id && serverForm.passwordConfigured">
+                          （已保存，留空则保持不变）
+                        </template>
+                        <em v-else>*</em>
+                      </span>
+                      <label
+                        v-if="serverForm.id && serverForm.passwordConfigured"
+                        class="switch-inline"
+                        @click.prevent="toggleServerClearPassword"
+                      >
+                        <span class="switch" :class="{ on: serverForm.clearPassword }"></span>
+                        <span class="switch-text">清除已保存的密码</span>
+                      </label>
                     </span>
                     <input
                       v-model="serverForm.password"
                       type="password"
                       autocomplete="new-password"
                       :placeholder="
-                        serverForm.id && serverForm.passwordConfigured
-                          ? '留空表示不修改已保存的密码'
-                          : '登录密码'
+                        serverForm.clearPassword
+                          ? '保存后将清空已保存的密码'
+                          : serverForm.id && serverForm.passwordConfigured
+                            ? '留空表示不修改已保存的密码'
+                            : '登录密码'
                       "
+                      @input="onServerPasswordInput"
                     />
-                  </label>
-                  <label v-if="serverForm.id && serverForm.passwordConfigured" class="field span2">
-                    <span>清除已保存的密码</span>
-                    <div class="switch-line">
-                      <span
-                        class="switch"
-                        :class="{ on: serverForm.clearPassword }"
-                        @click="serverForm.clearPassword = !serverForm.clearPassword"
-                      ></span>
-                      <span class="field-hint">开启后保存将删除已存密码（需重新填写才能连接）</span>
-                    </div>
-                  </label>
+                    <p v-if="serverForm.clearPassword" class="field-note warn">
+                      保存后将删除已保存的密码；如需继续用密码认证，请关闭此开关并填写新密码。
+                    </p>
+                    <p
+                      v-else-if="serverForm.id && serverForm.passwordConfigured"
+                      class="field-note"
+                    >
+                      关闭开关即保留现有密码；填写新密码则覆盖（填写后会自动取消清除）。
+                    </p>
+                  </div>
                   <label class="field span2">
                     <span>备注</span>
                     <input v-model="serverForm.remark" placeholder="用途说明，如 生产环境前端机" />
@@ -2540,6 +2599,48 @@ textarea.mono {
 .switch-line {
   padding-top: 4px;
 }
+
+/* 标题行右侧的开关：与标题同一基线居中对齐。
+   早先把「清除密码」做成独立字段时，标题占一行、开关占下一行，
+   开关还带着 .switch-line 的 4px 上内边距，于是看起来既不居中、又和下方说明黏在一起。
+   这里归零内边距，靠 .field-label-row 的 align-items:center 让三者中线对齐。 */
+.field-label-row .switch-inline {
+  padding-top: 0;
+  gap: 7px;
+  align-items: center;
+  font-weight: 400;
+  color: var(--dsw-text-3);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+  transition: color 0.13s;
+}
+.field-label-row .switch-inline:hover {
+  color: var(--dsw-text-2);
+}
+.field-label-row .switch-inline .switch {
+  flex-shrink: 0;
+}
+.switch-text {
+  font-size: 12px;
+  line-height: 1;
+}
+
+/* 字段下方的补充说明：间距沿用 .field 的 gap，行高放宽到 1.5 避免多行挤成一坨 */
+.field-note {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--dsw-text-3);
+}
+.field-note.warn {
+  color: var(--dsw-amber);
+}
+
+/* 标题行的最小高度：开关比 12.5px 的标题文字高，不撑一下会把标题挤成细条 */
+.field > .field-label-row {
+  min-height: 18px;
+}
 .switch {
   display: inline-block;
   width: 34px;
@@ -2937,6 +3038,29 @@ textarea.mono {
 
   .field {
     gap: 5px;
+  }
+
+  /* 标题行右侧挂了开关（如「清除已保存的密码」）：
+     窄屏上一行放不下标题 + 开关，禁止换行会把两者挤到重叠或溢出屏幕。
+     允许折行、开关整体不收缩，标题照常完整显示。 */
+  .field-label-row {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+
+  .field-label-row .switch-inline {
+    flex-shrink: 0;
+    white-space: normal;
+  }
+
+  /* 开关在标题行里：移动端加大了尺寸（38x22），标题行高度跟着放宽，避免被压扁 */
+  .field > .field-label-row {
+    min-height: 22px;
+  }
+
+  /* 开关文字与标题同为说明性文案，字号随行高一起放一点，避免小到看不清 */
+  .switch-text {
+    font-size: 12.5px;
   }
 
   /* 输入框 / 下拉框：固定 40px 高。

@@ -129,10 +129,14 @@ public class RemoteServerService {
         if (dto.getEnabled() != null) {
             server.setEnabled(dto.getEnabled() ? 1 : 0);
         }
-        if (Boolean.TRUE.equals(dto.getClearPassword())) {
-            server.setPasswordCipher("");
-        } else if (StringUtils.hasText(dto.getPassword())) {
+        // 语义优先级：本次提交了非空密码就按「改密码」处理，clearPassword 只在不带新密码时生效。
+        // 反过来（清除优先）会把「既勾了清除、又填了新密码」这类请求里的新密码静默丢掉，
+        // 库里密码被写成空串，紧接着被 validateAuth 判成「密码认证需要填写密码」——
+        // 用户明明刚填了密码却被拒，报错还指向一个他已经填过的字段。
+        if (StringUtils.hasText(dto.getPassword())) {
             server.setPasswordCipher(cryptoService.encrypt(dto.getPassword()));
+        } else if (Boolean.TRUE.equals(dto.getClearPassword())) {
+            server.setPasswordCipher("");
         }
         if (targetChanged && StringUtils.hasText(server.getHostKeyFp())) {
             log.info("服务器 {} 的连接目标已变更，已清除 host key 指纹，需重新确认", server.getName());
