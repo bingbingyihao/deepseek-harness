@@ -687,6 +687,7 @@ function emptyProviderForm() {
     originalHasKey: false, // 编辑态：该提供商原本是否已保存 Key（决定是否提供“清除”入口）
     clearApiKey: false,
     model: '',
+    contextWindow: '', // 上下文窗口（单位 k tokens）；留空=后端默认 1000k
     thinking: true,
     enabled: true,
   }
@@ -706,6 +707,8 @@ function startEditProvider(row) {
     originalHasKey: !!row.apiKeyConfigured,
     clearApiKey: false,
     model: row.model,
+    // 后端存的是 token 数，界面按 k tokens 展示（1000k 比 1000000 好读）
+    contextWindow: row.contextWindow ? Math.round(row.contextWindow / 1000) : '',
     thinking: row.thinking,
     enabled: row.enabled,
   }
@@ -732,6 +735,21 @@ async function saveProvider() {
     showMessage('请填写名称、接口地址与默认模型', 'error')
     return
   }
+  // 上下文窗口：界面按 k tokens 填，提交时换算成 token 数；留空表示用后端默认值。
+  // 留空要显式传 0 而不是 undefined：undefined 会被后端的「缺省字段保持原值」语义吃掉，
+  // 用户清空后旧值仍然生效。传 0 由后端 normalizeWindow 归一为 null 并真正落库为 NULL。
+  let contextWindow
+  const rawWindow = String(form.contextWindow ?? '').trim()
+  if (rawWindow) {
+    const k = Number(rawWindow)
+    if (!Number.isFinite(k) || k <= 0) {
+      showMessage('上下文窗口请填写大于 0 的数字（单位 k tokens，如 128 表示 128k）', 'error')
+      return
+    }
+    contextWindow = Math.round(k * 1000)
+  } else {
+    contextWindow = 0
+  }
   providerSaving.value = true
   try {
     if (form.id) {
@@ -742,6 +760,7 @@ async function saveProvider() {
         model: form.model.trim(),
         apiKey: form.clearApiKey ? '' : form.apiKey || undefined,
         clearApiKey: form.clearApiKey || undefined,
+        contextWindow,
         thinking: form.thinking,
         enabled: form.enabled,
       })
@@ -752,6 +771,7 @@ async function saveProvider() {
         baseUrl: form.baseUrl.trim(),
         model: form.model.trim(),
         apiKey: form.apiKey || '',
+        contextWindow,
         thinking: form.thinking,
         enabled: form.enabled,
       })
@@ -1224,6 +1244,17 @@ const headersFieldPlaceholder = computed(() =>
                   <label class="field">
                     <span>默认模型 <em>*</em></span>
                     <input v-model="providerForm.model" placeholder="如 deepseek-chat" />
+                  </label>
+                  <label class="field">
+                    <span>上下文窗口（k tokens）</span>
+                    <input
+                      v-model="providerForm.contextWindow"
+                      placeholder="留空默认 1000；如 128"
+                      inputmode="numeric"
+                    />
+                    <span class="field-hint">
+                      决定上下文占用条的总量与实际模型窗口对齐；填错会让占用率虚高或虚低
+                    </span>
                   </label>
                   <label class="field">
                     <span>启用</span>
@@ -2459,6 +2490,12 @@ const headersFieldPlaceholder = computed(() =>
 .field em {
   color: var(--dsw-red);
   font-style: normal;
+}
+/* 字段补充说明：解释该配置的影响，避免用户填了不知道会改变什么 */
+.field-hint {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--dsw-text-3);
 }
 .field input,
 .field select,

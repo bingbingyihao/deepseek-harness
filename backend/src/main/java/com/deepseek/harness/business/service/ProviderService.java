@@ -132,12 +132,26 @@ public class ProviderService {
         if (dto.getModel() != null) {
             provider.setModel(requireText(dto.getModel(), "默认模型名不能为空").trim());
         }
+        boolean resetContextWindow = false;
         if (dto.getContextWindow() != null) {
-            provider.setContextWindow(normalizeWindow(dto.getContextWindow()));
+            Long normalized = normalizeWindow(dto.getContextWindow());
+            provider.setContextWindow(normalized);
+            // 传 0/负数表示「恢复默认窗口」：normalizeWindow 会归为 null，
+            // 而 updateById 默认跳过 null 字段（MyBatis-Plus NOT_NULL 策略），
+            // 不显式 set null 的话用户清空后旧值会继续生效——「改了但没生效」最难排查。
+            resetContextWindow = normalized == null;
         }
         if (dto.getThinking() != null) provider.setThinking(dto.getThinking() ? 1 : 0);
         if (dto.getEnabled() != null) provider.setEnabled(dto.getEnabled() ? 1 : 0);
         providerMapper.updateById(provider);
+        if (resetContextWindow) {
+            providerMapper.update(
+                    null,
+                    new com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<ModelProvider>()
+                            .eq(ModelProvider::getId, provider.getId())
+                            .set(ModelProvider::getContextWindow, null));
+            provider.setContextWindow(null);
+        }
         return toVO(provider);
     }
 

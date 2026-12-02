@@ -268,8 +268,20 @@ public class MessageService {
     /**
      * 上下文占用估算（单位 k tokens）。
      *
-     * <p>按当前上下文内的消息（正文 + 思考过程 + 工具调用；已压缩的更早原文不再计入）的字符数估算 token 数，
-     * 中英文混排按 2 字符 ≈ 1 token 取整；总量上限取当前生效模型的上下文窗口（未配置则按默认 1000k）。
+     * <p>统计口径与 {@link #buildLlmMessages} 严格对齐：<b>只算真正会发给模型的内容</b>。
+     * 这一点很容易写错——落库字段里有相当一部分是纯展示用的，模型根本收不到：
+     *
+     * <ul>
+     *   <li>{@code reasoning}（思考过程）：组装 assistant 消息时只放 content + tool_calls，
+     *       思考从不发送。算进去会让「爱思考」的会话占比虚高到离谱。
+     *   <li>{@code tools}（工具卡片 JSON）：纯前端展示用。更关键的是卡片里的 {@code detail}
+     *       与 role=tool 行的 content 是<b>同一份工具输出</b>，两边都算等于把每次工具结果计两遍。
+     * </ul>
+     *
+     * <p>反向的两处也必须补上，否则会低估：压缩摘要行本身是作为 system 消息发出去的；
+     * 常驻 system 提示（默认提示 + 内置能力清单 + 大内容约定）每轮都占额度。
+     *
+     * <p>单条内容按 {@link #MAX_MSG_CHARS} 封顶：发送前会截断，统计用的是未截断原文。
      */
     public ContextVO getContext(Long sessionId) {
         return getContext(sessionId, 0L);
@@ -282,21 +294,47 @@ public class MessageService {
      *                   补上后，对话过程中的占用占比也能随生成实时增长
      */
     public ContextVO getContext(Long sessionId, long extraChars) {
-        // 只读「最近压缩点之后」的消息：压缩点之前的原文已由摘要代表，既不计入占用、
-        // 也不需要读出来。长会话下避免每次（前端 1s 轮询）都全量加载历史（含 MEDIUMTEXT）
-        List<ChatMessage> messages = selectMessagesFrom(sessionId, messageMapper.selectLastSummaryId(sessionId));
-        long chars = 0;
+        // 与 buildLlmMessages 同口径：压缩点本身要计入（它作为 system 摘要发给模型），
+        // 压缩点之前的原文不计入（已由摘要代表、也不发送）。长会话下同样避免全量加载历史。
+        Long summaryId = messageMapper.selectLastSummaryId(sessionId);
+        List<ChatMessage> messages = selectMessagesFrom(sessionId, summaryId == null ? null : summaryId - 1);
+
+        long chars = reservedPromptChars();
         for (ChatMessage m : messages) {
-            chars += len(m.getContent());
-            chars += len(m.getReasoning());
-            chars += len(m.getTools());
+            String role = m.getRole() == null ? "" : m.getRole();
+            switch (role) {
+                case "user", "tool", ROLE_SUMMARY -> chars += sentChars(m.getContent());
+                case "assistant" -> {
+                    // 只算 content 与 tool_calls；reasoning / tools 不发送，见方法注释
+                    chars += sentChars(m.getContent());
+                    chars += len(m.getToolCalls());
+                }
+                default -> {
+                    // 未知角色不会发给模型，不计入
+                }
+            }
         }
-        // 正在生成、尚未落库的内容（思考/正文增量）也计入：对话过程中占比能实时增长
+        // 正在生成、尚未落库的内容（正文增量）也计入：对话过程中占比能实时增长
         chars += Math.max(0, extraChars);
         // 2 字符 ≈ 1 token，单位 k
         double used = Math.round(chars / 2.0 / 1000.0 * 10) / 10.0;
         int total = (int) Math.max(providerService.activeWindowTokens() / 1000L, 1);
         return new ContextVO(used, total);
+    }
+
+    /**
+     * 每轮必发的常驻 system 提示字符数（默认提示 + 内置能力清单 + 大内容约定）。
+     *
+     * <p>远程操作纪律提示按会话绑定情况动态注入，不在此处固定计入。
+     */
+    private long reservedPromptChars() {
+        return len(SYSTEM_PROMPT) + len(BUILTIN_PROMPT) + len(LARGE_CONTENT_PROMPT);
+    }
+
+    /** 单条内容发送给模型时的实际字符数：超过 {@link #MAX_MSG_CHARS} 会被截断并追加后缀。 */
+    private long sentChars(String s) {
+        long n = len(s);
+        return n <= MAX_MSG_CHARS ? n : MAX_MSG_CHARS + TRUNC_SUFFIX.length();
     }
 
     private long len(String s) {

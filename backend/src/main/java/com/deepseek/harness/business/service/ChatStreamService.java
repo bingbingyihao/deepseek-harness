@@ -502,7 +502,12 @@ public class ChatStreamService {
 
         private final AtomicLong liveChars = new AtomicLong();
 
-        /** 累加当前轮已产出但尚未落库的内容字符数（run 线程写，其它线程读）。 */
+        /**
+         * 累加当前轮已产出但尚未落库的<b>正文</b>字符数（run 线程写，其它线程读）。
+         *
+         * <p>只累加正文、不累加思考：思考过程不会发给模型，计入会让占用条虚涨
+         * （口径见 {@code MessageService#getContext}）。
+         */
         void addLiveChars(long chars) {
             if (chars > 0) {
                 liveChars.addAndGet(chars);
@@ -1819,8 +1824,9 @@ public class ChatStreamService {
                             send(run, "reasoning_start", Map.of("summary", "深度思考中…"));
                         }
                         appendReasoning(run, steps, reasoningBuf, delta.reasoning());
-                        // 思考增量计入「尚未落库」的实时占用（落库后清零）
-                        run.addLiveChars(delta.reasoning().length());
+                        // 思考增量不计入上下文占用：组装模型消息时只发 content + tool_calls，
+                        // reasoning 从不发给模型（见 MessageService#getContext 的统计口径）。
+                        // 计进去会让占用条随思考过程虚涨，而真实上下文并没有变大。
                     }
                     if (delta.content() != null) {
                         if (reasoningStarted.get() && !reasoningEnded.get()) {
