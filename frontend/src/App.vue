@@ -69,7 +69,9 @@ const navOpen = ref(false) // 左侧会话抽屉是否展开
 // needLogin=true 时整页只渲染登录卡片，不初始化任何业务请求。
 // 初值取「本地没有令牌」——有令牌也要等后端 /me 校验通过才放行（见 ensureLoggedIn）。
 const needLogin = ref(!isLoggedIn())
-const isAdmin = ref(false) // 是否管理员：用于显示「进入后台」入口
+// 当前登录用户：只用于展示（侧栏、个人中心），不参与业务逻辑
+const currentUser = ref(null)
+const isAdmin = ref(false) // 是否管理员：用于显示「管理后台」入口
 // 个人中心是否打开：与项目群同一模式，只替换右侧内容区（侧栏与会话状态保留）
 const profileOpen = ref(false)
 // 底部抽屉当前内容：'' 未打开 / 'actions' 顶栏「更多」/ 'status' 模型·预设·权限·推理 / 'composer' 输入区工具。
