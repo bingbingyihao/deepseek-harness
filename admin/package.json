@@ -6,7 +6,8 @@
   "description": "DeepSeek Harness 管理后台（用户管理 / 会话管理 / Token 消耗统计）",
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
+    "build:dist": "vite build",
+    "build": "vite build && node scripts/sync-to-frontend.mjs",
     "preview": "vite preview",
     "lint": "eslint . --ext .vue,.js --fix",
     "format": "prettier --write \"src/**/*.{vue,js,css}\"",

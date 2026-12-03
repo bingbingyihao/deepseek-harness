@@ -2027,6 +2027,33 @@ function closeNav() {
   navOpen.value = false
 }
 
+/**
+ * 打开管理后台。
+ *
+ * <p><b>为什么要分两种情况</b>：这个入口在两种运行环境下意义完全不同。
+ * <ul>
+ *   <li>桌面版（Electron）：没有地址栏，用户没法自己输入 /admin/。
+ *       而且管理端是 Electron 里的一个<b>独立窗口</b>（见 desktop/main.js），
+ *       用 location.href 跳转会把当前对话主窗口顶掉——正是要避免的事。
+ *       因此改为在新窗口打开，Electron 的 window.open 同源放行后会开子窗口。
+ *   <li>浏览器（Vite 开发 / Nginx 部署）：管理端和用户端是同一站点的不同路径，
+ *       新标签页打开最自然，也不影响当前对话。
+ * </ul>
+ *
+ * <p>两种情况下 URL 都由当前页面推导（origin + /admin/），不写死端口，
+ * 因此桌面端 WEB_PORT 回退到 48038 之类时依然正确。
+ */
+function onOpenAdmin() {
+  closeNav()
+  const adminUrl = new URL('/admin/', window.location.origin).href
+  // noopener：新页面拿不到本页的 window 引用，避免它反向操作当前页面
+  const win = window.open(adminUrl, '_blank', 'noopener')
+  if (!win) {
+    // 浏览器拦截了弹窗（点得太快或策略限制）：退化为当前页跳转，
+    // 至少不会出现「点了没反应」。
+    window.location.href = adminUrl
+  }
+}
 async function onSelectSession(id) {
   closeNav() // 移动端：选中会话后立即让位给内容区，省掉一次手动关闭
   // 同一个会话通常无需重复打开，但「当前正停在项目群」时必须放行：
@@ -3036,7 +3063,9 @@ onBeforeUnmount(() => {
       :active-team-uuid="activeTeamUuid"
       :in-team-view="inTeamView"
       :is-mobile="isMobile"
+      :is-admin="isAdmin"
       @select="onSelectSession"
+      @open-admin="onOpenAdmin"
       @new-session="onNewSession"
       @new-temp-session="onNewTempSession"
       @new-team="onNewTeam"

@@ -25,6 +25,9 @@ const props = defineProps({
   // 为什么需要它：进入群聊时 App 会刻意保留 sessionId（退出群聊要回到原来那个会话），
   // 若侧栏只按 sessionId 判断选中态，普通会话就会和群同时高亮，让人误判在看哪个。
   inTeamView: { type: Boolean, default: false },
+  // 当前登录用户是否管理员：决定侧栏底部是否显示「管理后台」入口。
+  // 非管理员看不到该入口——显示一个点进去就 403 的按钮只会让人困惑。
+  isAdmin: { type: Boolean, default: false },
   // 移动端（≤768px）：侧栏以抽屉呈现，需要多一个显式的关闭入口
   isMobile: { type: Boolean, default: false },
 })
@@ -42,6 +45,8 @@ const emit = defineEmits([
   'delete-many',
   'rename',
   'close-nav',
+  // 打开管理后台（桌面版没有地址栏，必须由界面提供入口）
+  'open-admin',
 ])
 const keyword = ref('')
 // 搜索框元素引用：供 Ctrl+K 快捷键聚焦（见 defineExpose 的 focusSearch）
@@ -803,10 +808,23 @@ defineExpose({ focusSearch })
       <button class="batch-btn" @click="toggleSelectionMode">取消</button>
     </div>
 
-    <!-- 底部：连接状态 -->
+    <!-- 底部：管理后台入口（仅管理员）+ 连接状态 -->
     <div class="sidebar-footer">
-      <span class="status-dot" :class="{ off: !online }"></span>
-      <span class="status-text">localhost{{ online ? ' · 已连接' : ' · 未连接' }}</span>
+      <button
+        v-if="isAdmin"
+        type="button"
+        class="admin-entry"
+        title="打开管理后台（用户 / 会话 / Token 消耗）"
+        @click="emit('open-admin')"
+      >
+        <AppIcon name="shield" :size="14" />
+        <span>管理后台</span>
+        <AppIcon name="arrowRight" :size="13" class="admin-entry-arrow" />
+      </button>
+      <div class="status-row">
+        <span class="status-dot" :class="{ off: !online }"></span>
+        <span class="status-text">localhost{{ online ? ' · 已连接' : ' · 未连接' }}</span>
+      </div>
     </div>
   </aside>
 </template>
@@ -1646,12 +1664,55 @@ button.team-item-caret:hover {
 /* 底部状态 */
 .sidebar-footer {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 16px;
+  /* 纵向：管理后台入口在上，连接状态在下 */
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+  padding: 8px 10px 10px;
   border-top: 1px solid var(--dsw-border);
   font-size: 12px;
   color: var(--dsw-text-3);
+}
+
+/* 连接状态这一行仍按横向排列（与改动前一致） */
+.status-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+}
+
+/*
+ * 管理后台入口。
+ *
+ * 做成整行可点的按钮而不是一个小图标：桌面版没有地址栏，
+ * 用户不可能靠「输入 URL」发现后台，这个入口必须自己站得出来。
+ * 管理员悬停时高亮成主色，暗示「这是另一个空间」。
+ */
+.admin-entry {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 32px;
+  padding: 0 8px;
+  border-radius: var(--dsw-radius-sm);
+  color: var(--dsw-text-2);
+  font-size: 12.5px;
+  text-align: left;
+  transition:
+    background 0.13s,
+    color 0.13s;
+}
+
+.admin-entry:hover {
+  background: var(--dsw-accent-soft);
+  color: var(--dsw-accent-hover);
+}
+
+.admin-entry-arrow {
+  margin-left: auto;
+  opacity: 0.6;
 }
 
 .status-dot {
