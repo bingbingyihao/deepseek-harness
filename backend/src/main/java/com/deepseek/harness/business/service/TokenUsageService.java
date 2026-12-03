@@ -166,4 +166,51 @@ public class TokenUsageService {
     public List<Map<String, Object>> topUsers(int limit) {
         return tokenUsageMapper.topUsers(Math.min(Math.max(limit, 1), 100));
     }
+
+    /**
+     * 当前用户自己的消耗汇总（个人中心）。
+     *
+     * <p><b>为什么单独一组方法而不是给后台那些加参数</b>：后台看的是全站盘子，
+     * 个人中心看的是「我花了多少」，两者不仅数据范围不同，出错时的后果也不同——
+     * 个人接口漏了 userId 条件，用户就会看到别人的用量（信息泄漏）；
+     * 后台接口多加了条件，管理员看到的是残缺的盘子（统计错误）。
+     * 分开实现让这两种错都不可能因为「传错一个参数」而互相转换。
+     */
+    public Map<String, Object> summaryOfUser(Long userId) {
+        Map<String, Object> row = tokenUsageMapper.summaryOfUser(userId);
+        Map<String, Object> out = new LinkedHashMap<>();
+        // 用户一条记录都没有时，聚合查询本身仍返回一行（SUM 为 null），COALESCE 已兜成 0；
+        // 但若驱动/代理层直接返回 null，这里也要给出一组零值，避免前端对着 null 取值崩掉。
+        out.put("totalPromptTokens", valueOrZero(row, "promptTokens"));
+        out.put("totalCompletionTokens", valueOrZero(row, "completionTokens"));
+        out.put("totalCacheHitTokens", valueOrZero(row, "cacheHitTokens"));
+        out.put("totalTokens", valueOrZero(row, "totalTokens"));
+        out.put("totalCalls", valueOrZero(row, "calls"));
+        out.put("totalDurationMs", valueOrZero(row, "durationMs"));
+        return out;
+    }
+
+    /** 取聚合行里的一个字段，缺失或为 null 时返回 0。 */
+    private static Object valueOrZero(Map<String, Object> row, String key) {
+        if (row == null) {
+            return 0L;
+        }
+        Object value = row.get(key);
+        return value == null ? 0L : value;
+    }
+
+    /** 当前用户的消耗趋势。 */
+    public List<Map<String, Object>> dailyTrendOfUser(Long userId, int days) {
+        return tokenUsageMapper.dailyTrendOfUser(userId, Math.min(Math.max(days, 1), 365));
+    }
+
+    /** 当前用户按模型的消耗分布。 */
+    public List<Map<String, Object>> byModelOfUser(Long userId) {
+        return tokenUsageMapper.byModelOfUser(userId);
+    }
+
+    /** 当前用户按会话的消耗排行。 */
+    public List<Map<String, Object>> bySessionOfUser(Long userId, int limit) {
+        return tokenUsageMapper.bySessionOfUser(userId, Math.min(Math.max(limit, 1), 100));
+    }
 }
