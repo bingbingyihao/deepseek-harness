@@ -561,7 +561,13 @@ function emitAction(name, payload) {
         </transition>
       </div>
 
-      <span class="header-hint">@ 引用文件 · / 技能</span>
+      <!--
+        输入提示：只提真实存在的功能。
+        之前这里写「@ 引用文件 · / 技能」，但两者都没实现——是虚假宣传。
+        本次实现了 @ 引用工作区文件；「/ 技能」不做快捷入口，因为技能本来就会
+        自动注入每次对话（见 injectEnabledSkills），再加快捷入口收益很低。
+      -->
+      <span class="header-hint">@ 引用文件</span>
     </div>
 
     <!-- ===== 移动端「更多」抽屉：顶部操作按钮的列表形态 ===== -->
