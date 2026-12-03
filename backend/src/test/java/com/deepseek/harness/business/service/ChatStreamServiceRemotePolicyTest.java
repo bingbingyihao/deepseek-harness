@@ -41,6 +41,7 @@ class ChatStreamServiceRemotePolicyTest {
                 null,
                 null,
                 new ObjectMapper(),
+                null,
                 null);
     }
 

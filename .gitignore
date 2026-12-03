@@ -8,10 +8,14 @@ yarn-error.log*
 pnpm-debug.log*
 
 # ============================================================
-# Vite / build output (frontend lives in frontend/)
+# Vite / build output (frontend in frontend/, admin console in admin/)
 # ============================================================
 frontend/dist/
 frontend/dist-ssr/
+admin/dist/
+# 管理端构建产物会被复制到这里，让用户端的 Vite dev server（5173）
+# 与打包产物都以 /admin/ 子路径提供它。属于构建中间产物，不入库。
+frontend/public/admin/
 *.local
 
 # Logs

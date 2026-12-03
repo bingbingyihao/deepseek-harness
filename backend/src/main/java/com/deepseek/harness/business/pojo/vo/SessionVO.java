@@ -15,6 +15,17 @@ public class SessionVO {
 
     private String title;
 
+    /**
+     * 归属人 id（sys_user.id）；null 表示升级前的历史无主会话。
+     *
+     * <p>下发给前端只为让后台能显示「这条会话属于谁」。用户端拿到的永远是自己那批，
+     * 因此这个字段在用户端恒定等于当前登录人，前端不需要据此做任何判断。
+     *
+     * <p>用 setter 补而不是塞进全参构造：本类已有两处固定参数个数的构造被多处调用，
+     * 每加一个字段就改一次构造签名，代价与风险都大于收益（见下方 {@code deleted} 的同类说明）。
+     */
+    private Long userId;
+
     /** 会话级权限覆盖；为空表示跟随全局配置（仅 ChatStreamService 判断时作全局回退）。 */
     private String permission;
 
@@ -76,6 +87,19 @@ public class SessionVO {
 
     private long tempTotalBytes;
 
+    /**
+     * 该会话是否已被软删除（已移入「最近删除」）。
+     *
+     * <p>为什么需要下发给前端：用户端可能正打开着某个会话，而管理员在后台把它删了。
+     * 前端靠「会话主列表里找不到」是判断不出来的——群角色沙箱会话本来就不在列表里。
+     * 有了这个标记，前端可以在轮询/心跳时明确得知「我正看着的这条已经没了」，
+     * 从而提示用户并退出该会话，而不是让他继续对着一个已删除会话发消息。
+     *
+     * <p>默认 false，且不进全参构造：避免影响既有 14 参调用点，
+     * 由 {@code toVO} 在需要时用 setter 补上。
+     */
+    private boolean deleted;
+
     /** 兼容既有构造（无工作区路径、无服务器绑定、非临时会话）。 */
     public SessionVO(
             Long id,
@@ -85,6 +109,63 @@ public class SessionVO {
             Long workspaceId,
             String time,
             LocalDateTime updatedAt) {
-        this(id, uuid, title, permission, workspaceId, null, null, null, time, updatedAt, false, false, 0, 0);
+        this(
+                id,
+                uuid,
+                title,
+                null,
+                permission,
+                workspaceId,
+                null,
+                null,
+                null,
+                time,
+                updatedAt,
+                false,
+                false,
+                0,
+                0,
+                false);
+    }
+
+    /**
+     * 14 参构造（不含 userId 与 deleted）。
+     *
+     * <p>为什么需要它：{@code @AllArgsConstructor} 会随字段增加而变化（当前已到 16 参），
+     * 而 {@code SessionService} 里有一处按 14 参调用。显式声明这个重载，既保住既有调用点，
+     * 又让「userId / deleted 由调用方按需 setter 补」这件事在签名上看得见。
+     */
+    public SessionVO(
+            Long id,
+            String uuid,
+            String title,
+            String permission,
+            Long workspaceId,
+            String workspacePath,
+            Long serverId,
+            String serverName,
+            String time,
+            LocalDateTime updatedAt,
+            boolean running,
+            boolean temp,
+            long tempFileCount,
+            long tempTotalBytes) {
+        this(
+                id,
+                uuid,
+                title,
+                null,
+                permission,
+                workspaceId,
+                workspacePath,
+                serverId,
+                serverName,
+                time,
+                updatedAt,
+                running,
+                temp,
+                tempFileCount,
+                tempTotalBytes,
+                false);
     }
 }

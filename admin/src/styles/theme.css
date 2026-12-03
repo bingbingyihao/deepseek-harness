@@ -1,0 +1,752 @@
+/* ============================================================
+   DeepSeek Harness Chat — 设计令牌 & 全局样式
+   风格参考 DeepSeek Harness Web UI（深色主题）
+   ============================================================ */
+
+:root {
+  /* 背景层级 */
+  --dsw-bg-base: #0e0f11;
+  --dsw-bg-sidebar: #0a0b0d;
+  --dsw-bg-surface: #14161a;
+  --dsw-bg-surface-2: #1a1d22;
+  --dsw-bg-hover: #1c1f25;
+  --dsw-bg-input: #16181c;
+  --dsw-bg-code: #101216;
+
+  /* 边框 */
+  --dsw-border: rgba(255, 255, 255, 0.07);
+  --dsw-border-strong: rgba(255, 255, 255, 0.12);
+  --dsw-border-accent: rgba(77, 107, 254, 0.55);
+
+  /* 文本 */
+  --dsw-text-1: #e8eaed;
+  --dsw-text-2: #9ba1a8;
+  --dsw-text-3: #6b727c;
+
+  /* 品牌色（DeepSeek 蓝） */
+  --dsw-accent: #4d6bfe;
+  --dsw-accent-hover: #637dff;
+  --dsw-accent-soft: rgba(77, 107, 254, 0.14);
+  --dsw-accent-softer: rgba(77, 107, 254, 0.08);
+
+  /* 状态色 */
+  --dsw-green: #2fbf71;
+  --dsw-green-soft: rgba(47, 191, 113, 0.13);
+  --dsw-amber: #f0b23f;
+  --dsw-amber-soft: rgba(240, 178, 63, 0.13);
+  --dsw-red: #f26161;
+  --dsw-red-soft: rgba(242, 97, 97, 0.13);
+  --dsw-purple: #9d7bfa;
+  --dsw-purple-soft: rgba(157, 123, 250, 0.13);
+
+  /* 圆角 */
+  --dsw-radius-sm: 6px;
+  --dsw-radius-md: 9px;
+  --dsw-radius-lg: 14px;
+  --dsw-radius-xl: 20px;
+  --dsw-radius-pill: 999px;
+
+  /* 字体 */
+  --dsw-font:
+    -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB',
+    'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif;
+  --dsw-font-mono: 'SF Mono', 'JetBrains Mono', 'Cascadia Code', Consolas, 'Courier New', monospace;
+
+  /* 主题相关（深色默认值） */
+  --dsw-bg-header: rgba(14, 15, 17, 0.85);
+  --dsw-overlay: rgba(255, 255, 255, 0.02);
+  --dsw-overlay-strong: rgba(255, 255, 255, 0.05);
+  --dsw-scroll-thumb: rgba(255, 255, 255, 0.12);
+  --dsw-scroll-thumb-hover: rgba(255, 255, 255, 0.22);
+  --dsw-shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.45);
+  --dsw-shadow-composer: 0 8px 32px rgba(0, 0, 0, 0.35);
+  --dsw-code-inline: #d7b5ff;
+}
+
+/* ============ 浅色主题 ============ */
+:root[data-theme='light'] {
+  --dsw-bg-base: #f5f6f8;
+  --dsw-bg-sidebar: #eceef1;
+  --dsw-bg-surface: #ffffff;
+  --dsw-bg-surface-2: #f2f3f5;
+  --dsw-bg-hover: #e9ebef;
+  --dsw-bg-input: #ffffff;
+  --dsw-bg-code: #f7f8fa;
+
+  --dsw-border: rgba(0, 0, 0, 0.08);
+  --dsw-border-strong: rgba(0, 0, 0, 0.12);
+  --dsw-border-accent: rgba(77, 107, 254, 0.4);
+
+  --dsw-text-1: #1a1d21;
+  --dsw-text-2: #4a515a;
+  --dsw-text-3: #8a919c;
+
+  --dsw-accent: #4d6bfe;
+  --dsw-accent-hover: #3a56e8;
+  --dsw-accent-soft: rgba(77, 107, 254, 0.12);
+  --dsw-accent-softer: rgba(77, 107, 254, 0.06);
+
+  --dsw-bg-header: rgba(255, 255, 255, 0.85);
+  --dsw-overlay: rgba(0, 0, 0, 0.03);
+  --dsw-overlay-strong: rgba(0, 0, 0, 0.06);
+  --dsw-scroll-thumb: rgba(0, 0, 0, 0.16);
+  --dsw-scroll-thumb-hover: rgba(0, 0, 0, 0.28);
+  --dsw-shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.14);
+  --dsw-shadow-composer: 0 8px 24px rgba(0, 0, 0, 0.07);
+  --dsw-code-inline: #9d4fd6;
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+}
+
+/* 移动浏览器地址栏收放会改变可视高度：支持 dvh 时改用可视高度，避免 100vh 溢出（键盘弹出同理） */
+@supports (height: 100dvh) {
+  html,
+  body,
+  #app {
+    height: 100dvh;
+  }
+}
+
+body {
+  font-family: var(--dsw-font);
+  background: var(--dsw-bg-base);
+  color: var(--dsw-text-1);
+  font-size: 14px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+
+/* 底部抽屉打开时锁定页面滚动：避免在抽屉内滑动带动背后的消息列表（移动端橡皮筋） */
+body.dsw-sheet-open {
+  overflow: hidden;
+}
+
+button {
+  font-family: inherit;
+  border: none;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+}
+
+input,
+textarea {
+  font-family: inherit;
+  color: inherit;
+}
+
+::selection {
+  background: rgba(77, 107, 254, 0.35);
+}
+
+/* 滚动条 */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--dsw-scroll-thumb);
+  border-radius: 8px;
+  border: 3px solid transparent;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--dsw-scroll-thumb-hover);
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* ============ 通用小组件 ============ */
+
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--dsw-radius-sm);
+  color: var(--dsw-text-2);
+  transition:
+    background 0.15s,
+    color 0.15s;
+  flex-shrink: 0;
+}
+
+.icon-btn:hover {
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-1);
+}
+
+/* 破坏性操作（清空会话记录、彻底删除等）：悬停时显红。
+   必要性：顶栏图标密集，纯灰图标之间没有视觉差别，
+   「清空会话记录」这类不可恢复的操作很容易被误点；
+   红色悬停让它在手要落下去的那一刻被看见。 */
+.icon-btn.danger:hover {
+  background: var(--dsw-red-soft);
+  color: var(--dsw-red);
+}
+
+/* 图标按钮组内的分组分隔：把「作用于当前会话」与「跨会话/全局」的入口断开。
+   用一条极淡的竖线，只做视觉断句，不抢注意力。 */
+.action-divider {
+  width: 1px;
+  height: 16px;
+  flex-shrink: 0;
+  margin: 0 2px;
+  background: var(--dsw-border);
+}
+
+.icon-btn svg {
+  width: 16px;
+  height: 16px;
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--dsw-radius-pill);
+  border: 1px solid var(--dsw-border);
+  background: var(--dsw-bg-surface);
+  color: var(--dsw-text-2);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition:
+    background 0.15s,
+    border-color 0.15s,
+    color 0.15s;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.pill:hover {
+  background: var(--dsw-bg-hover);
+  border-color: var(--dsw-border-strong);
+  color: var(--dsw-text-1);
+}
+
+.pill svg {
+  width: 14px;
+  height: 14px;
+}
+
+.pill .pill-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: var(--dsw-radius-pill);
+  background: var(--dsw-accent-soft);
+  color: var(--dsw-accent-hover);
+  font-size: 11px;
+}
+
+/* Markdown 内容区 */
+.md {
+  font-size: 14.5px;
+  line-height: 1.75;
+  word-break: break-word;
+}
+
+.md > *:first-child {
+  margin-top: 0;
+}
+
+.md > *:last-child {
+  margin-bottom: 0;
+}
+
+.md p {
+  margin: 0.6em 0;
+}
+
+.md h1,
+.md h2,
+.md h3,
+.md h4 {
+  margin: 1.2em 0 0.5em;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--dsw-text-1);
+}
+
+.md h1 {
+  font-size: 1.4em;
+}
+
+.md h2 {
+  font-size: 1.25em;
+}
+
+.md h3 {
+  font-size: 1.1em;
+}
+
+.md ul,
+.md ol {
+  margin: 0.5em 0;
+  padding-left: 1.5em;
+}
+
+.md li {
+  margin: 0.25em 0;
+}
+
+.md li::marker {
+  color: var(--dsw-text-3);
+}
+
+.md strong {
+  color: var(--dsw-text-1);
+  font-weight: 600;
+}
+
+.md a {
+  color: var(--dsw-accent-hover);
+  text-decoration: none;
+  border-bottom: 1px solid transparent;
+}
+
+.md a:hover {
+  border-bottom-color: var(--dsw-accent);
+}
+
+.md blockquote {
+  margin: 0.8em 0;
+  padding: 0.4em 1em;
+  border-left: 3px solid var(--dsw-border-strong);
+  color: var(--dsw-text-2);
+  background: var(--dsw-overlay);
+  border-radius: 0 var(--dsw-radius-md) var(--dsw-radius-md) 0;
+}
+
+.md hr {
+  border: none;
+  border-top: 1px solid var(--dsw-border);
+  margin: 1.2em 0;
+}
+/* 图片：模型输出的图片可能远宽于消息列，窄屏下会直接把整条消息（含横向滚动容器）撑破。
+   限制在容器内等比缩放，并允许点击查看原图（外链由 markdown.js 统一加 no-referrer）。 */
+.md img {
+  max-width: 100%;
+  height: auto;
+  border-radius: var(--dsw-radius-md);
+}
+
+/* 用户关闭「外链图片」后，markdown 里的外链图片会退化成这个链接。
+   做成低调的小标签而不是普通链接：它代表「这里原本是一张图但被拦了」，
+   需要和正文里的普通链接区分开，又不能喧宾夺主。 */
+.md .md-img-blocked {
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: var(--dsw-radius-sm);
+  border: 1px dashed var(--dsw-border-strong);
+  background: var(--dsw-bg-surface-2);
+  font-size: 12.5px;
+  color: var(--dsw-text-3);
+  text-decoration: none;
+}
+
+.md .md-img-blocked:hover {
+  color: var(--dsw-accent-hover);
+  border-color: var(--dsw-border-accent);
+}
+
+/* 宽表格：内容超过列宽时不再裁掉右侧，改为表格自身横向滚动（窄屏可读性关键） */
+.md .md-table-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* 容器内表格：宽度按内容自然展开（不压缩列到不可读），但至少铺满一行。
+   注意不能再用 width:100%（那会让表格永远等于容器宽、滚动条永不出现）。 */
+.md .md-table-scroll table {
+  width: max-content;
+  min-width: 100%;
+  margin: 0;
+}
+
+.md table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.8em 0;
+  font-size: 13.5px;
+}
+
+.md th,
+.md td {
+  border: 1px solid var(--dsw-border);
+  padding: 7px 12px;
+  text-align: left;
+}
+
+.md th {
+  background: var(--dsw-bg-surface-2);
+  font-weight: 600;
+  color: var(--dsw-text-1);
+}
+
+.md tr:nth-child(even) td {
+  background: var(--dsw-overlay);
+}
+
+/* 行内代码 */
+.md code:not(.hljs) {
+  font-family: var(--dsw-font-mono);
+  font-size: 0.875em;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--dsw-bg-surface-2);
+  border: 1px solid var(--dsw-border);
+  color: var(--dsw-code-inline);
+}
+
+/* 代码块 */
+.md pre {
+  margin: 0.9em 0;
+  border-radius: var(--dsw-radius-md);
+  border: 1px solid var(--dsw-border);
+  background: var(--dsw-bg-code);
+  overflow: hidden;
+  position: relative;
+}
+
+.md pre .code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--dsw-border);
+  background: var(--dsw-overlay);
+  font-size: 12px;
+  color: var(--dsw-text-3);
+  font-family: var(--dsw-font-mono);
+}
+
+.md pre .code-head .code-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--dsw-text-3);
+  padding: 3px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition:
+    color 0.15s,
+    background 0.15s;
+  font-family: inherit;
+}
+
+.md pre .code-head .code-copy:hover {
+  color: var(--dsw-text-1);
+  background: var(--dsw-bg-hover);
+}
+
+.md pre code.hljs {
+  display: block;
+  overflow-x: auto;
+  padding: 14px 16px;
+  font-family: var(--dsw-font-mono);
+  font-size: 13px;
+  line-height: 1.6;
+  background: transparent;
+}
+
+/* ---- LaTeX 公式（KaTeX）----
+   块级公式（$$…$$）在窄屏常比消息列宽：与表格同样处理为「自身横向滚动」，
+   否则要么撑破整条消息、要么右侧被裁掉看不全。行内公式不参与滚动，随文字换行。 */
+.md .katex-display {
+  max-width: 100%;
+  margin: 0.8em 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  /* 触屏横向滑动更顺，且不把内容吸附到边缘 */
+  -webkit-overflow-scrolling: touch;
+}
+
+/* 公式解析失败时 KaTeX 输出 .katex-error（原始 TeX 文本）：用告警色提示「这里没渲染成功」，
+   但保持可读、不遮挡其余内容（流式输出中半个公式属正常中间态） */
+.md .katex-error {
+  color: var(--dsw-red);
+  font-family: var(--dsw-font-mono);
+}
+
+/* ============================================================
+   会话内查找命中高亮（Ctrl+F）
+   ------------------------------------------------------------
+   命中标记由 utils/finder.js 直接插入已渲染的 DOM（不经模板），
+   拿不到 scoped 的 data-v 属性，因此样式必须写在这里的全局区。
+   ============================================================ */
+mark.dsw-find-hit {
+  padding: 0;
+  border-radius: 2px;
+  background: rgba(240, 178, 63, 0.32);
+  color: inherit;
+  /* 命中落在代码块里时也要看得清 */
+  box-shadow: 0 0 0 1px rgba(240, 178, 63, 0.45);
+}
+
+/* 当前定位到的命中：高对比蓝底，与其他命中区分开 */
+mark.dsw-find-hit.is-current {
+  background: var(--dsw-accent);
+  color: #fff;
+  box-shadow: 0 0 0 1px var(--dsw-accent-hover);
+}
+/* ============================================================
+   移动端适配区
+   ------------------------------------------------------------
+   约定：
+   · 抽屉式布局只作用于 ≤768px（与 src/utils/device.js 的 MOBILE_QUERY 保持一致）；
+     769–1024px 仅做间距/排版微调，双栏布局保持不变；
+   · 这里只放跨组件通用的规则，组件自身的窄屏调整写在各自的 scoped 样式里。
+   ============================================================ */
+
+/* 触屏设备没有 hover：把「悬浮才显示」的操作按钮改为常显，否则手机上点不到。
+   用 (hover: none) 而非宽度断点：桌面窄窗口仍保留悬浮交互。 */
+@media (hover: none) {
+  .md pre .code-head .code-copy {
+    opacity: 1;
+  }
+}
+
+/* 触屏下扩大图标按钮的命中区域（触控目标建议值）：
+   只扩大可点范围，不改变视觉尺寸，避免撑开桌面/窄屏桌面窗口的布局。
+
+   扩张量必须受「相邻按钮间距」约束：顶栏操作组 gap 只有 6px，
+   若按 44px 目标整体扩 8px，相邻按钮的命中框会互相重叠 10px，
+   点「设置」可能命中旁边的「清空」。这里改用 3px（28px→34px，两侧共 6px），
+   恰好铺满间距而不越界；需要更大命中区的场合（如移动端顶栏）
+   由该处样式直接把按钮本体放大，而不是靠覆盖层硬撑。 */
+@media (hover: none) and (pointer: coarse) {
+  .icon-btn {
+    position: relative;
+  }
+
+  .icon-btn::after {
+    content: '';
+    position: absolute;
+    inset: -3px;
+    border-radius: inherit;
+  }
+}
+
+/* ============================================================
+   底部抽屉内的通用列表样式
+   ------------------------------------------------------------
+   抽屉（BottomSheet）的内容由各调用方提供，但「一行一个操作」的外观需要统一，
+   因此放在全局：ChatHeader（更多 / 状态）与 Composer（输入选项）共用同一套类名，
+   避免同一个类名在两个 scoped 样式里各写一遍、后续改一处漏一处。
+   ============================================================ */
+
+.sheet-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 48px; /* 触控目标高度 */
+  padding: 11px 12px;
+  border-radius: var(--dsw-radius-md);
+  color: var(--dsw-text-2);
+  font-size: 14px;
+  text-align: left;
+  transition:
+    background 0.13s,
+    color 0.13s;
+}
+
+.sheet-item:hover:not(:disabled) {
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-1);
+}
+
+.sheet-item:disabled,
+.sheet-item.is-busy {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.sheet-item.danger {
+  color: var(--dsw-red);
+}
+
+.sheet-item.danger:hover:not(:disabled) {
+  background: var(--dsw-red-soft);
+}
+
+.sheet-item > svg {
+  flex-shrink: 0;
+  color: var(--dsw-text-3);
+}
+
+.sheet-item.danger > svg {
+  color: var(--dsw-red);
+}
+
+.sheet-item-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 右侧补充说明（如「新标签页」「ZIP」「可多选」） */
+.sheet-item-note {
+  flex-shrink: 0;
+  font-size: 12.5px;
+  color: var(--dsw-text-3);
+}
+
+/* 右侧当前值（状态抽屉里展示配置现状） */
+.sheet-item-value {
+  flex-shrink: 0;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  color: var(--dsw-text-2);
+}
+
+.sheet-item.selected {
+  color: var(--dsw-accent-hover);
+}
+
+.sheet-item-check {
+  flex-shrink: 0;
+  color: var(--dsw-accent-hover);
+}
+
+.sheet-item-arrow {
+  flex-shrink: 0;
+  color: var(--dsw-text-3);
+}
+
+/* 抽屉里的说明文字 */
+.sheet-tip {
+  padding: 8px 12px 2px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--dsw-text-3);
+}
+
+.sheet-tip-tail {
+  padding-bottom: 4px;
+}
+
+.sheet-loading {
+  padding: 24px 0;
+  text-align: center;
+  font-size: 13px;
+  color: var(--dsw-text-3);
+}
+
+/* 抽屉里的分组块（如上下文占用） */
+.sheet-section {
+  margin: 10px 12px 4px;
+  padding-top: 10px;
+  border-top: 1px solid var(--dsw-border);
+}
+
+.sheet-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.sheet-section-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--dsw-text-1);
+}
+
+.sheet-section-value {
+  font-size: 12.5px;
+  color: var(--dsw-text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.sheet-section-value.warn {
+  color: var(--dsw-amber);
+}
+
+.sheet-track {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--dsw-bg-surface);
+  overflow: hidden;
+}
+
+.sheet-fill {
+  height: 100%;
+  border-radius: 3px;
+  background: linear-gradient(90deg, var(--dsw-accent), var(--dsw-accent-hover));
+  transition: width 0.3s ease;
+}
+
+.sheet-fill.warn {
+  background: linear-gradient(90deg, var(--dsw-amber), var(--dsw-red));
+}
+
+/* 抽屉里的开关（如「Enter 直接发送」）：与设置页开关同一外观 */
+.sheet-switch {
+  position: relative;
+  display: inline-block;
+  width: 38px;
+  height: 21px;
+  border-radius: 999px;
+  background: var(--dsw-bg-surface);
+  border: 1px solid var(--dsw-border-strong);
+  flex-shrink: 0;
+  transition: all 0.16s;
+}
+
+.sheet-switch::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: var(--dsw-text-3);
+  transition: all 0.16s;
+}
+
+.sheet-switch.on {
+  background: var(--dsw-accent);
+  border-color: var(--dsw-accent);
+}
+
+.sheet-switch.on::after {
+  left: 19px;
+  background: #fff;
+}

@@ -14,6 +14,7 @@ import com.deepseek.harness.business.service.SessionExportService;
 import com.deepseek.harness.business.service.SessionService;
 import com.deepseek.harness.business.service.WorkspaceService;
 import com.deepseek.harness.common.ApiResult;
+import com.deepseek.harness.config.AuthFilter;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import java.io.IOException;
@@ -30,12 +31,24 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
-/** 会话 REST API。 */
+/**
+ * 会话 REST API（用户端）。
+ *
+ * <p><b>本控制器的每一个按 id 操作的入口都带归属人校验</b>：会话是用户私有数据，
+ * 隔离必须落在「拿到 id 的那一刻」，而不是只在列表查询里过滤——后者看似隔离了，
+ * 但任何人只要拿到别人的会话 id（导出链接、历史日志、浏览器地址栏）就能直接读写，
+ * 等于没做。
+ *
+ * <p>校验一律通过 {@code sessionService.require(userId, id)} 完成，
+ * 不属于自己时返回 404（不是 403）：403 等于承认「这条存在，只是不给你看」，
+ * 可以据此枚举系统里的会话 id。
+ */
 @RestController
 @RequestMapping("/api/v1/sessions")
 @RequiredArgsConstructor
@@ -47,16 +60,20 @@ public class SessionController {
     private final WorkspaceService workspaceService;
     private final SessionExportService sessionExportService;
 
-    /** 会话列表（按更新时间倒序，可选的按工作区过滤）。 */
+    /** 会话列表（按更新时间倒序，可选的按工作区过滤；只列当前用户自己的会话）。 */
     @GetMapping
-    public ApiResult<ItemsVO<SessionVO>> list(@RequestParam(required = false) Long workspaceId) {
-        return ApiResult.ok(new ItemsVO<>(sessionService.list(workspaceId)));
+    public ApiResult<ItemsVO<SessionVO>> list(
+            @RequestParam(required = false) Long workspaceId,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        return ApiResult.ok(new ItemsVO<>(sessionService.list(userId, workspaceId)));
     }
 
     /** 新建会话（path 为工作区文件夹，可选；后端按路径复用/自动创建工作区）。 */
     @PostMapping
-    public ApiResult<SessionVO> create(@Valid @RequestBody CreateSessionDTO dto) {
-        return ApiResult.ok(sessionService.create(dto.getTitle(), dto.getPath()));
+    public ApiResult<SessionVO> create(
+            @Valid @RequestBody CreateSessionDTO dto,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        return ApiResult.ok(sessionService.create(userId, dto.getTitle(), dto.getPath()));
     }
 
     /**
@@ -66,25 +83,34 @@ public class SessionController {
      * 删除该会话时其目录会被一并清理（判据是路径位于临时父目录内，不会波及用户项目目录）。
      */
     @PostMapping("/temp")
-    public ApiResult<SessionVO> createTemp(@RequestBody(required = false) CreateSessionDTO dto) {
-        return ApiResult.ok(sessionService.createTemp(dto == null ? null : dto.getTitle()));
+    public ApiResult<SessionVO> createTemp(
+            @RequestBody(required = false) CreateSessionDTO dto,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        return ApiResult.ok(sessionService.createTemp(userId, dto == null ? null : dto.getTitle()));
     }
 
-    /** 会话详情。 */
+    /** 会话详情（只能看自己的）。 */
     @GetMapping("/{id}")
-    public ApiResult<SessionVO> get(@PathVariable Long id) {
-        return ApiResult.ok(sessionService.get(id));
+    public ApiResult<SessionVO> get(
+            @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        return ApiResult.ok(sessionService.get(userId, id));
     }
 
-    /** 按 uuid 查询会话详情（URL 深链用）。 */
+    /** 按 uuid 查询会话详情（URL 深链用；只能看自己的）。 */
     @GetMapping("/by-uuid/{uuid}")
-    public ApiResult<SessionVO> getByUuid(@PathVariable String uuid) {
-        return ApiResult.ok(sessionService.getByUuid(uuid));
+    public ApiResult<SessionVO> getByUuid(
+            @PathVariable String uuid,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        return ApiResult.ok(sessionService.getByUuid(userId, uuid));
     }
 
     /** 为会话绑定工作区文件夹（按路径复用；用于旧数据补绑）。 */
     @PostMapping("/{id}/workspace")
-    public ApiResult<SessionVO> bindWorkspace(@PathVariable Long id, @Valid @RequestBody BindWorkspaceDTO dto) {
+    public ApiResult<SessionVO> bindWorkspace(
+            @PathVariable Long id,
+            @Valid @RequestBody BindWorkspaceDTO dto,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        sessionService.require(userId, id);
         return ApiResult.ok(sessionService.bindWorkspace(id, dto.getPath()));
     }
 
@@ -96,7 +122,11 @@ public class SessionController {
      * 用户确认后再删那个临时会话即可。
      */
     @PostMapping("/{id}/promote")
-    public ApiResult<Map<String, Object>> promote(@PathVariable Long id, @Valid @RequestBody BindWorkspaceDTO dto) {
+    public ApiResult<Map<String, Object>> promote(
+            @PathVariable Long id,
+            @Valid @RequestBody BindWorkspaceDTO dto,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        sessionService.require(userId, id);
         SessionService.PromoteResult result = sessionService.promoteTempSession(id, dto.getPath());
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("session", result.session());
@@ -112,19 +142,28 @@ public class SessionController {
      * <p>用于上下文接近上限时「开新对话接着聊」，替代压缩/截断历史。
      */
     @PostMapping("/{id}/handoff")
-    public ApiResult<SessionVO> handoff(@PathVariable Long id) {
-        return ApiResult.ok(sessionService.handoff(id));
+    public ApiResult<SessionVO> handoff(
+            @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        return ApiResult.ok(sessionService.handoff(userId, id));
     }
 
     /** 重命名会话。 */
     @PatchMapping("/{id}")
-    public ApiResult<SessionVO> rename(@PathVariable Long id, @Valid @RequestBody RenameSessionDTO dto) {
+    public ApiResult<SessionVO> rename(
+            @PathVariable Long id,
+            @Valid @RequestBody RenameSessionDTO dto,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        sessionService.require(userId, id);
         return ApiResult.ok(sessionService.rename(id, dto.getTitle()));
     }
 
     /** 设置会话级权限覆盖（permission 为空字符串表示清除覆盖、回退到全局配置）。 */
     @PatchMapping("/{id}/permission")
-    public ApiResult<SessionVO> setPermission(@PathVariable Long id, @RequestBody SessionPermissionDTO dto) {
+    public ApiResult<SessionVO> setPermission(
+            @PathVariable Long id,
+            @RequestBody SessionPermissionDTO dto,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        sessionService.require(userId, id);
         return ApiResult.ok(sessionService.setPermission(id, dto.getPermission()));
     }
 
@@ -135,25 +174,34 @@ public class SessionController {
      * 恶意指令可诱导模型把命令发往任意一台已配置的机器。
      */
     @PostMapping("/{id}/server")
-    public ApiResult<SessionVO> bindServer(@PathVariable Long id, @RequestBody BindServerDTO dto) {
+    public ApiResult<SessionVO> bindServer(
+            @PathVariable Long id,
+            @RequestBody BindServerDTO dto,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        sessionService.require(userId, id);
         return ApiResult.ok(sessionService.bindServer(id, dto.getServerId()));
     }
 
     /**
-     * 「最近删除」列表（软删除的会话，按删除时间倒序）。
+     * 「最近删除」列表（软删除的会话，按删除时间倒序；只列当前用户自己的）。
      *
      * <p>单独一个端点而不是给主列表加 {@code ?deleted=true}：两者的默认语义完全相反
      * （一个只看未删除、一个只看已删除），混在一个接口里容易在调用方漏传参数时把
      * 回收站内容当正常会话渲染出来。
      */
     @GetMapping("/deleted")
-    public ApiResult<ItemsVO<SessionVO>> listDeleted() {
-        return ApiResult.ok(new ItemsVO<>(sessionService.listDeleted()));
+    public ApiResult<ItemsVO<SessionVO>> listDeleted(
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        return ApiResult.ok(new ItemsVO<>(sessionService.listDeleted(userId)));
     }
 
-    /** 从「最近删除」恢复一个会话。 */
+    /** 从「最近删除」恢复一个会话（只能恢复自己的）。 */
     @PostMapping("/{id}/restore")
-    public ApiResult<SessionVO> restore(@PathVariable Long id) {
+    public ApiResult<SessionVO> restore(
+            @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        // 恢复的是已软删除的会话，require 会把「已删除」当成不存在，
+        // 因此这里用 getIncludingDeleted 做归属校验，再交给 restore 执行。
+        sessionService.getIncludingDeleted(userId, id);
         return ApiResult.ok(sessionService.restore(id));
     }
 
@@ -164,7 +212,10 @@ public class SessionController {
      * 让它们在 URL 上就分开，读代码和读访问日志时都不会混淆。
      */
     @DeleteMapping("/{id}/purge")
-    public ApiResult<Void> purge(@PathVariable Long id) {
+    public ApiResult<Void> purge(
+            @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        // 同上：purge 的对象是已软删除的会话，归属校验走 getIncludingDeleted
+        sessionService.getIncludingDeleted(userId, id);
         sessionService.purge(id);
         return ApiResult.ok();
     }
@@ -180,8 +231,12 @@ public class SessionController {
      * 中文标题在 Content-Disposition 里必须编码，否则老客户端会拿到乱码或解析失败。
      */
     @GetMapping("/{id}/export")
-    public void export(@PathVariable Long id, HttpServletResponse response) throws IOException {
-        ChatSession session = sessionService.require(id);
+    public void export(
+            @PathVariable Long id,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId,
+            HttpServletResponse response)
+            throws IOException {
+        ChatSession session = sessionService.require(userId, id);
         Workspace workspace = null;
         if (session.getWorkspaceId() != null) {
             // 工作区可能已被删除（历史数据）：导出不该因此失败，路径一栏省略即可
@@ -220,9 +275,11 @@ public class SessionController {
         return URLEncoder.encode(name, StandardCharsets.UTF_8).replace("+", "%20");
     }
 
-    /** 删除会话及其全部消息。 */
+    /** 删除会话及其全部消息（只能删自己的）。 */
     @DeleteMapping("/{id}")
-    public ApiResult<Void> delete(@PathVariable Long id) {
+    public ApiResult<Void> delete(
+            @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        sessionService.require(userId, id);
         sessionService.delete(id);
         return ApiResult.ok();
     }

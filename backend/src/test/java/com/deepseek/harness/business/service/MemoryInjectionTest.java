@@ -41,6 +41,7 @@ class MemoryInjectionTest {
                 null,
                 null,
                 new ObjectMapper(),
+                null,
                 null);
     }
 

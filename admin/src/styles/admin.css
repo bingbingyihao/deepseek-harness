@@ -1,0 +1,599 @@
+/* ============================================================
+   管理后台布局与通用组件样式
+   ------------------------------------------------------------
+   配色/圆角/字体全部沿用 theme.css 的 --dsw-* 设计令牌，
+   与用户端保持同一套视觉语言；这里只补后台需要的布局骨架：
+   左侧导航 + 右侧内容区 + 表格/卡片/分页。
+   ============================================================ */
+
+/* ---------- 页面骨架 ---------- */
+.admin-shell {
+  display: flex;
+  height: 100%;
+  background: var(--dsw-bg-base);
+}
+
+/* 左侧导航：与用户端侧栏同色，让两端在视觉上像同一个产品 */
+.admin-nav {
+  display: flex;
+  flex-direction: column;
+  width: 208px;
+  flex-shrink: 0;
+  padding: 14px 10px;
+  background: var(--dsw-bg-sidebar);
+  border-right: 1px solid var(--dsw-border);
+}
+
+.admin-nav-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px 16px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--dsw-text-1);
+}
+
+.admin-nav-brand .brand-dot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  flex-shrink: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-accent-soft);
+  color: var(--dsw-accent-hover);
+}
+
+.admin-nav-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 38px;
+  padding: 0 10px;
+  margin-bottom: 2px;
+  border-radius: var(--dsw-radius-md);
+  font-size: 13.5px;
+  color: var(--dsw-text-2);
+  text-align: left;
+  transition:
+    background 0.13s,
+    color 0.13s;
+}
+
+.admin-nav-item:hover {
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-1);
+}
+
+.admin-nav-item.is-active {
+  background: var(--dsw-accent-soft);
+  color: var(--dsw-accent-hover);
+  font-weight: 500;
+}
+
+.admin-nav-foot {
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid var(--dsw-border);
+}
+
+/* ---------- 右侧内容区 ---------- */
+.admin-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.admin-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 22px;
+  border-bottom: 1px solid var(--dsw-border);
+  background: var(--dsw-bg-header);
+  backdrop-filter: blur(8px);
+}
+
+.admin-header h2 {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--dsw-text-1);
+}
+
+.admin-header .sub {
+  margin-top: 2px;
+  font-size: 12.5px;
+  color: var(--dsw-text-3);
+}
+
+.admin-body {
+  flex: 1;
+  min-height: 0;
+  padding: 20px 22px 28px;
+  overflow-y: auto;
+}
+
+/* ---------- 卡片 ---------- */
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 12px;
+  margin-bottom: 18px;
+}
+
+.stat-card {
+  padding: 14px 16px;
+  border-radius: var(--dsw-radius-md);
+  border: 1px solid var(--dsw-border);
+  background: var(--dsw-bg-surface);
+}
+
+.stat-card .label {
+  font-size: 12.5px;
+  color: var(--dsw-text-3);
+}
+
+.stat-card .value {
+  margin-top: 6px;
+  font-size: 22px;
+  font-weight: 600;
+  color: var(--dsw-text-1);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+
+.stat-card .hint {
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: var(--dsw-text-3);
+}
+
+.panel {
+  margin-bottom: 18px;
+  border-radius: var(--dsw-radius-md);
+  border: 1px solid var(--dsw-border);
+  background: var(--dsw-bg-surface);
+  overflow: hidden;
+}
+
+.panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--dsw-border);
+}
+
+.panel-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--dsw-text-1);
+}
+
+.panel-body {
+  padding: 14px 16px;
+}
+
+/* ---------- 表格 ---------- */
+.table-wrap {
+  overflow-x: auto;
+}
+
+.admin-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.admin-table th,
+.admin-table td {
+  padding: 10px 14px;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.admin-table th {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--dsw-text-3);
+  border-bottom: 1px solid var(--dsw-border);
+  background: var(--dsw-overlay);
+}
+
+.admin-table td {
+  color: var(--dsw-text-2);
+  border-bottom: 1px solid var(--dsw-border);
+}
+
+.admin-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.admin-table tbody tr:hover td {
+  background: var(--dsw-bg-hover);
+}
+
+/* 数字列右对齐 + 等宽：让「1,234」这类数字竖向对齐，便于扫读 */
+.admin-table .num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.admin-table .strong {
+  color: var(--dsw-text-1);
+  font-weight: 500;
+}
+
+/* ---------- 徽标 ---------- */
+.badge {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--dsw-radius-pill);
+  font-size: 11.5px;
+  line-height: 1;
+}
+
+.badge-accent {
+  background: var(--dsw-accent-soft);
+  color: var(--dsw-accent-hover);
+}
+
+.badge-green {
+  background: var(--dsw-green-soft);
+  color: var(--dsw-green);
+}
+
+.badge-red {
+  background: var(--dsw-red-soft);
+  color: var(--dsw-red);
+}
+
+.badge-amber {
+  background: var(--dsw-amber-soft);
+  color: var(--dsw-amber);
+}
+
+.badge-muted {
+  background: var(--dsw-overlay-strong);
+  color: var(--dsw-text-3);
+}
+
+/* ---------- 按钮 ---------- */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: var(--dsw-radius-sm);
+  border: 1px solid var(--dsw-border-strong);
+  background: var(--dsw-bg-surface-2);
+  color: var(--dsw-text-1);
+  font-size: 13px;
+  transition:
+    background 0.13s,
+    border-color 0.13s,
+    color 0.13s;
+}
+
+.btn:hover:not(:disabled) {
+  background: var(--dsw-bg-hover);
+  border-color: var(--dsw-text-3);
+}
+
+.btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.btn-primary {
+  background: var(--dsw-accent);
+  border-color: var(--dsw-accent);
+  color: #fff;
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: var(--dsw-accent-hover);
+  border-color: var(--dsw-accent-hover);
+}
+
+.btn-danger {
+  border-color: transparent;
+  background: var(--dsw-red-soft);
+  color: var(--dsw-red);
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: rgba(242, 97, 97, 0.22);
+}
+
+/* 表格里的行内小按钮：比常规按钮矮一档，避免撑高行 */
+.btn-sm {
+  height: 26px;
+  padding: 0 9px;
+  font-size: 12.5px;
+}
+
+.btn-close {
+  border: none !important;
+  background: none !important;
+}
+
+.btn-link {
+  height: auto;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--dsw-accent-hover);
+  font-size: 13px;
+}
+
+.btn-link:hover:not(:disabled) {
+  text-decoration: underline;
+  background: none;
+}
+
+.btn-link.danger {
+  color: var(--dsw-red);
+}
+
+/* ---------- 表单 ---------- */
+/* 与用户端 SettingsDialog 的 .field 对齐：标签在上、控件撑满、间距一致 */
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 14px;
+  font-size: 12.5px;
+  color: var(--dsw-text-2);
+}
+
+.field-label {
+  display: block;
+  font-size: 12.5px;
+  color: var(--dsw-text-2);
+}
+
+.field input,
+.field select,
+.field textarea {
+  width: 100%;
+  height: 38px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--dsw-border-strong);
+  background: var(--dsw-bg-input);
+  color: var(--dsw-text-1);
+  font-size: 13px;
+  outline: none;
+  transition: border-color 0.13s;
+  /* 去掉系统外观：原生下拉箭头在各浏览器里样式不一，且与本项目的扁平风格不搭。
+     去掉后仍可点开，只是没有那个三角（与用户端一致）。 */
+  appearance: none;
+}
+
+/* 下拉框：去掉箭头后补一点右侧留白，避免长选项文字顶到边缘 */
+.field select {
+  padding-right: 10px;
+  cursor: pointer;
+}
+
+.field textarea {
+  height: auto;
+  padding: 8px 10px;
+  /* 高度由 rows 决定；内容超出时允许内部滚动，但**不显示滚动条**。
+     不能用 overflow:hidden——那会让超出部分既看不见也滚不到，等于吞掉用户输入。 */
+  resize: none;
+  overflow-y: auto;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.field textarea::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+}
+
+.field input::placeholder,
+.field textarea::placeholder {
+  color: var(--dsw-text-3);
+}
+
+.field input:focus,
+.field select:focus,
+.field textarea:focus {
+  border-color: var(--dsw-border-accent);
+}
+
+/* 禁用态（如编辑时的用户名）：明确弱化，避免看起来还能改 */
+.field input:disabled {
+  color: var(--dsw-text-3);
+  background: var(--dsw-bg-hover);
+  cursor: not-allowed;
+}
+
+.field input::placeholder,
+.field textarea::placeholder {
+  color: var(--dsw-text-3);
+}
+
+.field input:focus,
+.field select:focus,
+.field textarea:focus {
+  border-color: var(--dsw-border-accent);
+}
+
+/* 搜索框：与按钮同高、靠右排 */
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.toolbar input {
+  width: 220px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: var(--dsw-radius-sm);
+  border: 1px solid var(--dsw-border-strong);
+  background: var(--dsw-bg-input);
+  color: var(--dsw-text-1);
+  font-size: 13px;
+  outline: none;
+}
+
+.toolbar input:focus {
+  border-color: var(--dsw-border-accent);
+}
+
+/* ---------- 分页 ---------- */
+.pager {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--dsw-border);
+  font-size: 13px;
+  color: var(--dsw-text-3);
+}
+
+/* ---------- 状态提示 ---------- */
+.empty-tip,
+.loading-tip {
+  padding: 32px 0;
+  text-align: center;
+  font-size: 13px;
+  color: var(--dsw-text-3);
+}
+
+.error-tip {
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-red-soft);
+  color: var(--dsw-red);
+  font-size: 13px;
+}
+
+/* ---------- 弹窗 ---------- */
+.modal-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  /* 与用户端 .set-mask 一致：同一层深，避免两边观感不同 */
+  background: rgba(0, 0, 0, 0.45);
+}
+
+/* 与用户端 SettingsDialog 的 .set-card 对齐：16px 圆角 + 同底色同阴影 */
+.modal-card {
+  width: 100%;
+  max-width: 420px;
+  max-height: 88vh;
+  display: flex;
+  flex-direction: column;
+  border-radius: 16px;
+  border: 1px solid var(--dsw-border-strong);
+  background: var(--dsw-bg-surface);
+  box-shadow: var(--dsw-shadow-pop);
+  overflow: hidden;
+}
+
+.modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--dsw-border);
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--dsw-text-1);
+}
+
+.modal-body {
+  padding: 16px 18px;
+  overflow-y: auto;
+}
+
+.modal-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 18px;
+  border-top: 1px solid var(--dsw-border);
+}
+
+/* ---------- 趋势条（迷你柱状图，不引图表库） ---------- */
+.trend-bars {
+  display: flex;
+  align-items: flex-end;
+  gap: 3px;
+  height: 88px;
+  padding-top: 6px;
+}
+
+.trend-bar {
+  flex: 1;
+  min-width: 3px;
+  border-radius: 2px 2px 0 0;
+  background: var(--dsw-accent);
+  opacity: 0.75;
+  transition: opacity 0.15s;
+}
+
+.trend-bar:hover {
+  opacity: 1;
+}
+
+.trend-axis {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: var(--dsw-text-3);
+}
+
+/* ---------- 窄屏 ---------- */
+@media (max-width: 820px) {
+  .admin-nav {
+    width: 60px;
+    padding: 12px 6px;
+  }
+
+  /* 窄屏只留图标：文字挤出布局是最常见的后台移动端问题 */
+  .admin-nav-brand span,
+  .admin-nav-item span {
+    display: none;
+  }
+
+  .admin-nav-item {
+    justify-content: center;
+    padding: 0;
+  }
+
+  .admin-body {
+    padding: 14px 12px 22px;
+  }
+
+  .admin-header {
+    padding: 12px 14px;
+  }
+}

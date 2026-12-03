@@ -1,0 +1,212 @@
+package com.deepseek.harness.business.service;
+
+import com.deepseek.harness.common.BizException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.util.Base64;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.stereotype.Component;
+
+/**
+ * 无状态登录令牌（JWT HS256 的极简实现）。
+ *
+ * <p><b>为什么不引第三方 JWT 库</b>：本项目只需要「签发 + 校验」两件事，
+ * 而 HS256 的实现就是「base64url(header).base64url(payload).HMAC-SHA256」三步，
+ * 十几行就能写完，且不引入一个需要长期跟进安全公告的依赖（见 README 的依赖面考量）。
+ * 若将来需要 RS256 / 密钥轮换 / 标准 claim 校验，再换库并不难——两者的载荷格式是兼容的。
+ *
+ * <p><b>签名密钥从哪来</b>：优先取 {@code harness.auth-token}（已有部署都设了它）；
+ * 没设时由一个随机种子 + 进程启动时间派生。后者的后果是<b>重启后旧令牌全部失效</b>
+ * （所有人需要重新登录）——这是安全的默认值，但要让部署方知道。
+ *
+ * <p><b>有效期</b>：默认 7 天（{@code harness.auth-token-ttl-hours}）。
+ * 后台管理端与用户端共用同一套令牌，因此调短会同时影响两边。
+ */
+@Slf4j
+@Component
+public class TokenService {
+
+    /** JWT 头部（固定值：算法 HS256、类型 JWT）。预编码以免每次签发都做一次 base64。 */
+    private static final String HEADER =
+            base64Url("{\"alg\":\"HS256\",\"typ\":\"JWT\"}".getBytes(StandardCharsets.UTF_8));
+
+    private static final String HMAC_ALG = "HmacSHA256";
+
+    private final byte[] signingKey;
+
+    private final long ttlMillis;
+
+    public TokenService(com.deepseek.harness.business.config.HarnessProperties props) {
+        this.signingKey = resolveKey(props);
+        long hours = props.getAuthTokenTtlHours() > 0 ? props.getAuthTokenTtlHours() : 168L;
+        this.ttlMillis = hours * 3600_000L;
+    }
+
+    /**
+     * 解析签名密钥。
+     *
+     * <p>用 SHA-256 把任意长度的配置串派生成 32 字节定长密钥：HMAC 本身允许任意长度密钥，
+     * 但定长能避免「配了 3 个字符的弱口令」这类误用，也让签发与校验的密钥表示完全一致。
+     */
+    private static byte[] resolveKey(com.deepseek.harness.business.config.HarnessProperties props) {
+        String configured = props.getAuthToken();
+        if (configured == null || configured.isBlank()) {
+            // 没配令牌时用随机种子：重启即失效，但绝不退化成「写死的默认密钥」
+            byte[] seed = new byte[32];
+            new SecureRandom().nextBytes(seed);
+            log.warn("未配置 harness.auth-token，登录令牌将使用随机密钥：服务重启后所有登录状态失效");
+            return sha256(seed);
+        }
+        return sha256(configured.trim().getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static byte[] sha256(byte[] input) {
+        try {
+            return MessageDigest.getInstance("SHA-256").digest(input);
+        } catch (Exception e) {
+            throw new IllegalStateException("初始化登录令牌密钥失败", e);
+        }
+    }
+
+    /**
+     * 签发令牌。
+     *
+     * @param userId 用户 id
+     * @param username 登录名（放进载荷便于后台日志排查，但<b>权限判定一律回库查</b>，不信任令牌里的角色）
+     * @param tokenVersion 该用户当前的令牌版本（改密后 +1，旧令牌自然失效）
+     * @return 形如 {@code xxx.yyy.zzz} 的令牌串
+     */
+    public String issue(Long userId, String username, int tokenVersion) {
+        long now = System.currentTimeMillis();
+        String payload = String.format(
+                "{\"sub\":%d,\"username\":%s,\"tv\":%d,\"iat\":%d,\"exp\":%d}",
+                userId, jsonString(username), tokenVersion, now / 1000, (now + ttlMillis) / 1000);
+        String encodedPayload = base64Url(payload.getBytes(StandardCharsets.UTF_8));
+        String signingInput = HEADER + "." + encodedPayload;
+        return signingInput + "." + base64Url(hmac(signingInput));
+    }
+
+    /**
+     * 校验令牌并取出载荷。
+     *
+     * <p>这里<b>只校验签名与有效期</b>，不判断「令牌版本是否仍有效」——
+     * 那需要回库查用户，属于调用方（AuthFilter）的职责。分成两步是为了让
+     * 「令牌无效」与「口令已变更」能给出不同的提示文案。
+     *
+     * <p>任何异常（格式错、签名不符、过期、载荷损坏）一律返回 {@code null}，
+     * 由调用方统一按「未登录」处理——区分「过期」与「伪造」只会给攻击者更多信息。
+     *
+     * @return 校验通过时返回载荷，否则 {@code null}
+     */
+    public Claims verify(String token) {
+        if (token == null || token.isBlank()) {
+            return null;
+        }
+        String[] parts = token.trim().split("\\.");
+        if (parts.length != 3) {
+            return null;
+        }
+        String signingInput = parts[0] + "." + parts[1];
+        byte[] expected = hmac(signingInput);
+        byte[] actual = decodeUrlQuietly(parts[2]);
+        // 常量时间比较：避免通过响应耗时差异逐字节猜签名
+        if (actual == null || !MessageDigest.isEqual(expected, actual)) {
+            return null;
+        }
+        byte[] rawPayload = decodeUrlQuietly(parts[1]);
+        if (rawPayload == null) {
+            return null;
+        }
+        String payload = new String(rawPayload, StandardCharsets.UTF_8);
+        Long exp = longField(payload, "exp");
+        if (exp == null || exp * 1000 < System.currentTimeMillis()) {
+            return null;
+        }
+        Long sub = longField(payload, "sub");
+        if (sub == null || sub <= 0) {
+            return null;
+        }
+        Long tv = longField(payload, "tv");
+        return new Claims(sub, tv == null ? 0 : tv.intValue());
+    }
+
+    /**
+     * 令牌载荷（校验通过后的有用信息）。
+     *
+     * @param userId 用户 id
+     * @param tokenVersion 签发时的令牌版本（与库里的当前值比对，不一致说明口令已改）
+     */
+    public record Claims(Long userId, int tokenVersion) {}
+
+    /** 从载荷里取数字字段（极简解析：本服务的载荷由自己签发，格式可控，无需通用 JSON 解析器）。 */
+    private static Long longField(String payload, String name) {
+        String needle = "\"" + name + "\":";
+        int idx = payload.indexOf(needle);
+        if (idx < 0) {
+            return null;
+        }
+        int start = idx + needle.length();
+        int end = start;
+        while (end < payload.length() && (Character.isDigit(payload.charAt(end)) || payload.charAt(end) == '-')) {
+            end++;
+        }
+        if (end == start) {
+            return null;
+        }
+        try {
+            return Long.parseLong(payload.substring(start, end));
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private byte[] hmac(String input) {
+        try {
+            Mac mac = Mac.getInstance(HMAC_ALG);
+            mac.init(new SecretKeySpec(signingKey, HMAC_ALG));
+            return mac.doFinal(input.getBytes(StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            throw new BizException(500, "签发登录令牌失败");
+        }
+    }
+
+    private static String base64Url(byte[] raw) {
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(raw);
+    }
+
+    private static byte[] decodeUrlQuietly(String value) {
+        try {
+            return Base64.getUrlDecoder().decode(value);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    /** 把字符串转义成 JSON 字符串字面量（登录名可能含引号/反斜杠）。 */
+    private static String jsonString(String value) {
+        if (value == null) {
+            return "null";
+        }
+        StringBuilder sb = new StringBuilder("\"");
+        for (char c : value.toCharArray()) {
+            switch (c) {
+                case '"' -> sb.append("\\\"");
+                case '\\' -> sb.append("\\\\");
+                case '\n' -> sb.append("\\n");
+                case '\r' -> sb.append("\\r");
+                case '\t' -> sb.append("\\t");
+                default -> {
+                    if (c < 0x20) {
+                        sb.append(String.format("\\u%04x", (int) c));
+                    } else {
+                        sb.append(c);
+                    }
+                }
+            }
+        }
+        return sb.append('"').toString();
+    }
+}

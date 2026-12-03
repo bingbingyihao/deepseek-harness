@@ -160,4 +160,23 @@ public class HarnessProperties {
      * 路径，挂到子路径下会整站 404，而它本身没有可配置的 base 路径。
      */
     private String gmsshUrl = "";
+
+    /**
+     * 登录令牌有效期（小时，默认 168 = 7 天）。
+     *
+     * <p>用户端与管理端共用同一套令牌，因此这个值同时决定两边的登录保持时长。
+     * 配成 0 或负数时回退到 168（见 {@code TokenService}）。
+     */
+    private int authTokenTtlHours = 168;
+
+    /**
+     * 是否开启登录校验（默认开启）。
+     *
+     * <p>保留这个开关只有一个用途：<b>老部署升级时的平滑过渡</b>。
+     * 跑了很久的环境里可能没有 {@code sys_user} 表、也没人知道初始口令，
+     * 打开校验会让人直接进不去；此时可临时置 false 恢复旧行为，先把账号建好再打开。
+     *
+     * <p>注意它<b>不</b>等于「后台管理免登录」——后台接口在任何情况下都要求 admin 角色。
+     */
+    private boolean loginRequired = true;
 }

@@ -200,8 +200,12 @@ public class ChatStreamService {
     private final ImageRecognitionService imageRecognitionService;
     private final ObjectMapper objectMapper;
     private final MessageColumnLimits columnLimits;
+    /** token 消耗记录（后台统计用）；写失败不影响对话，见 TokenUsageService.record。 */
+    private final TokenUsageService tokenUsageService;
 
     /**
+     * 对话级本地版本管理（旁路能力，可为 null）。
+     * /**
      * 对话级本地版本管理（旁路能力，可为 null）。
      *
      * <p><b>刻意用字段注入而不是构造注入</b>：本类由 {@code @RequiredArgsConstructor} 生成构造器，
@@ -415,6 +419,17 @@ public class ChatStreamService {
          * 同一个任务里前一条命令走「逐条确认」、后一条走「统一允许」，事后复盘会看不懂。
          */
         volatile String remotePolicy = RemotePolicies.ASK_EACH;
+
+        /**
+         * 本轮发起人（仅用于 token 消耗记录）。
+         *
+         * <p>刻意不参与任何权限判定：用户端当前不区分使用人，会话由所有登录用户共享。
+         * 这两个字段只让后台能回答「这些 token 是谁花的」，不改变任何访问行为。
+         */
+        volatile Long userId;
+
+        /** 发起人登录名快照（与 userId 配套）。 */
+        volatile String username;
 
         private final AtomicBoolean completed = new AtomicBoolean(false);
         private final List<Client> clients = new ArrayList<>();
@@ -926,10 +941,26 @@ public class ChatStreamService {
     }
 
     public SseEmitter stream(Long sessionId, String content) {
+        return stream(sessionId, content, null, null);
+    }
+
+    /**
+     * 发送消息并开启流式生成（带发起人信息）。
+     *
+     * <p>发起人只用于<b>记录</b>（token_usage），不参与任何权限判定：
+     * 当前版本用户端不区分使用人，所有登录用户共享同一份会话列表。
+     *
+     * @param userId 发起人 id（可为 null：团队协作等无头运行场景没有登录用户）
+     * @param username 发起人登录名快照（用于统计的可读追溯）
+     */
+    public SseEmitter stream(Long sessionId, String content, Long userId, String username) {
         sessionService.require(sessionId);
 
         SseEmitter emitter = createSseEmitter(sessionId);
         Run run = new Run(sessionId);
+        // 把发起人挂到 Run 上：handle() 在另一个线程执行，拿不到当前请求上下文，只能靠这里带过去
+        run.userId = userId;
+        run.username = username;
         if (activeRuns.putIfAbsent(sessionId, run) != null) {
             // 上一轮生成尚未结束（例如前端刷新后旧任务仍在后台执行）：拒绝，防止并发生成
             throw new BizException(409, "该会话已有生成任务正在执行，请等待完成后再发送");
@@ -1732,7 +1763,26 @@ public class ChatStreamService {
 
             // 记录本轮回复的消息 id：版本快照的提交尾注要用它，
             // 前端据此把「本轮改动了 N 个文件」挂到产生改动的那条回复下。
+            // 前端据此把「本轮改动了 N 个文件」挂到产生改动的那条回复下。
             run.lastMessageId = assistantMsg.getId();
+
+            // token 消耗入库（后台统计的数据来源）。
+            // 放在收尾处是因为要拿到 messageId 才能把消耗挂到具体那条回复上；
+            // 记的是本轮累计值（一轮里几十次工具调用已汇总）。
+            if (aggPrompt > 0 || aggCompletion > 0) {
+                tokenUsageService.record(
+                        sessionId,
+                        sessionUuidOf(sessionId),
+                        assistantMsg.getId(),
+                        run.userId,
+                        run.username,
+                        resolvedModel,
+                        providerNameOf(),
+                        aggPrompt,
+                        aggCompletion,
+                        aggCacheHit,
+                        totalMs);
+            }
 
             // 最终回复（含已中断/失败时的部分内容）已落库：清零实时增量
             run.resetLiveChars();
@@ -2776,5 +2826,34 @@ public class ChatStreamService {
     /** 结束该运行的全部 SSE 客户端连接（幂等）。 */
     private void completeEmitter(Run run) {
         run.completeAll();
+    }
+
+    /**
+     * 取当前生效的提供商展示名（写进 token 消耗记录，用于区分「同模型不同渠道」）。
+     *
+     * <p>异常一律返回 null：统计字段缺一个名字，不该让整轮收尾失败。
+     */
+    private String providerNameOf() {
+        try {
+            var provider = providerService.active();
+            return provider == null ? null : provider.getName();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
+     * 取会话 uuid 快照（写进 token 消耗记录）。
+     *
+     * <p>快照的意义：会话被彻底删除后，后台的历史消耗记录仍要能追溯「是哪个会话花的」——
+     * 若只存 session_id，删完之后就只剩一个指向空气的数字。
+     */
+    private String sessionUuidOf(Long sessionId) {
+        try {
+            var session = sessionService.require(sessionId);
+            return session == null ? null : session.getUuid();
+        } catch (Exception e) {
+            return null;
+        }
     }
 }

@@ -13,6 +13,7 @@ import com.deepseek.harness.business.service.MessageService;
 import com.deepseek.harness.business.service.SessionService;
 import com.deepseek.harness.business.service.SshAuditService;
 import com.deepseek.harness.common.ApiResult;
+import com.deepseek.harness.config.AuthFilter;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import java.util.LinkedHashMap;
@@ -25,6 +26,7 @@ import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -32,7 +34,16 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
-/** 消息 REST API（含 SSE 流式对话）。 */
+/**
+ * 消息 REST API（含 SSE 流式对话）。
+ *
+ * <p><b>本控制器的每个入口都以 {@code sessionService.require(userId, sessionId)} 开头</b>：
+ * 消息是会话的内容，隔离住会话却不隔离消息等于什么都没做——任何人拿到会话 id
+ * 就能读全部对话、往里发消息、甚至中断别人的生成任务。
+ *
+ * <p>校验必须在<b>开流之前</b>完成：SSE 一旦返回 200 就再也改不了状态码，
+ * 届时才发现的越权只能表现为「流里冒出一个错误事件」，既不好排查也不够明确。
+ */
 @RestController
 @RequestMapping("/api/v1/sessions/{sessionId}/messages")
 @RequiredArgsConstructor
@@ -44,10 +55,15 @@ public class MessageController {
     private final CommandExplainService commandExplainService;
     private final SessionService sessionService;
     private final SshAuditService sshAuditService;
+    /** 用户服务：仅用于取发起人登录名做统计快照。 */
+    private final com.deepseek.harness.business.service.UserService userService;
 
-    /** 会话消息列表（按发送顺序）。 */
+    /** 会话消息列表（按发送顺序；只能读自己的会话）。 */
     @GetMapping
-    public ApiResult<ItemsVO<MessageVO>> list(@PathVariable Long sessionId) {
+    public ApiResult<ItemsVO<MessageVO>> list(
+            @PathVariable Long sessionId,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        sessionService.require(userId, sessionId);
         return ApiResult.ok(new ItemsVO<>(messageService.listBySession(sessionId)));
     }
 
@@ -63,20 +79,27 @@ public class MessageController {
     public ApiResult<PageVO<MessageVO>> page(
             @PathVariable Long sessionId,
             @RequestParam(required = false) Long before,
-            @RequestParam(required = false, defaultValue = "50") int limit) {
-        sessionService.require(sessionId);
+            @RequestParam(required = false, defaultValue = "50") int limit,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        sessionService.require(userId, sessionId);
         return ApiResult.ok(messageService.pageBySession(sessionId, before, limit));
     }
 
     /** 会话是否正在生成（重连/刷新后用于判断后台任务状态）。 */
     @GetMapping("/current")
-    public ApiResult<Map<String, Boolean>> current(@PathVariable Long sessionId) {
+    public ApiResult<Map<String, Boolean>> current(
+            @PathVariable Long sessionId,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        sessionService.require(userId, sessionId);
         return ApiResult.ok(Map.of("running", chatStreamService.isRunning(sessionId)));
     }
 
     /** 清空会话的全部消息（保留会话与工作区；进行中的后台生成会被中断）。 */
     @DeleteMapping
-    public ApiResult<Void> clear(@PathVariable Long sessionId) {
+    public ApiResult<Void> clear(
+            @PathVariable Long sessionId,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        sessionService.require(userId, sessionId);
         sessionService.clearMessages(sessionId);
         return ApiResult.ok();
     }
@@ -106,7 +129,10 @@ public class MessageController {
             @RequestParam(required = false) String cursor,
             @RequestParam(required = false, defaultValue = "false") boolean loaded,
             @RequestHeader(value = "Last-Event-ID", required = false) String lastEventId,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId,
             HttpServletResponse response) {
+        // 续播会把正在生成的增量实时推给调用方，归属校验必须在开流之前
+        sessionService.require(userId, sessionId);
         disableProxyBuffering(response);
         long[] parsed = parseCursor(cursor == null || cursor.isBlank() ? lastEventId : cursor);
         return chatStreamService.resume(sessionId, parsed[0], parsed[1], loaded);
@@ -150,11 +176,31 @@ public class MessageController {
     /** 发送消息：返回 SSE 事件流（text/event-stream）。 */
     @PostMapping(produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter send(
-            @PathVariable Long sessionId, @Valid @RequestBody SendMessageDTO dto, HttpServletResponse response) {
+            @PathVariable Long sessionId,
+            @Valid @RequestBody SendMessageDTO dto,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId,
+            HttpServletResponse response) {
+        // 归属校验必须在开流之前：这是「向别人会话写数据」，比读更严重
+        sessionService.require(userId, sessionId);
         disableProxyBuffering(response);
         String content = dto.getContent() == null ? "" : dto.getContent();
         log.info("收到会话 {} 的流式对话请求（前 200 字）: {}", sessionId, abbreviate(content));
-        return chatStreamService.stream(sessionId, content);
+        // userId 既用于归属判定（上面已校验），也用于 token 消耗记录。
+        // 登录校验关闭时该属性不存在，此时 username 为 null，统计里归入「(未记录)」。
+        return chatStreamService.stream(sessionId, content, userId, usernameOf(userId));
+    }
+
+    /** 取发起人登录名（统计快照用）；查不到时返回 null，绝不影响对话本身。 */
+    private String usernameOf(Long userId) {
+        if (userId == null) {
+            return null;
+        }
+        try {
+            var user = userService.findById(userId);
+            return user == null ? null : user.getUsername();
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     /**
@@ -171,8 +217,11 @@ public class MessageController {
 
     /** 「AI 解释命令」：让模型解释一条 Shell 命令（工具卡与远程审批卡使用）。 */
     @PostMapping("/explain-command")
-    public ApiResult<String> explainCommand(@PathVariable Long sessionId, @Valid @RequestBody ExplainCommandDTO dto) {
-        sessionService.require(sessionId);
+    public ApiResult<String> explainCommand(
+            @PathVariable Long sessionId,
+            @Valid @RequestBody ExplainCommandDTO dto,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        sessionService.require(userId, sessionId);
         // refresh=true 时跳过进程内 LRU 缓存，用于「重新解释」或换模型后重问
         String explanation = commandExplainService.explain(dto.getCommand(), Boolean.TRUE.equals(dto.getRefresh()));
         return ApiResult.ok(explanation);
@@ -187,8 +236,11 @@ public class MessageController {
      * <p>无进行中的生成任务时返回 {@code applied=0}，由前端提示用户改为正常发送。
      */
     @PostMapping("/supplement")
-    public ApiResult<Map<String, Object>> supplement(@PathVariable Long sessionId, @RequestBody SupplementDTO dto) {
-        sessionService.require(sessionId);
+    public ApiResult<Map<String, Object>> supplement(
+            @PathVariable Long sessionId,
+            @RequestBody SupplementDTO dto,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        sessionService.require(userId, sessionId);
         int applied = chatStreamService.supplement(sessionId, dto.getContent());
         return ApiResult.ok(Map.of("applied", applied, "running", chatStreamService.isRunning(sessionId)));
     }
@@ -203,7 +255,11 @@ public class MessageController {
      * <p>输出同样会先脱敏再入库（见 {@code CommandMask}），避免审计表变成明文口令清单。
      */
     @PostMapping("/manual-output")
-    public ApiResult<Void> submitManualOutput(@PathVariable Long sessionId, @RequestBody ToolDecisionDTO dto) {
+    public ApiResult<Void> submitManualOutput(
+            @PathVariable Long sessionId,
+            @RequestBody ToolDecisionDTO dto,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        sessionService.require(userId, sessionId);
         chatStreamService.attachManualOutput(sessionId, dto.getAskId(), dto.getManualOutput());
         return ApiResult.ok();
     }
@@ -215,14 +271,19 @@ public class MessageController {
      * 于是双方对「到底跑没跑」产生错位。有这份清单，用户能自己核对还有哪些没落地。
      */
     @GetMapping("/pending-manual")
-    public ApiResult<List<Map<String, Object>>> pendingManual(@PathVariable Long sessionId) {
+    public ApiResult<List<Map<String, Object>>> pendingManual(
+            @PathVariable Long sessionId,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        sessionService.require(userId, sessionId);
         return ApiResult.ok(chatStreamService.pendingManual(sessionId));
     }
 
     /** 本会话的远程操作审计清单（命令、风险等级、执行者、退出码）。 */
     @GetMapping("/ssh-audit")
-    public ApiResult<List<Map<String, Object>>> sshAudit(@PathVariable Long sessionId) {
-        sessionService.require(sessionId);
+    public ApiResult<List<Map<String, Object>>> sshAudit(
+            @PathVariable Long sessionId,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        sessionService.require(userId, sessionId);
         return ApiResult.ok(sshAuditService.listBySession(sessionId).stream()
                 .map(row -> {
                     Map<String, Object> item = new LinkedHashMap<>();
@@ -246,8 +307,10 @@ public class MessageController {
      * 而这份总结逐条列出实际执行过的命令、退出码、影响面与回滚提示，可逐项核对。
      */
     @GetMapping("/ssh-summary")
-    public ApiResult<String> sshSummary(@PathVariable Long sessionId) {
-        sessionService.require(sessionId);
+    public ApiResult<String> sshSummary(
+            @PathVariable Long sessionId,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        sessionService.require(userId, sessionId);
         return ApiResult.ok(sshAuditService.buildSummary(sessionId));
     }
 
@@ -260,7 +323,10 @@ public class MessageController {
 
     /** 中断当前正在执行的生成任务（用户点击「停止」）。 */
     @PostMapping("/stop")
-    public ApiResult<Void> stop(@PathVariable Long sessionId) {
+    public ApiResult<Void> stop(
+            @PathVariable Long sessionId,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        sessionService.require(userId, sessionId);
         boolean stopped = chatStreamService.cancel(sessionId);
         log.info("会话 {} 的中断请求: {}", sessionId, stopped ? "已执行" : "无进行中的任务");
         return ApiResult.ok();
@@ -273,7 +339,11 @@ public class MessageController {
      * agent 不执行但继续排查；可同时附带用户粘贴回来的终端输出。
      */
     @PostMapping("/tool-decisions")
-    public ApiResult<Void> decideTool(@PathVariable Long sessionId, @RequestBody ToolDecisionDTO dto) {
+    public ApiResult<Void> decideTool(
+            @PathVariable Long sessionId,
+            @RequestBody ToolDecisionDTO dto,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        sessionService.require(userId, sessionId);
         chatStreamService.decideTool(
                 sessionId,
                 dto.getAskId(),

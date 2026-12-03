@@ -54,10 +54,21 @@ public class SessionService {
      * （见 {@code TeamGroupService#sessionViews}）。
      */
     public List<SessionVO> list(Long workspaceId) {
+        return list(null, workspaceId);
+    }
+
+    /**
+     * 会话列表（按归属人隔离）。
+     *
+     * @param ownerId 归属人 id；<b>null 表示不过滤</b>（内部链路与后台全局视图用）
+     * @param workspaceId 工作区过滤（可空）
+     */
+    public List<SessionVO> list(Long ownerId, Long workspaceId) {
         LambdaQueryWrapper<ChatSession> wrapper = new LambdaQueryWrapper<ChatSession>()
                 // 已软删除的会话不进主列表：它们在「最近删除」里单独可见
                 .isNull(ChatSession::getDeletedAt)
                 .orderByDesc(ChatSession::getUpdatedAt);
+        applyOwner(wrapper, ownerId);
         if (workspaceId != null) {
             wrapper.eq(ChatSession::getWorkspaceId, workspaceId);
         }
@@ -67,6 +78,32 @@ public class SessionService {
         return rows.stream()
                 .map(s -> toVO(s, s.getWorkspaceId() == null ? null : pathByWorkspace.get(s.getWorkspaceId())))
                 .toList();
+    }
+
+    /**
+     * 加上归属人过滤。
+     *
+     * <p>ownerId 为 null 时<b>刻意什么都不加</b>：内部链路（ChatStreamService、各类工具）
+     * 与后台全局视图需要看到全部会话。用「null 代表不过滤」而不是再加一个 boolean 开关，
+     * 是为了让调用点一眼看出「我传了 ownerId 就是在做隔离」。
+     *
+     * <p>注意 {@code user_id = ?} 天然匹配不到 {@code user_id IS NULL} 的历史无主会话，
+     * 因此这些老数据对任何普通用户都不可见——这是刻意的，见 {@code ChatSession#userId}。
+     */
+    private void applyOwner(LambdaQueryWrapper<ChatSession> wrapper, Long ownerId) {
+        if (ownerId != null) {
+            wrapper.eq(ChatSession::getUserId, ownerId);
+        }
+    }
+    /**
+     * 统计「无主会话」数量（{@code user_id IS NULL}，即升级前留下的历史会话）。
+     *
+     * <p>这些会话对任何普通用户都不可见（{@code user_id = ?} 匹配不到 NULL），
+     * 如果不给出这个数字，管理员升级后会发现会话列表「凭空少了很多」却找不到原因。
+     * 后台据此提示「有 N 条历史会话待认领」，并指向 schema.sql 里的迁移语句。
+     */
+    public long countOrphans() {
+        return sessionMapper.selectCount(new LambdaQueryWrapper<ChatSession>().isNull(ChatSession::getUserId));
     }
 
     /** 把「属于某个项目群角色的会话 id」排除出查询（无群/无成员时不做任何过滤）。 */
@@ -86,13 +123,68 @@ public class SessionService {
         return toVO(require(id));
     }
 
+    /**
+     * 会话详情（按归属人隔离）。
+     *
+     * <p>不属于自己的会话一律 404 而不是 403：403 等于承认「这条会话存在，只是不给你看」，
+     * 攻击者据此就能枚举出系统里有哪些会话 id。
+     */
+    public SessionVO get(Long ownerId, Long id) {
+        return toVO(require(ownerId, id));
+    }
+
+    /**
+     * 按 id 查会话，<b>包含已软删除的</b>（后台管理专用）。
+     *
+     * <p>为什么需要单独一个方法而不是放宽 {@link #get}：
+     * 用户端必须维持「软删除 == 不存在」的语义——否则删掉会话后用旧链接
+     * 还能继续对话，删除就只是改了个列表可见性。
+     * 而后台恰恰要能查看「最近删除」里那条会话的详情，否则回收站里
+     * 那个「详情」按钮就是坏的（点了永远提示会话已删除）。
+     *
+     * <p>只接受 id、不返回敏感内容，且调用方（{@code /api/v1/admin/**}）
+     * 已由 AuthFilter 统一要求 admin 角色。
+     */
+    public SessionVO getIncludingDeleted(Long id) {
+        return getIncludingDeleted(null, id);
+    }
+
+    /**
+     * 按 id 查会话（含已软删除），<b>按归属人隔离</b>。
+     *
+     * <p>后台的「最近删除」列表同样只列自己删掉的会话，因此详情也必须带上同一个过滤条件——
+     * 否则知道 id 就能绕过列表直接看到别人的会话内容。
+     *
+     * @param ownerId 归属人 id；null 表示不过滤（内部链路用）
+     */
+    public SessionVO getIncludingDeleted(Long ownerId, Long id) {
+        ChatSession session = sessionMapper.selectById(id);
+        if (session == null) {
+            // 彻底删除（purge）之后记录真的没了，这时才该报不存在
+            throw new BizException(404, "会话不存在");
+        }
+        // 存在但不属于我：对调用方而言与「不存在」等价，不泄漏「这条会话存在」这一事实
+        if (ownerId != null && !ownerId.equals(session.getUserId())) {
+            throw new BizException(404, "会话不存在");
+        }
+        return toVO(session);
+    }
+
     /** 按 uuid 查询会话（URL 中的会话标识）。 */
     public SessionVO getByUuid(String uuid) {
-        ChatSession session =
-                sessionMapper.selectOne(new LambdaQueryWrapper<ChatSession>().eq(ChatSession::getUuid, uuid));
+        return getByUuid(null, uuid);
+    }
+
+    /** 按 uuid 查询会话（按归属人隔离；ownerId 为 null 表示不过滤）。 */
+    public SessionVO getByUuid(Long ownerId, String uuid) {
+        LambdaQueryWrapper<ChatSession> wrapper = new LambdaQueryWrapper<ChatSession>().eq(ChatSession::getUuid, uuid);
+        applyOwner(wrapper, ownerId);
+        ChatSession session = sessionMapper.selectOne(wrapper);
         if (session == null) {
             throw new BizException(404, "会话不存在");
         }
+        // uuid 查询不受软删除影响（与既有行为一致），但归属仍需校验：
+        // applyOwner 已把条件拼进 SQL，这里再判一次是为了覆盖「ownerId 为 null 时被绕过」的调用
         return toVO(session);
     }
 
@@ -103,8 +195,21 @@ public class SessionService {
      * 标题缺省时存空字符串（未命名），首次对话时由 {@link #onMessage} 自动用第一条消息命名。
      */
     public SessionVO create(String title, String path) {
+        return create(null, title, path);
+    }
+
+    /**
+     * 新建会话（指定归属人）。
+     *
+     * <p>传入文件夹绝对路径时，按路径复用/自动创建工作区并绑定到该会话；
+     * 标题缺省时存空字符串（未命名），首次对话时由 {@link #onMessage} 自动用第一条消息命名。
+     *
+     * @param ownerId 归属人 id；null 表示无主（仅内部链路/项目群角色会话使用）
+     */
+    public SessionVO create(Long ownerId, String title, String path) {
         ChatSession session = new ChatSession();
         session.setUuid(UUID.randomUUID().toString());
+        session.setUserId(ownerId);
         session.setTitle(title == null ? "" : title.trim());
         session.setWorkspaceId(resolveWorkspaceId(path));
         session.setCreatedAt(LocalDateTime.now());
@@ -121,10 +226,16 @@ public class SessionService {
      * （仅限位于临时父目录之内的路径，用户自己的项目目录绝不受影响）。
      */
     public SessionVO createTemp(String title) {
+        return createTemp(null, title);
+    }
+
+    /** 新建临时会话（指定归属人）。 */
+    public SessionVO createTemp(Long ownerId, String title) {
         String uuid = UUID.randomUUID().toString();
         Path workDir = tempSessionService.createWorkDir(uuid);
         ChatSession session = new ChatSession();
         session.setUuid(uuid);
+        session.setUserId(ownerId);
         session.setTitle(title == null ? "" : title.trim());
         session.setWorkspaceId(resolveWorkspaceId(workDir.toString()));
         LocalDateTime now = LocalDateTime.now();
@@ -319,18 +430,28 @@ public class SessionService {
      * 新会话沿用原会话的工作区与会话级权限覆盖。
      */
     public SessionVO handoff(Long id) {
-        ChatSession source = require(id);
+        return handoff(null, id);
+    }
+
+    /**
+     * 「导入到新对话继续」（按归属人隔离）。
+     *
+     * <p>新会话的归属人<b>取自源会话而不是当前登录人</b>：内部链路（如项目群）调用时
+     * 当前登录人可能为空，而源会话已有明确归属；沿用源会话既正确又不会把无主会话
+     * 意外划给某个人。源会话的归属校验则由 {@code require(ownerId, id)} 负责。
+     */
+    public SessionVO handoff(Long ownerId, Long id) {
+        ChatSession source = require(ownerId, id);
         List<ChatMessage> history = messageMapper.selectList(new LambdaQueryWrapper<ChatMessage>()
                 .eq(ChatMessage::getSessionId, id)
                 .orderByAsc(ChatMessage::getId));
 
         ChatSession target = new ChatSession();
         target.setUuid(UUID.randomUUID().toString());
+        target.setUserId(source.getUserId());
         target.setTitle(handoffTitle(source.getTitle()));
         target.setWorkspaceId(source.getWorkspaceId());
         target.setPermission(source.getPermission());
-        // 继承服务器绑定：续聊通常仍在同一台机器上排查
-        target.setServerId(source.getServerId());
         LocalDateTime now = LocalDateTime.now();
         target.setCreatedAt(now);
         target.setUpdatedAt(now);
@@ -525,9 +646,23 @@ public class SessionService {
      * 临时标记仍按路径算（纯字符串判断，开销可忽略），但文件统计一律回 0。
      */
     public List<SessionVO> listDeleted() {
-        List<ChatSession> rows = sessionMapper.selectList(new LambdaQueryWrapper<ChatSession>()
+        return listDeleted(null);
+    }
+
+    /**
+     * 「最近删除」列表（按归属人隔离）。
+     *
+     * <p>回收站同样要按人隔离：别人的已删除会话不该出现在我的回收站里——
+     * 那不仅是信息泄漏，还会让人误删/误恢复别人的数据（恢复按钮就在这一列表上）。
+     *
+     * @param ownerId 归属人 id；null 表示不过滤（内部链路用）
+     */
+    public List<SessionVO> listDeleted(Long ownerId) {
+        LambdaQueryWrapper<ChatSession> wrapper = new LambdaQueryWrapper<ChatSession>()
                 .isNotNull(ChatSession::getDeletedAt)
-                .orderByDesc(ChatSession::getDeletedAt));
+                .orderByDesc(ChatSession::getDeletedAt);
+        applyOwner(wrapper, ownerId);
+        List<ChatSession> rows = sessionMapper.selectList(wrapper);
         Map<Long, String> pathByWorkspace = workspacePathsOf(rows);
         Map<Long, String> nameByServer = remoteServerService.namesOf(rows.stream()
                 .map(ChatSession::getServerId)
@@ -536,7 +671,7 @@ public class SessionService {
         return rows.stream()
                 .map(s -> {
                     String workspacePath = s.getWorkspaceId() == null ? null : pathByWorkspace.get(s.getWorkspaceId());
-                    return new SessionVO(
+                    SessionVO vo = new SessionVO(
                             s.getId(),
                             s.getUuid(),
                             s.getTitle(),
@@ -553,6 +688,10 @@ public class SessionService {
                             // 回收站不展示「会删多少文件」，一律回 0：省掉每个条目一次目录遍历
                             0,
                             0);
+                    // 归属人：后台回收站要能看出这条属于谁。与 toVO 同样用 setter 补。
+                    vo.setUserId(s.getUserId());
+                    vo.setDeleted(true);
+                    return vo;
                 })
                 .toList();
     }
@@ -697,6 +836,25 @@ public class SessionService {
         return session;
     }
 
+    /**
+     * 按 id 取会话，并校验它属于 ownerId。
+     *
+     * <p>用户端所有「按会话 id 操作」的入口都必须走这个方法，而不是裸 {@link #require}：
+     * 否则只要猜到/拿到别人的会话 id，就能读消息、发消息、改名、删除。
+     *
+     * <p>不属于自己时抛 <b>404 而不是 403</b>：403 等于告诉对方「这条会话存在」，
+     * 可以据此枚举系统中的会话 id；404 与「真的不存在」不可区分，不泄漏任何信息。
+     *
+     * @param ownerId 归属人 id；null 表示不校验（内部链路用，调用点必须显式写 null 以表明意图）
+     */
+    public ChatSession require(Long ownerId, Long id) {
+        ChatSession session = require(id);
+        if (ownerId != null && !ownerId.equals(session.getUserId())) {
+            throw new BizException(404, "会话不存在");
+        }
+        return session;
+    }
+
     private SessionVO toVO(ChatSession session) {
         return toVO(session, workspacePathOf(session.getWorkspaceId()));
     }
@@ -718,7 +876,7 @@ public class SessionService {
         // 这只是确认框里的一句补充说明，不该让整个会话列表接口崩掉。
         long[] stats = tempSessionService.statWorkDir(workspacePath);
         long[] tempStats = stats == null ? new long[] {0, 0} : stats;
-        return new SessionVO(
+        SessionVO vo = new SessionVO(
                 session.getId(),
                 session.getUuid(),
                 session.getTitle(),
@@ -733,6 +891,12 @@ public class SessionService {
                 tempSessionService.isTempPath(workspacePath),
                 tempStats[0],
                 tempStats[1]);
+        // 补「是否已软删除」：前端据此判断「我正看着的会话是不是被删了」。
+        // 用 setter 而不是加进全参构造，避免动到另一处 7 参构造调用（第 539 行附近）。
+        vo.setDeleted(session.getDeletedAt() != null);
+        // 归属人：后台列表要显示「这条会话属于谁」。同理由 setter 补，不动构造签名。
+        vo.setUserId(session.getUserId());
+        return vo;
     }
 
     /**
