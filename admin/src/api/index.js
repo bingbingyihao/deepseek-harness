@@ -185,9 +185,49 @@ export function formatCompact(value) {
   return String(n)
 }
 
-/** 时间展示：后端返回的已是 "yyyy-MM-dd HH:mm:ss" 字符串，直接截到分钟。 */
+/**
+ * 时间展示：统一成「yyyy-MM-dd HH:mm:ss」。
+ *
+ * <p>为什么不能直接 slice(0,16)：后端的 LocalDateTime 走 Jackson 的 JSR-310 序列化，
+ * 输出的是 ISO 形式 {@code 2026-12-03T15:49:12.3364755}——直接截前 16 位会得到
+ * {@code 2026-12-03T15:49}，既带一个不该露出的 T，也丢了秒。
+ * （application.yml 里的 spring.jackson.date-format 只作用于 java.util.Date，
+ * 对 LocalDateTime 无效，所以不能指望后端改成空格分隔。）
+ *
+ * <p>这里用正则解析而不是 new Date(...)：LocalDateTime 没有时区信息，
+ * 交给 Date 解析会在不同环境下按本地时区换算，可能出现整体偏移几小时；
+ * 而字符串本身已经是要展示的字面时间，原样拼装才是正确的。
+ *
+ * <p>兼容以下几种输入：带/不带小数秒、T 或空格分隔、只有日期、纯数字时间戳。
+ */
 export function formatTime(value) {
   if (!value) return '—'
-  const s = String(value)
-  return s.length >= 16 ? s.slice(0, 16) : s
+  const s = String(value).trim()
+  // trim 之后再判一次空：纯空格字符串能过上面的 !value，trim 后却成了空串
+  if (!s) return '—'
+
+  // ISO 形式：2026-12-03T15:49:12.3364755 / 2026-12-03 15:49:12 / 2026-12-03T15:49
+  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?/)
+  if (m) {
+    const [, y, mo, d, hh, mm, ss] = m
+    // 只有日期（没有时分）时不要硬凑一个 00:00:00，那会让「没有值」看起来像「零点整」
+    if (hh === undefined) return `${y}-${mo}-${d}`
+    return `${y}-${mo}-${d} ${hh}:${mm}:${ss ?? '00'}`
+  }
+
+  // 兜底：数字时间戳（毫秒或秒）
+  const n = Number(s)
+  if (Number.isFinite(n) && n > 0) {
+    const d = new Date(n < 1e11 ? n * 1000 : n)
+    if (!Number.isNaN(d.getTime())) {
+      const p = (x) => String(x).padStart(2, '0')
+      return (
+        `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ` +
+        `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
+      )
+    }
+  }
+
+  // 都不匹配：原样返回，总比显示 — 更有助于排查
+  return s
 }
