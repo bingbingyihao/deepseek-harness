@@ -20,6 +20,9 @@ import SettingsDialog from './components/SettingsDialog.vue'
 import DeletedSessionsDialog from './components/DeletedSessionsDialog.vue'
 import WorkspaceExportDialog from './components/WorkspaceExportDialog.vue'
 import SessionStatsDialog from './components/SessionStatsDialog.vue'
+import LoginPage from './components/LoginPage.vue'
+import ProfilePage from './components/ProfilePage.vue'
+import { isLoggedIn, fetchMe, clearAuth, logout } from './utils/auth.js'
 import AppIcon from './components/AppIcon.vue'
 import ConversationRail from './components/ConversationRail.vue'
 import ChatSearchBar from './components/ChatSearchBar.vue'
@@ -61,6 +64,33 @@ const TeamChat = defineAsyncComponent(() => import('./components/TeamChat.vue'))
 // 以下状态纯 UI，不参与会话/生成流程；桌面端（isMobile=false）不渲染相关节点，行为与改动前一致。
 const isMobile = useIsMobile() // 抽屉式布局开关，断点与 theme.css 的媒体查询保持一致
 const navOpen = ref(false) // 左侧会话抽屉是否展开
+
+// ---------- 登录态 ----------
+// needLogin=true 时整页只渲染登录卡片，不初始化任何业务请求。
+// 初值取「本地没有令牌」。
+const needLogin = ref(!isLoggedIn())
+
+/**
+ * 是否正在向后端校验令牌（只在「本地有令牌」时为 true）。
+ *
+ * <p><b>为什么需要这个中间态</b>：此前初值只看「本地有没有令牌」，于是本地留着一个
+ * 失效令牌（后端重启后必然如此，见 TokenService#resolveKey）时，needLogin 立刻为 false，
+ * 业务界面在 /auth/me 返回之前就被挂载了。ChatHeader 的 onMounted 会立刻请求配置接口，
+ * 拿到 401 抛成「未处理的 Promise 拒绝」，被全局兜底转成一条红条
+ * 「异步操作出错了：未登录或登录已过期」——正是用户看到的那条。
+ *
+ * <p>加了这一态之后，校验期间只渲染一个占位，业务组件根本不挂载，
+ * 也就不会有一串注定 401 的请求。校验失败则静默落到登录页，一句提示都不弹。
+ *
+ * <p>编辑器页是独立新标签页、自带页面，不参与对话页的登录闸门
+ * （见 onMounted 的分支），因此它不该停在占位屏上——挂载后立刻置 false。
+ */
+const authChecking = ref(isLoggedIn())
+// 当前登录用户：只用于展示（侧栏、个人中心），不参与业务逻辑
+const currentUser = ref(null)
+const isAdmin = ref(false) // 是否管理员：用于显示「管理后台」入口
+// 个人中心是否打开：与项目群同一模式，只替换右侧内容区（侧栏与会话状态保留）
+const profileOpen = ref(false)
 // 底部抽屉当前内容：'' 未打开 / 'actions' 顶栏「更多」/ 'status' 模型·预设·权限·推理 / 'composer' 输入区工具。
 // 由 App 统一持有并下发给顶栏与输入区，保证任何时刻最多只开一个抽屉。
 const sheet = ref('')
@@ -737,6 +767,21 @@ const folderChangeable = computed(() => {
 const isEditorRoute = computed(() => window.location.pathname.startsWith('/editor'))
 const editorRoot = computed(() => new URLSearchParams(window.location.search).get('root') || '')
 
+/**
+ * 个人中心路由：/profile。
+ *
+ * <p><b>为什么改用真实路径而不是页面内状态</b>：之前用 profileOpen 这个 ref，
+ * 一旦刷新就回到会话页——用户正看着用量统计，一按 F5 就被弹走，很违反直觉。
+ * 放进地址栏后刷新、收藏、把链接发给同事都会落到同一页。
+ *
+ * <p>不用 hash（如 /#/profile）：用户端本来就靠 pathname 做会话/群的路由
+ * （见 uuidFromUrl / teamUuidFromUrl），再混一套 hash 会让「后退」行为
+ * 出现两种规则；统一走 pathname 只需要在 onPopState 里多一个分支。
+ */
+const isProfileRoute = computed(() => window.location.pathname === '/profile')
+
+/** 右侧内容区的分栏：概览 / 用量。两者都是 /profile 下的子视图，不影响深链。 */
+const profileTab = ref('overview')
 /** 右上角「文件编辑器」入口：优先携带当前会话工作区目录，未绑定则打开后自选文件夹。 */
 function openEditor() {
   const root = folderPath.value
@@ -1377,7 +1422,7 @@ async function startResume(sid, loadedFromDb = false) {
       }
       streamCursors.delete(sid)
     },
-error: (d) => {
+    error: (d) => {
       settled = true
       if (ph) {
         ph.streaming = false
@@ -1476,15 +1521,70 @@ async function refreshSessions() {
     const { items } = await api.getSessions()
     sessions.value = items
     // 当前打开的会话若在主列表里，用最新数据覆盖（重命名/改权限后顶栏才不会显示旧值）。
-    // 角色会话不在列表里，保持 openedSession 原样即可——它的数据来自后端单条查询。
     const opened = openedSession.value
     if (opened) {
       const fresh = items.find((s) => s.id === opened.id)
-      if (fresh) openedSession.value = fresh
+      if (fresh) {
+        openedSession.value = fresh
+      } else {
+        // 主列表里找不到。但这不能直接判定为「被删除」：
+        // 项目群的角色沙箱会话本来就被后端排除在主列表之外（SessionService.excludeTeamSessions），
+        // 而 SessionVO 里也没有可用于区分的字段。
+        // 因此改为「直接问后端这个会话还在不在」——权威、且对沙箱会话同样成立。
+        await verifyOpenedSessionStillExists(opened)
+      }
     }
   } catch (e) {
     console.warn('getSessions failed:', e)
   }
+}
+
+/**
+ * 核实当前打开的会话是否仍然存在。
+ * 核实当前打开的会话是否仍然存在。
+ *
+ * <p>为什么不靠主列表判断：群角色沙箱会话不在列表里，会被误判成已删除。
+ * 直接查单条（GET /sessions/{id}）才能区分「被删了」与「本来就不在列表里」。
+ *
+ * <p>注意后端 {@code SessionService.get} 不检查 deleted_at（它在「最近删除」里仍要可见），
+ * 所以「查得到」不等于「还活着」：还要看返回的 deletedAt。
+ * 但 SessionVO 目前没有把 deletedAt 下发，因此这里用「列表里没有 + 单条查得到」
+ * 作为「多半是沙箱会话」的判据，只有 404 才确定是彻底删除。
+ */
+async function verifyOpenedSessionStillExists(opened) {
+  try {
+    // 注意：后端把「软删除」等同于「不存在」——SessionService.require 对
+    // deleted_at 非空的记录直接抛 404。所以管理员删掉的会话在这里会得到 404，
+    // 不需要再判断什么 deleted 标记（VO 上那个字段留给列表场景，此处用不到）。
+    const fresh = await api.getSession(opened.id)
+    // 仍在（多半是群沙箱会话，它本来就不在主列表里）：只更新数据，不退出
+    openedSession.value = fresh
+  } catch (e) {
+    if (e.status === 404) {
+      handleCurrentSessionRemoved(opened)
+      return
+    }
+    // 其它错误（网络抖动等）不做处理：不能因为一次请求失败就把用户踢出会话
+    console.warn('核实会话是否存在失败:', e)
+  }
+}
+/**
+ * 当前打开的会话已被删除：退出该会话、刷新列表、提示用户。
+ *
+ * <p>为什么要「退出该会话」而不是留在原地：会话已经不存在，
+ * 后续任何操作（发消息、导出、看上下文占用）都会 404。
+ * 留在原地只会让用户反复撞到"未知错误"。
+ *
+ * <p>复用 {@link resetToEmpty} 而不是自己拼清理：它已经处理了
+ * 停止续播/后台轮询/本地流、清空消息、复位查找状态、作废在途加载等一整套收尾，
+ * 手写一遍必然漏项（这正是「删除后界面还能继续用」的成因之一）。
+ */
+function handleCurrentSessionRemoved(removed) {
+  const title = removed.title ? `「${removed.title}」` : '当前会话'
+  resetToEmpty()
+  showMessage(`${title}已被删除，已为你退出该会话`, 'info')
+  // 主动再拉一次列表，让侧栏立刻反映删除（轮询可能有几秒延迟）
+  refreshSessions()
 }
 
 // ---------- 会话运行状态兜底轮询 ----------
@@ -1665,12 +1765,6 @@ function startTeamPoll() {
   }, TEAM_POLL_MS)
 }
 
-/**
- * 有群开始推进就启动轮询，全部停下就停止。
- *
- * <p>刻意<b>不</b>在「正在看群」时跳过：用户盯着 A 群时，B 群的进度同样需要被刷新，
- * 而这正是当前实现最缺的一块（以前只更新正在展示的那个群）。
- */
 watch(anyTeamRunning, (running) => {
   if (running) startTeamPoll()
   else stopTeamPoll()
@@ -1686,6 +1780,9 @@ function onVisibilityChange() {
   if (document.hidden) return
   if (anyTeamRunning()) refreshTeams()
   if (anySessionRunning()) refreshSessions()
+  // 切回前台立刻补一次登录态与「当前会话还在不在」的校验：
+  // 后台标签页期间心跳是跳过的，不补这一下最多要等 30 秒才发现被踢/被删。
+  checkSession()
 }
 
 // ---------- 全局群事件流：侧栏进度不再依赖「用户正看着哪个群」 ----------
@@ -1912,6 +2009,12 @@ async function onDeleteTeam(team) {
 async function init() {
   await Promise.all([refreshSessions(), refreshWorkspaces(), refreshTeams()])
 
+  // 深链 /profile：刷新后仍停在该页（这是本次改动的主要目的）
+  if (isProfileRoute.value) {
+    profileOpen.value = true
+    return
+  }
+
   // 深链 /team/{uuid}：刷新页面或从别处直接打开时，仍回到同一个群
   const teamUuid = teamUuidFromUrl()
   if (teamUuid) {
@@ -1966,6 +2069,71 @@ function closeNav() {
   navOpen.value = false
 }
 
+/**
+ * 打开管理后台。
+ *
+ * <p><b>为什么要分两种情况</b>：这个入口在两种运行环境下意义完全不同。
+ * <ul>
+ *   <li>桌面版（Electron）：没有地址栏，用户没法自己输入 /admin/。
+ *       而且管理端是 Electron 里的一个<b>独立窗口</b>（见 desktop/main.js），
+ *       用 location.href 跳转会把当前对话主窗口顶掉——正是要避免的事。
+ *       因此改为在新窗口打开，Electron 的 window.open 同源放行后会开子窗口。
+ *   <li>浏览器（Vite 开发 / Nginx 部署）：管理端和用户端是同一站点的不同路径，
+ *       新标签页打开最自然，也不影响当前对话。
+ * </ul>
+ *
+ * <p>两种情况下 URL 都由当前页面推导（origin + /admin/），不写死端口，
+ * 因此桌面端 WEB_PORT 回退到 48038 之类时依然正确。
+ */
+function onOpenAdmin() {
+  closeNav()
+  const adminUrl = new URL('/admin/', window.location.origin).href
+  // noopener：新页面拿不到本页的 window 引用，避免它反向操作当前页面
+  window.open(adminUrl, '_blank', 'noopener')
+}
+
+/**
+ * 打开个人中心。
+ *
+ * <p>写进地址栏（/profile）而不是只切页面内状态：之前用 ref 控制，
+ * 一刷新就掉回会话页——用户正看着用量统计按 F5 就被弹走，很违反直觉。
+ * 写进 URL 后刷新/收藏/分享都落到同一页。
+ *
+ * <p>打开时不停止任何后台轮询：正在生成的会话在个人中心期间仍需继续接收事件，
+ * 返回后才能看到完整结果。个人中心只是换了主区域视图，不是「离开会话」。
+ */
+function openProfile() {
+  closeNav()
+  profileTab.value = 'overview'
+  pushPath('/profile')
+  profileOpen.value = true
+}
+
+/** 从个人中心返回：回到进入前的会话（有 uuid 就回该会话，否则回首页）。 */
+function closeProfile() {
+  profileOpen.value = false
+  const uuid = openedSession.value?.uuid
+  pushPath(uuid ? `/session/${uuid}` : '/')
+}
+
+/**
+ * 退出登录。
+ *
+ * <p>{@code logout()} 内部已经做了「后端不可达也要清本地令牌」，
+ * 因此这里不需要额外兜底：无论后端是否成功，本地登录态都会被清掉。
+ */
+async function onLogout() {
+  closeNav()
+  profileOpen.value = false
+  try {
+    await logout()
+  } finally {
+    // 与「会话失效」走同一套收尾：停掉所有后台轮询、清用户、回登录页。
+    // 复用同一函数可以保证两条路径不会出现行为差异
+    // （例如漏停某个定时器，导致登录页背后还在打接口）。
+    handleSessionExpired('')
+  }
+}
 async function onSelectSession(id) {
   closeNav() // 移动端：选中会话后立即让位给内容区，省掉一次手动关闭
   // 同一个会话通常无需重复打开，但「当前正停在项目群」时必须放行：
@@ -2785,6 +2953,13 @@ function onPopState() {
   }
   // 从群视图后退到会话/首页：先退出群视图，再按地址栏恢复会话
   if (activeTeamUuid.value) activeTeamUuid.value = ''
+  // 后退进入 /profile：直接显示个人中心（不重新拉列表，用量由组件自己加载）
+  if (isProfileRoute.value) {
+    profileOpen.value = true
+    return
+  }
+  // 从 /profile 后退到会话/首页：先退出个人中心
+  if (profileOpen.value) profileOpen.value = false
   const uuid = uuidFromUrl()
   if (!uuid) {
     resetToEmpty()
@@ -2799,15 +2974,159 @@ onMounted(async () => {
   window.addEventListener('keydown', onGlobalKeydown)
   document.addEventListener('visibilitychange', onVisibilityChange)
   if (isEditorRoute.value) {
-    // 编辑器新标签页：跳过对话初始化
+    // 编辑器新标签页：跳过对话初始化（也不该停在登录态占位屏上）
+    authChecking.value = false
     return
   }
+  // 登录校验必须在 init() 之前：init() 会打一串业务接口，
+  // 未登录时它们会全部 401，界面上就是一片报错而不是登录框。
+  // 校验期间 authChecking 为 true，模板只渲染占位，业务组件（ChatHeader 等）
+  // 不会挂载——否则它们会在 /auth/me 返回前抢跑，把 401 抛成未处理的拒绝。
+  const ok = await ensureLoggedIn()
+  authChecking.value = false
+  if (!ok) {
+    return
+  }
+  await startApp()
+})
+
+/**
+ * 确认登录态：本地有令牌还要回后端验证一次。
+ *
+ * <p>为什么不信本地「有令牌就算登录」：令牌可能已过期、账号可能已被停用或删除。
+ * 只靠本地判断会让用户先看到完整界面、再被一堆 401 顶回来，体验很差。
+ */
+async function ensureLoggedIn() {
+  if (!isLoggedIn()) {
+    needLogin.value = true
+    return false
+  }
+  try {
+    const data = await fetchMe()
+    authFailCount = 0
+    currentUser.value = data.user
+    isAdmin.value = !!data.isAdmin
+    needLogin.value = false
+    return true
+  } catch (e) {
+    // 401/403 都按「需要重新登录」处理；网络错误也退回登录页（避免卡在空白界面）。
+    // 这里静默跳转：刚打开页面就弹一句「登录已过期」是最干扰体验的提示，
+    // 而后端重启导致的令牌失效（未配固定 auth-token 时必然如此）对它毫无信息量。
+    clearAuth()
+    needLogin.value = true
+    return false
+  }
+}
+
+/** 登录成功后启动业务界面。 */
+async function onLoginSuccess(data) {
+  currentUser.value = data.user
+  isAdmin.value = !!data.isAdmin
+  needLogin.value = false
+  await startApp()
+}
+
+/** 启动对话界面（原本 onMounted 里的一段，抽出以便登录后复用）。 */
+async function startApp() {
   init()
   bindListEvents()
   startFindObserver() // 展开/折叠思考与工具结果后重新打标记
   // 全局群事件流：让侧栏的群进度不依赖「用户正打开哪个群」
   connectAllTeamEvents()
-})
+  startAuthHeartbeat()
+}
+
+// ---------- 登录态心跳 ----------
+//
+// 令牌是无状态的：管理员重置了这个用户的口令（或停用了账号）之后，
+// 服务端无法「通知」已经打开的页面。如果只在「用户下次操作时」才发现 401，
+// 那么一个开着页面看历史记录的人会一直以为自己还在登录态。
+//
+// 这里定时问一次 /auth/me（按主键查一行，代价极低），失配就退回登录页。
+// 与 admin 端保持同一间隔，两端行为一致、便于解释。
+const AUTH_HEARTBEAT_MS = 1000
+let authHeartbeatTimer = null
+
+function startAuthHeartbeat() {
+  stopAuthHeartbeat()
+  authHeartbeatTimer = setInterval(() => {
+    if (document.hidden) return // 后台标签页跳过，回前台时由 visibilitychange 补
+    checkSession()
+  }, AUTH_HEARTBEAT_MS)
+}
+
+function stopAuthHeartbeat() {
+  if (authHeartbeatTimer) {
+    clearInterval(authHeartbeatTimer)
+    authHeartbeatTimer = null
+  }
+}
+
+/** 主动校验一次登录态。网络抖动不踢人——只有明确的「登录失效」才回登录页。 */
+async function checkSession() {
+  if (needLogin.value || !isLoggedIn()) return
+  try {
+    const data = await fetchMe()
+    authFailCount = 0
+    currentUser.value = data.user
+    isAdmin.value = !!data.isAdmin
+    // 借这次心跳顺带核实「当前正看着的会话还在不在」：
+    // 管理员可能在后台把它删了，而本端既没有 SSE 也没有轮询能感知到。
+    // 放在心跳里是因为它本来就每 30 秒跑一次，不额外增加定时器。
+    if (openedSession.value) await verifyOpenedSessionStillExists(openedSession.value)
+  } catch (e) {
+    // 401/403 说明令牌真的失效了（改密、停用、删除），必须退出；
+    // 其它错误（网络中断、后端重启中）留到下一轮再试。
+    //
+    // 连错两次才踢人：后端重启的那几秒里心跳会连续报错，单次失败就退出
+    // 会让用户看到一次莫名其妙的「被踢」；而真正的失效是确定性的，
+    // 下一轮心跳（30 秒内）依然 401，不会被漏掉。
+    if (e.status === 401 || e.status === 403) {
+      authFailCount++
+      if (authFailCount >= AUTH_FAIL_THRESHOLD) {
+        // 不传 reason：回登录页本身已经足够明确，不必再弹「已失效」
+        handleSessionExpired('')
+      }
+    }
+  }
+}
+
+/** 心跳连续失败多少次才踢人（见 checkSession 的说明）。 */
+const AUTH_FAIL_THRESHOLD = 2
+/** 连续登录失效计数（成功一次即清零）。 */
+let authFailCount = 0
+
+/**
+ * 会话失效处理：清登录态、停掉所有后台轮询、回登录页。
+ *
+ * <p>必须停轮询：否则登录页背后还在定时打接口，每个请求都 401，
+ * 控制台会被刷满，服务端也多一堆无效请求。
+ *
+ * <p><b>为什么默认不弹提示</b>（{@code reason} 传空）：
+ * 回登录页本身就是最明确的信号——用户看到登录框就知道要重新登录了。
+ * 此前「登录已过期」每次都弹，出现在两种场景里，都是纯噪音：
+ * <ul>
+ *   <li>后端重启。未配置固定 {@code harness.auth-token} 时签名密钥是随机的
+ *       （见 TokenService#resolveKey），重启即所有令牌失效——这是开发与
+ *       桌面版的常态，不是用户做错了什么；</li>
+ *   <li>令牌自然到期，用户本来就得重新登录。</li>
+ * </ul>
+ * 真正需要多说一句的只有「被动下线」（口令被管理员改了），
+ * 那种情况由调用方显式传 reason。
+ */
+function handleSessionExpired(reason) {
+  authFailCount = 0
+  stopAuthHeartbeat()
+  stopBgPoll()
+  stopSessionPoll()
+  stopTeamPoll()
+  stopResume()
+  clearAuth()
+  currentUser.value = null
+  isAdmin.value = false
+  needLogin.value = true
+  if (reason) showMessage(reason, 'error')
+}
 
 onBeforeUnmount(() => {
   window.removeEventListener('popstate', onPopState)
@@ -2848,8 +3167,49 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
+  <!--
+    登录态校验中：只渲染一个最小占位，不挂载任何业务组件。
+
+    必要性：本地可能留着已失效的令牌（后端重启后必然如此）。若此时直接挂载
+    业务界面，ChatHeader 等组件的 onMounted 会抢在 /auth/me 之前请求接口，
+    401 抛成未处理的 Promise 拒绝，被全局兜底转成红条
+    「异步操作出错了：未登录或登录已过期」——看起来像应用出错，实际只是要登录。
+
+    占位样式沿用登录页的底色，切换时不闪白。
+  -->
+  <div v-if="authChecking" class="auth-checking">
+    <span class="auth-checking-text">正在恢复登录状态…</span>
+  </div>
+  <!-- 未登录：整页只显示登录卡片，不渲染任何业务界面 -->
+  <LoginPage v-else-if="needLogin" @success="onLoginSuccess" />
   <!-- 文件编辑器页：独立新标签页路由 /editor，左右风格沿用全局深浅主题 -->
-  <FileEditor v-if="isEditorRoute" :initial-root="editorRoot" />
+  <FileEditor v-else-if="isEditorRoute" :initial-root="editorRoot" />
+  <!--
+    个人中心：/profile 路由，左侧菜单 + 右侧内容区。
+
+    结构上仍是「侧栏 + 主区域」，与对话页保持一致：
+    - 左侧菜单承担「返回会话」「概览/用量切换」「管理后台」「退出登录」；
+    - 右侧内容区由 ProfilePage 渲染，滚动与布局规则和对话主区相同。
+
+    与对话页的差异只有侧栏内容：这里列的是账号相关入口，不是会话列表——
+    把会话列表放在个人中心旁边会让人误以为「用量和这些会话有关」。
+  -->
+  <div v-else-if="profileOpen" class="app">
+    <!--
+      不传 online：连接状态由 ProfilePage 自己探测。
+      该状态原本只是 Sidebar 的局部 ref，App 上并没有这个名字——
+      之前写成 :online="online" 会让 Vue 在渲染时告警「online is not defined」。
+    -->
+    <ProfilePage
+      :user="currentUser"
+      :is-admin="isAdmin"
+      :active-tab="profileTab"
+      @select-tab="profileTab = $event"
+      @close="closeProfile"
+      @logout="onLogout"
+      @open-admin="onOpenAdmin"
+    />
+  </div>
   <div v-else class="app" :class="{ 'nav-open': navOpen }">
     <!-- 移动端：侧栏抽屉遮罩（桌面端侧栏常驻，不渲染遮罩） -->
     <Sidebar
@@ -2862,7 +3222,12 @@ onBeforeUnmount(() => {
       :active-team-uuid="activeTeamUuid"
       :in-team-view="inTeamView"
       :is-mobile="isMobile"
+      :is-admin="isAdmin"
+      :user="currentUser"
       @select="onSelectSession"
+      @open-admin="onOpenAdmin"
+      @open-profile="openProfile"
+      @logout="onLogout"
       @new-session="onNewSession"
       @new-temp-session="onNewTempSession"
       @new-team="onNewTeam"
@@ -3039,6 +3404,26 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+/* 登录态校验中的占位：只用底色 + 一句说明，避免白屏闪烁 */
+.auth-checking {
+  height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--dsw-bg-base);
+}
+
+@supports (height: 100dvh) {
+  .auth-checking {
+    height: 100dvh;
+  }
+}
+
+.auth-checking-text {
+  font-size: 13px;
+  color: var(--dsw-text-3);
+}
+
 .app {
   display: flex;
   height: 100vh;

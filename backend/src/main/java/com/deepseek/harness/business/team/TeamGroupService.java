@@ -151,17 +151,18 @@ public class TeamGroupService {
         return expected;
     }
 
-    /**
-     * 新建群：建共享工作目录 + 建组长。
-     *
-     * <p>只建组长是刻意的：帮手要等组长看清任务之后才知道该点谁，
-     * 建群时预先塞一堆角色，用户开群第一眼看到的就是一群不相干的人。
-     *
-     * @param title 群标题（可空，首条消息自动命名）
-     * @param goal 目标（可空）
-     */
     @Transactional
     public TeamGroup create(String title, String goal) {
+        return create(null, title, goal);
+    }
+
+    /**
+     * 新建群（指定归属人）。
+     *
+     * @param ownerId 归属人 id；会写进角色会话的 user_id（角色会话本身不进用户端列表）
+     */
+    @Transactional
+    public TeamGroup create(Long ownerId, String title, String goal) {
         String uuid = UUID.randomUUID().toString();
         Path root = teamWorkspaceService.createGroupDir(uuid);
         LocalDateTime now = LocalDateTime.now();
@@ -178,6 +179,7 @@ public class TeamGroupService {
             TeamRoles.Role manager = TeamRoles.MANAGER_ROLE;
             createMember(
                     group,
+                    ownerId,
                     TeamMember.KIND_MANAGER,
                     manager.roleKey(),
                     manager.displayName(),
@@ -194,10 +196,10 @@ public class TeamGroupService {
         log.info("已创建群 {}（{}），组长已就位", group.getId(), root);
         return group;
     }
-
     /** 为一个群创建成员：隐藏会话 + 工作区（指向群目录）+ 成员记录。 */
     private TeamMember createMember(
             TeamGroup group,
+            Long ownerId,
             String kind,
             String roleKey,
             String displayName,
@@ -210,6 +212,10 @@ public class TeamGroupService {
 
         ChatSession session = new ChatSession();
         session.setUuid(UUID.randomUUID().toString());
+        // 角色会话记录归属人：它们不出现在用户端列表里（被 excludeTeamSessions 排除），
+        // 但归属必须与建群者一致，否则这些会话会成为「无主数据」，
+        // 将来按归属人做清理/统计时无法归属到任何人。
+        session.setUserId(ownerId);
         session.setTitle(shortTitle(group, displayName));
         session.setWorkspaceId(workspace.getId());
         // 成员一律「全部允许」：群里所有人都在同一个工作目录里干活，
@@ -235,6 +241,30 @@ public class TeamGroupService {
         member.setCreatedAt(LocalDateTime.now());
         memberMapper.insert(member);
         return member;
+    }
+
+    /**
+     * 取群已有成员的会话归属人（用于后续新增成员时保持一致）。
+     *
+     * <p>为什么不把 ownerId 存到 team_group：本次改动的范围只是「会话」的归属，
+     * 给群表加列属于另一件事；而角色会话本身就带着这个信息，读一次即可。
+     * 读不到（历史群/数据异常）时返回 null——与升级前行为一致，不会让新增成员失败。
+     */
+    private Long ownerOfGroup(TeamGroup group) {
+        try {
+            for (TeamMember m : members(group.getId())) {
+                if (m.getSessionId() == null) {
+                    continue;
+                }
+                ChatSession s = sessionMapper.selectById(m.getSessionId());
+                if (s != null && s.getUserId() != null) {
+                    return s.getUserId();
+                }
+            }
+        } catch (Exception e) {
+            log.debug("读取群 {} 的角色会话归属人失败: {}", group.getId(), e.getMessage());
+        }
+        return null;
     }
 
     /**
@@ -273,8 +303,8 @@ public class TeamGroupService {
                         .max()
                         .orElse(0)
                 + 1;
-        TeamMember member =
-                createMember(group, TeamMember.KIND_WORKER, roleKey, displayName, emoji, duty, prompt, order);
+        TeamMember member = createMember(
+                group, ownerOfGroup(group), TeamMember.KIND_WORKER, roleKey, displayName, emoji, duty, prompt, order);
         log.info("群 {} 新增成员 {}（{}）: {}", group.getId(), roleKey, displayName, duty);
         return member;
     }

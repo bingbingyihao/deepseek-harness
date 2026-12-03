@@ -43,14 +43,14 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
       </div>
     </Transition>
 
-    <!-- 轻提示：错误类常驻并带关闭按钮（一闪而过的错误等于没说） -->
+    <!-- 轻提示：错误类留得更久（5s），也可手动提前关掉 -->
     <div class="toast-wrap">
       <TransitionGroup name="toast">
         <div v-for="t in messageState" :key="t.id" class="toast" :class="t.type">
           <span class="toast-text">{{ t.text }}</span>
           <span v-if="t.count > 1" class="toast-count">×{{ t.count }}</span>
           <button
-            v-if="t.type === 'error'"
+            v-if="t.type === 'error' || t.type === 'info'"
             type="button"
             class="toast-close"
             title="关闭"

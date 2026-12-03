@@ -20,9 +20,15 @@ CREATE TABLE IF NOT EXISTS workspace (
 -- title 为空字符串表示未命名：首次对话时由后端自动用用户的第一条消息命名
 -- uuid 由后端代码生成并写入（SessionService.create 中 UUID.randomUUID()），不使用数据库默认值
 -- permission 为会话级权限覆盖（空=跟随全局 app_config.permission；合法值：自动（Ask）/只读/全部允许/禁止）
+--
+-- user_id 为会话归属人（sys_user.id）：用户端只能看到自己的会话，管理员在后台也只能看到自己的。
+-- 允许 NULL 是刻意的——升级前已存在的会话没有归属人，把它们一律划给某个人等于篡改历史；
+-- 这类「无主会话」对任何普通用户都不可见（条件 user_id = ? 匹配不到 NULL），
+-- 管理员可在后台按键值显式查看并认领（见 AdminSessionController#assignOwner）。
 CREATE TABLE IF NOT EXISTS chat_session (
     id           BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
     uuid         VARCHAR(36)  NOT NULL COMMENT '会话唯一标识（URL 中使用，由后端生成）',
+    user_id      BIGINT       NULL COMMENT '归属人 id（sys_user.id；NULL=升级前的历史无主会话，不对普通用户可见）',
     workspace_id BIGINT       NULL COMMENT '所属工作区 id（workspace.id）',
     title        VARCHAR(100) NOT NULL DEFAULT '' COMMENT '会话标题（空字符串表示未命名）',
     permission   VARCHAR(32)  NULL COMMENT '会话级权限覆盖（空=跟随全局配置）',
@@ -35,7 +41,10 @@ CREATE TABLE IF NOT EXISTS chat_session (
     KEY idx_workspace_id (workspace_id),
     -- 列表默认只看未删除的会话（deleted_at IS NULL）并按活跃时间倒序，
     -- 这条联合索引让「过滤 + 排序」一次走完，不必再对全表排序。
-    KEY idx_deleted_updated (deleted_at, updated_at)
+    KEY idx_deleted_updated (deleted_at, updated_at),
+    -- 归属人维度的主查询：WHERE user_id = ? AND deleted_at IS NULL ORDER BY updated_at DESC。
+    -- user_id 必须在最左：否则归属过滤无法走索引，只能全表扫完再逐行过滤。
+    KEY idx_user_deleted_updated (user_id, deleted_at, updated_at)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='会话表';
 
 -- 消息表：reasoning / tools / stats / deliverables 以 JSON 字符串存储
@@ -384,8 +393,106 @@ CREATE TABLE IF NOT EXISTS team_artifact (
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='交付产物表';
 
 -- =============================================================
+-- 用户登录与后台管理
+-- =============================================================
+
+-- 系统用户表
+--
+-- 为什么口令列叫 password_hash 而不是 password：这一列只存 BCrypt 摘要（含盐），
+-- 永远不回传、不进日志、不参与任何查询条件。改名是为了让「这里不该出现明文」
+-- 在 schema 层面就一眼可见。
+--
+-- username 用 utf8mb4_unicode_ci 的 UNIQUE：该排序规则大小写不敏感，
+-- 因此 'Admin' 与 'admin' 视为同一个账号，避免出现两个看起来一样的登录名。
+CREATE TABLE IF NOT EXISTS sys_user (
+    id            BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
+    username      VARCHAR(64)  NOT NULL COMMENT '登录名（唯一，大小写不敏感）',
+    password_hash VARCHAR(100) NOT NULL COMMENT '口令 BCrypt 摘要（永不回传明文）',
+    display_name  VARCHAR(64)  NULL COMMENT '显示名（空则展示 username）',
+    role          VARCHAR(16)  NOT NULL DEFAULT 'user' COMMENT '角色：admin 管理员 / user 普通用户',
+    status        TINYINT      NOT NULL DEFAULT 1 COMMENT '状态：1 启用 / 0 停用（停用后登录直接拒绝）',
+    remark        VARCHAR(255) NULL COMMENT '备注（管理员填写，如用途说明）',
+    last_login_at DATETIME     NULL COMMENT '最近一次登录成功时间',
+    token_version INT          NOT NULL DEFAULT 0 COMMENT '令牌版本：改密/重置口令时 +1，使已签发的旧令牌立即失效',
+    created_at    DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    updated_at    DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_username (username),
+    KEY idx_role_status (role, status)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='系统用户表';
+
+-- Token 消耗明细表（后台「token 消耗记录」的数据源）
+--
+-- 为什么单独成表，而不是去 chat_message.stats 里解析 JSON：
+--   stats 存的是**给人看的展示串**（"12.3k"、"1.8s"、"0%"），token 数已经被格式化过，
+--   拿来做汇总等于把展示层当数据层用；而且它是 MEDIUMTEXT，无法建索引、无法按时间聚合。
+--   这里存**原始整数**，可按会话/用户/模型/日期任意维度聚合。
+--
+-- 为什么一次模型调用一行（而非一条消息一行）：
+--   一条 assistant 消息背后可能是几十轮工具调用，每轮都独立计费；
+--   按轮存才能算清「这条消息花了多少」，也才能在后台看到调用次数。
+CREATE TABLE IF NOT EXISTS token_usage (
+    id                BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
+    session_id        BIGINT       NULL COMMENT '所属会话 id（chat_session.id）',
+    session_uuid      VARCHAR(36)  NULL COMMENT '会话 uuid 快照（会话被彻底删除后仍可追溯）',
+    message_id        BIGINT       NULL COMMENT '产出该用量的 assistant 消息 id（chat_message.id）',
+    user_id           BIGINT       NULL COMMENT '发起人 id（sys_user.id；未登录的历史数据为 NULL）',
+    username          VARCHAR(64)  NULL COMMENT '发起人登录名快照（用户改名/删除后仍可追溯）',
+    model             VARCHAR(200) NULL COMMENT '实际调用的模型名',
+    provider_name     VARCHAR(100) NULL COMMENT '模型提供商展示名（便于区分同模型不同渠道）',
+    prompt_tokens     INT          NOT NULL DEFAULT 0 COMMENT '输入 token 数',
+    completion_tokens INT          NOT NULL DEFAULT 0 COMMENT '输出 token 数',
+    cache_hit_tokens  INT          NOT NULL DEFAULT 0 COMMENT '缓存命中的输入 token 数',
+    total_tokens      INT          NOT NULL DEFAULT 0 COMMENT '总 token 数（输入+输出）',
+    duration_ms       BIGINT       NOT NULL DEFAULT 0 COMMENT '该轮模型调用耗时（毫秒）',
+    created_at        DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '记录时间',
+    PRIMARY KEY (id),
+    -- 后台列表默认按时间倒序 + 可按会话过滤，这条联合索引让两者一次走完
+    KEY idx_created (created_at),
+    KEY idx_session (session_id, id),
+    KEY idx_user_created (user_id, created_at)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='Token 消耗明细表';
+
+-- 初始管理员账号不在这里插：BCrypt 摘要必须由代码用真实编码器生成，
+-- 手写在 SQL 里的哈希无法保证与默认口令匹配（写错就是一个登不进去的账号）。
+-- 见 SysUserSeeder：启动时若无管理员则自动创建 admin / admin123，并打印一次提示。
+
+-- =============================================================
 -- 迁移语句（仅历史库需要执行；新建库由上面的 CREATE TABLE 直接建好）
 -- =============================================================
+-- 历史库补表：用户登录与后台管理（token 消耗记录）
+-- 幂等：CREATE TABLE IF NOT EXISTS，重复执行无副作用。
+-- 历史库不执行时：登录与后台管理不可用，其余功能不受影响。
+-- 建表语句见上方 sys_user / token_usage 两段，直接复制执行即可。
+--
+-- 历史库补列：令牌版本（改密后让已签发令牌立即失效）
+-- 幂等：列已存在时 MySQL 会报 Duplicate column name，可安全忽略后重复执行其余语句。
+-- 不执行时：登录可用，但「改密后旧令牌仍可用」——建议执行。
+-- ALTER TABLE sys_user
+--     ADD COLUMN token_version INT NOT NULL DEFAULT 0
+--         COMMENT '令牌版本：改密/重置口令时 +1，使已签发的旧令牌立即失效';
+
+-- 历史库补列：会话归属人
+-- 版本背景：早期「用户端不区分使用人」，chat_session 只有一张全局清单。
+-- 现在用户端按归属人隔离（每人只看自己的会话），历史库必须补这一列。
+--
+-- 幂等：列已存在时 MySQL 会报 Duplicate column name / Duplicate key name，
+-- 可安全忽略该错误后重复执行其余语句。
+-- 不执行时：属主过滤的 SQL 会报 Unknown column 'user_id'，会话列表直接 500 —— 必须执行。
+--
+-- 执行后，升级前的老会话 user_id 为 NULL，对任何普通用户都不可见（这是刻意的，
+-- 见建表处注释）。若希望把它们归给某个账号，用下面第二条语句（把 <用户名> 换成真实登录名）。
+-- ALTER TABLE chat_session
+--     ADD COLUMN user_id BIGINT NULL
+--         COMMENT '归属人 id（sys_user.id；NULL=升级前的历史无主会话，不对普通用户可见）'
+--         AFTER uuid,
+--     ADD KEY idx_user_deleted_updated (user_id, deleted_at, updated_at);
+--
+-- 认领历史无主会话（可选，按需执行一次）：
+-- UPDATE chat_session SET user_id = (SELECT id FROM sys_user WHERE username = '<用户名>')
+--  WHERE user_id IS NULL;
+
+-- 历史库补列：会话绑定远程服务器（远程操作技能）
 -- 历史库补列：会话绑定远程服务器（远程操作技能）
 -- 幂等：列已存在时 MySQL 会报 Duplicate column name，可安全忽略后重复执行其余语句。
 -- ALTER TABLE chat_session

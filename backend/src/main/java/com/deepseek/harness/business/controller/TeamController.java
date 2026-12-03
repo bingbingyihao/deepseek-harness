@@ -20,6 +20,7 @@ import com.deepseek.harness.business.team.TeamMessageService;
 import com.deepseek.harness.business.team.TeamPlanCodec;
 import com.deepseek.harness.business.team.TeamRoles;
 import com.deepseek.harness.common.ApiResult;
+import com.deepseek.harness.config.AuthFilter;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import java.io.IOException;
@@ -35,6 +36,7 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -99,10 +101,15 @@ public class TeamController {
         return ApiResult.ok(new ItemsVO<>(items));
     }
 
-    /** 新建群（建共享工作目录 + 组长就位；帮手等组长看清任务后再点人）。 */
     @PostMapping
-    public ApiResult<Map<String, Object>> create(@Valid @RequestBody(required = false) CreateTeamGroupDTO dto) {
-        TeamGroup group = groupService.create(dto == null ? null : dto.getTitle(), dto == null ? null : dto.getGoal());
+    public ApiResult<Map<String, Object>> create(
+            @Valid @RequestBody(required = false) CreateTeamGroupDTO dto,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        // 群的归属人：角色会话会记在这个人名下。群本身暂不做按人隔离
+        // （与「本次只针对会话列表/详情/回收站做区分」的范围一致），
+        // 但会话归属必须一致，否则角色会话以后会变成无主数据。
+        TeamGroup group =
+                groupService.create(userId, dto == null ? null : dto.getTitle(), dto == null ? null : dto.getGoal());
         messageService.saveSystem(group.getId(), "群已建好，组长已就位。直接说你想做什么就行，他会安排。");
         return ApiResult.ok(groupView(group));
     }
