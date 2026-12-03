@@ -19,7 +19,13 @@ export function registerConfirmHost(instance) {
  *
  * @returns {Promise<boolean>} 用户点「确认」为 true，取消/关闭为 false
  */
-export function confirmDialog({ title, message, confirmText = '确认', cancelText = '取消', danger = false }) {
+export function confirmDialog({
+  title,
+  message,
+  confirmText = '确认',
+  cancelText = '取消',
+  danger = false,
+}) {
   if (!hostRef) {
     // 宿主未注册（理论不可达）：退化为原生 confirm，至少不会让操作卡死
     return Promise.resolve(window.confirm(message))

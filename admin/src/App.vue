@@ -264,7 +264,10 @@ async function doLogout() {
           <h2>{{ currentMeta.label }}</h2>
           <div class="sub">
             {{ currentUser?.displayName || currentUser?.username || '管理员' }}
-            <span v-if="currentUser?.role === 'admin'" class="badge badge-accent" style="margin-left: 6px"
+            <span
+              v-if="currentUser?.role === 'admin'"
+              class="badge badge-accent"
+              style="margin-left: 6px"
               >管理员</span
             >
           </div>

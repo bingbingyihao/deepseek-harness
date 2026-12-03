@@ -109,9 +109,7 @@ defineExpose({ load })
       </div>
 
       <div v-if="loading" class="loading-tip">加载中…</div>
-      <div v-else-if="!rows.length" class="empty-tip">
-        还没有消耗记录（发起一轮对话后就会出现）
-      </div>
+      <div v-else-if="!rows.length" class="empty-tip">还没有消耗记录（发起一轮对话后就会出现）</div>
 
       <div v-else class="table-wrap">
         <table class="admin-table">

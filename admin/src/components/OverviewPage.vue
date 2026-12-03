@@ -58,7 +58,10 @@ defineExpose({ load })
         <div class="stat-card">
           <div class="label">用户总数</div>
           <div class="value">{{ formatNumber(counts.totalUsers) }}</div>
-          <div class="hint">启用 {{ formatNumber(counts.enabledUsers) }} · 管理员 {{ formatNumber(counts.adminUsers) }}</div>
+          <div class="hint">
+            启用 {{ formatNumber(counts.enabledUsers) }} · 管理员
+            {{ formatNumber(counts.adminUsers) }}
+          </div>
         </div>
         <div class="stat-card">
           <div class="label">会话总数</div>

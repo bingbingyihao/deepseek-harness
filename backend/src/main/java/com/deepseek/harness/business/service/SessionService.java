@@ -82,7 +82,7 @@ public class SessionService {
         }
     }
 
-public SessionVO get(Long id) {
+    public SessionVO get(Long id) {
         return toVO(require(id));
     }
 

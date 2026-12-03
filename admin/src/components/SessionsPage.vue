@@ -43,7 +43,11 @@ const visibleRows = computed(() => {
   const source = tab.value === 'deleted' ? deleted.value : items.value
   const k = keyword.value.trim().toLowerCase()
   if (!k) return source
-  return source.filter((s) => String(s.title || '').toLowerCase().includes(k))
+  return source.filter((s) =>
+    String(s.title || '')
+      .toLowerCase()
+      .includes(k)
+  )
 })
 
 /** 成功提示改用浮层 toast（原先塞在内容区顶部，滚动后看不见）。 */
@@ -58,7 +62,7 @@ async function openDetail(row) {
   try {
     detail.value = await adminApi.sessionDetail(row.id)
   } catch (e) {
-showError(e.message || '加载详情失败')
+    showError(e.message || '加载详情失败')
     detailOpen.value = false
   } finally {
     detailLoading.value = false
@@ -78,7 +82,7 @@ async function remove(row) {
     flash('已移入最近删除')
     await load()
   } catch (e) {
-showError(e.message || '删除失败')
+    showError(e.message || '删除失败')
   }
 }
 
@@ -88,7 +92,7 @@ async function restore(row) {
     flash('已恢复')
     await load()
   } catch (e) {
-showError(e.message || '恢复失败')
+    showError(e.message || '恢复失败')
   }
 }
 
@@ -105,7 +109,7 @@ async function purge(row) {
     flash('已彻底删除')
     await load()
   } catch (e) {
-showError(e.message || '删除失败')
+    showError(e.message || '删除失败')
   }
 }
 
@@ -179,7 +183,11 @@ defineExpose({ load })
               <td>
                 <button class="btn btn-sm" @click="openDetail(row)">详情</button>
                 <template v-if="tab === 'active'">
-                  <button class="btn btn-sm btn-danger" style="margin-left: 6px" @click="remove(row)">
+                  <button
+                    class="btn btn-sm btn-danger"
+                    style="margin-left: 6px"
+                    @click="remove(row)"
+                  >
                     删除
                   </button>
                 </template>
@@ -209,7 +217,7 @@ defineExpose({ load })
           <span>会话详情</span>
           <button class="btn btn-sm" @click="detailOpen = false">关闭</button>
         </div>
-<div class="modal-body">
+        <div class="modal-body">
           <div v-if="detailLoading" class="loading-tip">加载中…</div>
           <template v-else-if="detail">
             <!--
@@ -223,7 +231,7 @@ defineExpose({ load })
             >
               <span>该会话已删除（在「最近删除」中），可关闭本窗口后点「恢复」找回。</span>
             </div>
-<div class="stat-grid" style="grid-template-columns: repeat(3, 1fr)">
+            <div class="stat-grid" style="grid-template-columns: repeat(3, 1fr)">
               <div class="stat-card">
                 <div class="label">输入 Token</div>
                 <div class="value">{{ formatCompact(detailTotals.prompt) }}</div>

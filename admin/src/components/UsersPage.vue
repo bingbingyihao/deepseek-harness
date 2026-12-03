@@ -132,7 +132,7 @@ async function toggleStatus(row) {
   try {
     await adminApi.updateUser(row.id, { status: nextStatus })
     flash(`已${action}`)
-await load()
+    await load()
   } catch (e) {
     showError(e.message || '操作失败')
   }
@@ -175,7 +175,7 @@ async function remove(row) {
   try {
     await adminApi.deleteUser(row.id)
     flash('已删除')
-await load()
+    await load()
   } catch (e) {
     showError(e.message || '删除失败')
   }
@@ -205,7 +205,7 @@ defineExpose({ load })
         </div>
       </div>
 
-<div v-if="error" class="error-tip" style="margin: 14px 16px 0">{{ error }}</div>
+      <div v-if="error" class="error-tip" style="margin: 14px 16px 0">{{ error }}</div>
 
       <div v-if="loading" class="loading-tip">加载中…</div>
       <div v-else-if="!items.length" class="empty-tip">没有匹配的用户</div>
@@ -246,18 +246,10 @@ defineExpose({ load })
                 <button class="btn btn-sm" style="margin-left: 6px" @click="openReset(row)">
                   重置口令
                 </button>
-                <button
-                  class="btn btn-sm"
-                  style="margin-left: 6px"
-                  @click="toggleStatus(row)"
-                >
+                <button class="btn btn-sm" style="margin-left: 6px" @click="toggleStatus(row)">
                   {{ row.status === 1 ? '停用' : '启用' }}
                 </button>
-                <button
-                  class="btn btn-sm btn-danger"
-                  style="margin-left: 6px"
-                  @click="remove(row)"
-                >
+                <button class="btn btn-sm btn-danger" style="margin-left: 6px" @click="remove(row)">
                   删除
                 </button>
               </td>
