@@ -20,9 +20,15 @@ CREATE TABLE IF NOT EXISTS workspace (
 -- title 为空字符串表示未命名：首次对话时由后端自动用用户的第一条消息命名
 -- uuid 由后端代码生成并写入（SessionService.create 中 UUID.randomUUID()），不使用数据库默认值
 -- permission 为会话级权限覆盖（空=跟随全局 app_config.permission；合法值：自动（Ask）/只读/全部允许/禁止）
+--
+-- user_id 为会话归属人（sys_user.id）：用户端只能看到自己的会话，管理员在后台也只能看到自己的。
+-- 允许 NULL 是刻意的——升级前已存在的会话没有归属人，把它们一律划给某个人等于篡改历史；
+-- 这类「无主会话」对任何普通用户都不可见（条件 user_id = ? 匹配不到 NULL），
+-- 管理员可在后台按键值显式查看并认领（见 AdminSessionController#assignOwner）。
 CREATE TABLE IF NOT EXISTS chat_session (
     id           BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
     uuid         VARCHAR(36)  NOT NULL COMMENT '会话唯一标识（URL 中使用，由后端生成）',
+    user_id      BIGINT       NULL COMMENT '归属人 id（sys_user.id；NULL=升级前的历史无主会话，不对普通用户可见）',
     workspace_id BIGINT       NULL COMMENT '所属工作区 id（workspace.id）',
     title        VARCHAR(100) NOT NULL DEFAULT '' COMMENT '会话标题（空字符串表示未命名）',
     permission   VARCHAR(32)  NULL COMMENT '会话级权限覆盖（空=跟随全局配置）',
@@ -35,7 +41,10 @@ CREATE TABLE IF NOT EXISTS chat_session (
     KEY idx_workspace_id (workspace_id),
     -- 列表默认只看未删除的会话（deleted_at IS NULL）并按活跃时间倒序，
     -- 这条联合索引让「过滤 + 排序」一次走完，不必再对全表排序。
-    KEY idx_deleted_updated (deleted_at, updated_at)
+    KEY idx_deleted_updated (deleted_at, updated_at),
+    -- 归属人维度的主查询：WHERE user_id = ? AND deleted_at IS NULL ORDER BY updated_at DESC。
+    -- user_id 必须在最左：否则归属过滤无法走索引，只能全表扫完再逐行过滤。
+    KEY idx_user_deleted_updated (user_id, deleted_at, updated_at)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='会话表';
 
 -- 消息表：reasoning / tools / stats / deliverables 以 JSON 字符串存储
@@ -463,10 +472,25 @@ CREATE TABLE IF NOT EXISTS token_usage (
 --     ADD COLUMN token_version INT NOT NULL DEFAULT 0
 --         COMMENT '令牌版本：改密/重置口令时 +1，使已签发的旧令牌立即失效';
 
--- 历史库补列：会话归属人（可选）
--- 当前版本「用户端不区分使用人」，chat_session 刻意不加 user_id，
--- 否则所有既有查询都要多一层归属过滤，影响面远大于收益。
--- token_usage 里的 user_id / username 是「发起人快照」，只服务后台统计，不影响用户端行为。
+-- 历史库补列：会话归属人
+-- 版本背景：早期「用户端不区分使用人」，chat_session 只有一张全局清单。
+-- 现在用户端按归属人隔离（每人只看自己的会话），历史库必须补这一列。
+--
+-- 幂等：列已存在时 MySQL 会报 Duplicate column name / Duplicate key name，
+-- 可安全忽略该错误后重复执行其余语句。
+-- 不执行时：属主过滤的 SQL 会报 Unknown column 'user_id'，会话列表直接 500 —— 必须执行。
+--
+-- 执行后，升级前的老会话 user_id 为 NULL，对任何普通用户都不可见（这是刻意的，
+-- 见建表处注释）。若希望把它们归给某个账号，用下面第二条语句（把 <用户名> 换成真实登录名）。
+-- ALTER TABLE chat_session
+--     ADD COLUMN user_id BIGINT NULL
+--         COMMENT '归属人 id（sys_user.id；NULL=升级前的历史无主会话，不对普通用户可见）'
+--         AFTER uuid,
+--     ADD KEY idx_user_deleted_updated (user_id, deleted_at, updated_at);
+--
+-- 认领历史无主会话（可选，按需执行一次）：
+-- UPDATE chat_session SET user_id = (SELECT id FROM sys_user WHERE username = '<用户名>')
+--  WHERE user_id IS NULL;
 
 -- 历史库补列：会话绑定远程服务器（远程操作技能）
 -- 历史库补列：会话绑定远程服务器（远程操作技能）

@@ -17,6 +17,18 @@ public class ChatSession {
     /** 会话唯一标识（URL 中使用）。 */
     private String uuid;
 
+    /**
+     * 归属人 id（sys_user.id）。
+     *
+     * <p>用户端只能看到自己的会话，管理员在后台也只能看到自己的——这是本字段存在的唯一理由。
+     * 其余（设置、执行、模型等）仍是全局共享的，不按人区分。
+     *
+     * <p><b>允许为 null</b>：升级前已存在的会话没有归属人。把它们一律划给某个账号等于篡改历史，
+     * 因此保持 null，并让 {@code user_id = ?} 这类条件天然匹配不到它们——即对所有人不可见，
+     * 只能由管理员在后台显式认领（见 AdminSessionController#assignOwner）。
+     */
+    private Long userId;
+
     private Long workspaceId;
 
     private String title;

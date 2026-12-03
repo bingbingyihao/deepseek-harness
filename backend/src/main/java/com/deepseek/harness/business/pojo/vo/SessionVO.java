@@ -15,6 +15,17 @@ public class SessionVO {
 
     private String title;
 
+    /**
+     * 归属人 id（sys_user.id）；null 表示升级前的历史无主会话。
+     *
+     * <p>下发给前端只为让后台能显示「这条会话属于谁」。用户端拿到的永远是自己那批，
+     * 因此这个字段在用户端恒定等于当前登录人，前端不需要据此做任何判断。
+     *
+     * <p>用 setter 补而不是塞进全参构造：本类已有两处固定参数个数的构造被多处调用，
+     * 每加一个字段就改一次构造签名，代价与风险都大于收益（见下方 {@code deleted} 的同类说明）。
+     */
+    private Long userId;
+
     /** 会话级权限覆盖；为空表示跟随全局配置（仅 ChatStreamService 判断时作全局回退）。 */
     private String permission;
 
@@ -98,16 +109,31 @@ public class SessionVO {
             Long workspaceId,
             String time,
             LocalDateTime updatedAt) {
-        this(id, uuid, title, permission, workspaceId, null, null, null, time, updatedAt, false, false, 0, 0, false);
+        this(
+                id,
+                uuid,
+                title,
+                null,
+                permission,
+                workspaceId,
+                null,
+                null,
+                null,
+                time,
+                updatedAt,
+                false,
+                false,
+                0,
+                0,
+                false);
     }
 
     /**
-     * 14 参构造（不含 deleted）。
+     * 14 参构造（不含 userId 与 deleted）。
      *
-     * <p>为什么需要它：{@code @AllArgsConstructor} 在本类新增 {@code deleted} 字段后
-     * 变成了 15 参，而 {@code SessionService} 里有一处按 14 参调用。
-     * 显式声明这个重载，既保住既有调用点，又让「deleted 由调用方按需 setter 补」
-     * 这件事在签名上看得见。
+     * <p>为什么需要它：{@code @AllArgsConstructor} 会随字段增加而变化（当前已到 16 参），
+     * 而 {@code SessionService} 里有一处按 14 参调用。显式声明这个重载，既保住既有调用点，
+     * 又让「userId / deleted 由调用方按需 setter 补」这件事在签名上看得见。
      */
     public SessionVO(
             Long id,
@@ -128,6 +154,7 @@ public class SessionVO {
                 id,
                 uuid,
                 title,
+                null,
                 permission,
                 workspaceId,
                 workspacePath,
