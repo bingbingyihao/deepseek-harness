@@ -750,6 +750,21 @@ const folderChangeable = computed(() => {
 const isEditorRoute = computed(() => window.location.pathname.startsWith('/editor'))
 const editorRoot = computed(() => new URLSearchParams(window.location.search).get('root') || '')
 
+/**
+ * 个人中心路由：/profile。
+ *
+ * <p><b>为什么改用真实路径而不是页面内状态</b>：之前用 profileOpen 这个 ref，
+ * 一旦刷新就回到会话页——用户正看着用量统计，一按 F5 就被弹走，很违反直觉。
+ * 放进地址栏后刷新、收藏、把链接发给同事都会落到同一页。
+ *
+ * <p>不用 hash（如 /#/profile）：用户端本来就靠 pathname 做会话/群的路由
+ * （见 uuidFromUrl / teamUuidFromUrl），再混一套 hash 会让「后退」行为
+ * 出现两种规则；统一走 pathname 只需要在 onPopState 里多一个分支。
+ */
+const isProfileRoute = computed(() => window.location.pathname === '/profile')
+
+/** 右侧内容区的分栏：概览 / 用量。两者都是 /profile 下的子视图，不影响深链。 */
+const profileTab = ref('overview')
 /** 右上角「文件编辑器」入口：优先携带当前会话工作区目录，未绑定则打开后自选文件夹。 */
 function openEditor() {
   const root = folderPath.value
@@ -1977,6 +1992,12 @@ async function onDeleteTeam(team) {
 async function init() {
   await Promise.all([refreshSessions(), refreshWorkspaces(), refreshTeams()])
 
+  // 深链 /profile：刷新后仍停在该页（这是本次改动的主要目的）
+  if (isProfileRoute.value) {
+    profileOpen.value = true
+    return
+  }
+
   // 深链 /team/{uuid}：刷新页面或从别处直接打开时，仍回到同一个群
   const teamUuid = teamUuidFromUrl()
   if (teamUuid) {
@@ -2057,17 +2078,25 @@ function onOpenAdmin() {
 /**
  * 打开个人中心。
  *
- * <p>用页面内状态切换而不是改 URL：个人中心不是可分享的内容页
- * （它展示的是「我的」信息），换个地址没有意义；而用户端的 URL 已经承载了
- * 会话 uuid，再叠一层路径判断容易与既有的 onPopState 逻辑打架。
- * 关掉它就回到原来的会话，状态原样保留。
+ * <p>写进地址栏（/profile）而不是只切页面内状态：之前用 ref 控制，
+ * 一刷新就掉回会话页——用户正看着用量统计按 F5 就被弹走，很违反直觉。
+ * 写进 URL 后刷新/收藏/分享都落到同一页。
  *
  * <p>打开时不停止任何后台轮询：正在生成的会话在个人中心期间仍需继续接收事件，
- * 返回后才能看到完整结果。个人中心只是换了右侧视图，不是「离开会话」。
+ * 返回后才能看到完整结果。个人中心只是换了主区域视图，不是「离开会话」。
  */
 function openProfile() {
   closeNav()
+  profileTab.value = 'overview'
+  pushPath('/profile')
   profileOpen.value = true
+}
+
+/** 从个人中心返回：回到进入前的会话（有 uuid 就回该会话，否则回首页）。 */
+function closeProfile() {
+  profileOpen.value = false
+  const uuid = openedSession.value?.uuid
+  pushPath(uuid ? `/session/${uuid}` : '/')
 }
 
 /**
@@ -2907,6 +2936,13 @@ function onPopState() {
   }
   // 从群视图后退到会话/首页：先退出群视图，再按地址栏恢复会话
   if (activeTeamUuid.value) activeTeamUuid.value = ''
+  // 后退进入 /profile：直接显示个人中心（不重新拉列表，用量由组件自己加载）
+  if (isProfileRoute.value) {
+    profileOpen.value = true
+    return
+  }
+  // 从 /profile 后退到会话/首页：先退出个人中心
+  if (profileOpen.value) profileOpen.value = false
   const uuid = uuidFromUrl()
   if (!uuid) {
     resetToEmpty()
@@ -2947,12 +2983,15 @@ async function ensureLoggedIn() {
   }
   try {
     const data = await fetchMe()
+    authFailCount = 0
     currentUser.value = data.user
     isAdmin.value = !!data.isAdmin
     needLogin.value = false
     return true
   } catch (e) {
-    // 401/403 都按「需要重新登录」处理；网络错误也退回登录页（避免卡在空白界面）
+    // 401/403 都按「需要重新登录」处理；网络错误也退回登录页（避免卡在空白界面）。
+    // 这里静默跳转：刚打开页面就弹一句「登录已过期」是最干扰体验的提示，
+    // 而后端重启导致的令牌失效（未配固定 auth-token 时必然如此）对它毫无信息量。
     clearAuth()
     needLogin.value = true
     return false
@@ -3008,6 +3047,7 @@ async function checkSession() {
   if (needLogin.value || !isLoggedIn()) return
   try {
     const data = await fetchMe()
+    authFailCount = 0
     currentUser.value = data.user
     isAdmin.value = !!data.isAdmin
     // 借这次心跳顺带核实「当前正看着的会话还在不在」：
@@ -3017,19 +3057,45 @@ async function checkSession() {
   } catch (e) {
     // 401/403 说明令牌真的失效了（改密、停用、删除），必须退出；
     // 其它错误（网络中断、后端重启中）留到下一轮再试。
+    //
+    // 连错两次才踢人：后端重启的那几秒里心跳会连续报错，单次失败就退出
+    // 会让用户看到一次莫名其妙的「被踢」；而真正的失效是确定性的，
+    // 下一轮心跳（30 秒内）依然 401，不会被漏掉。
     if (e.status === 401 || e.status === 403) {
-      handleSessionExpired('登录状态已失效，请重新登录')
+      authFailCount++
+      if (authFailCount >= AUTH_FAIL_THRESHOLD) {
+        // 不传 reason：回登录页本身已经足够明确，不必再弹「已失效」
+        handleSessionExpired('')
+      }
     }
   }
 }
+
+/** 心跳连续失败多少次才踢人（见 checkSession 的说明）。 */
+const AUTH_FAIL_THRESHOLD = 2
+/** 连续登录失效计数（成功一次即清零）。 */
+let authFailCount = 0
 
 /**
  * 会话失效处理：清登录态、停掉所有后台轮询、回登录页。
  *
  * <p>必须停轮询：否则登录页背后还在定时打接口，每个请求都 401，
  * 控制台会被刷满，服务端也多一堆无效请求。
+ *
+ * <p><b>为什么默认不弹提示</b>（{@code reason} 传空）：
+ * 回登录页本身就是最明确的信号——用户看到登录框就知道要重新登录了。
+ * 此前「登录已过期」每次都弹，出现在两种场景里，都是纯噪音：
+ * <ul>
+ *   <li>后端重启。未配置固定 {@code harness.auth-token} 时签名密钥是随机的
+ *       （见 TokenService#resolveKey），重启即所有令牌失效——这是开发与
+ *       桌面版的常态，不是用户做错了什么；</li>
+ *   <li>令牌自然到期，用户本来就得重新登录。</li>
+ * </ul>
+ * 真正需要多说一句的只有「被动下线」（口令被管理员改了），
+ * 那种情况由调用方显式传 reason。
  */
 function handleSessionExpired(reason) {
+  authFailCount = 0
   stopAuthHeartbeat()
   stopBgPoll()
   stopSessionPoll()
@@ -3086,21 +3152,27 @@ onBeforeUnmount(() => {
   <!-- 文件编辑器页：独立新标签页路由 /editor，左右风格沿用全局深浅主题 -->
   <FileEditor v-else-if="isEditorRoute" :initial-root="editorRoot" />
   <!--
-    个人中心：整页全屏，不渲染侧栏。
+    个人中心：/profile 路由，左侧菜单 + 右侧内容区。
 
-    为什么不再「只替换右侧内容区」：侧栏里全是会话列表，而个人中心展示的是
-    账号信息与用量统计，两者放在一起会让人以为「这些用量和左边这堆会话有关」，
-    并且侧栏的「新建会话」「项目群」等操作在个人中心语境下也是误导。
-    整页进入、返回再回到原来的会话，语义更干净。
+    结构上仍是「侧栏 + 主区域」，与对话页保持一致：
+    - 左侧菜单承担「返回会话」「概览/用量切换」「管理后台」「退出登录」；
+    - 右侧内容区由 ProfilePage 渲染，滚动与布局规则和对话主区相同。
+
+    与对话页的差异只有侧栏内容：这里列的是账号相关入口，不是会话列表——
+    把会话列表放在个人中心旁边会让人误以为「用量和这些会话有关」。
   -->
-  <ProfilePage
-    v-else-if="profileOpen"
-    :user="currentUser"
-    :is-admin="isAdmin"
-    @close="profileOpen = false"
-    @logout="onLogout"
-    @open-admin="onOpenAdmin"
-  />
+  <div v-else-if="profileOpen" class="app">
+    <ProfilePage
+      :user="currentUser"
+      :is-admin="isAdmin"
+      :active-tab="profileTab"
+      :online="online"
+      @select-tab="profileTab = $event"
+      @close="closeProfile"
+      @logout="onLogout"
+      @open-admin="onOpenAdmin"
+    />
+  </div>
   <div v-else class="app" :class="{ 'nav-open': navOpen }">
     <!-- 移动端：侧栏抽屉遮罩（桌面端侧栏常驻，不渲染遮罩） -->
     <Sidebar
