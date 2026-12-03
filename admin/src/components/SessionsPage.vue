@@ -11,6 +11,9 @@ const items = ref([])
 const deleted = ref([])
 const tab = ref('active') // active | deleted
 const keyword = ref('')
+// 升级前的无主会话数（user_id IS NULL）：它们对所有人不可见，
+// 不提示的话管理员会以为「数据丢了」。见 schema.sql 的迁移语句。
+const orphanCount = ref(0)
 
 // 详情弹窗
 const detailOpen = ref(false)
@@ -24,6 +27,7 @@ async function load() {
     const data = await adminApi.listSessions(includeDeleted.value || tab.value === 'deleted')
     items.value = data.items || []
     deleted.value = data.deleted || []
+    orphanCount.value = Number(data.orphanCount || 0)
   } catch (e) {
     error.value = e.message || '加载失败'
     showError(error.value)
@@ -158,6 +162,23 @@ defineExpose({ load })
 
       <div v-if="error" class="error-tip" style="margin: 14px 16px 0">{{ error }}</div>
 
+      <!--
+        有历史无主会话时明确提示。它们 user_id 为 NULL，user_id = ? 匹配不到，
+        因此不会出现在上方任何列表里——不说一句，管理员只会看到「会话变少了」。
+      -->
+      <div
+        v-if="orphanCount > 0"
+        class="error-tip"
+        style="
+          margin: 14px 16px 0;
+          background: var(--dsw-accent-soft);
+          color: var(--dsw-accent-hover);
+        "
+      >
+        还有 {{ orphanCount }} 条升级前的历史会话没有归属人，对所有人都不可见。
+        如需归到某个账号，请执行 backend/doc/schema.sql 末尾的认领语句。
+      </div>
+
       <div v-if="loading" class="loading-tip">加载中…</div>
       <div v-else-if="!visibleRows.length" class="empty-tip">
         {{ tab === 'deleted' ? '没有已删除的会话' : '还没有会话' }}
@@ -169,6 +190,7 @@ defineExpose({ load })
             <tr>
               <th>标题</th>
               <th>工作区</th>
+              <th>归属</th>
               <th>更新时间</th>
               <th>创建时间</th>
               <th>操作</th>
@@ -178,6 +200,8 @@ defineExpose({ load })
             <tr v-for="row in visibleRows" :key="row.id">
               <td class="strong">{{ row.title || '（未命名）' }}</td>
               <td>{{ row.workspaceName || '—' }}</td>
+              <!-- 会话现在按归属人隔离，后台看到的也只是自己的；这一列用来说清这件事 -->
+              <td>{{ row.userId ? `#${row.userId}` : '（无主）' }}</td>
               <td>{{ formatTime(row.updatedAt) }}</td>
               <td>{{ formatTime(row.createdAt) }}</td>
               <td>

@@ -185,6 +185,9 @@ export const api = {
   handoffSession: (id) => request(`/sessions/${id}/handoff`, { method: 'POST' }),
   // 手动压缩上下文：把已有对话汇总成摘要，作为后续对话的上下文起点（不限 80%，可随时触发）
   compressContext: (id) => request(`/sessions/${id}/context/compress`, { method: 'POST' }),
+  // 我自己的 token 消耗（个人中心）。不带 userId 参数：身份只来自登录令牌，
+  // 让前端传 userId 等于把「看谁的用量」交给客户端决定。
+  myTokenUsage: (days = 14) => request(`/me/token-usage?days=${days}`),
 
   // 配置
   getConfig: () => request('/config'),

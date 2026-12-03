@@ -2061,6 +2061,9 @@ function onOpenAdmin() {
  * （它展示的是「我的」信息），换个地址没有意义；而用户端的 URL 已经承载了
  * 会话 uuid，再叠一层路径判断容易与既有的 onPopState 逻辑打架。
  * 关掉它就回到原来的会话，状态原样保留。
+ *
+ * <p>打开时不停止任何后台轮询：正在生成的会话在个人中心期间仍需继续接收事件，
+ * 返回后才能看到完整结果。个人中心只是换了右侧视图，不是「离开会话」。
  */
 function openProfile() {
   closeNav()
@@ -3082,6 +3085,22 @@ onBeforeUnmount(() => {
   <LoginPage v-if="needLogin" @success="onLoginSuccess" />
   <!-- 文件编辑器页：独立新标签页路由 /editor，左右风格沿用全局深浅主题 -->
   <FileEditor v-else-if="isEditorRoute" :initial-root="editorRoot" />
+  <!--
+    个人中心：整页全屏，不渲染侧栏。
+
+    为什么不再「只替换右侧内容区」：侧栏里全是会话列表，而个人中心展示的是
+    账号信息与用量统计，两者放在一起会让人以为「这些用量和左边这堆会话有关」，
+    并且侧栏的「新建会话」「项目群」等操作在个人中心语境下也是误导。
+    整页进入、返回再回到原来的会话，语义更干净。
+  -->
+  <ProfilePage
+    v-else-if="profileOpen"
+    :user="currentUser"
+    :is-admin="isAdmin"
+    @close="profileOpen = false"
+    @logout="onLogout"
+    @open-admin="onOpenAdmin"
+  />
   <div v-else class="app" :class="{ 'nav-open': navOpen }">
     <!-- 移动端：侧栏抽屉遮罩（桌面端侧栏常驻，不渲染遮罩） -->
     <Sidebar
@@ -3112,22 +3131,9 @@ onBeforeUnmount(() => {
       @rename="onRenameSession"
       @close-nav="closeNav"
     />
-    <!--
-      个人中心与项目群、对话主区三者互斥，共同占据右侧内容区
-      （侧栏与会话状态原样保留，所以「返回」就是切回原来的会话，
-      不需要重新加载会话列表）。
-    -->
-    <ProfilePage
-      v-if="profileOpen"
-      :user="currentUser"
-      :is-admin="isAdmin"
-      @close="profileOpen = false"
-      @logout="onLogout"
-      @open-admin="onOpenAdmin"
-    />
     <!-- 项目群：只替换右侧内容区（侧栏与会话状态原样保留），交互上与打开会话一致 -->
     <TeamChat
-      v-else-if="inTeamView"
+      v-if="inTeamView"
       :team-uuid="activeTeamUuid"
       :is-mobile="isMobile"
       @open-nav="navOpen = true"
