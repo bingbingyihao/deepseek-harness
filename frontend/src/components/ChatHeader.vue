@@ -52,13 +52,21 @@ const emit = defineEmits([
 // 下拉菜单可选项的 key 顺序（每个 pill 拥有独立下拉框）
 const menuKeys = ['model', 'preset', 'permission', 'thinking']
 
-// 移动端「状态」抽屉中各分组的标题（与 menuKeys 一一对应）
-const menuLabels = {
-  model: '模型',
-  preset: '预设',
-  permission: '权限',
-  thinking: '推理等级',
+/**
+ * 工作模式的一句话说明（显示在「预设」下拉的每项下面）。
+ *
+ * <p>为什么需要它：四个模式的名字猜不出差别——尤其「PTC」，不看说明
+ * 没人知道它是「把多步操作写成一段程序一次跑完」。文案必须与后端
+ * {@code WorkModes} 的实际行为一致，否则又变成误导。
+ */
+const MODE_HINTS = {
+  标准: '全套工具，直接开干；可先写计划稿给你审',
+  PTC: '工具同标准，但多步操作写成脚本一次跑完，省往返',
+  极简: '只留终端与文件读写，不联网不连远程；基准测试用',
+  创造: '鼓励自写脚本扩工作流，可存下来以后复用',
 }
+
+// 移动端「状态」抽屉中各分组的标题（与 menuKeys 一一对应）
 
 /**
  * 服务器分组在状态抽屉里的特殊 key。
@@ -507,6 +515,10 @@ function emitAction(name, payload) {
           </button>
           <transition name="menu">
             <div v-if="openMenu === key" class="pill-menu">
+              <!--
+                预设 = 工作模式，各模式差别在「拿到哪些工具、怎么用」，
+                光看名字猜不出差异，所以这里给一行说明。
+              -->
               <button
                 v-for="opt in pills[key].options"
                 :key="opt"
@@ -514,7 +526,12 @@ function emitAction(name, payload) {
                 :class="{ selected: pills[key].label === opt }"
                 @click="choose(key, opt)"
               >
-                <span>{{ opt }}</span>
+                <span class="pill-menu-text">
+                  <span>{{ opt }}</span>
+                  <span v-if="key === 'preset' && MODE_HINTS[opt]" class="pill-menu-hint">
+                    {{ MODE_HINTS[opt] }}
+                  </span>
+                </span>
                 <AppIcon v-if="pills[key].label === opt" name="check" :size="14" />
               </button>
             </div>
@@ -714,7 +731,12 @@ function emitAction(name, payload) {
             :class="{ selected: pills[openStateGroup].label === opt }"
             @click="chooseInSheet(openStateGroup, opt)"
           >
-            <span class="sheet-item-label">{{ opt }}</span>
+            <span class="sheet-item-label">
+              {{ opt }}
+              <span v-if="openStateGroup === 'preset' && MODE_HINTS[opt]" class="sheet-item-hint">
+                {{ MODE_HINTS[opt] }}
+              </span>
+            </span>
             <AppIcon
               v-if="pills[openStateGroup].label === opt"
               name="check"
@@ -726,6 +748,10 @@ function emitAction(name, payload) {
             权限将覆盖到当前会话；未设置时跟随全局配置。
             <strong>此项只影响本地工具</strong>，服务器命令的审批在「设置 - 服务器 -
             命令执行策略」里单独配置。
+          </p>
+          <p v-if="openStateGroup === 'preset'" class="sheet-tip">
+            工作模式决定 AI 拿到哪些工具、怎么用：极简只留终端与文件读写（不联网、不连远程）， PTC
+            会把多步操作写成脚本一次跑完。模式只做减法，不会突破上面的权限设置。
           </p>
         </template>
       </template>
@@ -921,11 +947,48 @@ function emitAction(name, payload) {
 
 .pill-menu-item:hover {
   background: var(--dsw-bg-hover);
-  color: var(--dsw-text-1);
+  /* 带说明的项（预设）在菜单里可以更宽一些，否则一行说明会被挤断 */
+  .pill-menu:has(.pill-menu-hint) {
+    min-width: 260px;
+  }
+
+  /*
+  移动端抽屉里的模式说明。
+  全局 .sheet-item-label 是 white-space: nowrap + 省略号（为了一行放不下时截断），
+  而模式说明需要换行显示完整——这里覆盖掉，并允许整块更高。
+*/
+  .sheet-item-label:has(.sheet-item-hint) {
+    white-space: normal;
+    overflow: visible;
+  }
+
+  .sheet-item-hint {
+    display: block;
+    margin-top: 2px;
+    font-size: 11px;
+    line-height: 1.4;
+    color: var(--dsw-text-3);
+    white-space: normal;
+  }
 }
 
-.pill-menu-item.selected {
-  color: var(--dsw-accent-hover);
+/* 模式说明：主名与说明上下两行，说明用小字弱化，避免下拉变宽变吵 */
+.pill-menu-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.pill-menu-hint {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--dsw-text-3);
+}
+
+/* 带说明的项（预设）在菜单里可以更宽一些，否则一行说明会被挤断 */
+.pill-menu:has(.pill-menu-hint) {
+  min-width: 260px;
 }
 
 .menu-enter-active,
