@@ -8,6 +8,7 @@ import com.deepseek.harness.business.dao.ConfigMapper;
 import com.deepseek.harness.business.dao.RemotePolicyMapper;
 import com.deepseek.harness.business.pojo.dto.UpdateConfigDTO;
 import com.deepseek.harness.business.pojo.entity.AppConfig;
+import com.deepseek.harness.business.pojo.entity.ModelProvider;
 import com.deepseek.harness.business.pojo.entity.RemotePolicy;
 import com.deepseek.harness.business.pojo.vo.ConfigVO;
 import com.deepseek.harness.common.BizException;
@@ -28,6 +29,25 @@ public class ConfigService {
     private final ConfigMapper configMapper;
     private final RemotePolicyMapper remotePolicyMapper;
     private final HarnessProperties harnessProperties;
+    /** 模型与「深度思考」的真实来源：真实请求由它解析端点。 */
+    private final com.deepseek.harness.business.dao.ModelProviderMapper providerMapper;
+
+    /** 「深度思考」的两档展示值（协议层只有开/关两态）。 */
+    static final String THINKING_ON = "深度思考";
+
+    static final String THINKING_OFF = "标准";
+
+    /**
+     * 预设：注入到系统提示词的写作风格。
+     *
+     * <p>只保留三个能明确落地为指令的档位。「PTC」已移除——它在后端从未有过消费代码，
+     * 语义也没有公开约定，留着只会让人以为改了有用。
+     */
+    static final String PRESET_STANDARD = "标准";
+
+    static final String PRESET_BRIEF = "极简";
+    static final String PRESET_CREATIVE = "创造";
+    static final List<String> PRESET_LABELS = List.of(PRESET_STANDARD, PRESET_BRIEF, PRESET_CREATIVE);
 
     /**
      * 配置项的可选值（当前为代码常量，后续可改造为配置表）。
@@ -40,27 +60,37 @@ public class ConfigService {
     private static Map<String, List<String>> buildOptions() {
         Map<String, List<String>> options = new HashMap<>();
         options.put("models", List.of("deepseek-v4-flash", "deepseek-v4-pro", "deepseek-v4-flash-vision-exp"));
-        options.put("presets", List.of("标准", "PTC", "极简", "创造"));
+        options.put("presets", PRESET_LABELS);
         options.put("permissions", Permissions.ORDERED_VALUES);
-        options.put("thinking", List.of("快速", "标准", "深度思考"));
+        options.put("thinking", List.of(THINKING_OFF, THINKING_ON));
         options.put("remotePolicies", RemotePolicies.ORDERED_VALUES);
         return Map.copyOf(options);
     }
 
     public ConfigVO get() {
         AppConfig cfg = current();
+        // 模型与「深度思考」一律以「当前活跃提供商」为准，而不是 app_config 里的同名旧列。
+        //
+        // 原因：真正发请求时 ChatStreamService 用的是 providerService.resolveEndpoint()，
+        // 它读的是 model_provider 表。此前 app_config 也存了 model/thinking 并被顶栏的
+        // 胶囊当成开关写入，但那份值从来没有被消费——于是「改了没反应」。
+        // 现在把展示与写入统一到 provider，顶栏改的就是真正生效的那份。
+        //
+        // 没有任何活跃提供商时（全新部署、provider 表为空）回落到 app_config，
+        // 这样界面不至于显示空白，也保持升级前的行为。
+        ModelProvider provider = activeProvider();
+        String model = provider != null && hasText(provider.getModel()) ? provider.getModel() : cfg.getModel();
+        String thinking = provider != null ? thinkingLabel(provider) : cfg.getThinking();
         // gmsshUrl 为空表示未部署 GMSSH：前端据此隐藏「打开 GMSSH」入口，
         // 而不是渲染一个必然打不开的链接。
         // 末尾 trim：环境变量写成 `HARNESS_GMSSH_URL=http://x:8081 `（多一个空格）很常见，
         // 而前端会把它原样交给 window.open，带空格的地址直接打不开。
-        return new ConfigVO(
-                cfg.getModel(),
-                cfg.getPreset(),
-                cfg.getPermission(),
-                cfg.getThinking(),
-                remotePolicy(),
-                gmsshUrl(),
-                OPTIONS);
+        return new ConfigVO(model, cfg.getPreset(), cfg.getPermission(), thinking, remotePolicy(), gmsshUrl(), OPTIONS);
+    }
+
+    /** 非空白判断（与 Spring 的 StringUtils.hasText 语义一致，避免为此引入依赖）。 */
+    private static boolean hasText(String value) {
+        return value != null && !value.isBlank();
     }
 
     /** GMSSH 跳转地址（去空白）；未配置时返回空串。 */
@@ -69,10 +99,75 @@ public class ConfigService {
         return url == null ? "" : url.trim();
     }
 
+    /** 当前活跃且启用的提供商；没有则返回 null。 */
+    private ModelProvider activeProvider() {
+        try {
+            return providerMapper.selectOne(new LambdaQueryWrapper<ModelProvider>()
+                    .eq(ModelProvider::getActive, 1)
+                    .eq(ModelProvider::getEnabled, 1)
+                    .last("LIMIT 1"));
+        } catch (Exception e) {
+            // 表未建 / 读取失败：回落到 app_config，不让顶栏整体不可用
+            log.debug("读取活跃提供商失败，回落到 app_config: {}", e.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * provider.thinking（0/1）→ 顶栏展示用的中文标签。
+     *
+     * <p>顶栏的三档（快速/标准/深度思考）在协议层只有「开/关」两态（见 DeepSeekClient
+     * 是否发送 {@code thinking} 参数），因此这里映射为两档：开启显示「深度思考」，
+     * 关闭显示「标准」。不保留「快速」——它无法映射到任何真实行为，留着就是又一次虚假宣传。
+     */
+    private static String thinkingLabel(ModelProvider provider) {
+        boolean on = provider.getThinking() == null || provider.getThinking() == 1;
+        return on ? THINKING_ON : THINKING_OFF;
+    }
+
     public ConfigVO update(UpdateConfigDTO dto) {
         AppConfig cfg = current();
-        if (dto.getModel() != null) cfg.setModel(dto.getModel());
-        if (dto.getPreset() != null) cfg.setPreset(dto.getPreset());
+        // 模型与「深度思考」写进活跃提供商——那才是 resolveEndpoint() 真正读的地方。
+        // 没有活跃提供商时（全新部署）才退回写 app_config，保持兼容。
+        ModelProvider provider = activeProvider();
+        if (dto.getModel() != null) {
+            String model = dto.getModel().trim();
+            if (!model.isEmpty()) {
+                if (provider != null) {
+                    ModelProvider patch = new ModelProvider();
+                    patch.setId(provider.getId());
+                    patch.setModel(model);
+                    providerMapper.updateById(patch);
+                    provider.setModel(model);
+                } else {
+                    cfg.setModel(model);
+                }
+            }
+        }
+        if (dto.getThinking() != null) {
+            // 只接受两档：开启 / 关闭。无法映射到真实行为的档位（如「快速」）一律拒绝，
+            // 避免又出现「改了没反应」——宁可报错也不要静默丢弃。
+            Boolean on = parseThinking(dto.getThinking());
+            if (on == null) {
+                throw new BizException(400, "非法的深度思考取值: " + dto.getThinking());
+            }
+            if (provider != null) {
+                ModelProvider patch = new ModelProvider();
+                patch.setId(provider.getId());
+                patch.setThinking(on ? 1 : 0);
+                providerMapper.updateById(patch);
+                provider.setThinking(on ? 1 : 0);
+            } else {
+                cfg.setThinking(on ? THINKING_ON : THINKING_OFF);
+            }
+        }
+        if (dto.getPreset() != null) {
+            // 预设是真正生效的：它会被注入成 system 消息（见 ChatStreamService#injectPreset）
+            if (!PRESET_LABELS.contains(dto.getPreset())) {
+                throw new BizException(400, "非法的预设: " + dto.getPreset());
+            }
+            cfg.setPreset(dto.getPreset());
+        }
         if (dto.getPermission() != null) {
             // 权限是安全关键项：白名单校验，禁止任意字符串写入（否则会被解析为默认放行）
             if (!Permissions.isValid(dto.getPermission())) {
@@ -80,12 +175,26 @@ public class ConfigService {
             }
             cfg.setPermission(dto.getPermission());
         }
-        if (dto.getThinking() != null) cfg.setThinking(dto.getThinking());
         configMapper.updateById(cfg);
         if (dto.getRemotePolicy() != null) {
             saveRemotePolicy(dto.getRemotePolicy());
         }
         return get();
+    }
+
+    /**
+     * 把「深度思考」的展示值解析成开关。
+     *
+     * @return true/false 表示开关；无法识别时返回 null（调用方据此报 400）
+     */
+    private static Boolean parseThinking(String value) {
+        if (value == null) {
+            return null;
+        }
+        String v = value.trim();
+        if (THINKING_ON.equals(v)) return Boolean.TRUE;
+        if (THINKING_OFF.equals(v)) return Boolean.FALSE;
+        return null;
     }
 
     // ---------- 服务器命令执行审批策略（独立于会话权限） ----------

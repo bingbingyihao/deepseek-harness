@@ -1351,8 +1351,12 @@ public class ChatStreamService {
         // 把启用的技能指令注入为额外 system 消息
         injectEnabledSkills(messages);
         // 全局记忆（跨会话的用户偏好）注入为独立 system 消息：放在技能之后，
+        // 全局记忆（跨会话的用户偏好）注入为独立 system 消息：放在技能之后，
         // 语义上属于「背景画像」而非「用户规则」，两者冲突时以技能/用户当前要求为准
         injectMemories(messages);
+        // 回答风格（预设）最后注入：它只影响「怎么说」，优先级最低，
+        // 与技能/当前指令冲突时应让位
+        injectPreset(messages);
         // 本次运行生效的权限在开局即固定：会话级覆盖全局，避免运行中全局被改造成前后不一致
         run.effectivePermission = effectivePermission(sessionId);
         // 服务器命令审批策略与权限一样在开局固定（同样读全局配置，不受会话覆盖影响）
@@ -2168,6 +2172,46 @@ public class ChatStreamService {
             return;
         }
         messages.add(Map.of("role", "system", "content", block));
+    }
+
+    /**
+     * 把「预设」注入为一条 system 消息（回答风格）。
+     *
+     * <p>位置排在技能与记忆之后：预设是「怎么说」，技能/记忆是「做什么」「用户是谁」，
+     * 越靠后的越像附加偏好，与它们冲突时应让位。
+     *
+     * <p><b>「标准」不注入任何消息</b>：它就是「不加额外指令」的默认行为，
+     * 注入一句「请正常回答」既占 token 又会让模型过度关注措辞。
+     *
+     * <p>包内可见以便单测断言——提示词链路最容易静默失效。
+     */
+    void injectPreset(List<Map<String, Object>> messages) {
+        String preset;
+        try {
+            preset = configService.get().getPreset();
+        } catch (Exception e) {
+            log.debug("读取预设失败，本次不注入预设: {}", e.getMessage());
+            return;
+        }
+        String block = presetInstruction(preset);
+        if (block == null || block.isBlank()) {
+            return;
+        }
+        messages.add(Map.of("role", "system", "content", block));
+    }
+
+    /** 预设 → 具体的指令文本；未知或「标准」返回 null（不注入）。 */
+    static String presetInstruction(String preset) {
+        if (preset == null) {
+            return null;
+        }
+        return switch (preset.trim()) {
+            case ConfigService.PRESET_BRIEF -> "回答风格要求：尽量简短。先给结论，只补充必要的解释，" + "不要复述问题、不要罗列无关背景、不要写客套的开场与结尾。";
+            case ConfigService.PRESET_CREATIVE -> "回答风格要求：在与任务目标一致的前提下尽量发散，"
+                    + "多给几个可选方案并说明各自的取舍，鼓励提出非常规思路；不要为了求稳而只给一个保守答案。";
+                // 标准 = 不加额外指令
+            default -> null;
+        };
     }
     /** 图片识别是否可用（未启用/配置不完整/表不可用时返回 false，按不可用处理）。 */
     private boolean visionAvailable() {
