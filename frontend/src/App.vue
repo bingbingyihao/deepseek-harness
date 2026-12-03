@@ -21,7 +21,8 @@ import DeletedSessionsDialog from './components/DeletedSessionsDialog.vue'
 import WorkspaceExportDialog from './components/WorkspaceExportDialog.vue'
 import SessionStatsDialog from './components/SessionStatsDialog.vue'
 import LoginPage from './components/LoginPage.vue'
-import { isLoggedIn, fetchMe, clearAuth } from './utils/auth.js'
+import ProfilePage from './components/ProfilePage.vue'
+import { isLoggedIn, fetchMe, clearAuth, logout } from './utils/auth.js'
 import AppIcon from './components/AppIcon.vue'
 import ConversationRail from './components/ConversationRail.vue'
 import ChatSearchBar from './components/ChatSearchBar.vue'
@@ -68,8 +69,9 @@ const navOpen = ref(false) // 左侧会话抽屉是否展开
 // needLogin=true 时整页只渲染登录卡片，不初始化任何业务请求。
 // 初值取「本地没有令牌」——有令牌也要等后端 /me 校验通过才放行（见 ensureLoggedIn）。
 const needLogin = ref(!isLoggedIn())
-const currentUser = ref(null) // 当前登录用户（只用于展示，不参与业务逻辑）
 const isAdmin = ref(false) // 是否管理员：用于显示「进入后台」入口
+// 个人中心是否打开：与项目群同一模式，只替换右侧内容区（侧栏与会话状态保留）
+const profileOpen = ref(false)
 // 底部抽屉当前内容：'' 未打开 / 'actions' 顶栏「更多」/ 'status' 模型·预设·权限·推理 / 'composer' 输入区工具。
 // 由 App 统一持有并下发给顶栏与输入区，保证任何时刻最多只开一个抽屉。
 const sheet = ref('')
@@ -2054,6 +2056,38 @@ function onOpenAdmin() {
     window.location.href = adminUrl
   }
 }
+
+/**
+ * 打开个人中心。
+ *
+ * <p>用页面内状态切换而不是改 URL：个人中心不是可分享的内容页
+ * （它展示的是「我的」信息），换个地址没有意义；而用户端的 URL 已经承载了
+ * 会话 uuid，再叠一层路径判断容易与既有的 onPopState 逻辑打架。
+ * 关掉它就回到原来的会话，状态原样保留。
+ */
+function openProfile() {
+  closeNav()
+  profileOpen.value = true
+}
+
+/**
+ * 退出登录。
+ *
+ * <p>{@code logout()} 内部已经做了「后端不可达也要清本地令牌」，
+ * 因此这里不需要额外兜底：无论后端是否成功，本地登录态都会被清掉。
+ */
+async function onLogout() {
+  closeNav()
+  profileOpen.value = false
+  try {
+    await logout()
+  } finally {
+    // 与「会话失效」走同一套收尾：停掉所有后台轮询、清用户、回登录页。
+    // 复用同一函数可以保证两条路径不会出现行为差异
+    // （例如漏停某个定时器，导致登录页背后还在打接口）。
+    handleSessionExpired('')
+  }
+}
 async function onSelectSession(id) {
   closeNav() // 移动端：选中会话后立即让位给内容区，省掉一次手动关闭
   // 同一个会话通常无需重复打开，但「当前正停在项目群」时必须放行：
@@ -3064,8 +3098,11 @@ onBeforeUnmount(() => {
       :in-team-view="inTeamView"
       :is-mobile="isMobile"
       :is-admin="isAdmin"
+      :user="currentUser"
       @select="onSelectSession"
       @open-admin="onOpenAdmin"
+      @open-profile="openProfile"
+      @logout="onLogout"
       @new-session="onNewSession"
       @new-temp-session="onNewTempSession"
       @new-team="onNewTeam"
@@ -3078,9 +3115,22 @@ onBeforeUnmount(() => {
       @rename="onRenameSession"
       @close-nav="closeNav"
     />
+    <!--
+      个人中心与项目群、对话主区三者互斥，共同占据右侧内容区
+      （侧栏与会话状态原样保留，所以「返回」就是切回原来的会话，
+      不需要重新加载会话列表）。
+    -->
+    <ProfilePage
+      v-if="profileOpen"
+      :user="currentUser"
+      :is-admin="isAdmin"
+      @close="profileOpen = false"
+      @logout="onLogout"
+      @open-admin="onOpenAdmin"
+    />
     <!-- 项目群：只替换右侧内容区（侧栏与会话状态原样保留），交互上与打开会话一致 -->
     <TeamChat
-      v-if="inTeamView"
+      v-else-if="inTeamView"
       :team-uuid="activeTeamUuid"
       :is-mobile="isMobile"
       @open-nav="navOpen = true"

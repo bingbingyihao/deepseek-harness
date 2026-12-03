@@ -26,9 +26,9 @@ const props = defineProps({
   // 若侧栏只按 sessionId 判断选中态，普通会话就会和群同时高亮，让人误判在看哪个。
   inTeamView: { type: Boolean, default: false },
   // 当前登录用户是否管理员：决定侧栏底部是否显示「管理后台」入口。
-  // 非管理员看不到该入口——显示一个点进去就 403 的按钮只会让人困惑。
   isAdmin: { type: Boolean, default: false },
-  // 移动端（≤768px）：侧栏以抽屉呈现，需要多一个显式的关闭入口
+  // 当前登录用户：用于侧栏底部的头像/名称展示（只做展示，不参与业务判断）
+  user: { type: Object, default: null },
   isMobile: { type: Boolean, default: false },
 })
 
@@ -44,15 +44,43 @@ const emit = defineEmits([
   'delete',
   'delete-many',
   'rename',
-  'close-nav',
   // 打开管理后台（桌面版没有地址栏，必须由界面提供入口）
   'open-admin',
+  // 打开个人中心
+  'open-profile',
+  // 退出登录
+  'logout',
 ])
 const keyword = ref('')
 // 搜索框元素引用：供 Ctrl+K 快捷键聚焦（见 defineExpose 的 focusSearch）
 const searchEl = ref(null)
 // 批量删除选择模式
 const selectionMode = ref(false)
+// 侧栏底部「更多操作」菜单是否展开（个人中心 / 管理后台 / 退出登录）
+const menuOpen = ref(false)
+
+/** 侧栏底部展示的名字：优先昵称，退回用户名。 */
+const userDisplayName = computed(() => {
+  const u = props.user
+  return u?.displayName || u?.username || '未登录'
+})
+
+/** 头像占位字符：取名字首字符（中文取第一个字，英文取首字母）。 */
+const userInitial = computed(() => {
+  const name = userDisplayName.value
+  return name && name !== '未登录' ? name.slice(0, 1).toUpperCase() : '?'
+})
+
+/**
+ * 点菜单项：先收起菜单再抛事件。
+ *
+ * <p>不收起的话，用户点了「个人中心」进入新页面后菜单仍是展开态，
+ * 再回侧栏会看到一个莫名其妙的展开面板。
+ */
+function onMenuClose(event) {
+  menuOpen.value = false
+  emit(event)
+}
 
 // ---------- 会话置顶 ----------
 //
@@ -808,24 +836,55 @@ defineExpose({ focusSearch })
       <button class="batch-btn" @click="toggleSelectionMode">取消</button>
     </div>
 
-    <!-- 底部：管理后台入口（仅管理员）+ 连接状态 -->
+    <!--
+      底部：用户区（个人中心 / 管理后台 / 退出登录）+ 连接状态
+      把这三项收在用户信息下面：它们都是「跟账号相关」的操作，
+      放在侧栏底部既符合习惯，也不会挤占会话列表的空间。
+    -->
     <div class="sidebar-footer">
-      <button
-        v-if="isAdmin"
-        type="button"
-        class="admin-entry"
-        title="打开管理后台（用户 / 会话 / Token 消耗）"
-        @click="emit('open-admin')"
-      >
-        <AppIcon name="shield" :size="14" />
-        <span>管理后台</span>
-        <AppIcon name="arrowRight" :size="13" class="admin-entry-arrow" />
-      </button>
+      <div class="user-box">
+        <button type="button" class="user-main" title="个人中心" @click="emit('open-profile')">
+          <span class="user-avatar">{{ userInitial }}</span>
+          <span class="user-text">
+            <span class="user-name">{{ userDisplayName }}</span>
+            <span class="user-role">{{ isAdmin ? '管理员' : '普通用户' }}</span>
+          </span>
+          <AppIcon name="arrowRight" :size="13" class="user-arrow" />
+        </button>
+
+        <!-- 账号级操作：默认收起，点「更多」才展开，避免侧栏底部堆成一列按钮 -->
+        <button
+          type="button"
+          class="user-more"
+          :title="menuOpen ? '收起' : '更多操作'"
+          @click="menuOpen = !menuOpen"
+        >
+          <AppIcon :name="menuOpen ? 'chevronUp' : 'more-horizontal'" :size="15" />
+        </button>
+      </div>
+      <!-- /user-box -->
+
+      <div v-if="menuOpen" class="user-menu">
+        <button type="button" class="menu-item" @click="onMenuClose('open-profile')">
+          <AppIcon name="user" :size="14" />
+          <span>个人中心</span>
+        </button>
+        <button v-if="isAdmin" type="button" class="menu-item" @click="onMenuClose('open-admin')">
+          <AppIcon name="shield" :size="14" />
+          <span>管理后台</span>
+        </button>
+        <button type="button" class="menu-item danger" @click="onMenuClose('logout')">
+          <AppIcon name="logout" :size="14" />
+          <span>退出登录</span>
+        </button>
+      </div>
+
       <div class="status-row">
         <span class="status-dot" :class="{ off: !online }"></span>
         <span class="status-text">localhost{{ online ? ' · 已连接' : ' · 未连接' }}</span>
       </div>
     </div>
+    <!-- /sidebar-footer -->
   </aside>
 </template>
 
@@ -1681,20 +1740,115 @@ button.team-item-caret:hover {
   gap: 8px;
   padding: 4px 6px;
 }
+/* ============================================================
+   底部用户区：用户信息 + 更多操作菜单
+   ------------------------------------------------------------
+   把「个人中心 / 管理后台 / 退出登录」收在用户信息下，
+   而不是在侧栏里平铺三个按钮：底部是会话列表的尽头，
+   平铺多个按钮会把列表挤得更短，也容易误点「退出登录」。
+   ============================================================ */
+.user-box {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
 
-/*
- * 管理后台入口。
- *
- * 做成整行可点的按钮而不是一个小图标：桌面版没有地址栏，
- * 用户不可能靠「输入 URL」发现后台，这个入口必须自己站得出来。
- * 管理员悬停时高亮成主色，暗示「这是另一个空间」。
- */
-.admin-entry {
+/* 用户信息主体：点它进个人中心（最高频的动作，直接可点） */
+.user-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 8px;
+  border-radius: var(--dsw-radius-sm);
+  text-align: left;
+  transition: background 0.13s;
+}
+
+.user-main:hover {
+  background: var(--dsw-bg-hover);
+}
+
+.user-avatar {
+  flex-shrink: 0;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--dsw-accent-soft);
+  color: var(--dsw-accent-hover);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.user-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  line-height: 1.3;
+}
+
+.user-name {
+  font-size: 12.5px;
+  color: var(--dsw-text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.user-role {
+  font-size: 11px;
+  color: var(--dsw-text-3);
+}
+
+.user-arrow {
+  flex-shrink: 0;
+  margin-left: auto;
+  color: var(--dsw-text-3);
+  opacity: 0.6;
+}
+
+/* 「更多操作」小按钮 */
+.user-more {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: var(--dsw-radius-sm);
+  color: var(--dsw-text-3);
+  transition:
+    background 0.13s,
+    color 0.13s;
+}
+
+.user-more:hover {
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-1);
+}
+
+/* 展开的菜单：向上弹出，符合「底部按钮」的直觉 */
+.user-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin-top: 2px;
+  padding: 4px;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-bg-surface-2);
+  border: 1px solid var(--dsw-border);
+}
+
+.menu-item {
   display: flex;
   align-items: center;
   gap: 8px;
   width: 100%;
-  min-height: 32px;
+  min-height: 30px;
   padding: 0 8px;
   border-radius: var(--dsw-radius-sm);
   color: var(--dsw-text-2);
@@ -1705,14 +1859,15 @@ button.team-item-caret:hover {
     color 0.13s;
 }
 
-.admin-entry:hover {
-  background: var(--dsw-accent-soft);
-  color: var(--dsw-accent-hover);
+.menu-item:hover {
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-1);
 }
 
-.admin-entry-arrow {
-  margin-left: auto;
-  opacity: 0.6;
+/* 退出登录用红色：与其它项明确区分，避免误点 */
+.menu-item.danger:hover {
+  background: var(--dsw-red-soft);
+  color: var(--dsw-red);
 }
 
 .status-dot {

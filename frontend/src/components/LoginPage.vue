@@ -11,12 +11,6 @@ const loading = ref(false)
 const error = ref('')
 const usernameInput = ref(null)
 
-/**
- * 管理后台地址：由当前页面 origin 推导，不写死端口。
- * 桌面端 WEB_PORT 可能回退到 48038 之类，写死会导致打不开。
- */
-const adminUrl = new URL('/admin/', window.location.origin).href
-
 onMounted(() => {
   // 自动聚焦账号输入框：登录页唯一要做的事就是输入
   usernameInput.value?.focus()
@@ -83,16 +77,6 @@ async function submit() {
       <button class="submit-btn" type="submit" :disabled="loading">
         {{ loading ? '登录中…' : '登录' }}
       </button>
-
-      <!--
-        管理员入口。
-        桌面版没有地址栏，不加这条的话管理员根本不知道后台在哪；
-        放在登录页是因为「我是管理员，我要进后台」通常发生在登录之前。
-      -->
-      <div class="alt-entry">
-        <span>管理员？</span>
-        <a :href="adminUrl" target="_blank" rel="noopener">打开管理后台</a>
-      </div>
     </form>
   </div>
 </template>
@@ -219,23 +203,5 @@ async function submit() {
 .submit-btn:disabled {
   opacity: 0.6;
   cursor: default;
-}
-
-/* 管理员入口：低调但可见——普通用户不该被它吸引注意，管理员找得到 */
-.alt-entry {
-  margin-top: 14px;
-  text-align: center;
-  font-size: 12.5px;
-  color: var(--dsw-text-3);
-}
-
-.alt-entry a {
-  margin-left: 4px;
-  color: var(--dsw-accent-hover);
-  text-decoration: none;
-}
-
-.alt-entry a:hover {
-  text-decoration: underline;
 }
 </style>
