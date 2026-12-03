@@ -1,0 +1,91 @@
+package com.deepseek.harness.business.controller;
+
+import com.deepseek.harness.business.dao.TokenUsageMapper;
+import com.deepseek.harness.business.service.SessionService;
+import com.deepseek.harness.common.ApiResult;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import lombok.RequiredArgsConstructor;
+import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+
+/**
+ * 后台：会话管理。
+ *
+ * <p><b>只做「查看 + 清理」，不做「代用户继续对话」</b>：
+ * 管理员需要的是「谁在用、用了多少、占了多少空间、有没有失控的会话」，
+ * 而不是进入别人的对话里改内容。后者既没有正当用途，又会让「管理员能看全部对话」
+ * 这件事从审计手段变成篡改风险。
+ *
+ * <p>因此这里的能力边界是：列表 / 详情 / 删除 / 恢复。
+ * 删除走既有的软删除语义（{@link SessionService#delete}），可恢复——管理员误删的代价
+ * 和用户误删一样需要退路。
+ */
+@RestController
+@RequestMapping("/api/v1/admin/sessions")
+@RequiredArgsConstructor
+public class AdminSessionController {
+
+    private final SessionService sessionService;
+    private final TokenUsageMapper tokenUsageMapper;
+
+    /**
+     * 会话列表（含已删除，便于管理员核查）。
+     *
+     * <p>直接复用 {@code SessionService.list} / {@code listDeleted}，不另写查询：
+     * 会话列表的字段拼装（工作区名、消息数等）本来就有一处实现，
+     * 后台再写一遍必然随着字段演进而逐渐不一致。
+     */
+    @GetMapping
+    public ApiResult<Map<String, Object>> list(@RequestParam(defaultValue = "false") boolean includeDeleted) {
+        List<?> items = sessionService.list(null);
+        List<?> deleted = includeDeleted ? sessionService.listDeleted() : List.of();
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("items", items);
+        out.put("deleted", deleted);
+        out.put("activeCount", items.size());
+        out.put("deletedCount", deleted.size());
+        return ApiResult.ok(out);
+    }
+
+    /** 会话详情（含该会话的 token 消耗汇总）。 */
+    @GetMapping("/{id}")
+    public ApiResult<Map<String, Object>> detail(@PathVariable Long id) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("session", sessionService.get(id));
+        // 单个会话的消耗：按 session_id 聚合，让管理员能回答「这个会话为什么这么贵」
+        out.put(
+                "tokenUsage",
+                tokenUsageMapper.selectList(new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<
+                                com.deepseek.harness.business.pojo.entity.TokenUsage>()
+                        .eq(com.deepseek.harness.business.pojo.entity.TokenUsage::getSessionId, id)
+                        .orderByDesc(com.deepseek.harness.business.pojo.entity.TokenUsage::getId)
+                        .last("LIMIT 100")));
+        return ApiResult.ok(out);
+    }
+
+    /** 删除会话（软删除，可在「最近删除」里恢复）。 */
+    @DeleteMapping("/{id}")
+    public ApiResult<Void> delete(@PathVariable Long id) {
+        sessionService.delete(id);
+        return ApiResult.ok();
+    }
+
+    /** 恢复被软删除的会话。 */
+    @GetMapping("/{id}/restore")
+    public ApiResult<Object> restore(@PathVariable Long id) {
+        return ApiResult.ok(sessionService.restore(id));
+    }
+
+    /** 彻底删除（不可恢复）。 */
+    @DeleteMapping("/{id}/purge")
+    public ApiResult<Void> purge(@PathVariable Long id) {
+        sessionService.purge(id);
+        return ApiResult.ok();
+    }
+}

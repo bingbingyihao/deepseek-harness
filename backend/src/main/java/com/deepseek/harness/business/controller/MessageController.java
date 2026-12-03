@@ -13,6 +13,7 @@ import com.deepseek.harness.business.service.MessageService;
 import com.deepseek.harness.business.service.SessionService;
 import com.deepseek.harness.business.service.SshAuditService;
 import com.deepseek.harness.common.ApiResult;
+import com.deepseek.harness.config.AuthFilter;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import java.util.LinkedHashMap;
@@ -25,6 +26,7 @@ import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -44,6 +46,8 @@ public class MessageController {
     private final CommandExplainService commandExplainService;
     private final SessionService sessionService;
     private final SshAuditService sshAuditService;
+    /** 用户服务：仅用于取发起人登录名做统计快照。 */
+    private final com.deepseek.harness.business.service.UserService userService;
 
     /** 会话消息列表（按发送顺序）。 */
     @GetMapping
@@ -150,11 +154,29 @@ public class MessageController {
     /** 发送消息：返回 SSE 事件流（text/event-stream）。 */
     @PostMapping(produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter send(
-            @PathVariable Long sessionId, @Valid @RequestBody SendMessageDTO dto, HttpServletResponse response) {
+            @PathVariable Long sessionId,
+            @Valid @RequestBody SendMessageDTO dto,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId,
+            HttpServletResponse response) {
         disableProxyBuffering(response);
         String content = dto.getContent() == null ? "" : dto.getContent();
         log.info("收到会话 {} 的流式对话请求（前 200 字）: {}", sessionId, abbreviate(content));
-        return chatStreamService.stream(sessionId, content);
+        // 发起人只用于 token 消耗记录，不参与权限判定（用户端不区分使用人）。
+        // 登录校验关闭时该属性不存在，此时 username 也为 null，统计里归入「(未记录)」。
+        return chatStreamService.stream(sessionId, content, userId, usernameOf(userId));
+    }
+
+    /** 取发起人登录名（统计快照用）；查不到时返回 null，绝不影响对话本身。 */
+    private String usernameOf(Long userId) {
+        if (userId == null) {
+            return null;
+        }
+        try {
+            var user = userService.findById(userId);
+            return user == null ? null : user.getUsername();
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     /**
