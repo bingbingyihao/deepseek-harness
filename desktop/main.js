@@ -306,7 +306,6 @@ function openExternalLinksInBrowser(win) {
         },
       }
     }
-    }
     // 其余 http(s) 是真正的外链，交给系统浏览器；非 http(s)（file:/自定义协议等）一律拒绝
     if (/^https?:/i.test(url)) shell.openExternal(url)
     return { action: 'deny' }
