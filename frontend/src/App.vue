@@ -2051,12 +2051,7 @@ function onOpenAdmin() {
   closeNav()
   const adminUrl = new URL('/admin/', window.location.origin).href
   // noopener：新页面拿不到本页的 window 引用，避免它反向操作当前页面
-  const win = window.open(adminUrl, '_blank', 'noopener')
-  if (!win) {
-    // 浏览器拦截了弹窗（点得太快或策略限制）：退化为当前页跳转，
-    // 至少不会出现「点了没反应」。
-    window.location.href = adminUrl
-  }
+  window.open(adminUrl, '_blank', 'noopener')
 }
 
 /**
