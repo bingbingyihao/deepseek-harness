@@ -209,10 +209,21 @@ defineExpose({ load })
           <span>会话详情</span>
           <button class="btn btn-sm" @click="detailOpen = false">关闭</button>
         </div>
-        <div class="modal-body">
+<div class="modal-body">
           <div v-if="detailLoading" class="loading-tip">加载中…</div>
           <template v-else-if="detail">
-            <div class="stat-grid" style="grid-template-columns: repeat(3, 1fr)">
+            <!--
+              「已删除」提示：这条可能是从回收站点进来的。
+              明确说明它的状态，否则管理员会以为自己看的是活跃会话。
+            -->
+            <div
+              v-if="detail.session?.deleted"
+              class="error-tip"
+              style="margin: 0 0 14px; display: flex; align-items: center; gap: 8px"
+            >
+              <span>该会话已删除（在「最近删除」中），可关闭本窗口后点「恢复」找回。</span>
+            </div>
+<div class="stat-grid" style="grid-template-columns: repeat(3, 1fr)">
               <div class="stat-card">
                 <div class="label">输入 Token</div>
                 <div class="value">{{ formatCompact(detailTotals.prompt) }}</div>

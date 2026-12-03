@@ -1,6 +1,7 @@
 package com.deepseek.harness.business.controller;
 
 import com.deepseek.harness.business.dao.TokenUsageMapper;
+import com.deepseek.harness.business.pojo.vo.SessionVO;
 import com.deepseek.harness.business.service.SessionService;
 import com.deepseek.harness.common.ApiResult;
 import java.util.LinkedHashMap;
@@ -53,11 +54,21 @@ public class AdminSessionController {
         return ApiResult.ok(out);
     }
 
-    /** 会话详情（含该会话的 token 消耗汇总）。 */
+/**
+     * 会话详情（含该会话的 token 消耗汇总）。
+     *
+     * <p>用 {@code getIncludingDeleted} 而不是 {@code get}：后台要能查看
+     * 「最近删除」里那条会话的详情。否则回收站的「详情」按钮点了永远报
+     * 「会话不存在」，按钮等于坏的。
+     *
+     * <p>响应里带 {@code deleted} 标记（取自 SessionVO），让界面能明确说明
+     * 「这条已在回收站」，而不是让人误以为看的是活跃会话。
+     */
     @GetMapping("/{id}")
     public ApiResult<Map<String, Object>> detail(@PathVariable Long id) {
+        SessionVO session = sessionService.getIncludingDeleted(id);
         Map<String, Object> out = new LinkedHashMap<>();
-        out.put("session", sessionService.get(id));
+        out.put("session", session);
         // 单个会话的消耗：按 session_id 聚合，让管理员能回答「这个会话为什么这么贵」
         out.put(
                 "tokenUsage",

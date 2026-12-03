@@ -82,8 +82,29 @@ public class SessionService {
         }
     }
 
-    public SessionVO get(Long id) {
+public SessionVO get(Long id) {
         return toVO(require(id));
+    }
+
+    /**
+     * 按 id 查会话，<b>包含已软删除的</b>（后台管理专用）。
+     *
+     * <p>为什么需要单独一个方法而不是放宽 {@link #get}：
+     * 用户端必须维持「软删除 == 不存在」的语义——否则删掉会话后用旧链接
+     * 还能继续对话，删除就只是改了个列表可见性。
+     * 而后台恰恰要能查看「最近删除」里那条会话的详情，否则回收站里
+     * 那个「详情」按钮就是坏的（点了永远提示会话已删除）。
+     *
+     * <p>只接受 id、不返回敏感内容，且调用方（{@code /api/v1/admin/**}）
+     * 已由 AuthFilter 统一要求 admin 角色。
+     */
+    public SessionVO getIncludingDeleted(Long id) {
+        ChatSession session = sessionMapper.selectById(id);
+        if (session == null) {
+            // 彻底删除（purge）之后记录真的没了，这时才该报不存在
+            throw new BizException(404, "会话不存在");
+        }
+        return toVO(session);
     }
 
     /** 按 uuid 查询会话（URL 中的会话标识）。 */
