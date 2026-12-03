@@ -94,19 +94,28 @@ function syncPermissionPill() {
 }
 
 async function loadConfig() {
-  const cfg = await api.getConfig()
-  globalPermission.value = cfg.permission || ''
-  // GMSSH 入口：后端返回空串表示没部署，此时不渲染按钮（见 ConfigVO#gmsshUrl）
-  gmsshUrl.value = cfg.gmsshUrl || ''
-  pills.value = {
-    model: { label: cfg.model, icon: 'sparkles', options: cfg.options.models },
-    preset: { label: cfg.preset, icon: 'box-package', options: cfg.options.presets },
-    permission: {
-      label: permissionLabel(),
-      icon: 'shield',
-      options: cfg.options.permissions,
-    },
-    thinking: { label: cfg.thinking, icon: 'brain', options: cfg.options.thinking },
+  try {
+    const cfg = await api.getConfig()
+    globalPermission.value = cfg.permission || ''
+    // GMSSH 入口：后端返回空串表示没部署，此时不渲染按钮（见 ConfigVO#gmsshUrl）
+    gmsshUrl.value = cfg.gmsshUrl || ''
+    pills.value = {
+      model: { label: cfg.model, icon: 'sparkles', options: cfg.options.models },
+      preset: { label: cfg.preset, icon: 'box-package', options: cfg.options.presets },
+      permission: {
+        label: permissionLabel(),
+        icon: 'shield',
+        options: cfg.options.permissions,
+      },
+      thinking: { label: cfg.thinking, icon: 'brain', options: cfg.options.thinking },
+    }
+  } catch (e) {
+    // 必须自己吞掉：这是 onMounted 里发起的、没人 await 的请求。
+    // 不处理的话 401/网络错误会变成「未处理的 Promise 拒绝」，被全局兜底
+    // 转成一条红条「异步操作出错了」——而顶栏配置拉取失败只是一个可降级的问题
+    // （下拉里少几个选项），远不该以「出错了」的形式惊动用户。
+    // 401 的跳转由 App 的心跳/闸门统一负责，这里不重复处理。
+    console.warn('[顶栏] 拉取配置失败，模型/权限下拉可能为空:', e?.message || e)
   }
 }
 

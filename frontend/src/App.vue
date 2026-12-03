@@ -67,8 +67,25 @@ const navOpen = ref(false) // 左侧会话抽屉是否展开
 
 // ---------- 登录态 ----------
 // needLogin=true 时整页只渲染登录卡片，不初始化任何业务请求。
-// 初值取「本地没有令牌」——有令牌也要等后端 /me 校验通过才放行（见 ensureLoggedIn）。
+// 初值取「本地没有令牌」。
 const needLogin = ref(!isLoggedIn())
+
+/**
+ * 是否正在向后端校验令牌（只在「本地有令牌」时为 true）。
+ *
+ * <p><b>为什么需要这个中间态</b>：此前初值只看「本地有没有令牌」，于是本地留着一个
+ * 失效令牌（后端重启后必然如此，见 TokenService#resolveKey）时，needLogin 立刻为 false，
+ * 业务界面在 /auth/me 返回之前就被挂载了。ChatHeader 的 onMounted 会立刻请求配置接口，
+ * 拿到 401 抛成「未处理的 Promise 拒绝」，被全局兜底转成一条红条
+ * 「异步操作出错了：未登录或登录已过期」——正是用户看到的那条。
+ *
+ * <p>加了这一态之后，校验期间只渲染一个占位，业务组件根本不挂载，
+ * 也就不会有一串注定 401 的请求。校验失败则静默落到登录页，一句提示都不弹。
+ *
+ * <p>编辑器页是独立新标签页、自带页面，不参与对话页的登录闸门
+ * （见 onMounted 的分支），因此它不该停在占位屏上——挂载后立刻置 false。
+ */
+const authChecking = ref(isLoggedIn())
 // 当前登录用户：只用于展示（侧栏、个人中心），不参与业务逻辑
 const currentUser = ref(null)
 const isAdmin = ref(false) // 是否管理员：用于显示「管理后台」入口
@@ -2957,14 +2974,17 @@ onMounted(async () => {
   window.addEventListener('keydown', onGlobalKeydown)
   document.addEventListener('visibilitychange', onVisibilityChange)
   if (isEditorRoute.value) {
-    // 编辑器新标签页：跳过对话初始化
+    // 编辑器新标签页：跳过对话初始化（也不该停在登录态占位屏上）
+    authChecking.value = false
     return
   }
   // 登录校验必须在 init() 之前：init() 会打一串业务接口，
   // 未登录时它们会全部 401，界面上就是一片报错而不是登录框。
+  // 校验期间 authChecking 为 true，模板只渲染占位，业务组件（ChatHeader 等）
+  // 不会挂载——否则它们会在 /auth/me 返回前抢跑，把 401 抛成未处理的拒绝。
   const ok = await ensureLoggedIn()
+  authChecking.value = false
   if (!ok) {
-    // 未登录：不初始化业务，等用户在登录卡片里登录成功后再进 onLoginSuccess
     return
   }
   await startApp()
@@ -3147,8 +3167,21 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
+  <!--
+    登录态校验中：只渲染一个最小占位，不挂载任何业务组件。
+
+    必要性：本地可能留着已失效的令牌（后端重启后必然如此）。若此时直接挂载
+    业务界面，ChatHeader 等组件的 onMounted 会抢在 /auth/me 之前请求接口，
+    401 抛成未处理的 Promise 拒绝，被全局兜底转成红条
+    「异步操作出错了：未登录或登录已过期」——看起来像应用出错，实际只是要登录。
+
+    占位样式沿用登录页的底色，切换时不闪白。
+  -->
+  <div v-if="authChecking" class="auth-checking">
+    <span class="auth-checking-text">正在恢复登录状态…</span>
+  </div>
   <!-- 未登录：整页只显示登录卡片，不渲染任何业务界面 -->
-  <LoginPage v-if="needLogin" @success="onLoginSuccess" />
+  <LoginPage v-else-if="needLogin" @success="onLoginSuccess" />
   <!-- 文件编辑器页：独立新标签页路由 /editor，左右风格沿用全局深浅主题 -->
   <FileEditor v-else-if="isEditorRoute" :initial-root="editorRoot" />
   <!--
@@ -3367,6 +3400,26 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+/* 登录态校验中的占位：只用底色 + 一句说明，避免白屏闪烁 */
+.auth-checking {
+  height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--dsw-bg-base);
+}
+
+@supports (height: 100dvh) {
+  .auth-checking {
+    height: 100dvh;
+  }
+}
+
+.auth-checking-text {
+  font-size: 13px;
+  color: var(--dsw-text-3);
+}
+
 .app {
   display: flex;
   height: 100vh;
