@@ -343,14 +343,18 @@
 }
 
 /* ---------- 表单 ---------- */
+/* 与用户端 SettingsDialog 的 .field 对齐：标签在上、控件撑满、间距一致 */
 .field {
-  display: block;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
   margin-bottom: 14px;
+  font-size: 12.5px;
+  color: var(--dsw-text-2);
 }
 
 .field-label {
   display: block;
-  margin-bottom: 6px;
   font-size: 12.5px;
   color: var(--dsw-text-2);
 }
@@ -361,20 +365,59 @@
   width: 100%;
   height: 38px;
   padding: 0 10px;
-  border-radius: var(--dsw-radius-sm);
+  border-radius: 8px;
   border: 1px solid var(--dsw-border-strong);
   background: var(--dsw-bg-input);
   color: var(--dsw-text-1);
-  font-size: 13.5px;
+  font-size: 13px;
   outline: none;
-  transition: border-color 0.15s;
+  transition: border-color 0.13s;
+  /* 去掉系统外观：原生下拉箭头在各浏览器里样式不一，且与本项目的扁平风格不搭。
+     去掉后仍可点开，只是没有那个三角（与用户端一致）。 */
+  appearance: none;
+}
+
+/* 下拉框：去掉箭头后补一点右侧留白，避免长选项文字顶到边缘 */
+.field select {
+  padding-right: 10px;
+  cursor: pointer;
 }
 
 .field textarea {
   height: auto;
   padding: 8px 10px;
-  resize: vertical;
+  /* 高度由 rows 决定；内容超出时允许内部滚动，但**不显示滚动条**。
+     不能用 overflow:hidden——那会让超出部分既看不见也滚不到，等于吞掉用户输入。 */
+  resize: none;
+  overflow-y: auto;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+  font-family: inherit;
+  font-size: 13px;
   line-height: 1.6;
+}
+
+.field textarea::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+}
+
+.field input::placeholder,
+.field textarea::placeholder {
+  color: var(--dsw-text-3);
+}
+
+.field input:focus,
+.field select:focus,
+.field textarea:focus {
+  border-color: var(--dsw-border-accent);
+}
+
+/* 禁用态（如编辑时的用户名）：明确弱化，避免看起来还能改 */
+.field input:disabled {
+  color: var(--dsw-text-3);
+  background: var(--dsw-bg-hover);
+  cursor: not-allowed;
 }
 
 .field input::placeholder,
@@ -451,16 +494,18 @@
   align-items: center;
   justify-content: center;
   padding: 24px;
-  background: rgba(0, 0, 0, 0.5);
+  /* 与用户端 .set-mask 一致：同一层深，避免两边观感不同 */
+  background: rgba(0, 0, 0, 0.45);
 }
 
+/* 与用户端 SettingsDialog 的 .set-card 对齐：16px 圆角 + 同底色同阴影 */
 .modal-card {
   width: 100%;
   max-width: 420px;
   max-height: 88vh;
   display: flex;
   flex-direction: column;
-  border-radius: var(--dsw-radius-lg);
+  border-radius: 16px;
   border: 1px solid var(--dsw-border-strong);
   background: var(--dsw-bg-surface);
   box-shadow: var(--dsw-shadow-pop);
@@ -473,7 +518,7 @@
   justify-content: space-between;
   padding: 14px 18px;
   border-bottom: 1px solid var(--dsw-border);
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 600;
   color: var(--dsw-text-1);
 }

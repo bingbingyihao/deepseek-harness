@@ -310,7 +310,7 @@ defineExpose({ load })
 
           <label class="field">
             <span class="field-label">备注</span>
-            <textarea v-model="form.remark" rows="2" placeholder="可选，如用途说明"></textarea>
+            <textarea v-model="form.remark" rows="4" placeholder="可选，如用途说明"></textarea>
           </label>
 
           <p v-if="formError" class="error-tip" style="margin-bottom: 0">{{ formError }}</p>
