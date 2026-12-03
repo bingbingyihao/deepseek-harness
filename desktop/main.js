@@ -24,6 +24,7 @@ let backendProcess = null
 let mainWindow = null
 let settingsWindow = null
 let errorWindow = null
+let adminWindow = null // 管理后台独立窗口（从菜单打开，见 openAdminWindow）
 let settingsDecision = null // 设置窗口决策的 resolve 回调
 let bootInFlight = false // 引导流程进行中（防 boot:retry 连点并发拉起两个后端）
 
@@ -114,7 +115,11 @@ async function startRuntime() {
   backendProcess = spawnBackend(jarPath(), settings, backendPort, logFile(), localToken)
   console.log(`[desktop] backend is ready, port ${backendPort} (log: ${logFile()})`)
 
-  const ready = await waitBackendReady({ port: backendPort, child: backendProcess, timeoutMs: 120000 })
+  const ready = await waitBackendReady({
+    port: backendPort,
+    child: backendProcess,
+    timeoutMs: 120000,
+  })
   if (!ready) {
     stopBackend(backendProcess)
     backendProcess = null
@@ -394,6 +399,8 @@ function buildMenu() {
     {
       label: '文件',
       submenu: [
+        { label: '打开管理后台', click: openAdminWindow },
+        { type: 'separator' },
         { label: '重新配置（MySQL / API Key）…', click: restartForSettings },
         { type: 'separator' },
         { role: 'quit', label: '退出' },
@@ -404,10 +411,61 @@ function buildMenu() {
   if (!app.isPackaged) {
     template.push({
       label: '视图',
-      submenu: [{ role: 'reload', label: '重新加载' }, { role: 'toggleDevTools', label: '开发者工具' }],
+      submenu: [
+        { role: 'reload', label: '重新加载' },
+        { role: 'toggleDevTools', label: '开发者工具' },
+      ],
     })
   }
   Menu.setApplicationMenu(Menu.buildFromTemplate(template))
+}
+
+/**
+ * 打开管理后台（独立窗口）。
+ *
+ * <p>为什么用独立窗口而不是在主窗口里跳转：主窗口是用户的对话界面，
+ * 跳到后台会顶掉他正在进行的对话；而且两者经常需要同时看着
+ * （在后台改完用户，回来看用户端的表现）。
+ *
+ * <p>地址取自主窗口的源 + /admin/：管理端产物已由 prepare-resources.js
+ * 放进 web/admin，与用户端同一个同源服务，因此 /api 请求自动带上
+ * 既有的 Cookie 令牌，无需额外配置。
+ */
+function openAdminWindow() {
+  if (!mainWindow) return // 还没启动完成（引导/错误页阶段）不提供该入口
+  const base = mainWindow.webContents.getURL()
+  let adminUrl
+  try {
+    adminUrl = new URL('/admin/', base).href
+  } catch {
+    return
+  }
+  if (adminWindow && !adminWindow.isDestroyed()) {
+    adminWindow.loadURL(adminUrl)
+    adminWindow.show()
+    adminWindow.focus()
+    return
+  }
+  adminWindow = new BrowserWindow({
+    width: 1280,
+    height: 860,
+    minWidth: 960,
+    minHeight: 640,
+    title: '管理后台 · DeepSeek Harness',
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      webviewTag: false,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+    },
+  })
+  openExternalLinksInBrowser(adminWindow)
+  adminWindow.loadURL(adminUrl)
+  adminWindow.on('closed', () => {
+    adminWindow = null
+  })
 }
 
 // ---------------- 工具 ----------------
