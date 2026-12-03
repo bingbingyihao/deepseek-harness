@@ -324,6 +324,11 @@
   font-size: 12.5px;
 }
 
+.btn-close {
+  border: none !important;
+  background: none !important;
+}
+
 .btn-link {
   height: auto;
   padding: 0;

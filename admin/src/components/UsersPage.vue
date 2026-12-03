@@ -272,7 +272,7 @@ defineExpose({ load })
       <div class="modal-card">
         <div class="modal-head">
           <span>{{ editing ? '编辑用户' : '新建用户' }}</span>
-          <button class="btn btn-sm" @click="editorOpen = false">
+          <button class="btn btn-sm btn-close" @click="editorOpen = false">
             <AdminIcon name="close" :size="14" />
           </button>
         </div>
