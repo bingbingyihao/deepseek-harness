@@ -1,6 +1,8 @@
 // API 客户端：封装 /api/v1 下的 REST 请求与 SSE 流式对话
 // 接口定义见 docs/api.md
 
+import { getToken } from '../utils/auth.js'
+
 const BASE = '/api/v1'
 
 /**
@@ -39,10 +41,21 @@ async function safeFetch(url, options) {
   }
 }
 
+/**
+ * 请求头里的登录令牌。
+ *
+ * <p>令牌放 localStorage 而不是 Cookie：本项目靠自定义头传令牌，
+ * 浏览器不会自动附带，因此不存在 CSRF 面（见 utils/auth.js 的说明）。
+ */
+function authHeader() {
+  const token = getToken()
+  return token ? { 'X-Auth-Token': token } : {}
+}
+
 async function request(path, options = {}) {
   const res = await safeFetch(`${BASE}${path}`, {
-    headers: { 'Content-Type': 'application/json' },
     ...options,
+    headers: { 'Content-Type': 'application/json', ...authHeader(), ...(options.headers || {}) },
   })
   // 空 body / 非 JSON 响应视为无数据，不抛出难懂的 JSON 解析错误
   const body = await res.json().catch(() => null)
@@ -57,7 +70,13 @@ async function request(path, options = {}) {
 
 /** multipart 上传：浏览器自动设置 Content-Type（含 boundary），失败时抛出带 code 的错误。 */
 async function uploadForm(path, formData) {
-  const res = await safeFetch(`${BASE}${path}`, { method: 'POST', body: formData })
+  // multipart 不能手写 Content-Type（浏览器要自己加 boundary），
+  // 但登录令牌必须带上，否则上传接口会被 AuthFilter 拒成 401。
+  const res = await safeFetch(`${BASE}${path}`, {
+    method: 'POST',
+    body: formData,
+    headers: authHeader(),
+  })
   const body = await res.json().catch(() => null)
   if (!res.ok || !body || body.code !== 0) {
     const err = new Error(friendlyMessage(res.status, body?.message))
@@ -439,7 +458,7 @@ async function readEventStream(res, handlers) {
 export async function streamChat(sessionId, content, handlers, options = {}) {
   const res = await safeFetch(`${BASE}/sessions/${sessionId}/messages`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...authHeader() },
     body: JSON.stringify({ content }),
     signal: options.signal,
   })
@@ -462,6 +481,7 @@ export async function resumeChat(sessionId, handlers, options = {}) {
   if (options.loaded) params.set('loaded', 'true')
   const query = params.toString() ? `?${params}` : ''
   const res = await safeFetch(`${BASE}/sessions/${sessionId}/messages/resume${query}`, {
+    headers: authHeader(),
     signal: options.signal,
   })
   if (!res.ok) {
@@ -474,7 +494,10 @@ export async function resumeChat(sessionId, handlers, options = {}) {
 // handlers 形如 { hello, message, member, task, task_start, stage, notice, done }
 // 与单会话 SSE 的区别：这条连接长期存在（群可能很久没事件），断开重连会自动回放进行中的过程。
 export async function streamTeamEvents(teamId, handlers, options = {}) {
-  const res = await safeFetch(`${BASE}/teams/${teamId}/events`, { signal: options.signal })
+  const res = await safeFetch(`${BASE}/teams/${teamId}/events`, {
+    headers: authHeader(),
+    signal: options.signal,
+  })
   if (!res.ok) {
     const err = await res.json().catch(() => null)
     throw new Error(friendlyMessage(res.status, err?.message))
@@ -486,7 +509,10 @@ export async function streamTeamEvents(teamId, handlers, options = {}) {
 // 侧栏需要在同一屏展示全部群的进度，因此单独接这条，不依赖用户当前在哪个群。
 // 每条事件都包成 { groupId, name, data }，handler 按 name 分派（见 App.vue）。
 export async function streamAllTeamEvents(handlers, options = {}) {
-  const res = await safeFetch(`${BASE}/teams/events/all`, { signal: options.signal })
+  const res = await safeFetch(`${BASE}/teams/events/all`, {
+    headers: authHeader(),
+    signal: options.signal,
+  })
   if (!res.ok) {
     const err = await res.json().catch(() => null)
     throw new Error(friendlyMessage(res.status, err?.message))
