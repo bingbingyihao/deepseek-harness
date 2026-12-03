@@ -20,6 +20,8 @@ import SettingsDialog from './components/SettingsDialog.vue'
 import DeletedSessionsDialog from './components/DeletedSessionsDialog.vue'
 import WorkspaceExportDialog from './components/WorkspaceExportDialog.vue'
 import SessionStatsDialog from './components/SessionStatsDialog.vue'
+import LoginPage from './components/LoginPage.vue'
+import { isLoggedIn, fetchMe, clearAuth } from './utils/auth.js'
 import AppIcon from './components/AppIcon.vue'
 import ConversationRail from './components/ConversationRail.vue'
 import ChatSearchBar from './components/ChatSearchBar.vue'
@@ -61,6 +63,13 @@ const TeamChat = defineAsyncComponent(() => import('./components/TeamChat.vue'))
 // 以下状态纯 UI，不参与会话/生成流程；桌面端（isMobile=false）不渲染相关节点，行为与改动前一致。
 const isMobile = useIsMobile() // 抽屉式布局开关，断点与 theme.css 的媒体查询保持一致
 const navOpen = ref(false) // 左侧会话抽屉是否展开
+
+// ---------- 登录态 ----------
+// needLogin=true 时整页只渲染登录卡片，不初始化任何业务请求。
+// 初值取「本地没有令牌」——有令牌也要等后端 /me 校验通过才放行（见 ensureLoggedIn）。
+const needLogin = ref(!isLoggedIn())
+const currentUser = ref(null) // 当前登录用户（只用于展示，不参与业务逻辑）
+const isAdmin = ref(false) // 是否管理员：用于显示「进入后台」入口
 // 底部抽屉当前内容：'' 未打开 / 'actions' 顶栏「更多」/ 'status' 模型·预设·权限·推理 / 'composer' 输入区工具。
 // 由 App 统一持有并下发给顶栏与输入区，保证任何时刻最多只开一个抽屉。
 const sheet = ref('')
@@ -1377,7 +1386,7 @@ async function startResume(sid, loadedFromDb = false) {
       }
       streamCursors.delete(sid)
     },
-error: (d) => {
+    error: (d) => {
       settled = true
       if (ph) {
         ph.streaming = false
@@ -1476,15 +1485,70 @@ async function refreshSessions() {
     const { items } = await api.getSessions()
     sessions.value = items
     // 当前打开的会话若在主列表里，用最新数据覆盖（重命名/改权限后顶栏才不会显示旧值）。
-    // 角色会话不在列表里，保持 openedSession 原样即可——它的数据来自后端单条查询。
     const opened = openedSession.value
     if (opened) {
       const fresh = items.find((s) => s.id === opened.id)
-      if (fresh) openedSession.value = fresh
+      if (fresh) {
+        openedSession.value = fresh
+      } else {
+        // 主列表里找不到。但这不能直接判定为「被删除」：
+        // 项目群的角色沙箱会话本来就被后端排除在主列表之外（SessionService.excludeTeamSessions），
+        // 而 SessionVO 里也没有可用于区分的字段。
+        // 因此改为「直接问后端这个会话还在不在」——权威、且对沙箱会话同样成立。
+        await verifyOpenedSessionStillExists(opened)
+      }
     }
   } catch (e) {
     console.warn('getSessions failed:', e)
   }
+}
+
+/**
+ * 核实当前打开的会话是否仍然存在。
+ * 核实当前打开的会话是否仍然存在。
+ *
+ * <p>为什么不靠主列表判断：群角色沙箱会话不在列表里，会被误判成已删除。
+ * 直接查单条（GET /sessions/{id}）才能区分「被删了」与「本来就不在列表里」。
+ *
+ * <p>注意后端 {@code SessionService.get} 不检查 deleted_at（它在「最近删除」里仍要可见），
+ * 所以「查得到」不等于「还活着」：还要看返回的 deletedAt。
+ * 但 SessionVO 目前没有把 deletedAt 下发，因此这里用「列表里没有 + 单条查得到」
+ * 作为「多半是沙箱会话」的判据，只有 404 才确定是彻底删除。
+ */
+async function verifyOpenedSessionStillExists(opened) {
+  try {
+    // 注意：后端把「软删除」等同于「不存在」——SessionService.require 对
+    // deleted_at 非空的记录直接抛 404。所以管理员删掉的会话在这里会得到 404，
+    // 不需要再判断什么 deleted 标记（VO 上那个字段留给列表场景，此处用不到）。
+    const fresh = await api.getSession(opened.id)
+    // 仍在（多半是群沙箱会话，它本来就不在主列表里）：只更新数据，不退出
+    openedSession.value = fresh
+  } catch (e) {
+    if (e.status === 404) {
+      handleCurrentSessionRemoved(opened)
+      return
+    }
+    // 其它错误（网络抖动等）不做处理：不能因为一次请求失败就把用户踢出会话
+    console.warn('核实会话是否存在失败:', e)
+  }
+}
+/**
+ * 当前打开的会话已被删除：退出该会话、刷新列表、提示用户。
+ *
+ * <p>为什么要「退出该会话」而不是留在原地：会话已经不存在，
+ * 后续任何操作（发消息、导出、看上下文占用）都会 404。
+ * 留在原地只会让用户反复撞到"未知错误"。
+ *
+ * <p>复用 {@link resetToEmpty} 而不是自己拼清理：它已经处理了
+ * 停止续播/后台轮询/本地流、清空消息、复位查找状态、作废在途加载等一整套收尾，
+ * 手写一遍必然漏项（这正是「删除后界面还能继续用」的成因之一）。
+ */
+function handleCurrentSessionRemoved(removed) {
+  const title = removed.title ? `「${removed.title}」` : '当前会话'
+  resetToEmpty()
+  showMessage(`${title}已被删除，已为你退出该会话`, 'info')
+  // 主动再拉一次列表，让侧栏立刻反映删除（轮询可能有几秒延迟）
+  refreshSessions()
 }
 
 // ---------- 会话运行状态兜底轮询 ----------
@@ -1665,12 +1729,6 @@ function startTeamPoll() {
   }, TEAM_POLL_MS)
 }
 
-/**
- * 有群开始推进就启动轮询，全部停下就停止。
- *
- * <p>刻意<b>不</b>在「正在看群」时跳过：用户盯着 A 群时，B 群的进度同样需要被刷新，
- * 而这正是当前实现最缺的一块（以前只更新正在展示的那个群）。
- */
 watch(anyTeamRunning, (running) => {
   if (running) startTeamPoll()
   else stopTeamPoll()
@@ -1686,6 +1744,9 @@ function onVisibilityChange() {
   if (document.hidden) return
   if (anyTeamRunning()) refreshTeams()
   if (anySessionRunning()) refreshSessions()
+  // 切回前台立刻补一次登录态与「当前会话还在不在」的校验：
+  // 后台标签页期间心跳是跳过的，不补这一下最多要等 30 秒才发现被踢/被删。
+  checkSession()
 }
 
 // ---------- 全局群事件流：侧栏进度不再依赖「用户正看着哪个群」 ----------
@@ -2802,12 +2863,123 @@ onMounted(async () => {
     // 编辑器新标签页：跳过对话初始化
     return
   }
+  // 登录校验必须在 init() 之前：init() 会打一串业务接口，
+  // 未登录时它们会全部 401，界面上就是一片报错而不是登录框。
+  const ok = await ensureLoggedIn()
+  if (!ok) {
+    // 未登录：不初始化业务，等用户在登录卡片里登录成功后再进 onLoginSuccess
+    return
+  }
+  await startApp()
+})
+
+/**
+ * 确认登录态：本地有令牌还要回后端验证一次。
+ *
+ * <p>为什么不信本地「有令牌就算登录」：令牌可能已过期、账号可能已被停用或删除。
+ * 只靠本地判断会让用户先看到完整界面、再被一堆 401 顶回来，体验很差。
+ */
+async function ensureLoggedIn() {
+  if (!isLoggedIn()) {
+    needLogin.value = true
+    return false
+  }
+  try {
+    const data = await fetchMe()
+    currentUser.value = data.user
+    isAdmin.value = !!data.isAdmin
+    needLogin.value = false
+    return true
+  } catch (e) {
+    // 401/403 都按「需要重新登录」处理；网络错误也退回登录页（避免卡在空白界面）
+    clearAuth()
+    needLogin.value = true
+    return false
+  }
+}
+
+/** 登录成功后启动业务界面。 */
+async function onLoginSuccess(data) {
+  currentUser.value = data.user
+  isAdmin.value = !!data.isAdmin
+  needLogin.value = false
+  await startApp()
+}
+
+/** 启动对话界面（原本 onMounted 里的一段，抽出以便登录后复用）。 */
+async function startApp() {
   init()
   bindListEvents()
   startFindObserver() // 展开/折叠思考与工具结果后重新打标记
   // 全局群事件流：让侧栏的群进度不依赖「用户正打开哪个群」
   connectAllTeamEvents()
-})
+  startAuthHeartbeat()
+}
+
+// ---------- 登录态心跳 ----------
+//
+// 令牌是无状态的：管理员重置了这个用户的口令（或停用了账号）之后，
+// 服务端无法「通知」已经打开的页面。如果只在「用户下次操作时」才发现 401，
+// 那么一个开着页面看历史记录的人会一直以为自己还在登录态。
+//
+// 这里定时问一次 /auth/me（按主键查一行，代价极低），失配就退回登录页。
+// 与 admin 端保持同一间隔，两端行为一致、便于解释。
+const AUTH_HEARTBEAT_MS = 1000
+let authHeartbeatTimer = null
+
+function startAuthHeartbeat() {
+  stopAuthHeartbeat()
+  authHeartbeatTimer = setInterval(() => {
+    if (document.hidden) return // 后台标签页跳过，回前台时由 visibilitychange 补
+    checkSession()
+  }, AUTH_HEARTBEAT_MS)
+}
+
+function stopAuthHeartbeat() {
+  if (authHeartbeatTimer) {
+    clearInterval(authHeartbeatTimer)
+    authHeartbeatTimer = null
+  }
+}
+
+/** 主动校验一次登录态。网络抖动不踢人——只有明确的「登录失效」才回登录页。 */
+async function checkSession() {
+  if (needLogin.value || !isLoggedIn()) return
+  try {
+    const data = await fetchMe()
+    currentUser.value = data.user
+    isAdmin.value = !!data.isAdmin
+    // 借这次心跳顺带核实「当前正看着的会话还在不在」：
+    // 管理员可能在后台把它删了，而本端既没有 SSE 也没有轮询能感知到。
+    // 放在心跳里是因为它本来就每 30 秒跑一次，不额外增加定时器。
+    if (openedSession.value) await verifyOpenedSessionStillExists(openedSession.value)
+  } catch (e) {
+    // 401/403 说明令牌真的失效了（改密、停用、删除），必须退出；
+    // 其它错误（网络中断、后端重启中）留到下一轮再试。
+    if (e.status === 401 || e.status === 403) {
+      handleSessionExpired('登录状态已失效，请重新登录')
+    }
+  }
+}
+
+/**
+ * 会话失效处理：清登录态、停掉所有后台轮询、回登录页。
+ *
+ * <p>必须停轮询：否则登录页背后还在定时打接口，每个请求都 401，
+ * 控制台会被刷满，服务端也多一堆无效请求。
+ */
+function handleSessionExpired(reason) {
+  stopAuthHeartbeat()
+  stopBgPoll()
+  stopSessionPoll()
+  stopTeamPoll()
+  stopResume()
+  clearAuth()
+  currentUser.value = null
+  isAdmin.value = false
+  needLogin.value = true
+  if (reason) showMessage(reason, 'error')
+}
 
 onBeforeUnmount(() => {
   window.removeEventListener('popstate', onPopState)
@@ -2848,8 +3020,10 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
+  <!-- 未登录：整页只显示登录卡片，不渲染任何业务界面 -->
+  <LoginPage v-if="needLogin" @success="onLoginSuccess" />
   <!-- 文件编辑器页：独立新标签页路由 /editor，左右风格沿用全局深浅主题 -->
-  <FileEditor v-if="isEditorRoute" :initial-root="editorRoot" />
+  <FileEditor v-else-if="isEditorRoute" :initial-root="editorRoot" />
   <div v-else class="app" :class="{ 'nav-open': navOpen }">
     <!-- 移动端：侧栏抽屉遮罩（桌面端侧栏常驻，不渲染遮罩） -->
     <Sidebar
