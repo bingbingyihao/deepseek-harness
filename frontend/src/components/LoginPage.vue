@@ -171,7 +171,6 @@ async function submit() {
 
 .field input:focus {
   border-color: var(--dsw-border-accent);
-  background: var(--dsw-bg-surface-2);
 }
 
 .field input:disabled {
@@ -188,6 +187,7 @@ async function submit() {
 .submit-btn {
   width: 100%;
   height: 38px;
+  margin-top: 4px;
   border-radius: var(--dsw-radius-md);
   background: var(--dsw-accent);
   color: #fff;
