@@ -38,16 +38,13 @@ public class ConfigService {
     static final String THINKING_OFF = "标准";
 
     /**
-     * 预设：注入到系统提示词的写作风格。
+     * 工作模式（顶栏「预设」胶囊的真实语义）：控制**拿到哪些工具、怎么用**，
+     * 不是回答措辞。详见 {@link com.deepseek.harness.business.config.WorkModes}。
      *
-     * <p>只保留三个能明确落地为指令的档位。「PTC」已移除——它在后端从未有过消费代码，
-     * 语义也没有公开约定，留着只会让人以为改了有用。
+     * <p>四个模式：标准（全套工具，默认）/ PTC（多步写成程序一次跑完）/
+     * 极简（只留终端与文件读写）/ 创造（自写脚本扩展工作流）。
      */
-    static final String PRESET_STANDARD = "标准";
-
-    static final String PRESET_BRIEF = "极简";
-    static final String PRESET_CREATIVE = "创造";
-    static final List<String> PRESET_LABELS = List.of(PRESET_STANDARD, PRESET_BRIEF, PRESET_CREATIVE);
+    static final List<String> PRESET_LABELS = com.deepseek.harness.business.config.WorkModes.ORDERED_VALUES;
 
     /**
      * 配置项的可选值（当前为代码常量，后续可改造为配置表）。
@@ -162,9 +159,10 @@ public class ConfigService {
             }
         }
         if (dto.getPreset() != null) {
-            // 预设是真正生效的：它会被注入成 system 消息（见 ChatStreamService#injectPreset）
-            if (!PRESET_LABELS.contains(dto.getPreset())) {
-                throw new BizException(400, "非法的预设: " + dto.getPreset());
+            // 工作模式是真正生效的：它决定下发给模型的工具集，并注入一条执行方式说明
+            // （见 ToolRegistry/WorkModes 与 ChatStreamService#injectWorkMode）
+            if (!com.deepseek.harness.business.config.WorkModes.isValid(dto.getPreset())) {
+                throw new BizException(400, "非法的工作模式: " + dto.getPreset());
             }
             cfg.setPreset(dto.getPreset());
         }
