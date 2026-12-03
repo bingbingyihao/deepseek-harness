@@ -9,7 +9,7 @@
 // /api/v1/me/token-usage。刻意不在 App.vue 里请求后传下来：
 // 个人中心是唯一消费者，把它自己的数据请求留在自己内部，
 // 避免 App.vue 那个已经很大的组件再多一份「只在某页用得上」的状态。
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import AppIcon from './AppIcon.vue'
 import { api } from '../api'
 
@@ -20,11 +20,29 @@ const props = defineProps({
   isAdmin: { type: Boolean, default: false },
   // 当前选中的菜单项：overview（概览）/ usage（用量）
   activeTab: { type: String, default: 'overview' },
-  // 后端连接状态：沿用对话页侧栏底部那行提示
-  online: { type: Boolean, default: true },
 })
 
 const emit = defineEmits(['close', 'logout', 'open-admin', 'select-tab'])
+
+// ---------- 底部「后端连接状态」 ----------
+//
+// 自己探测而不从 App 传下来：该状态原本只存在于 Sidebar 内部（它是 Sidebar 的局部 ref），
+// 而个人中心不渲染 Sidebar。之前写成 :online="online" 导致 App 上根本没有这个名字，
+// Vue 在渲染时直接告警「Property "online" was accessed during render but is not defined」。
+// 探测用的仍是同一个轻量接口（/config），与 Sidebar 的判据一致。
+const online = ref(true)
+let healthTimer = null
+
+async function checkHealth() {
+  try {
+    await api.getConfig()
+    online.value = true
+  } catch {
+    // 连不上就如实显示「未连接」；不提示错误——这只是个状态指示，
+    // 真正的网络问题会在用户操作时以具体错误的形式告诉他。
+    online.value = false
+  }
+}
 
 /** 展示名：优先显示昵称，退回用户名，最后兜底一句占位文案。 */
 const displayName = computed(() => {
@@ -74,7 +92,24 @@ async function loadUsage() {
   }
 }
 
-onMounted(loadUsage)
+onMounted(() => {
+  loadUsage()
+  // 连接状态：挂载时探一次，之后每 12 秒一次（与 Sidebar 的节奏一致）。
+  // 页面不可见时跳过——个人中心停在后标签页里没必要一直打接口。
+  checkHealth()
+  healthTimer = setInterval(() => {
+    if (document.hidden) return
+    checkHealth()
+  }, 12000)
+})
+
+// 定时器必须随组件卸载清掉：个人中心来回进出，不清会累积成多个并行探活。
+onBeforeUnmount(() => {
+  if (healthTimer) {
+    clearInterval(healthTimer)
+    healthTimer = null
+  }
+})
 
 /** 数字千分位。 */
 function fmt(value) {

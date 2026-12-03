@@ -3195,11 +3195,15 @@ onBeforeUnmount(() => {
     把会话列表放在个人中心旁边会让人误以为「用量和这些会话有关」。
   -->
   <div v-else-if="profileOpen" class="app">
+    <!--
+      不传 online：连接状态由 ProfilePage 自己探测。
+      该状态原本只是 Sidebar 的局部 ref，App 上并没有这个名字——
+      之前写成 :online="online" 会让 Vue 在渲染时告警「online is not defined」。
+    -->
     <ProfilePage
       :user="currentUser"
       :is-admin="isAdmin"
       :active-tab="profileTab"
-      :online="online"
       @select-tab="profileTab = $event"
       @close="closeProfile"
       @logout="onLogout"
