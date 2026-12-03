@@ -22,16 +22,24 @@ check_dir() {
 }
 
 # 函数：构建 Vue 项目（不部署）
+# 第三个参数是部署子路径（ADMIN_BASE），留空表示站点根。
 build_frontend() {
     local src_dir="$1"
     local name="$2"
+    local base_path="${3:-}"
 
     check_dir "$src_dir"
     echo "🎨 构建 $name 前端项目..."
     cd "$src_dir" || exit 1
 
     npm install --silent
-    npm run build > "$SCRIPT_DIR/front_logs/build-$name.log" 2>&1
+    # 用 env 前缀传 ADMIN_BASE 而不是写死进 vite.config.js：
+    # 同一份代码既能在开发时用 '/'，也能部署到子路径。
+    if [ -n "$base_path" ]; then
+        ADMIN_BASE="$base_path" npm run build > "$SCRIPT_DIR/front_logs/build-$name.log" 2>&1
+    else
+        npm run build > "$SCRIPT_DIR/front_logs/build-$name.log" 2>&1
+    fi
 
     # 检查构建输出
     if [ ! -d "dist" ]; then
@@ -50,6 +58,9 @@ mkdir -p "$SCRIPT_DIR/front_logs"
 echo "📦 开始构建前端项目..."
 
 build_frontend "$CODE_DIR/frontend" "frontend"
+# 管理后台是独立的 Vite 项目（与用户端共用同一个后端与数据库）。
+# 产物供 sync_nginx.sh 同步到站点的 /admin/ 子路径。
+build_frontend "$CODE_DIR/admin" "admin" "/admin/"
 
 # 提示下一步操作
 echo ""
@@ -59,7 +70,9 @@ echo "💡 下一步建议执行同步脚本："
 echo "   ./sync_nginx.sh"
 echo ""
 echo "📋 构建产物路径："
-echo "   前端: $CODE_DIR/frontend/dist"
+echo "   用户端: $CODE_DIR/frontend/dist"
+echo "   管理端: $CODE_DIR/admin/dist"
 echo ""
 echo "📄 构建日志："
 echo "   tail -f front_logs/build-frontend.log"
+echo "   tail -f front_logs/build-admin.log"

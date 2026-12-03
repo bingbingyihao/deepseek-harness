@@ -75,5 +75,14 @@ echo "📦 开始同步前端资源..."
 
 sync_frontend "$CODE_DIR/frontend/dist" "$NGINX_ROOT/frontend" "frontend"
 
+# 管理端同步到独立目录（站点根下的 /admin/ 子路径）。
+# 未构建时（没跑过 start_front.sh）只提示、不中断：管理端是可选的，
+# 不该因为它没构建就让用户端也同步不出去。
+if [ -d "$CODE_DIR/admin/dist" ]; then
+    sync_frontend "$CODE_DIR/admin/dist" "$NGINX_ROOT/admin" "admin"
+else
+    echo "⚠️ 跳过 admin：未找到 $CODE_DIR/admin/dist（先执行 ./start_front.sh 构建）"
+fi
+
 echo ""
 echo "🎉 前端文件已成功同步至 Nginx 目录！"
