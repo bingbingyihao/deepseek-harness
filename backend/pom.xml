@@ -30,10 +30,19 @@
             <artifactId>spring-boot-starter-web</artifactId>
         </dependency>
 
-        <!-- MyBatis-Plus -->
+<!-- MyBatis-Plus -->
         <dependency>
             <groupId>com.baomidou</groupId>
             <artifactId>mybatis-plus-spring-boot3-starter</artifactId>
+            <version>${mybatis-plus.version}</version>
+        </dependency>
+
+        <!-- 分页插件：3.5.9 起 PaginationInnerInterceptor 被拆到独立模块 jsqlparser，
+             不引它的话 selectPage 会静默退化成全表查询且 total 恒为 0（不报错，最难发现）。
+             版本必须与 starter 对齐，否则 JSqlParser 的 API 可能不兼容。 -->
+        <dependency>
+            <groupId>com.baomidou</groupId>
+            <artifactId>mybatis-plus-jsqlparser</artifactId>
             <version>${mybatis-plus.version}</version>
         </dependency>
 
@@ -77,12 +86,21 @@
         </dependency>
 
         <!-- Test -->
-        <dependency>
+<dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-test</artifactId>
             <scope>test</scope>
         </dependency>
-    </dependencies>
+
+        <!-- 口令哈希：只引入 spring-security-crypto 单模块，而不是整个 spring-boot-starter-security。
+             原因：starter-security 会顺手接管全部请求的认证链（默认弹 Basic 认证、写一串
+             filter），与本项目现有的 LocalAccessFilter（令牌 + Host/Origin 白名单）会打架；
+             这里只需要 BCryptPasswordEncoder 这一个工具类。 -->
+        <dependency>
+            <groupId>org.springframework.security</groupId>
+            <artifactId>spring-security-crypto</artifactId>
+        </dependency>
+</dependencies>
 
     <build>
         <resources>
