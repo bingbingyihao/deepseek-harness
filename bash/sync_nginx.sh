@@ -73,16 +73,10 @@ ensure_nginx_dir
 # 开始同步前端
 echo "📦 开始同步前端资源..."
 
-sync_frontend "$CODE_DIR/frontend/dist" "$NGINX_ROOT/frontend" "frontend"
-
-# 管理端同步到独立目录（站点根下的 /admin/ 子路径）。
-# 未构建时（没跑过 start_front.sh）只提示、不中断：管理端是可选的，
-# 不该因为它没构建就让用户端也同步不出去。
-if [ -d "$CODE_DIR/admin/dist" ]; then
-    sync_frontend "$CODE_DIR/admin/dist" "$NGINX_ROOT/admin" "admin"
-else
-    echo "⚠️ 跳过 admin：未找到 $CODE_DIR/admin/dist（先执行 ./start_front.sh 构建）"
-fi
+# 一次同步即可：管理端在构建阶段已被复制进 frontend/dist/admin，
+# 随用户端一起同步。因此这里不再单独处理 admin 目录 ——
+# 少一条路径、少一处可能不同步的地方。
+sync_frontend "$CODE_DIR/frontend/dist" "$NGINX_ROOT/frontend" "frontend（含 /admin/ 子路径）"
 
 echo ""
 echo "🎉 前端文件已成功同步至 Nginx 目录！"

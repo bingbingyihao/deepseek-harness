@@ -270,19 +270,42 @@ function isSameAppOrigin(win, url) {
   }
 }
 
+/**
+ * 是否为管理后台地址（路径以 /admin 开头）。
+ *
+ * <p>只用来决定窗口尺寸/标题等外观，<b>不承担安全职责</b>——
+ * 真正的访问控制在后端（AuthFilter 对 /api/v1/admin/** 强制 admin 角色）。
+ */
+function isAdminUrl(url) {
+  try {
+    return new URL(url).pathname.replace(/\/+$/, '').startsWith('/admin')
+  } catch {
+    return false
+  }
+}
+
 function openExternalLinksInBrowser(win) {
   win.webContents.setWindowOpenHandler(({ url }) => {
-    // 同源 window.open（如“文件编辑器”新标签页）允许在 Electron 内开新窗口
+    // 同源 window.open（如「文件编辑器」新标签页、管理后台）允许在 Electron 内开新窗口
     if (isSameAppOrigin(win, url)) {
-      const { width, height } = win.getBounds()
+      // 管理后台是宽表格布局，沿用主窗口尺寸会挤成一团；
+      // 这里给 /admin 路径单独放宽下限（仍不超过屏幕可用区域）。
+      const isAdmin = isAdminUrl(url)
+      const bounds = win.getBounds()
+      const width = isAdmin ? Math.max(bounds.width, 1280) : bounds.width
+      const height = isAdmin ? Math.max(bounds.height, 860) : bounds.height
       return {
         action: 'allow',
         overrideBrowserWindowOptions: {
           width,
           height,
+          minWidth: isAdmin ? 960 : undefined,
+          minHeight: isAdmin ? 640 : undefined,
+          title: isAdmin ? '管理后台 · DeepSeek Harness' : undefined,
           webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
         },
       }
+    }
     }
     // 其余 http(s) 是真正的外链，交给系统浏览器；非 http(s)（file:/自定义协议等）一律拒绝
     if (/^https?:/i.test(url)) shell.openExternal(url)

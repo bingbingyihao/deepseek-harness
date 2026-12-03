@@ -2,18 +2,16 @@
 
 /**
  * 构建前端并归集桌面运行资源：
- *   frontend/dist              → desktop/resources/web          （用户端，站点根路径）
- *   admin/dist                 → desktop/resources/web/admin    （管理端，/admin/ 子路径）
+ *   frontend/dist              → desktop/resources/web
  *   backend/target/*.jar       → desktop/resources/server/app.jar
  * 运行前提：frontend 与 admin 的依赖均已安装（npm install）、后端可 mvn package。
  *
- * 为什么管理端用 /admin/ 子路径而不是独立端口：
- *   桌面端只有一个同源服务（见 lib/proxy.js），它按 webDir 提供静态文件并反代 /api。
- *   管理端放进 webDir/admin 后天然同源：不必再开一个端口，也不必给新端口加 CORS 白名单，
- *   管理端页面访问 /api 直接复用既有的 Cookie 令牌注入与 Origin 校验。
+ * 管理端不再单独占一个目录：
+ *   admin 的构建产物会被复制到 frontend/public/admin，
+ *   随后构建用户端时由 Vite 一并打进 frontend/dist/admin。
+ *   因此这里只需归集 frontend/dist 一个目录，桌面版的 /admin/ 子路径就有了。
  *
- * 注意构建管理端必须带 ADMIN_BASE=/admin/：
- *   否则产物里是 /assets/... 这样的站点根绝对路径，挂到 /admin/ 下会整站 404。
+ * 顺序必须是「先 admin、后 frontend」：管理端要先进 public/ 才能被打包进去。
  */
 const { execSync } = require('child_process')
 const fs = require('fs')
@@ -25,12 +23,11 @@ const ADMIN = path.join(ROOT, 'admin')
 const BACKEND = path.join(ROOT, 'backend')
 const RESOURCES = path.join(__dirname, '..', 'resources')
 const WEB_OUT = path.join(RESOURCES, 'web')
-const ADMIN_OUT = path.join(WEB_OUT, 'admin')
 const SERVER_OUT = path.join(RESOURCES, 'server')
 
-function run(cmd, cwd, env) {
+function run(cmd, cwd) {
   console.log(`> ${cmd}  (in ${path.relative(ROOT, cwd)})`)
-  execSync(cmd, { cwd, stdio: 'inherit', shell: true, env: { ...process.env, ...(env || {}) } })
+  execSync(cmd, { cwd, stdio: 'inherit', shell: true })
 }
 
 function newestJar() {
@@ -44,11 +41,11 @@ function newestJar() {
   return jars.length ? path.join(target, jars[0].name) : null
 }
 
-// 1. 构建用户端（站点根路径）
-run('npm run build', FRONTEND)
+// 1. 先构建管理端：它会把自己的产物复制到 frontend/public/admin
+run('npm run build', ADMIN)
 
-// 2. 构建管理端（/admin/ 子路径）
-run('npm run build', ADMIN, { ADMIN_BASE: '/admin/' })
+// 2. 再构建用户端：Vite 把 public/admin 一起打进 dist，admin 子路径随之就位
+run('npm run build', FRONTEND)
 
 // 3. 确保后端 jar 存在
 let jar = newestJar()
@@ -58,18 +55,23 @@ if (!jar) {
 }
 if (!jar) throw new Error('未找到后端 jar，请检查 backend 构建产物')
 
-// 4. 归集资源
+// 4. 归集资源（管理端已内嵌在 web/admin）
 fs.rmSync(WEB_OUT, { recursive: true, force: true })
 fs.mkdirSync(WEB_OUT, { recursive: true })
 fs.cpSync(path.join(FRONTEND, 'dist'), WEB_OUT, { recursive: true })
 
-// 管理端放到 web/admin 下，成为同源服务的一个子目录
-fs.cpSync(path.join(ADMIN, 'dist'), ADMIN_OUT, { recursive: true })
-
 fs.mkdirSync(SERVER_OUT, { recursive: true })
 fs.copyFileSync(jar, path.join(SERVER_OUT, 'app.jar'))
 
+// 快速自检：管理端确实进来了
+const adminIndex = path.join(WEB_OUT, 'admin', 'index.html')
+if (!fs.existsSync(adminIndex)) {
+  throw new Error(
+    '管理端未出现在 web/admin —— 请确认先执行了 admin 的 npm run build（它会把产物复制到 frontend/public/admin）'
+  )
+}
+
 console.log('资源就绪：')
 console.log(`  web       → ${WEB_OUT}`)
-console.log(`  web/admin → ${ADMIN_OUT}`)
+console.log(`  web/admin → ${path.join(WEB_OUT, 'admin')}（来自 admin 构建，经 frontend/public 打包进来）`)
 console.log(`  server    → ${path.join(SERVER_OUT, 'app.jar')} (from ${jar})`)

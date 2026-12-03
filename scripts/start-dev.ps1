@@ -1,18 +1,21 @@
 # ============================================================
-# Start dev servers (backend + user frontend + admin frontend).
+# Start dev servers (backend + user frontend, admin served under /admin/).
 # Windows PowerShell
 # Usage:
 #   .\scripts\start-dev.ps1
 #   .\scripts\start-dev.ps1 -ApiKey sk-xxxx    (or set env DEEPSEEK_API_KEY)
-#   .\scripts\start-dev.ps1 -NoAdmin           (skip the admin frontend)
+#   .\scripts\start-dev.ps1 -NoAdmin           (skip building the admin console)
 #
 # If blocked by execution policy, run:
 #   powershell -ExecutionPolicy Bypass -File scripts\start-dev.ps1
 #
-# Opens three new PowerShell windows:
+# Opens two new PowerShell windows:
 #   backend  -> mvn spring-boot:run  (http://localhost:8080)
 #   frontend -> npm run dev          (http://localhost:5173)
-#   admin    -> npm run dev          (http://localhost:5174)
+#
+# The admin console is NOT a separate dev server. It is built once and copied
+# into frontend/public/admin, so the user-facing dev server serves it at
+# http://localhost:5173/admin/ - same origin, no extra port, no extra CORS entry.
 #
 # NOTE: keep this file ASCII-only. Windows PowerShell 5.1 reads
 # BOM-less UTF-8 files as ANSI, which corrupts non-ASCII text.
@@ -28,6 +31,7 @@ $RootDir = (Get-Location).Path
 $BackendDir = Join-Path $RootDir "backend"
 $FrontendDir = Join-Path $RootDir "frontend"
 $AdminDir = Join-Path $RootDir "admin"
+$AdminInPublic = Join-Path $FrontendDir "public" "admin"
 
 # ---------- helper: ensure dependencies installed ----------
 function Ensure-NodeModules {
@@ -53,12 +57,41 @@ function Ensure-NodeModules {
 
 # ---------- 1. first-run install ----------
 $hasFrontend = Ensure-NodeModules -Dir $FrontendDir -Name "frontend"
+
+# ---------- 2. build admin console into frontend/public/admin ----------
+# Only rebuilt when missing or older than the admin sources, so the usual
+# "start dev and iterate on the user frontend" loop stays fast.
 $hasAdmin = $false
 if (-not $NoAdmin) {
     $hasAdmin = Ensure-NodeModules -Dir $AdminDir -Name "admin"
+    if ($hasAdmin) {
+        $needsBuild = -not (Test-Path (Join-Path $AdminInPublic "index.html"))
+        if (-not $needsBuild) {
+            $builtAt = (Get-Item (Join-Path $AdminInPublic "index.html")).LastWriteTimeUtc
+            $newer = Get-ChildItem -Path (Join-Path $AdminDir "src") -Recurse -File |
+                Where-Object { $_.LastWriteTimeUtc -gt $builtAt } |
+                Select-Object -First 1
+            if ($newer) { $needsBuild = $true }
+        }
+
+        if ($needsBuild) {
+            Write-Host "==> Building admin console (copies into frontend/public/admin)..."
+            Push-Location $AdminDir
+            npm run build
+            $code = $LASTEXITCODE
+            Pop-Location
+            if ($code -ne 0) {
+                Write-Host "Admin build failed. Admin console will be unavailable."
+                $hasAdmin = $false
+            }
+        }
+        else {
+            Write-Host "==> Admin console is up to date, skipping build."
+        }
+    }
 }
 
-# ---------- 2. backend window ----------
+# ---------- 3. backend window ----------
 Write-Host "==> Opening backend window (Spring Boot, port 8080)..."
 if ($ApiKey) {
     Start-Process powershell -ArgumentList '-NoExit', '-Command',
@@ -69,24 +102,16 @@ else {
         "Set-Location '$BackendDir'; mvn spring-boot:run"
 }
 
-# ---------- 3. user frontend window ----------
+# ---------- 4. user frontend window ----------
 if ($hasFrontend) {
     Write-Host "==> Opening user frontend window (Vite, port 5173)..."
     Start-Process powershell -ArgumentList '-NoExit', '-Command',
         "Set-Location '$FrontendDir'; npm run dev"
 }
 
-# ---------- 4. admin frontend window ----------
-# The admin UI is a separate Vite project (port 5174) sharing the same backend.
-if ($hasAdmin) {
-    Write-Host "==> Opening admin frontend window (Vite, port 5174)..."
-    Start-Process powershell -ArgumentList '-NoExit', '-Command',
-        "Set-Location '$AdminDir'; npm run dev"
-}
-
 Write-Host ""
 if ($hasFrontend) { Write-Host "User  : http://localhost:5173  (API proxied to http://localhost:8080)" }
-if ($hasAdmin) { Write-Host "Admin : http://localhost:5174  (API proxied to http://localhost:8080)" }
+if ($hasAdmin) { Write-Host "Admin : http://localhost:5173/admin/  (same origin, no extra port)" }
 Write-Host "Backend: http://localhost:8080"
 Write-Host ""
 Write-Host "Remember to have MySQL running and the DB initialized first (see README)."
