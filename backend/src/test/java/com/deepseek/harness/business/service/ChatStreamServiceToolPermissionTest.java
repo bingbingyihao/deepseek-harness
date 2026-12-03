@@ -63,6 +63,7 @@ class ChatStreamServiceToolPermissionTest {
                 null,
                 null,
                 objectMapper,
+                null,
                 null);
     }
 
@@ -162,6 +163,7 @@ class ChatStreamServiceToolPermissionTest {
                 null,
                 null,
                 objectMapper,
+                null,
                 null);
 
         ToolResult result = service.executeTool(
@@ -192,6 +194,7 @@ class ChatStreamServiceToolPermissionTest {
                 null,
                 null,
                 objectMapper,
+                null,
                 null);
         ToolResult result = service.executeTool(
                 runWithPermission(Permissions.ALLOW_ALL), call("mcp__1__doThing"), new ToolContext(null, 1L, null));

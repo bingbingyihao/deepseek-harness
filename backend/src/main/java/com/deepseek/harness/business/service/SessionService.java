@@ -718,7 +718,7 @@ public class SessionService {
         // 这只是确认框里的一句补充说明，不该让整个会话列表接口崩掉。
         long[] stats = tempSessionService.statWorkDir(workspacePath);
         long[] tempStats = stats == null ? new long[] {0, 0} : stats;
-        return new SessionVO(
+        SessionVO vo = new SessionVO(
                 session.getId(),
                 session.getUuid(),
                 session.getTitle(),
@@ -733,6 +733,10 @@ public class SessionService {
                 tempSessionService.isTempPath(workspacePath),
                 tempStats[0],
                 tempStats[1]);
+        // 补「是否已软删除」：前端据此判断「我正看着的会话是不是被删了」。
+        // 用 setter 而不是加进全参构造，避免动到另一处 7 参构造调用（第 539 行附近）。
+        vo.setDeleted(session.getDeletedAt() != null);
+        return vo;
     }
 
     /**
