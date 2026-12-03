@@ -134,7 +134,8 @@ export const adminApi = {
     if (keyword) params.set('keyword', keyword)
     return request(`/admin/users?${params}`)
   },
-  createUser: (payload) => request('/admin/users', { method: 'POST', body: JSON.stringify(payload) }),
+  createUser: (payload) =>
+    request('/admin/users', { method: 'POST', body: JSON.stringify(payload) }),
   updateUser: (id, payload) =>
     request(`/admin/users/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
   resetPassword: (id, password) =>
@@ -176,8 +177,11 @@ export function formatNumber(value) {
 export function formatCompact(value) {
   const n = Number(value || 0)
   if (!Number.isFinite(n)) return '0'
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`
+  // 用普通数字而不是数字分隔符（1_000_000）：
+  // ESLint 8 默认解析器按 ES2020 解析会报「Identifier directly after number」，
+  // 语法本身浏览器能跑，但没必要为了一点可读性让整个 lint 失败。
+  if (n >= 1000000) return `${(n / 1000000).toFixed(1)}M`
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`
   return String(n)
 }
 

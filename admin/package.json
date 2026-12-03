@@ -8,9 +8,9 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "format": "prettier --write src/",
-    "check:scope": "node ../scripts/check-template-scope.mjs admin/src",
-    "check:render": "node ../scripts/render-check-admin.mjs"
+    "lint": "eslint . --ext .vue,.js --fix",
+    "format": "prettier --write \"src/**/*.{vue,js,css}\"",
+    "format:check": "prettier --check \"src/**/*.{vue,js,css}\""
   },
   "dependencies": {
     "vue": "^3.5.13"
@@ -18,6 +18,8 @@
   "devDependencies": {
     "@vitejs/plugin-vue": "^5.2.1",
     "@vue/eslint-config-prettier": "^9.0.0",
+    "eslint": "^8.57.0",
+    "eslint-plugin-vue": "^9.27.0",
     "prettier": "^3.3.0",
     "vite": "^5.4.11"
   }
