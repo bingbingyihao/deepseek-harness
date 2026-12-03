@@ -31,7 +31,10 @@ $RootDir = (Get-Location).Path
 $BackendDir = Join-Path $RootDir "backend"
 $FrontendDir = Join-Path $RootDir "frontend"
 $AdminDir = Join-Path $RootDir "admin"
-$AdminInPublic = Join-Path $FrontendDir "public" "admin"
+# NOTE: Join-Path takes a single -ChildPath. The multi-segment form
+# (Join-Path a b c) only exists in PowerShell 7+; this script must also run on
+# Windows PowerShell 5.1, so segments are nested instead.
+$AdminInPublic = Join-Path (Join-Path $FrontendDir "public") "admin"
 
 # ---------- helper: ensure dependencies installed ----------
 function Ensure-NodeModules {
