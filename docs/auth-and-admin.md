@@ -277,6 +277,25 @@ location /api/ {
 > 管理端用的是 **hash 路由**（`/admin/#/users`），所以不需要额外的 rewrite 规则：
 > `#` 之后的部分不会发给服务端，刷新任何页签都由 `index.html` 承接。
 
+### 桌面版（Electron）
+
+桌面版把管理端一起打包进去，不需要单独部署：产物放在同源服务的 `web/admin/` 下，
+从菜单「文件 → 打开管理后台」以独立窗口打开（不与对话主窗口互相顶掉）。
+
+`desktop/scripts/prepare-resources.js` 已经做了三件事：
+
+```js
+run('npm run build', FRONTEND)                       // 用户端 → resources/web
+run('npm run build', ADMIN, { ADMIN_BASE: '/admin/' }) // 管理端 → resources/web/admin
+```
+
+- 构建管理端时**必须**带 `ADMIN_BASE=/admin/`，否则资源按站点根引用，`/admin/` 整站 404。
+- 管理端放在 `web/admin` 而不是另开端口：天然同源，
+  桌面端的 Cookie 令牌注入与 Origin 校验可以直接复用，不必给新端口加 CORS 白名单。
+- `electron-builder.yml` 无需改动：`extraResources` 里 `resources/web` 是整目录复制，
+  `admin/` 子目录自动包含。
+
+`/api` 请求由桌面端的同源服务反代到本地后端（与用户端走同一条通路）。
 ---
 
 ## 七、已验证项
