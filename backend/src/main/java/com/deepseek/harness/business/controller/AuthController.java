@@ -31,6 +31,14 @@ public class AuthController {
     private final UserService userService;
     private final TokenService tokenService;
 
+    /**
+     * 下载用短时效令牌的有效期（秒）。
+     *
+     * <p>只需覆盖「浏览器把请求发出去」这一段：鉴权在请求开始时做一次，
+     * 之后大文件是持续传输，不再重复校验。60 秒足够，也短到没有留存价值。
+     */
+    private static final long DOWNLOAD_TOKEN_SECONDS = 60;
+
     /** 登录请求体。 */
     public record LoginDTO(String username, String password) {}
 
@@ -73,12 +81,30 @@ public class AuthController {
      *
      * <p>前端在页面加载时用它确认「令牌还有效、我是谁」，避免拿着过期令牌去调业务接口再逐个报错。
      */
-    @GetMapping("/me")
-    public ApiResult<Map<String, Object>> me(@RequestAttribute(name = AuthFilter.ATTR_USER_ID) Long userId) {
+    /**
+     * 为「浏览器直发请求」签发一个短时效令牌（需登录）。
+     *
+     * <p>使用场景：导出 ZIP、下载产物、图片预览这类请求由浏览器直接发起
+     * （顶层导航或 {@code <img src>}），<b>无法附加 X-Auth-Token 请求头</b>，
+     * 只认请求头就会一律 401。前端先调本接口拿一个几十秒有效的令牌，
+     * 再拼进下载 URL 的查询参数。
+     *
+     * <p>为什么不直接把长效令牌放进 URL：
+     * URL 会进访问日志、浏览器历史、Referer 头，长效令牌出现在那里等于长期凭证泄露。
+     * 短时效令牌即使被记录，几十秒后自动失效；它仍绑定令牌版本校验，
+     * 用户改密后立刻不可用。
+     *
+     * <p>有效期 60 秒：足够浏览器把下载请求发出去（大文件是发出后持续传输，
+     * 校验只在请求开始时做一次），又短到没有留存价值。
+     */
+    @PostMapping("/download-token")
+    public ApiResult<Map<String, Object>> downloadToken(@RequestAttribute(name = AuthFilter.ATTR_USER_ID) Long userId) {
         SysUser user = userService.require(userId);
+        String token = tokenService.issueShortLived(
+                user.getId(), user.getUsername(), user.tokenVersionOrZero(), DOWNLOAD_TOKEN_SECONDS);
         Map<String, Object> data = new LinkedHashMap<>();
-        data.put("user", UserService.toVO(user));
-        data.put("isAdmin", user.isAdmin());
+        data.put("token", token);
+        data.put("expiresIn", DOWNLOAD_TOKEN_SECONDS);
         return ApiResult.ok(data);
     }
 

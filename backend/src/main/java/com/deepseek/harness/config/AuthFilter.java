@@ -51,7 +51,51 @@ public class AuthFilter implements Filter {
     /** 请求属性里存放当前用户 id 的 key（Controller 用 {@code @RequestAttribute} 取）。 */
     public static final String ATTR_USER_ID = "authUserId";
 
-    /** 无需登录即可访问的路径（精确匹配或前缀匹配见 {@link #isPublicPath}）。 */
+    /**
+     * 查询参数形式的令牌名（仅下载类路径接受）。
+     *
+     * <p>只在 {@link #allowsTokenInQuery} 允许的路径上生效，其余接口仍只认请求头。
+     */
+    public static final String TOKEN_QUERY_PARAM = "access_token";
+
+    /**
+     * 允许从查询参数取令牌的路径后缀/前缀。
+     *
+     * <p>这些路径的共同点：<b>由浏览器直接发起</b>（顶层导航或 img src），
+     * 前端无法给它们加自定义请求头。清单是白名单式——新增下载类接口必须显式登记，
+     * 否则默认要求走请求头（宁可多改一行，也不要默默把所有接口的令牌暴露到 URL 里）。
+     */
+    private static final Set<String> TOKEN_IN_QUERY_PATHS = Set.of("/api/v1/files/export", "/api/v1/files/preview");
+
+    /** 下载类路径的前缀匹配（带路径参数的，如 /sessions/{id}/export）。 */
+    private static final Set<String> TOKEN_IN_QUERY_SUFFIX = Set.of(
+            // 会话导出 /api/v1/sessions/{id}/export
+            "/export",
+            // 项目群产物下载 /api/v1/teams/{id}/artifacts/{aid}/download
+            "/download");
+
+    /**
+     * 该路径是否接受「查询参数里的令牌」。
+     *
+     * <p>判断刻意保守：命中精确路径，或以 {@code /export}、{@code /download} 结尾。
+     * 用结尾匹配是因为这些接口的 URL 都带 id 路径参数，无法逐一枚举。
+     */
+    private static boolean allowsTokenInQuery(String path) {
+        if (path == null || path.isEmpty()) {
+            return false;
+        }
+        if (TOKEN_IN_QUERY_PATHS.contains(path)) {
+            return true;
+        }
+        for (String suffix : TOKEN_IN_QUERY_SUFFIX) {
+            if (path.endsWith(suffix)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 无需登录即可访问的路径（精确匹配）。 */
     private static final Set<String> PUBLIC_EXACT = Set.of(
             "/api/v1/auth/login",
             // 健康检查：容器 healthcheck 不能依赖登录态，否则探活永远失败
@@ -93,7 +137,20 @@ public class AuthFilter implements Filter {
             return;
         }
 
-        TokenService.Claims claims = tokenService.verify(req.getHeader(TOKEN_HEADER));
+        // 取令牌：优先请求头；取不到时，<b>仅对下载类路径</b>允许从查询参数读。
+        //
+        // 为什么要有查询参数这条路径：导出 ZIP / 产物下载 / 图片预览都是浏览器直接发起的
+        // 顶层导航或 <img src>，无法附加自定义请求头，只认请求头就必然 401。
+        //
+        // 为什么限定路径而不是全接口放开：URL 会进访问日志、浏览器历史、Referer。
+        // 长效令牌一旦出现在 URL 里就等于长期凭证泄露；这类路径上用的是
+        // 前端临时申请的短时效令牌（见 TokenService#issueShortLived），
+        // 窗口只有几十秒。其余接口仍严格要求走请求头。
+        String token = req.getHeader(TOKEN_HEADER);
+        if ((token == null || token.isBlank()) && allowsTokenInQuery(path)) {
+            token = req.getParameter(TOKEN_QUERY_PARAM);
+        }
+        TokenService.Claims claims = tokenService.verify(token);
         if (claims == null) {
             writeJson(resp, HttpServletResponse.SC_UNAUTHORIZED, 401, "未登录或登录已过期，请重新登录");
             return;

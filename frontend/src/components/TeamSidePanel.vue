@@ -86,9 +86,26 @@ function openArtifact(artifact) {
   previewLoading.value = false
 }
 
-/** 单文件下载地址（后端按群工作目录解析并二次校验路径，二进制产物也能下）。 */
-function downloadUrl(artifact) {
-  return api.artifactDownloadUrl(props.teamId, artifact.id)
+/**
+ * 下载单个产物。
+ *
+ * <p>下载由浏览器直发（顶层导航），带不上 X-Auth-Token 请求头，
+ * 所以先申请一个短时效令牌拼进 URL，否则后端只会回 401。
+ */
+async function downloadArtifact(artifact) {
+  if (!artifact?.id) return
+  try {
+    const { token } = await api.createDownloadToken()
+    const url = api.artifactDownloadUrl(props.teamId, artifact.id, token)
+    const a = document.createElement('a')
+    a.href = url
+    a.rel = 'noopener'
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+  } catch (e) {
+    showMessage(e.message || '下载失败', 'error')
+  }
 }
 
 function closePreview() {
@@ -179,15 +196,17 @@ function closePreview() {
               >{{ artifact.roleName }} · {{ formatSize(artifact.size) }}</span
             >
           </div>
-          <!-- 单文件下载：产物面板本来就列着每个文件，点它就该能直接拿走 -->
-          <a
+          <!-- 单文件下载：产物面板本来就列着每个文件，点它就该能直接拿走。
+               用 button 而不是 <a href>：原本 <a> 嵌在 <button> 里是无效 HTML；
+               而且下载需要先取短时效令牌（直链带不上 X-Auth-Token 请求头）。 -->
+          <button
+            type="button"
             class="artifact-download"
-            :href="downloadUrl(artifact)"
             :title="`下载 ${artifact.name}`"
-            @click.stop
+            @click.stop="downloadArtifact(artifact)"
           >
             <AppIcon name="download" :size="13" />
-          </a>
+          </button>
           <AppIcon name="eye" :size="13" class="artifact-eye" />
         </button>
       </template>

@@ -86,8 +86,40 @@ async function uploadForm(path, formData) {
   }
   return body.data
 }
+/**
+ * 把下载令牌拼成查询参数。
+ *
+ * <p>只给「浏览器直发」的 URL 用（导出、下载、图片预览）：这类请求是顶层导航或
+ * {@code <img src>}，无法附加 X-Auth-Token 请求头，只能把令牌放进 URL。
+ * 令牌由 {@link api.createDownloadToken} 现取，几十秒后失效。
+ */
+function tokenQuery(token) {
+  return token ? `?access_token=${encodeURIComponent(token)}` : ''
+}
+
+/**
+ * 拼接带下载令牌的 URL：处理「已有查询参数」的情况（用 & 而不是 ?）。
+ *
+ * @param path 已带查询串的相对路径（可含 ?xxx）
+ * @param token 下载令牌
+ */
+function withToken(path, token) {
+  if (!token) return `${BASE}${path}`
+  const sep = path.includes('?') ? '&' : '?'
+  return `${BASE}${path}${sep}access_token=${encodeURIComponent(token)}`
+}
 
 export const api = {
+  /**
+   * 申请一个短时效「下载令牌」（默认 60 秒有效）。
+   *
+   * <p>用途：导出/下载/图片预览是浏览器直接发起的请求，加不上自定义请求头，
+   * 只认 X-Auth-Token 就必然 401。前端先取这个令牌再拼进 URL。
+   *
+   * <p>为什么不直接用登录令牌拼 URL：URL 会进访问日志、浏览器历史、Referer，
+   * 长效令牌出现在那里等于长期凭证泄露。短时效令牌被记录也会很快失效。
+   */
+  createDownloadToken: () => request('/auth/download-token', { method: 'POST' }),
   // 工作区（只读：会话内按文件夹自动生成，这里仅用于查看与目录浏览）
   getWorkspaces: () => request('/workspaces'),
   // 文件夹选择器：逐层列出目录
@@ -130,8 +162,10 @@ export const api = {
   restoreSession: (id) => request(`/sessions/${id}/restore`, { method: 'POST' }),
   // 彻底删除（不可恢复）：只对已软删除的会话生效
   purgeSession: (id) => request(`/sessions/${id}/purge`, { method: 'DELETE' }),
-  // 导出该会话的对话记录为 markdown：浏览器直链下载（走 GET，不经 fetch 包装）
-  exportSessionUrl: (id) => `${BASE}/sessions/${id}/export`,
+  // 导出该会话的对话记录为 markdown：浏览器直链下载（走 GET，不经 fetch 包装）。
+  // 必须带下载令牌——直链是浏览器顶层导航，加不上 X-Auth-Token 请求头。
+  exportSessionUrl: (id, downloadToken = '') =>
+    `${BASE}/sessions/${id}/export` + tokenQuery(downloadToken),
   // 绑定/解绑会话的远程服务器（serverId 传 null 表示解绑；服务器身份由用户指定，模型无法更改）
   bindSessionServer: (id, serverId) =>
     request(`/sessions/${id}/server`, { method: 'POST', body: JSON.stringify({ serverId }) }),
@@ -202,16 +236,24 @@ export const api = {
   // 读取文本文件内容
   readFile: (root, path) =>
     request(`/files/content?root=${encodeURIComponent(root)}&path=${encodeURIComponent(path)}`),
-  // 图片预览地址：只读返回原始图片字节流（<img> 直接引用；不受 api.request 的 JSON 包装约束）
-  filePreviewUrl: (root, path) =>
-    `${BASE}/files/preview?root=${encodeURIComponent(root)}&path=${encodeURIComponent(path)}`,
+  // 图片预览地址：只读返回原始图片字节流（<img> 直接引用；不受 api.request 的 JSON 包装约束）。
+  // <img src> 是浏览器直发请求，带不上 X-Auth-Token，因此需要下载令牌。
+  filePreviewUrl: (root, path, downloadToken = '') =>
+    withToken(
+      `/files/preview?root=${encodeURIComponent(root)}&path=${encodeURIComponent(path)}`,
+      downloadToken
+    ),
   // 保存文本文件（UTF-8 覆盖写入）
   saveFile: (root, path, content) =>
     request('/files/content', { method: 'PUT', body: JSON.stringify({ root, path, content }) }),
-  // 导出（下载）工作区目录为 ZIP：直接给出下载地址（<a> 引用时由浏览器接管下载与进度）
-  exportWorkspaceUrl: (root, { dir = '', excludeNoise = true } = {}) =>
-    `${BASE}/files/export?root=${encodeURIComponent(root)}` +
-    `${dir ? `&dir=${encodeURIComponent(dir)}` : ''}&excludeNoise=${excludeNoise ? 'true' : 'false'}`,
+  // 导出（下载）工作区目录为 ZIP：直接给出下载地址（<a> 引用时由浏览器接管下载与进度）。
+  // 同样是浏览器直发请求，必须带下载令牌。
+  exportWorkspaceUrl: (root, { dir = '', excludeNoise = true, downloadToken = '' } = {}) =>
+    withToken(
+      `/files/export?root=${encodeURIComponent(root)}` +
+        `${dir ? `&dir=${encodeURIComponent(dir)}` : ''}&excludeNoise=${excludeNoise ? 'true' : 'false'}`,
+      downloadToken
+    ),
 
   // ---- 对话版本管理（只读）：每轮对话结束后由后端自动打的本地 git 快照 ----
   // 状态：是否启用 / git 是否已安装 / 该工作区快照数量与最近一次
@@ -290,9 +332,11 @@ export const api = {
   // 全群共享的工作目录（前端「看看他们的工作目录」入口）
   getTeamFiles: (id) => request(`/teams/${id}/files`),
   archiveTeam: (id) => request(`/teams/${id}/archive`, { method: 'POST' }),
-  exportTeamUrl: (id) => `${BASE}/teams/${id}/export`,
+  // 项目群导出与产物下载：同为浏览器直链，需要下载令牌
+  exportTeamUrl: (id, downloadToken = '') => withToken(`/teams/${id}/export`, downloadToken),
   // 单个群产物的下载地址（浏览器直链下载，走 GET 而不是 fetch）
-  artifactDownloadUrl: (id, artifactId) => `${BASE}/teams/${id}/artifacts/${artifactId}/download`,
+  artifactDownloadUrl: (id, artifactId, downloadToken = '') =>
+    withToken(`/teams/${id}/artifacts/${artifactId}/download`, downloadToken),
 
   // ---- 设置-模型提供商 ----
   getProviders: () => request('/settings/providers'),
