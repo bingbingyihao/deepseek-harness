@@ -33,6 +33,8 @@ const dirsError = ref('')
 const stat = ref(null)
 const statLoading = ref(false)
 const statError = ref('')
+/** 正在申请下载令牌：防止连点造成多次导出 */
+const exporting = ref(false)
 
 const unknownSize = computed(() => stat.value?.truncated)
 
@@ -163,22 +165,39 @@ const anyDir = computed(() => ({
   name: props.name || '整个工作区',
 }))
 
-/** 触发浏览器下载：导航式下载由浏览器接管，页面内无需（也无法）显示精确进度。 */
-function startExport() {
+/**
+ * 触发浏览器下载：导航式下载由浏览器接管，页面内无需（也无法）显示精确进度。
+ *
+ * <p>下载是浏览器直发的顶层请求，<b>带不上 X-Auth-Token 请求头</b>，
+ * 所以在发起点火之前先申请一个短时效令牌拼进 URL——否则后端只会返回 401。
+ */
+async function startExport() {
   if (!props.root) {
     showMessage('未选择工作区目录，无法导出', 'error')
     return
   }
   const dir = currentDir()
-  const url = api.exportWorkspaceUrl(props.root, { dir, excludeNoise: excludeNoise.value })
-  const a = document.createElement('a')
-  a.href = url
-  a.rel = 'noopener'
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-  showMessage('已开始导出，请在浏览器下载栏查看进度', 'success', 3200)
-  close()
+  exporting.value = true
+  try {
+    const { token } = await api.createDownloadToken()
+    const url = api.exportWorkspaceUrl(props.root, {
+      dir,
+      excludeNoise: excludeNoise.value,
+      downloadToken: token,
+    })
+    const a = document.createElement('a')
+    a.href = url
+    a.rel = 'noopener'
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    showMessage('已开始导出，请在浏览器下载栏查看进度', 'success', 3200)
+    close()
+  } catch (e) {
+    showMessage(e.message || '导出失败', 'error')
+  } finally {
+    exporting.value = false
+  }
 }
 
 // 打开时重置状态并统计；关闭时不保留上一次的选择，避免误导出别的范围
@@ -268,9 +287,9 @@ watch([subDir, excludeNoise], () => loadStat())
 
           <div class="ex-actions">
             <button class="ex-btn" @click="close">取消</button>
-            <button class="ex-btn primary" :disabled="!root" @click="startExport">
+            <button class="ex-btn primary" :disabled="!root || exporting" @click="startExport">
               <AppIcon name="download" :size="14" />
-              导出 ZIP
+              {{ exporting ? '准备中…' : '导出 ZIP' }}
             </button>
           </div>
         </div>

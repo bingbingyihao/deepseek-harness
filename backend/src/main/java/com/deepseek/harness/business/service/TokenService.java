@@ -80,10 +80,41 @@ public class TokenService {
      * @return 形如 {@code xxx.yyy.zzz} 的令牌串
      */
     public String issue(Long userId, String username, int tokenVersion) {
+        return issue(userId, username, tokenVersion, ttlMillis);
+    }
+
+    /** 签发指定有效期的令牌（毫秒）。 */
+    private String issue(Long userId, String username, int tokenVersion, long ttlMillis) {
         long now = System.currentTimeMillis();
         String payload = String.format(
                 "{\"sub\":%d,\"username\":%s,\"tv\":%d,\"iat\":%d,\"exp\":%d}",
                 userId, jsonString(username), tokenVersion, now / 1000, (now + ttlMillis) / 1000);
+        String encodedPayload = base64Url(payload.getBytes(StandardCharsets.UTF_8));
+        String signingInput = HEADER + "." + encodedPayload;
+        return signingInput + "." + base64Url(hmac(signingInput));
+    }
+
+    /**
+     * 签发一个<b>短时效</b>令牌，专供「浏览器导航式请求」使用。
+     *
+     * <p>为什么需要它：下载类接口（导出 ZIP、产物下载、图片预览）是浏览器直接发起的
+     * 顶层导航或 {@code <img src>} 请求，<b>无法携带自定义请求头</b>
+     * （{@code X-Auth-Token} 加不上去），于是这些请求必然 401。
+     * 常规做法有两种：
+     * <ul>
+     *   <li>把长效令牌放进 URL —— 一旦 URL 出现在日志/历史/Referer 里就等于泄露长期凭证；</li>
+     *   <li>签发一个几十秒就过期的专用令牌 —— 泄露的窗口极小，且它仍绑定同一份签名与
+     *       用户版本校验（改密后立刻失效）。本实现采用这一种。</li>
+     * </ul>
+     *
+     * @param seconds 有效期秒数（调用方按「够浏览器发出这一次请求」给值）
+     */
+    public String issueShortLived(Long userId, String username, int tokenVersion, long seconds) {
+        long ttl = Math.max(1, seconds) * 1000L;
+        long now = System.currentTimeMillis();
+        String payload = String.format(
+                "{\"sub\":%d,\"username\":%s,\"tv\":%d,\"iat\":%d,\"exp\":%d}",
+                userId, jsonString(username), tokenVersion, now / 1000, (now + ttl) / 1000);
         String encodedPayload = base64Url(payload.getBytes(StandardCharsets.UTF_8));
         String signingInput = HEADER + "." + encodedPayload;
         return signingInput + "." + base64Url(hmac(signingInput));

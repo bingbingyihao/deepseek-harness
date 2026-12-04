@@ -148,11 +148,32 @@ const openingFiles = new Set()
 // 目录切换版本号：切换目录后丢弃此前在途的旧目录读取结果
 let rootVersion = 0
 
+/**
+ * 图片预览用的短时效下载令牌。
+ *
+ * <p>为什么需要：{@code <img src>} 是浏览器直发请求，带不上 X-Auth-Token 请求头，
+ * 只认请求头就会 401。令牌在「打开图片」时异步获取并缓存在这里，
+ * computed 只负责拼 URL（computed 不能 await）。
+ */
+const imageToken = ref('')
+/** 令牌获取的乐观有效期（后端给 60 秒，这里留出余量避免临界过期） */
+const IMAGE_TOKEN_TTL_MS = 50000
+let imageTokenAt = 0
+
+/** 取一个仍在有效期内的图片预览令牌；过期或未取过则重新申请。 */
+async function ensureImageToken() {
+  if (imageToken.value && Date.now() - imageTokenAt < IMAGE_TOKEN_TTL_MS) return imageToken.value
+  const { token } = await api.createDownloadToken()
+  imageToken.value = token || ''
+  imageTokenAt = Date.now()
+  return imageToken.value
+}
+
 /** 图片标签预览地址：root/path 由后端限在工作区内，version 用于「重新加载」时绕过浏览器缓存。 */
 const imageUrl = computed(() => {
   const tab = activeTab.value
   if (!tab || tab.kind !== 'image') return ''
-  let url = api.filePreviewUrl(root.value, tab.path)
+  let url = api.filePreviewUrl(root.value, tab.path, imageToken.value)
   if (tab.version) url += `&t=${tab.version}`
   return url
 })
@@ -193,7 +214,15 @@ async function openFile(node) {
 }
 
 /** 打开图片预览标签：不做文本读取，仅记录路径供 <img> 只读展示。 */
-function openImageTab(node) {
+async function openImageTab(node) {
+  // 先把下载令牌准备好再插入标签：否则 computed 会拼出一个没有令牌的 URL，
+  // <img> 立刻发起请求并拿到 401，用户看到「无法加载图片」再点重试才好。
+  try {
+    await ensureImageToken()
+  } catch (e) {
+    showMessage(e.message || '图片预览需要重新登录', 'error')
+    return
+  }
   tabs.value.push(
     reactive({
       kind: 'image',
@@ -225,9 +254,17 @@ function onImageError() {
   tab.imgInfo = null
 }
 
-function reloadImageTab() {
+async function reloadImageTab() {
   const tab = activeTab.value
   if (!tab || tab.kind !== 'image') return
+  // 重新申请令牌：上一次的令牌可能已过期（用户可能很久之后才点「重试」），
+  // 不刷新的话重试仍然是 401。
+  try {
+    await ensureImageToken()
+  } catch (e) {
+    showMessage(e.message || '图片预览需要重新登录', 'error')
+    return
+  }
   tab.version++
   tab.imgError = false
   tab.imgInfo = null
