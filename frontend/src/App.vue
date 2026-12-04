@@ -2918,13 +2918,19 @@ async function onSupplement(text) {
  * 再拼 Blob，浏览器还拿不到下载进度；直接用直链交给浏览器下载即可，
  * 后端已经设好 Content-Disposition 与编码后的文件名。
  */
-function onExportSession() {
+async function onExportSession() {
   const sid = sessionId.value
   if (!sid) {
     showMessage('新会话还没有可导出的内容', 'error')
     return
   }
-  window.location.href = api.exportSessionUrl(sid)
+  // 导航式下载带不上 X-Auth-Token，先取短时效令牌拼进 URL
+  try {
+    const { token } = await api.createDownloadToken()
+    window.location.href = api.exportSessionUrl(sid, token)
+  } catch (e) {
+    showMessage(e.message || '导出失败', 'error')
+  }
 }
 
 async function onServerChanged() {

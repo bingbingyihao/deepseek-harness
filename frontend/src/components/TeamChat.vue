@@ -729,10 +729,16 @@ async function onArchive() {
   }
 }
 
-function onExport() {
+async function onExport() {
   const id = teamId.value
   if (!id) return
-  window.location.href = api.exportTeamUrl(id)
+  // 导航式下载带不上 X-Auth-Token，先取短时效令牌
+  try {
+    const { token } = await api.createDownloadToken()
+    window.location.href = api.exportTeamUrl(id, token)
+  } catch (e) {
+    showMessage(e.message || '导出失败', 'error')
+  }
 }
 
 /** 收起抽屉（桌面右侧抽屉与移动端底部抽屉共用）。 */
