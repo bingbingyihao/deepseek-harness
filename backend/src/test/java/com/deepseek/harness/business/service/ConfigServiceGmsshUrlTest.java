@@ -39,7 +39,14 @@ class ConfigServiceGmsshUrlTest {
 
         HarnessProperties props = new HarnessProperties();
         props.setGmsshUrl(gmsshUrl);
-        return new ConfigService(configMapper, policyMapper, props);
+        // 本测试只关心 gmsshUrl 的取值，与模型来源无关：
+        // 让 providerMapper 返回 null（没有活跃提供商），
+        // 于是 model/thinking 回落到上面配置的 app_config，断言不受本次改动影响。
+        com.deepseek.harness.business.dao.ModelProviderMapper providerMapper =
+                org.mockito.Mockito.mock(com.deepseek.harness.business.dao.ModelProviderMapper.class);
+        org.mockito.Mockito.when(providerMapper.selectOne(org.mockito.ArgumentMatchers.any()))
+                .thenReturn(null);
+        return new ConfigService(configMapper, policyMapper, props, providerMapper);
     }
 
     @Test
