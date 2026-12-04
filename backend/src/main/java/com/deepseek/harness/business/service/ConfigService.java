@@ -8,6 +8,7 @@ import com.deepseek.harness.business.dao.ConfigMapper;
 import com.deepseek.harness.business.dao.RemotePolicyMapper;
 import com.deepseek.harness.business.pojo.dto.UpdateConfigDTO;
 import com.deepseek.harness.business.pojo.entity.AppConfig;
+import com.deepseek.harness.business.pojo.entity.ModelProvider;
 import com.deepseek.harness.business.pojo.entity.RemotePolicy;
 import com.deepseek.harness.business.pojo.vo.ConfigVO;
 import com.deepseek.harness.common.BizException;
@@ -28,6 +29,22 @@ public class ConfigService {
     private final ConfigMapper configMapper;
     private final RemotePolicyMapper remotePolicyMapper;
     private final HarnessProperties harnessProperties;
+    /** 模型与「深度思考」的真实来源：真实请求由它解析端点。 */
+    private final com.deepseek.harness.business.dao.ModelProviderMapper providerMapper;
+
+    /** 「深度思考」的两档展示值（协议层只有开/关两态）。 */
+    static final String THINKING_ON = "深度思考";
+
+    static final String THINKING_OFF = "标准";
+
+    /**
+     * 工作模式（顶栏「预设」胶囊的真实语义）：控制**拿到哪些工具、怎么用**，
+     * 不是回答措辞。详见 {@link com.deepseek.harness.business.config.WorkModes}。
+     *
+     * <p>四个模式：标准（全套工具，默认）/ PTC（多步写成程序一次跑完）/
+     * 极简（只留终端与文件读写）/ 创造（自写脚本扩展工作流）。
+     */
+    static final List<String> PRESET_LABELS = com.deepseek.harness.business.config.WorkModes.ORDERED_VALUES;
 
     /**
      * 配置项的可选值（当前为代码常量，后续可改造为配置表）。
@@ -35,32 +52,139 @@ public class ConfigService {
      * <p>刻意用 {@link HashMap} 构造而不是 {@code Map.of}：后者最多 10 组键值，
      * 且不可变——配置项会随功能增加而增长，用可变容器避免下次加项时被迫重写。
      */
-    private static final Map<String, List<String>> OPTIONS = buildOptions();
+    private static final Map<String, List<String>> OPTIONS = buildBaseOptions();
 
-    private static Map<String, List<String>> buildOptions() {
+    private static Map<String, List<String>> buildBaseOptions() {
         Map<String, List<String>> options = new HashMap<>();
-        options.put("models", List.of("deepseek-v4-flash", "deepseek-v4-pro", "deepseek-v4-flash-vision-exp"));
-        options.put("presets", List.of("标准", "PTC", "极简", "创造"));
+        options.put("presets", PRESET_LABELS);
         options.put("permissions", Permissions.ORDERED_VALUES);
-        options.put("thinking", List.of("快速", "标准", "深度思考"));
+        options.put("thinking", List.of(THINKING_OFF, THINKING_ON));
         options.put("remotePolicies", RemotePolicies.ORDERED_VALUES);
+        // models 不在这里写死：它必须取自用户实际配置的提供商，
+        // 见 providerChoices()（在 get() 里按当前数据动态填入）。
         return Map.copyOf(options);
     }
 
     public ConfigVO get() {
         AppConfig cfg = current();
+        // 模型与「深度思考」一律以「当前活跃提供商」为准，而不是 app_config 里的同名旧列。
+        //
+        // 原因：真正发请求时 ChatStreamService 用的是 providerService.resolveEndpoint()，
+        // 它读的是 model_provider 表。此前 app_config 也存了 model/thinking 并被顶栏的
+        // 胶囊当成开关写入，但那份值从来没有被消费——于是「改了没反应」。
+        // 现在把展示与写入统一到 provider，顶栏改的就是真正生效的那份。
+        //
+        ModelProvider provider = activeProvider();
+        // 展示值必须是「提供商名称」，与下拉选项（providerChoices）保持同一套标识。
+        // 否则会出现「当前显示 deepseek-chat、下拉里写 DeepSeek、选中后显示又变了一次」
+        // 这种三方不一致——用户根本无法判断自己当前到底用的是哪个。
+        // 只有当提供商没有名称时才退回模型名（极端脏数据兜底）。
+        String model;
+        if (provider == null) {
+            model = cfg.getModel();
+        } else if (hasText(provider.getName())) {
+            model = provider.getName();
+        } else {
+            model = hasText(provider.getModel()) ? provider.getModel() : cfg.getModel();
+        }
+        String thinking = provider != null ? thinkingLabel(provider) : cfg.getThinking();
         // gmsshUrl 为空表示未部署 GMSSH：前端据此隐藏「打开 GMSSH」入口，
         // 而不是渲染一个必然打不开的链接。
         // 末尾 trim：环境变量写成 `HARNESS_GMSSH_URL=http://x:8081 `（多一个空格）很常见，
         // 而前端会把它原样交给 window.open，带空格的地址直接打不开。
         return new ConfigVO(
-                cfg.getModel(),
+                model,
                 cfg.getPreset(),
                 cfg.getPermission(),
-                cfg.getThinking(),
+                thinking,
                 remotePolicy(),
                 gmsshUrl(),
-                OPTIONS);
+                buildOptions(provider));
+    }
+
+    /**
+     * 构造下拉选项。
+     *
+     * <p><b>模型列表必须是「用户实际配置的模型」</b>，不能是硬编码常量。
+     * 此前这里写死了 deepseek-v4-flash / pro / vision-exp 三个名字，
+     * 与用户在「设置 - 模型」里手动添加的提供商毫无关系——于是顶栏会出现
+     * 「当前值是我配的，下拉里却是一堆从没见过、也点不出效果的名字」。
+     *
+     * <p>为什么是「按提供商」而不是「按模型名」：一个 provider 绑定了一套
+     * baseUrl + apiKey + model，不同厂商的同名模型并不通用。
+     * 因此顶栏真正的语义是「用哪个提供商」，选项取自 provider 列表，
+     * 值用提供商名称（唯一且用户认得），而不是模型名。
+     *
+     * <p>没有任何提供商时回落到 app_config.model，保持全新部署可用。
+     */
+    private Map<String, List<String>> buildOptions(ModelProvider current) {
+        Map<String, List<String>> options = new HashMap<>(OPTIONS);
+        options.put("models", providerChoices(current));
+        return Map.copyOf(options);
+    }
+
+    /** 可选的提供商名称列表（顶栏「模型」下拉的真实选项）。 */
+    private List<String> providerChoices(ModelProvider current) {
+        List<String> names = new java.util.ArrayList<>();
+        try {
+            List<ModelProvider> all =
+                    providerMapper.selectList(new LambdaQueryWrapper<ModelProvider>().orderByAsc(ModelProvider::getId));
+            for (ModelProvider p : all) {
+                // 只列启用的：停用的提供商选了也发不出请求，列出来只会误导
+                boolean enabled = p.getEnabled() == null || p.getEnabled() == 1;
+                if (enabled && hasText(p.getName())) {
+                    names.add(p.getName());
+                }
+            }
+        } catch (Exception e) {
+            log.debug("读取提供商列表失败，模型下拉回落到当前值: {}", e.getMessage());
+        }
+        // 兜底：一个都读不到时，至少让当前值出现在选项里，
+        // 否则下拉是空的，用户会以为功能坏了
+        if (names.isEmpty()) {
+            String fallback = current != null && hasText(current.getName())
+                    ? current.getName()
+                    : (current != null ? current.getModel() : null);
+            if (!hasText(fallback)) {
+                fallback = current() != null ? current().getModel() : null;
+            }
+            names.add(hasText(fallback) ? fallback : "默认");
+        }
+        return List.copyOf(names);
+    }
+
+    /**
+     * 按「提供商名称」或「模型名」找到对应提供商。
+     *
+     * <p>优先名称匹配：下拉里展示与传回的都是名称，那是用户唯一能分辨的标识
+     * （同一个模型名可能被配在多家厂商下）。模型名兜底是为了兼容
+     * 直接调接口传模型名的调用方。
+     *
+     * @return 匹配到的提供商；没有则 null
+     */
+    private ModelProvider findProviderByNameOrModel(String want) {
+        try {
+            List<ModelProvider> all =
+                    providerMapper.selectList(new LambdaQueryWrapper<ModelProvider>().orderByAsc(ModelProvider::getId));
+            for (ModelProvider p : all) {
+                if (hasText(p.getName()) && p.getName().trim().equals(want)) {
+                    return p;
+                }
+            }
+            for (ModelProvider p : all) {
+                if (hasText(p.getModel()) && p.getModel().trim().equals(want)) {
+                    return p;
+                }
+            }
+        } catch (Exception e) {
+            log.debug("匹配提供商失败: {}", e.getMessage());
+        }
+        return null;
+    }
+
+    /** 非空白判断（与 Spring 的 StringUtils.hasText 语义一致，避免为此引入依赖）。 */
+    private static boolean hasText(String value) {
+        return value != null && !value.isBlank();
     }
 
     /** GMSSH 跳转地址（去空白）；未配置时返回空串。 */
@@ -69,10 +193,95 @@ public class ConfigService {
         return url == null ? "" : url.trim();
     }
 
+    /** 当前活跃且启用的提供商；没有则返回 null。 */
+    private ModelProvider activeProvider() {
+        try {
+            return providerMapper.selectOne(new LambdaQueryWrapper<ModelProvider>()
+                    .eq(ModelProvider::getActive, 1)
+                    .eq(ModelProvider::getEnabled, 1)
+                    .last("LIMIT 1"));
+        } catch (Exception e) {
+            // 表未建 / 读取失败：回落到 app_config，不让顶栏整体不可用
+            log.debug("读取活跃提供商失败，回落到 app_config: {}", e.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * provider.thinking（0/1）→ 顶栏展示用的中文标签。
+     *
+     * <p>顶栏的三档（快速/标准/深度思考）在协议层只有「开/关」两态（见 DeepSeekClient
+     * 是否发送 {@code thinking} 参数），因此这里映射为两档：开启显示「深度思考」，
+     * 关闭显示「标准」。不保留「快速」——它无法映射到任何真实行为，留着就是又一次虚假宣传。
+     */
+    private static String thinkingLabel(ModelProvider provider) {
+        boolean on = provider.getThinking() == null || provider.getThinking() == 1;
+        return on ? THINKING_ON : THINKING_OFF;
+    }
+
     public ConfigVO update(UpdateConfigDTO dto) {
         AppConfig cfg = current();
-        if (dto.getModel() != null) cfg.setModel(dto.getModel());
-        if (dto.getPreset() != null) cfg.setPreset(dto.getPreset());
+        // 模型与「深度思考」写进活跃提供商——那才是 resolveEndpoint() 真正读的地方。
+        // 没有活跃提供商时（全新部署）才退回写 app_config，保持兼容。
+        ModelProvider provider = activeProvider();
+        if (dto.getModel() != null) {
+            // 顶栏「模型」下拉的真实语义是「用哪个提供商」：
+            // 一个 provider 绑定一套 baseUrl + apiKey + model，切换它才真正换了模型。
+            // 传进来的值优先按「提供商名称」匹配；匹配不到再按模型名兜底
+            // （兼容旧前端/直接调 API 传模型名的情形）。
+            String want = dto.getModel().trim();
+            if (!want.isEmpty()) {
+                ModelProvider target = findProviderByNameOrModel(want);
+                if (target != null) {
+                    if (provider == null || !target.getId().equals(provider.getId())) {
+                        // 切换到该提供商（同时清掉其它 provider 的 active 标记）
+                        providerMapper.update(
+                                null,
+                                new com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<ModelProvider>()
+                                        .set(ModelProvider::getActive, 0));
+                        ModelProvider patch = new ModelProvider();
+                        patch.setId(target.getId());
+                        patch.setActive(1);
+                        providerMapper.updateById(patch);
+                        provider = providerMapper.selectById(target.getId());
+                    }
+                } else if (provider != null) {
+                    // 没有同名提供商：仍允许改当前提供商的模型名（用户在设置页改了自定义模型）
+                    ModelProvider patch = new ModelProvider();
+                    patch.setId(provider.getId());
+                    patch.setModel(want);
+                    providerMapper.updateById(patch);
+                    provider.setModel(want);
+                } else {
+                    cfg.setModel(want);
+                }
+            }
+        }
+        if (dto.getThinking() != null) {
+            // 只接受两档：开启 / 关闭。无法映射到真实行为的档位（如「快速」）一律拒绝，
+            // 避免又出现「改了没反应」——宁可报错也不要静默丢弃。
+            Boolean on = parseThinking(dto.getThinking());
+            if (on == null) {
+                throw new BizException(400, "非法的深度思考取值: " + dto.getThinking());
+            }
+            if (provider != null) {
+                ModelProvider patch = new ModelProvider();
+                patch.setId(provider.getId());
+                patch.setThinking(on ? 1 : 0);
+                providerMapper.updateById(patch);
+                provider.setThinking(on ? 1 : 0);
+            } else {
+                cfg.setThinking(on ? THINKING_ON : THINKING_OFF);
+            }
+        }
+        if (dto.getPreset() != null) {
+            // 工作模式是真正生效的：它决定下发给模型的工具集，并注入一条执行方式说明
+            // （见 ToolRegistry/WorkModes 与 ChatStreamService#injectWorkMode）
+            if (!com.deepseek.harness.business.config.WorkModes.isValid(dto.getPreset())) {
+                throw new BizException(400, "非法的工作模式: " + dto.getPreset());
+            }
+            cfg.setPreset(dto.getPreset());
+        }
         if (dto.getPermission() != null) {
             // 权限是安全关键项：白名单校验，禁止任意字符串写入（否则会被解析为默认放行）
             if (!Permissions.isValid(dto.getPermission())) {
@@ -80,12 +289,26 @@ public class ConfigService {
             }
             cfg.setPermission(dto.getPermission());
         }
-        if (dto.getThinking() != null) cfg.setThinking(dto.getThinking());
         configMapper.updateById(cfg);
         if (dto.getRemotePolicy() != null) {
             saveRemotePolicy(dto.getRemotePolicy());
         }
         return get();
+    }
+
+    /**
+     * 把「深度思考」的展示值解析成开关。
+     *
+     * @return true/false 表示开关；无法识别时返回 null（调用方据此报 400）
+     */
+    private static Boolean parseThinking(String value) {
+        if (value == null) {
+            return null;
+        }
+        String v = value.trim();
+        if (THINKING_ON.equals(v)) return Boolean.TRUE;
+        if (THINKING_OFF.equals(v)) return Boolean.FALSE;
+        return null;
     }
 
     // ---------- 服务器命令执行审批策略（独立于会话权限） ----------

@@ -46,6 +46,8 @@ const emit = defineEmits([
 ])
 
 const input = ref('')
+/** 输入框 DOM 引用：@ 引用需要读取光标位置与插入路径。 */
+const textareaEl = ref(null)
 const attachments = ref([])
 // 未绑定会话（新会话草稿）或加载失败时的兜底上限（k tokens，与后端默认窗口口径一致）
 const DEFAULT_CONTEXT_TOTAL = 1000
@@ -236,9 +238,214 @@ function setMobileEnterSend(on) {
 /** 当前是否启用「Enter 直接发送」：桌面端恒为 true，移动端由用户开关决定。 */
 const enterSends = computed(() => !props.isMobile || mobileEnterSend.value)
 
+// ============================================================
+// @ 引用文件
+// ------------------------------------------------------------
+// 输入 @ 时在输入框上方浮出工作区文件列表，选中后把相对路径插入光标处。
+//
+// 为什么只做「插入路径」而不做「读取内容一并塞进消息」：
+// 模型有 read_file 工具，给它路径它自己会读；把内容塞进 prompt 会立刻吃掉
+// 大量 token（一个大文件就可能顶满上下文），而且内容一旦进历史就一直留在那里，
+// 后续每轮都要重复付这份 token。路径引用既省 token，也让模型按需读取。
+//
+// 触发条件刻意收紧为「@ 出现在行首或空白之后」：邮箱、issue 编号里的 @
+// 不该弹列表——否则正常打字就被打断，比没有这个功能还烦。
+// ============================================================
+const mentionOpen = ref(false)
+const mentionItems = ref([])
+const mentionActive = ref(0)
+const mentionLoading = ref(false)
+/** @ 字符在 input 中的位置：选中文件时据此替换掉「@ + 已输入的关键字」。 */
+const mentionStart = ref(-1)
+/** 当前目录（相对工作区根）：支持逐层进入子目录。 */
+const mentionDir = ref('')
+/** 相对根目录的路径栈，用于「返回上级」。 */
+const mentionStack = ref([])
+/** 最近一次请求的序号：丢弃过期响应，避免快速输入时旧结果覆盖新结果。 */
+let mentionSeq = 0
+const MENTION_LIMIT = 50
+
+function closeMention() {
+  mentionOpen.value = false
+  mentionItems.value = []
+  mentionActive.value = 0
+  mentionStart.value = -1
+  mentionDir.value = ''
+  mentionStack.value = []
+}
+
+/** 取当前 @ 之前已经输入的关键字（用于过滤）。 */
+function mentionKeyword() {
+  if (mentionStart.value < 0) return ''
+  const caret = textareaEl.value?.selectionStart ?? input.value.length
+  return input.value.slice(mentionStart.value + 1, caret)
+}
+
+/**
+ * 加载目录内容并按关键字过滤。
+ *
+ * @param dir 相对工作区根的子目录（'' 表示根）
+ * @param keyword 过滤词（不区分大小写，匹配文件名）
+ */
+async function loadMentionDir(dir, keyword) {
+  if (!props.folderPath) return
+  const seq = ++mentionSeq
+  mentionLoading.value = true
+  try {
+    const data = await api.getFileList(props.folderPath, dir)
+    if (seq !== mentionSeq) return // 已有更新的请求，本次结果作废
+    // 后端返回字段是 entries（不是 items）：见 FileService.list 的 result.put("entries", …)
+    const entries = Array.isArray(data?.entries) ? data.entries : []
+    const kw = (keyword || '').toLowerCase()
+    const filtered = kw
+      ? entries.filter((it) =>
+          String(it.name || '')
+            .toLowerCase()
+            .includes(kw)
+        )
+      : entries
+    // 只保留前 N 项：文件多时列表再长也没人翻，反而挡住输入框
+    mentionItems.value = filtered.slice(0, MENTION_LIMIT)
+    mentionActive.value = 0
+    mentionDir.value = dir
+  } catch (e) {
+    if (seq !== mentionSeq) return
+    // 读取失败不弹错误条：这是输入过程中的辅助功能，失败就当没有列表，
+    // 用户仍可正常手打路径。控制台留痕便于排查。
+    console.warn('[composer] 读取目录失败:', e?.message || e)
+    mentionItems.value = []
+  } finally {
+    if (seq === mentionSeq) mentionLoading.value = false
+  }
+}
+
+/** 输入变化时判断是否该弹/更新列表。 */
+function syncMention() {
+  if (!props.folderPath) return
+  const caret = textareaEl.value?.selectionStart ?? input.value.length
+  const before = input.value.slice(0, caret)
+  const at = before.lastIndexOf('@')
+  // 没有 @、或 @ 前不是行首/空白 → 关闭
+  if (at < 0 || (at > 0 && !/\s/.test(before[at - 1]))) {
+    if (mentionOpen.value) closeMention()
+    return
+  }
+  // @ 与光标之间若出现空白，说明 @ 已经结束（比如「@foo bar」），不再弹
+  const kw = before.slice(at + 1)
+  if (/\s/.test(kw)) {
+    if (mentionOpen.value) closeMention()
+    return
+  }
+  const reopened = !mentionOpen.value || mentionStart.value !== at
+  mentionStart.value = at
+  mentionOpen.value = true
+  // 首次打开（或换了一个 @）时从根开始；继续打字只做本地过滤，不重新请求
+  if (reopened) {
+    mentionStack.value = []
+    loadMentionDir('', kw)
+  } else {
+    // 同一 @ 下继续输入：在已加载的当前目录里过滤
+    loadMentionDir(mentionDir.value, kw)
+  }
+}
+
+/** 选中某一项：目录则进入，文件则插入路径。 */
+function pickMention(item) {
+  if (!item) return
+  if (item.dir) {
+    const next = mentionDir.value ? `${mentionDir.value}/${item.name}` : item.name
+    mentionStack.value.push(mentionDir.value)
+    loadMentionDir(next, '')
+    return
+  }
+  insertMentionPath(item.path)
+}
+
+/** 返回上级目录。 */
+function mentionGoUp() {
+  if (!mentionStack.value.length) return
+  const parent = mentionStack.value.pop()
+  loadMentionDir(parent, '')
+}
+
+/**
+ * 把文件相对路径插入输入框，替换「@ + 已输入关键字」。
+ *
+ * <p>用相对路径而不是绝对路径：绝对路径在不同机器/容器里会失效，
+ * 而模型的工作目录就是工作区根，相对路径对它是可解析的。
+ */
+function insertMentionPath(absPath) {
+  const rel = relativePath(absPath)
+  const caret = textareaEl.value?.selectionStart ?? input.value.length
+  const head = input.value.slice(0, mentionStart.value)
+  const tail = input.value.slice(caret)
+  // 路径后补一个空格：让用户可以接着打字，也避免下一次输入被误判为同一个 @
+  const inserted = `${rel} `
+  input.value = `${head}${inserted}${tail}`
+  closeMention()
+  // 光标落到插入内容之后
+  requestAnimationFrame(() => {
+    const el = textareaEl.value
+    if (!el) return
+    const pos = head.length + inserted.length
+    el.focus()
+    el.setSelectionRange(pos, pos)
+  })
+}
+
+/** 绝对路径 → 相对工作区根的路径（统一用 / 分隔）。 */
+function relativePath(absPath) {
+  const root = String(props.folderPath || '')
+    .replace(/\\/g, '/')
+    .replace(/\/+$/, '')
+  const full = String(absPath || '').replace(/\\/g, '/')
+  if (root && full.startsWith(root + '/')) return full.slice(root.length + 1)
+  return full
+}
+
+/** @ 列表里的键盘导航（上下移动 / 回车选中 / Esc 关闭 / 退格回上级）。 */
+function mentionKeydown(e) {
+  if (!mentionOpen.value) return false
+  if (e.key === 'ArrowDown') {
+    e.preventDefault()
+    mentionActive.value = (mentionActive.value + 1) % Math.max(mentionItems.value.length, 1)
+    return true
+  }
+  if (e.key === 'ArrowUp') {
+    e.preventDefault()
+    const n = mentionItems.value.length
+    mentionActive.value = (mentionActive.value - 1 + n) % Math.max(n, 1)
+    return true
+  }
+  if (e.key === 'Enter') {
+    // 有候选项时回车 = 选中，而不是发送消息
+    if (mentionItems.value.length) {
+      e.preventDefault()
+      pickMention(mentionItems.value[mentionActive.value])
+    }
+    return true
+  }
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    closeMention()
+    return true
+  }
+  if (e.key === 'Backspace' && mentionStack.value.length) {
+    // 关键字已删空时，退格回到上级目录（而不是删掉 @）
+    if (!mentionKeyword()) {
+      e.preventDefault()
+      mentionGoUp()
+      return true
+    }
+  }
+  return false
+}
+
 function handleKeydown(e) {
   // 输入法组合态（选词/未提交）中的回车用于确认候选词，不触发发送
   if (e.isComposing || e.keyCode === 229) return
+  // @ 列表打开时优先处理它的按键（上下/回车/Esc），避免误发送
+  if (mentionKeydown(e)) return
   if (e.key !== 'Enter' || e.shiftKey) return
   if (!enterSends.value) return // 移动端默认：回车留给换行
   e.preventDefault()
@@ -248,6 +455,11 @@ function handleKeydown(e) {
     return
   }
   send()
+}
+
+/** 输入变化：先同步 @ 列表，其余逻辑不变。 */
+function onInputChange() {
+  syncMention()
 }
 
 function send() {
@@ -665,12 +877,52 @@ function formatSize(bytes) {
       <!-- 输入区 -->
       <div class="composer-input">
         <textarea
+          ref="textareaEl"
           v-model="input"
           rows="1"
-          :placeholder="'输入指令，或使用 @ 引用文件、/ 选择技能…'"
+          placeholder="输入指令，或使用 @ 引用工作区文件…"
           @keydown="handleKeydown"
+          @input="onInputChange"
+          @click="syncMention"
+          @blur="closeMention"
         ></textarea>
 
+        <!--
+          @ 引用文件列表：贴在输入框上方。
+          mousedown.prevent 避免 textarea 先失焦导致列表在点击前就关闭。
+        -->
+        <div v-if="mentionOpen" class="mention-panel">
+          <div class="mention-head">
+            <button
+              v-if="mentionStack.length"
+              type="button"
+              class="mention-up"
+              title="返回上级目录"
+              @mousedown.prevent="mentionGoUp"
+            >
+              <AppIcon name="arrow-left" :size="13" />
+              <span>上级</span>
+            </button>
+            <span class="mention-dir">{{ mentionDir || '工作区根目录' }}</span>
+          </div>
+          <div v-if="mentionLoading" class="mention-empty">正在读取…</div>
+          <div v-else-if="!mentionItems.length" class="mention-empty">没有匹配的文件</div>
+          <div v-else class="mention-list">
+            <button
+              v-for="(item, i) in mentionItems"
+              :key="item.path"
+              type="button"
+              class="mention-item"
+              :class="{ active: i === mentionActive }"
+              @mousedown.prevent="pickMention(item)"
+              @mouseenter="mentionActive = i"
+            >
+              <AppIcon :name="item.dir ? 'folder' : 'fileText'" :size="14" class="mention-icon" />
+              <span class="mention-name">{{ item.name }}</span>
+              <span v-if="item.dir" class="mention-tag">目录</span>
+            </button>
+          </div>
+        </div>
         <div class="composer-toolbar">
           <!-- 移动端工具栏：只留「＋ / 输入框（上方） / 发送」，其余入口进抽屉 -->
           <template v-if="isMobile">
@@ -1116,6 +1368,114 @@ a.attachment-name:hover {
 /* 输入 */
 .composer-input {
   padding: 12px 14px 8px;
+  /* @ 列表以此为定位锚点（贴在输入框上方） */
+  position: relative;
+}
+
+/* ===== @ 引用文件列表 ===== */
+.mention-panel {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: calc(100% - 4px);
+  z-index: 30;
+  max-height: 260px;
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  background: var(--dsw-bg-surface-2);
+  /* 与浮层一致：靠阴影分层而不是描边 */
+  box-shadow:
+    var(--dsw-shadow-pop),
+    0 0 0 1px color-mix(in srgb, var(--dsw-border) 60%, transparent);
+  overflow: hidden;
+}
+
+.mention-head {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--dsw-border);
+  font-size: 11.5px;
+  color: var(--dsw-text-3);
+}
+
+.mention-up {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  color: var(--dsw-text-2);
+  font-size: 11.5px;
+}
+
+.mention-up:hover {
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-1);
+}
+
+.mention-dir {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  /* 目录用等宽体：路径里的斜杠与层级更易辨认 */
+  font-family: var(--dsw-font-mono);
+}
+
+.mention-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px;
+}
+
+.mention-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 8px;
+  border-radius: 6px;
+  color: var(--dsw-text-2);
+  font-size: 13px;
+  text-align: left;
+}
+
+/* 键盘上下键与鼠标悬停共用同一个高亮态：两者不该有两种视觉 */
+.mention-item.active {
+  background: var(--dsw-accent-soft);
+  color: var(--dsw-accent-hover);
+}
+
+.mention-icon {
+  flex-shrink: 0;
+  opacity: 0.75;
+}
+
+.mention-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--dsw-font-mono);
+  font-size: 12.5px;
+}
+
+.mention-tag {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  color: var(--dsw-text-3);
+}
+
+.mention-empty {
+  padding: 10px 12px;
+  font-size: 12.5px;
+  color: var(--dsw-text-3);
 }
 
 .composer-input textarea {
