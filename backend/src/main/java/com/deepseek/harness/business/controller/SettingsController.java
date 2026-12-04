@@ -20,6 +20,7 @@ import com.deepseek.harness.business.service.ProviderService;
 import com.deepseek.harness.business.service.SkillService;
 import com.deepseek.harness.business.service.VisionConfigService;
 import com.deepseek.harness.common.ApiResult;
+import com.deepseek.harness.config.AuthFilter;
 import jakarta.validation.Valid;
 import java.util.List;
 import java.util.Map;
@@ -31,6 +32,7 @@ import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
+import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
@@ -53,9 +55,7 @@ public class SettingsController {
     private final ImageRecognitionService imageRecognitionService;
     private final MemoryService memoryService;
 
-    // ---- 模型提供商 ----
-
-    // ---- 模型提供商 ----
+    // ---- 模型提供商（按登录用户隔离：userId 一律取自登录态，不接受前端传参） ----
 
     /** 内置模型提供商预设列表。 */
     @GetMapping("/providers/presets")
@@ -64,30 +64,38 @@ public class SettingsController {
     }
 
     @GetMapping("/providers")
-    public ApiResult<List<ProviderVO>> providers() {
-        return ApiResult.ok(providerService.list());
+    public ApiResult<List<ProviderVO>> providers(
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        return ApiResult.ok(providerService.list(userId));
     }
 
     @PostMapping("/providers")
-    public ApiResult<ProviderVO> createProvider(@RequestBody ProviderSaveDTO dto) {
-        return ApiResult.ok(providerService.create(dto));
+    public ApiResult<ProviderVO> createProvider(
+            @RequestBody ProviderSaveDTO dto,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        return ApiResult.ok(providerService.create(dto, userId));
     }
 
     @PatchMapping("/providers/{id}")
-    public ApiResult<ProviderVO> updateProvider(@PathVariable Long id, @RequestBody ProviderSaveDTO dto) {
-        return ApiResult.ok(providerService.update(id, dto));
+    public ApiResult<ProviderVO> updateProvider(
+            @PathVariable Long id,
+            @RequestBody ProviderSaveDTO dto,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        return ApiResult.ok(providerService.update(id, dto, userId));
     }
 
     @DeleteMapping("/providers/{id}")
-    public ApiResult<Void> deleteProvider(@PathVariable Long id) {
-        providerService.delete(id);
+    public ApiResult<Void> deleteProvider(
+            @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        providerService.delete(id, userId);
         return ApiResult.ok();
     }
 
-    /** 设为当前对话生效提供商。 */
+    /** 设为当前对话生效提供商（只在该用户范围内切换）。 */
     @PostMapping("/providers/{id}/activate")
-    public ApiResult<ProviderVO> activateProvider(@PathVariable Long id) {
-        return ApiResult.ok(providerService.activate(id));
+    public ApiResult<ProviderVO> activateProvider(
+            @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        return ApiResult.ok(providerService.activate(id, userId));
     }
 
     // ---- MCP Server ----
