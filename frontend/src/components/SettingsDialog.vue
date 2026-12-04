@@ -1325,6 +1325,17 @@ const headersFieldPlaceholder = computed(() =>
                       <span class="name">{{ p.name }}</span>
                       <span v-if="p.active" class="tag tag-accent">当前生效</span>
                       <span v-else-if="!p.enabled" class="tag">已停用</span>
+                      <!--
+                        shared = 系统默认（数据库中 user_id 为 NULL），对所有用户可见。
+                        必须标出来：否则用户会以为是自己建的，去改却发现改不动。
+                      -->
+                      <span
+                        v-if="p.shared"
+                        class="tag"
+                        title="由系统提供，对所有用户可用，不能编辑"
+                      >
+                        系统默认
+                      </span>
                       <span v-if="p.apiKeyConfigured" class="tag tag-ok">已配置 Key</span>
                       <span v-else class="tag">未配置 Key</span>
                     </div>
@@ -1341,11 +1352,14 @@ const headersFieldPlaceholder = computed(() =>
                     >
                       设为当前
                     </button>
-                    <button class="text-btn" @click="toggleProviderEnabled(p)">
-                      {{ p.enabled ? '停用' : '启用' }}
-                    </button>
-                    <button class="text-btn" @click="startEditProvider(p)">编辑</button>
-                    <button class="text-btn danger" @click="removeProvider(p)">删除</button>
+                    <!-- 共享行只能「设为当前」和「启用停用」，改内容会影响到所有用户 -->
+                    <template v-if="!p.shared">
+                      <button class="text-btn" @click="toggleProviderEnabled(p)">
+                        {{ p.enabled ? '停用' : '启用' }}
+                      </button>
+                      <button class="text-btn" @click="startEditProvider(p)">编辑</button>
+                      <button class="text-btn danger" @click="removeProvider(p)">删除</button>
+                    </template>
                   </div>
                 </div>
               </template>
