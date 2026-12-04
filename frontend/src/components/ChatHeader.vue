@@ -256,6 +256,15 @@ onMounted(() => {
   window.addEventListener('keydown', onKeydown)
 })
 
+/**
+ * 对外暴露重载入口：设置页改了模型提供商之后由 App 调用，让顶栏胶囊立即同步。
+ *
+ * <p>为什么需要它：顶栏的「模型」下拉与设置页的提供商列表读的是同一份数据，
+ * 设置页保存后如果不刷新顶栏，用户会看到「设置里切了模型，顶栏还显示旧的」，
+ * 只能刷新整页才同步——这是很差的手感。
+ */
+defineExpose({ reload: loadConfig })
+
 onBeforeUnmount(() => {
   document.removeEventListener('click', onDocClick)
   window.removeEventListener('keydown', onKeydown)

@@ -5,13 +5,21 @@ import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
 import lombok.Data;
 
-/** 模型提供商实体（设置-模型）。 */
+/** 模型提供商实体（设置-模型，<b>按用户隔离</b>）。 */
 @Data
 @TableName("model_provider")
 public class ModelProvider {
 
     @TableId(type = IdType.AUTO)
     private Long id;
+
+    /**
+     * 归属用户（sys_user.id）；null = 历史全局配置。
+     *
+     * <p>与 app_config 同样只作兜底读取用。注意 {@code active} 的语义已从
+     * 「全局唯一」变成「同一用户内唯一」——A 用户激活自己的模型不能影响 B 用户。
+     */
+    private Long userId;
 
     /** 内置预设 key（deepseek/openai/...）或 custom。 */
     private String providerKey;

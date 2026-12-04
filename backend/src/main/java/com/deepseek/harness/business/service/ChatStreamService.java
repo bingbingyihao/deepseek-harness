@@ -1344,8 +1344,10 @@ public class ChatStreamService {
      */
     private Prepared prepare(Run run) {
         Long sessionId = run.sessionId;
-        // 本次对话的模型端点（由「设置-模型」中当前生效提供商决定，缺省回退 yml）
-        DeepSeekClient.Endpoint endpoint = providerService.resolveEndpoint();
+        // 本次对话的模型端点：按发起人（run.userId）取他自己的活跃提供商。
+        // handle() 在异步线程里执行，拿不到请求上下文，所以只能靠 Run 上带的 userId。
+        // 传 null 时（团队无头运行）回落到历史全局配置。
+        DeepSeekClient.Endpoint endpoint = providerService.resolveEndpoint(run.userId);
         String resolvedModel = endpoint.model();
         ToolContext toolContext = buildToolContext(run);
         List<Map<String, Object>> messages = messageService.buildLlmMessages(sessionId);
@@ -1357,10 +1359,11 @@ public class ChatStreamService {
         injectMemories(messages);
         // 工作模式：决定本次「拿到哪些工具、怎么用」，并注入一条执行方式说明。
         // 排在技能/记忆之后——它描述本轮怎么干活，与用户当前指令冲突时让位。
-        String workMode = resolveWorkMode();
+        // 工作模式决定本次「拿到哪些工具、怎么用」，按发起人的配置取
+        String workMode = resolveWorkMode(run.userId);
         injectWorkMode(messages, workMode);
         // 本次运行生效的权限在开局即固定：会话级覆盖全局，避免运行中全局被改造成前后不一致
-        run.effectivePermission = effectivePermission(sessionId);
+        run.effectivePermission = effectivePermission(sessionId, run.userId);
         // 服务器命令审批策略与权限一样在开局固定（同样读全局配置，不受会话覆盖影响）
         run.remotePolicy = resolveRemotePolicy();
         Set<String> capabilities = Permissions.capabilitiesFor(run.effectivePermission);
@@ -2188,8 +2191,13 @@ public class ChatStreamService {
      * 读不到配置时不该顺手把用户的能力砍掉——真正的安全边界由权限负责。
      */
     String resolveWorkMode() {
+        return resolveWorkMode(null);
+    }
+
+    /** 读取指定用户本次生效的工作模式；读不到时回落「标准」。 */
+    String resolveWorkMode(Long userId) {
         try {
-            return WorkModes.normalize(configService.get().getPreset());
+            return WorkModes.normalize(configService.get(userId).getPreset());
         } catch (Exception e) {
             log.debug("读取工作模式失败，按标准模式处理: {}", e.getMessage());
             return WorkModes.STANDARD;
@@ -2545,16 +2553,27 @@ public class ChatStreamService {
      * 否则取全局配置；全局配置非法或读取失败时按最保守的「禁止」处理（fail-closed）。
      */
     private String effectivePermission(Long sessionId) {
+        return effectivePermission(sessionId, null);
+    }
+
+    /**
+     * 解析本次运行生效的权限：会话级覆盖 → <b>该用户自己的</b>全局配置 → 禁止。
+     *
+     * <p>注意「全局配置」的含义已变为「该用户的默认权限」：按用户隔离后，
+     * 每个用户可以在自己的设置里选默认权限，互不影响。
+     * 兜底方向仍然是 fail-closed（禁止），这条安全属性没有因为隔离而放松。
+     */
+    private String effectivePermission(Long sessionId, Long userId) {
         try {
             String sessionPermission = sessionService.permissionOf(sessionId);
             if (sessionPermission != null) {
                 if (Permissions.isValid(sessionPermission)) {
                     return sessionPermission;
                 }
-                log.warn("会话 {} 的权限值非法({})，已回退到全局配置", sessionId, sessionPermission);
+                log.warn("会话 {} 的权限值非法({})，已回退到用户默认配置", sessionId, sessionPermission);
             }
-            String global = configService.get().getPermission();
-            return Permissions.isValid(global) ? global : Permissions.FORBIDDEN;
+            String userDefault = configService.get(userId).getPermission();
+            return Permissions.isValid(userDefault) ? userDefault : Permissions.FORBIDDEN;
         } catch (Exception e) {
             log.warn("解析会话 {} 生效权限失败，按禁止处理: {}", sessionId, e.getMessage());
             return Permissions.FORBIDDEN;
