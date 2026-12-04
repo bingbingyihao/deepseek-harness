@@ -52,15 +52,16 @@ public class ConfigService {
      * <p>刻意用 {@link HashMap} 构造而不是 {@code Map.of}：后者最多 10 组键值，
      * 且不可变——配置项会随功能增加而增长，用可变容器避免下次加项时被迫重写。
      */
-    private static final Map<String, List<String>> OPTIONS = buildOptions();
+    private static final Map<String, List<String>> OPTIONS = buildBaseOptions();
 
-    private static Map<String, List<String>> buildOptions() {
+    private static Map<String, List<String>> buildBaseOptions() {
         Map<String, List<String>> options = new HashMap<>();
-        options.put("models", List.of("deepseek-v4-flash", "deepseek-v4-pro", "deepseek-v4-flash-vision-exp"));
         options.put("presets", PRESET_LABELS);
         options.put("permissions", Permissions.ORDERED_VALUES);
         options.put("thinking", List.of(THINKING_OFF, THINKING_ON));
         options.put("remotePolicies", RemotePolicies.ORDERED_VALUES);
+        // models 不在这里写死：它必须取自用户实际配置的提供商，
+        // 见 providerChoices()（在 get() 里按当前数据动态填入）。
         return Map.copyOf(options);
     }
 
@@ -73,16 +74,112 @@ public class ConfigService {
         // 胶囊当成开关写入，但那份值从来没有被消费——于是「改了没反应」。
         // 现在把展示与写入统一到 provider，顶栏改的就是真正生效的那份。
         //
-        // 没有任何活跃提供商时（全新部署、provider 表为空）回落到 app_config，
-        // 这样界面不至于显示空白，也保持升级前的行为。
         ModelProvider provider = activeProvider();
-        String model = provider != null && hasText(provider.getModel()) ? provider.getModel() : cfg.getModel();
+        // 展示值必须是「提供商名称」，与下拉选项（providerChoices）保持同一套标识。
+        // 否则会出现「当前显示 deepseek-chat、下拉里写 DeepSeek、选中后显示又变了一次」
+        // 这种三方不一致——用户根本无法判断自己当前到底用的是哪个。
+        // 只有当提供商没有名称时才退回模型名（极端脏数据兜底）。
+        String model;
+        if (provider == null) {
+            model = cfg.getModel();
+        } else if (hasText(provider.getName())) {
+            model = provider.getName();
+        } else {
+            model = hasText(provider.getModel()) ? provider.getModel() : cfg.getModel();
+        }
         String thinking = provider != null ? thinkingLabel(provider) : cfg.getThinking();
         // gmsshUrl 为空表示未部署 GMSSH：前端据此隐藏「打开 GMSSH」入口，
         // 而不是渲染一个必然打不开的链接。
         // 末尾 trim：环境变量写成 `HARNESS_GMSSH_URL=http://x:8081 `（多一个空格）很常见，
         // 而前端会把它原样交给 window.open，带空格的地址直接打不开。
-        return new ConfigVO(model, cfg.getPreset(), cfg.getPermission(), thinking, remotePolicy(), gmsshUrl(), OPTIONS);
+        return new ConfigVO(
+                model,
+                cfg.getPreset(),
+                cfg.getPermission(),
+                thinking,
+                remotePolicy(),
+                gmsshUrl(),
+                buildOptions(provider));
+    }
+
+    /**
+     * 构造下拉选项。
+     *
+     * <p><b>模型列表必须是「用户实际配置的模型」</b>，不能是硬编码常量。
+     * 此前这里写死了 deepseek-v4-flash / pro / vision-exp 三个名字，
+     * 与用户在「设置 - 模型」里手动添加的提供商毫无关系——于是顶栏会出现
+     * 「当前值是我配的，下拉里却是一堆从没见过、也点不出效果的名字」。
+     *
+     * <p>为什么是「按提供商」而不是「按模型名」：一个 provider 绑定了一套
+     * baseUrl + apiKey + model，不同厂商的同名模型并不通用。
+     * 因此顶栏真正的语义是「用哪个提供商」，选项取自 provider 列表，
+     * 值用提供商名称（唯一且用户认得），而不是模型名。
+     *
+     * <p>没有任何提供商时回落到 app_config.model，保持全新部署可用。
+     */
+    private Map<String, List<String>> buildOptions(ModelProvider current) {
+        Map<String, List<String>> options = new HashMap<>(OPTIONS);
+        options.put("models", providerChoices(current));
+        return Map.copyOf(options);
+    }
+
+    /** 可选的提供商名称列表（顶栏「模型」下拉的真实选项）。 */
+    private List<String> providerChoices(ModelProvider current) {
+        List<String> names = new java.util.ArrayList<>();
+        try {
+            List<ModelProvider> all =
+                    providerMapper.selectList(new LambdaQueryWrapper<ModelProvider>().orderByAsc(ModelProvider::getId));
+            for (ModelProvider p : all) {
+                // 只列启用的：停用的提供商选了也发不出请求，列出来只会误导
+                boolean enabled = p.getEnabled() == null || p.getEnabled() == 1;
+                if (enabled && hasText(p.getName())) {
+                    names.add(p.getName());
+                }
+            }
+        } catch (Exception e) {
+            log.debug("读取提供商列表失败，模型下拉回落到当前值: {}", e.getMessage());
+        }
+        // 兜底：一个都读不到时，至少让当前值出现在选项里，
+        // 否则下拉是空的，用户会以为功能坏了
+        if (names.isEmpty()) {
+            String fallback = current != null && hasText(current.getName())
+                    ? current.getName()
+                    : (current != null ? current.getModel() : null);
+            if (!hasText(fallback)) {
+                fallback = current() != null ? current().getModel() : null;
+            }
+            names.add(hasText(fallback) ? fallback : "默认");
+        }
+        return List.copyOf(names);
+    }
+
+    /**
+     * 按「提供商名称」或「模型名」找到对应提供商。
+     *
+     * <p>优先名称匹配：下拉里展示与传回的都是名称，那是用户唯一能分辨的标识
+     * （同一个模型名可能被配在多家厂商下）。模型名兜底是为了兼容
+     * 直接调接口传模型名的调用方。
+     *
+     * @return 匹配到的提供商；没有则 null
+     */
+    private ModelProvider findProviderByNameOrModel(String want) {
+        try {
+            List<ModelProvider> all =
+                    providerMapper.selectList(new LambdaQueryWrapper<ModelProvider>().orderByAsc(ModelProvider::getId));
+            for (ModelProvider p : all) {
+                if (hasText(p.getName()) && p.getName().trim().equals(want)) {
+                    return p;
+                }
+            }
+            for (ModelProvider p : all) {
+                if (hasText(p.getModel()) && p.getModel().trim().equals(want)) {
+                    return p;
+                }
+            }
+        } catch (Exception e) {
+            log.debug("匹配提供商失败: {}", e.getMessage());
+        }
+        return null;
     }
 
     /** 非空白判断（与 Spring 的 StringUtils.hasText 语义一致，避免为此引入依赖）。 */
@@ -128,16 +225,35 @@ public class ConfigService {
         // 没有活跃提供商时（全新部署）才退回写 app_config，保持兼容。
         ModelProvider provider = activeProvider();
         if (dto.getModel() != null) {
-            String model = dto.getModel().trim();
-            if (!model.isEmpty()) {
-                if (provider != null) {
+            // 顶栏「模型」下拉的真实语义是「用哪个提供商」：
+            // 一个 provider 绑定一套 baseUrl + apiKey + model，切换它才真正换了模型。
+            // 传进来的值优先按「提供商名称」匹配；匹配不到再按模型名兜底
+            // （兼容旧前端/直接调 API 传模型名的情形）。
+            String want = dto.getModel().trim();
+            if (!want.isEmpty()) {
+                ModelProvider target = findProviderByNameOrModel(want);
+                if (target != null) {
+                    if (provider == null || !target.getId().equals(provider.getId())) {
+                        // 切换到该提供商（同时清掉其它 provider 的 active 标记）
+                        providerMapper.update(
+                                null,
+                                new com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<ModelProvider>()
+                                        .set(ModelProvider::getActive, 0));
+                        ModelProvider patch = new ModelProvider();
+                        patch.setId(target.getId());
+                        patch.setActive(1);
+                        providerMapper.updateById(patch);
+                        provider = providerMapper.selectById(target.getId());
+                    }
+                } else if (provider != null) {
+                    // 没有同名提供商：仍允许改当前提供商的模型名（用户在设置页改了自定义模型）
                     ModelProvider patch = new ModelProvider();
                     patch.setId(provider.getId());
-                    patch.setModel(model);
+                    patch.setModel(want);
                     providerMapper.updateById(patch);
-                    provider.setModel(model);
+                    provider.setModel(want);
                 } else {
-                    cfg.setModel(model);
+                    cfg.setModel(want);
                 }
             }
         }
