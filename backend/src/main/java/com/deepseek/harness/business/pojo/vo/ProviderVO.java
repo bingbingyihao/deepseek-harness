@@ -27,4 +27,13 @@ public class ProviderVO {
     private boolean enabled;
 
     private boolean active;
+
+    /**
+     * 是否为「共享兜底」记录（数据库中 user_id 为 NULL）。
+     *
+     * <p>这类记录是「默认提供给所有用户」的，对每个用户都可见，
+     * 但<b>不属于任何具体用户</b>：前端据此把它标记为「系统默认」并禁用编辑，
+     * 避免用户以为是自己建的、改了却发现改不动（或改到影响所有人）。
+     */
+    private boolean shared;
 }

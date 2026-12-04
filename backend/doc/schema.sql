@@ -78,20 +78,23 @@ CREATE TABLE IF NOT EXISTS chat_message (
     KEY idx_session_id_id (session_id, id)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='消息表';
 
--- 应用配置表（当前只保留一行全局配置，首次访问由应用自动创建）
+-- 应用配置表（按用户隔离：每个用户一行；user_id 为 NULL 的是升级前的历史全局行，只作兜底）
 CREATE TABLE IF NOT EXISTS app_config (
     id         BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
+    user_id    BIGINT       NULL COMMENT '归属用户（sys_user.id）；NULL=历史全局配置，仅作兜底',
     model      VARCHAR(64)  NOT NULL DEFAULT 'deepseek-v4-flash' COMMENT '当前模型',
     preset     VARCHAR(32)  NOT NULL DEFAULT '标准' COMMENT '预设',
     permission VARCHAR(32)  NOT NULL DEFAULT '自动（Ask）' COMMENT '权限',
     thinking   VARCHAR(32)  NOT NULL DEFAULT '深度思考' COMMENT '推理等级',
-    PRIMARY KEY (id)
-) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='应用配置表';
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_user (user_id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='应用配置表（按用户隔离）';
 
 -- 模型提供商表（设置-模型：多提供商管理，active 为当前对话实际使用的提供商）
 -- context_window 为该模型的上下文窗口 token 数（空=使用默认 1000000，见 ProviderService.DEFAULT_CONTEXT_WINDOW，用于历史截断与上下文占用展示）
 CREATE TABLE IF NOT EXISTS model_provider (
     id             BIGINT        NOT NULL AUTO_INCREMENT COMMENT '主键',
+    user_id        BIGINT        NULL COMMENT '归属用户（sys_user.id）；NULL=历史全局配置，仅作兜底',
     provider_key   VARCHAR(64)   NOT NULL COMMENT '内置预设 key 或 custom',
     name           VARCHAR(100)  NOT NULL COMMENT '展示名称',
     base_url       VARCHAR(500)  NOT NULL COMMENT 'OpenAI 兼容接口地址',
@@ -100,11 +103,13 @@ CREATE TABLE IF NOT EXISTS model_provider (
     context_window BIGINT        NULL COMMENT '上下文窗口 token 数（空=1000000）',
     thinking       TINYINT       NOT NULL DEFAULT 1 COMMENT '是否开启思考参数(thinking)：1 是 / 0 否',
     enabled        TINYINT       NOT NULL DEFAULT 1 COMMENT '是否启用：1 是 / 0 否',
-    active         TINYINT       NOT NULL DEFAULT 0 COMMENT '是否当前对话生效：1 是 / 0 否（同时仅一个）',
+    active         TINYINT       NOT NULL DEFAULT 0 COMMENT '是否当前对话生效：1 是 / 0 否（同一用户内仅一个）',
     created_at     DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     PRIMARY KEY (id),
-    KEY idx_active (active, enabled)
-) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='模型提供商表';
+    -- 「同一用户内最多一个 active」：原来是全局唯一，按用户隔离后必须带上 user_id，
+    -- 否则索引无法支撑「查我的活跃项」这类查询
+    KEY idx_user_active (user_id, active, enabled)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='模型提供商表（按用户隔离）';
 
 -- MCP Server 表（设置-MCP：stdio / http 两类传输）
 -- args / env / headers 以 JSON 字符串存储
@@ -541,3 +546,30 @@ CREATE TABLE IF NOT EXISTS token_usage (
 -- SELECT COLUMN_NAME, DATA_TYPE FROM information_schema.COLUMNS
 --  WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'chat_message'
 --    AND COLUMN_NAME IN ('content','reasoning','tools','tool_calls','stats','deliverables');
+
+-- ============================================================
+-- 迁移：应用配置与模型提供商改为「按用户隔离」
+-- ============================================================
+-- 幂等：列/索引已存在时 MySQL 会报 Duplicate column name / Duplicate key name，
+-- 可安全忽略该错误后重复执行其余语句。
+--
+-- 升级前这两张表各只有「全局一份」数据。迁移后 user_id 留 NULL，
+-- 表示「历史全局配置」，读取时按 (user_id = ? OR user_id IS NULL) 兜底匹配，
+-- 保证升级后原有配置仍然生效、界面不会突然变空；
+-- 用户各自保存一次后就会写出一条属于自己的记录，此后只认自己那条。
+--
+-- 若希望「只有 admin 继承旧配置、普通用户从默认值开始」，
+-- 迁移时可把老行直接归给 admin（把 <admin_id> 替换为实际 id）：
+-- UPDATE app_config SET user_id = <admin_id> WHERE user_id IS NULL;
+-- UPDATE model_provider SET user_id = <admin_id> WHERE user_id IS NULL;
+--
+-- ALTER TABLE app_config
+--     ADD COLUMN user_id BIGINT NULL COMMENT '归属用户（sys_user.id）；NULL=历史全局配置，仅作兜底',
+--     ADD UNIQUE KEY uk_user (user_id);
+--
+-- ALTER TABLE model_provider
+--     ADD COLUMN user_id BIGINT NULL COMMENT '归属用户（sys_user.id）；NULL=历史全局配置，仅作兜底',
+--     ADD KEY idx_user_active (user_id, active, enabled);
+-- 注意：历史库原有的 idx_active (active, enabled) 在新语义下（每个用户一个 active）
+-- 已不再匹配查询条件，确认 idx_user_active 生效后可择机删除：
+-- ALTER TABLE model_provider DROP INDEX idx_active;

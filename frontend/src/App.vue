@@ -147,6 +147,18 @@ const pendingPath = ref('') // 已选但尚未绑定到会话的文件夹路径
 // 正在转正的会话 id（非空表示这次打开文件夹选择器是为了「临时会话转正」而非选工作区）
 const promoteTarget = ref(null)
 const settingsOpen = ref(false) // 设置弹窗（右上角设置按钮）
+/** 顶栏组件引用：设置页改完提供商后调它的 reload() 让胶囊同步 */
+const chatHeaderEl = ref(null)
+
+/**
+ * 设置页改了会影响顶栏的配置 → 让顶栏重载一次。
+ *
+ * <p>目前只有模型提供商的增删/激活/启停会触发：顶栏的「模型」下拉读的
+ * 就是这份数据。不刷新的话用户会在设置里切换模型后看到顶栏仍是旧值。
+ */
+function onConfigChanged() {
+  chatHeaderEl.value?.reload?.()
+}
 // 最近删除弹窗（回收站）：删除是软删除，这里可以恢复或彻底删除
 const deletedOpen = ref(false)
 const exportTarget = ref(null)
@@ -3125,7 +3137,43 @@ function handleSessionExpired(reason) {
   currentUser.value = null
   isAdmin.value = false
   needLogin.value = true
+  // 清掉「属于上一个用户」的本地残留。
+  //
+  // 配置（模型/工作模式/权限）本身已经按用户存在后端，但前端还有几处
+  // localStorage 缓存是「按会话/按设备」而非按用户存的：
+  //   · 上次访问的视图（可能指向别人的会话 uuid，登录后会被服务端拒掉）；
+  //   · 会话草稿、置顶列表 —— 换个人登录还能看到上一位的输入内容。
+  // 这些不清，多用户共用一个浏览器时就会出现「看到别人东西」的观感问题。
+  clearUserScopedLocalState()
   if (reason) showMessage(reason, 'error')
+}
+
+/**
+ * 清理与「当前登录用户」绑定的浏览器本地状态。
+ *
+ * <p>只清与身份相关的键，<b>不动</b>主题、字号等纯设备级偏好——
+ * 那些是同一个人在这台机器上的使用习惯，换账号也不该重置。
+ */
+function clearUserScopedLocalState() {
+  try {
+    // 上次访问的视图：指向具体会话/项目群，换用户后该 uuid 不属于他
+    localStorage.removeItem(LAST_VIEW_KEY)
+    // 会话草稿、置顶、消息反馈：都是「上一位用户的内容」
+    // 会话草稿、置顶、消息反馈：都是「上一位用户的内容」。
+    // 前缀必须与各处定义保持一致（见 Composer.DRAFT_PREFIX、TeamChat.DRAFT_PREFIX、
+    // Sidebar.PIN_KEY、MessageItem.FEEDBACK_PREFIX），否则清不干净。
+    const dropPrefixes = ['dsw-composer-draft:', 'dsw-team-draft:', 'dsw-feedback:']
+    const dropExact = ['dsw-pinned-sessions']
+    const dropKeys = []
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i)
+      if (!k) continue
+      if (dropExact.includes(k) || dropPrefixes.some((p) => k.startsWith(p))) dropKeys.push(k)
+    }
+    dropKeys.forEach((k) => localStorage.removeItem(k))
+  } catch {
+    /* 隐私模式/禁用存储：忽略即可，这些只是体验优化 */
+  }
 }
 
 onBeforeUnmount(() => {
@@ -3251,6 +3299,7 @@ onBeforeUnmount(() => {
     />
     <main v-else class="main">
       <ChatHeader
+        ref="chatHeaderEl"
         :title="headerTitle"
         :session-id="sessionId"
         :session-permission="currentSession?.permission || null"
@@ -3371,7 +3420,12 @@ onBeforeUnmount(() => {
       />
     </main>
     <DirectoryPicker v-model="pickerOpen" @select="onFolderPick" />
-    <SettingsDialog v-model="settingsOpen" />
+    <!--
+      设置弹窗。
+      config-changed：设置页改了模型提供商（增删/激活/启停）后通知顶栏重载，
+      否则顶栏的「模型」胶囊会停在旧值，得刷新整页才同步。
+    -->
+    <SettingsDialog v-model="settingsOpen" @config-changed="onConfigChanged" />
     <!-- 最近删除：软删除的会话在这里恢复或彻底删除 -->
     <DeletedSessionsDialog
       :open="deletedOpen"
