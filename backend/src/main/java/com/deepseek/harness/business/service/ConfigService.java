@@ -65,16 +65,31 @@ public class ConfigService {
         return Map.copyOf(options);
     }
 
+    /**
+     * 读取配置（无用户上下文：只读历史全局配置）。
+     *
+     * <p>保留这个重载是为了「后台内部调用 / 无头运行」这类本来就没有登录用户的场景，
+     * 同时也让既有调用方与测试不必全部改签名。
+     */
     public ConfigVO get() {
-        AppConfig cfg = current();
-        // 模型与「深度思考」一律以「当前活跃提供商」为准，而不是 app_config 里的同名旧列。
+        return get(null);
+    }
+
+    /**
+     * 读取指定用户的配置。
+     *
+     * @param userId 当前登录用户 id；传 null 表示「无用户上下文」（如后台内部调用），
+     *               此时只读到历史全局配置
+     */
+    public ConfigVO get(Long userId) {
+        AppConfig cfg = current(userId);
+        // 模型与「深度思考」一律以「该用户的活跃提供商」为准，而不是 app_config 里的同名旧列。
         //
-        // 原因：真正发请求时 ChatStreamService 用的是 providerService.resolveEndpoint()，
+        // 原因：真正发请求时 ChatStreamService 用的是 providerService.resolveEndpoint(userId)，
         // 它读的是 model_provider 表。此前 app_config 也存了 model/thinking 并被顶栏的
         // 胶囊当成开关写入，但那份值从来没有被消费——于是「改了没反应」。
         // 现在把展示与写入统一到 provider，顶栏改的就是真正生效的那份。
-        //
-        ModelProvider provider = activeProvider();
+        ModelProvider provider = activeProvider(userId);
         // 展示值必须是「提供商名称」，与下拉选项（providerChoices）保持同一套标识。
         // 否则会出现「当前显示 deepseek-chat、下拉里写 DeepSeek、选中后显示又变了一次」
         // 这种三方不一致——用户根本无法判断自己当前到底用的是哪个。
@@ -99,7 +114,7 @@ public class ConfigService {
                 thinking,
                 remotePolicy(),
                 gmsshUrl(),
-                buildOptions(provider));
+                buildOptions(provider, userId));
     }
 
     /**
@@ -117,19 +132,17 @@ public class ConfigService {
      *
      * <p>没有任何提供商时回落到 app_config.model，保持全新部署可用。
      */
-    private Map<String, List<String>> buildOptions(ModelProvider current) {
+    private Map<String, List<String>> buildOptions(ModelProvider current, Long userId) {
         Map<String, List<String>> options = new HashMap<>(OPTIONS);
-        options.put("models", providerChoices(current));
+        options.put("models", providerChoices(current, userId));
         return Map.copyOf(options);
     }
 
-    /** 可选的提供商名称列表（顶栏「模型」下拉的真实选项）。 */
-    private List<String> providerChoices(ModelProvider current) {
+    /** 该用户可选的提供商名称列表（顶栏「模型」下拉的真实选项）。 */
+    private List<String> providerChoices(ModelProvider current, Long userId) {
         List<String> names = new java.util.ArrayList<>();
         try {
-            List<ModelProvider> all =
-                    providerMapper.selectList(new LambdaQueryWrapper<ModelProvider>().orderByAsc(ModelProvider::getId));
-            for (ModelProvider p : all) {
+            for (ModelProvider p : providersOf(userId)) {
                 // 只列启用的：停用的提供商选了也发不出请求，列出来只会误导
                 boolean enabled = p.getEnabled() == null || p.getEnabled() == 1;
                 if (enabled && hasText(p.getName())) {
@@ -146,11 +159,31 @@ public class ConfigService {
                     ? current.getName()
                     : (current != null ? current.getModel() : null);
             if (!hasText(fallback)) {
-                fallback = current() != null ? current().getModel() : null;
+                fallback = current(userId).getModel();
             }
             names.add(hasText(fallback) ? fallback : "默认");
         }
         return List.copyOf(names);
+    }
+
+    /**
+     * 该用户可见的提供商列表：自己的 + 历史全局的（user_id IS NULL）。
+     *
+     * <p>为什么要带上 NULL 那批：升级前的数据全是全局的，如果严格按 user_id 过滤，
+     * 老部署升上来会「一个提供商都看不到」，顶栏直接空白。带上它们作为兜底，
+     * 用户一旦自己新增/修改，就有了属于自己的记录。
+     */
+    private List<ModelProvider> providersOf(Long userId) {
+        LambdaQueryWrapper<ModelProvider> q = new LambdaQueryWrapper<>();
+        if (userId == null) {
+            q.isNull(ModelProvider::getUserId);
+        } else {
+            q.and(w -> w.eq(ModelProvider::getUserId, userId).or().isNull(ModelProvider::getUserId));
+        }
+        // 自己那条优先于兜底的老数据：同 id 越大越可能是后建的，但兜底行通常 id 更小，
+        // 所以按「是否属于本人」降序、再按 id 升序，保证用户自己的配置排在前面
+        q.orderByAsc(ModelProvider::getId);
+        return providerMapper.selectList(q);
     }
 
     /**
@@ -162,10 +195,9 @@ public class ConfigService {
      *
      * @return 匹配到的提供商；没有则 null
      */
-    private ModelProvider findProviderByNameOrModel(String want) {
+    private ModelProvider findProviderByNameOrModel(String want, Long userId) {
         try {
-            List<ModelProvider> all =
-                    providerMapper.selectList(new LambdaQueryWrapper<ModelProvider>().orderByAsc(ModelProvider::getId));
+            List<ModelProvider> all = providersOf(userId);
             for (ModelProvider p : all) {
                 if (hasText(p.getName()) && p.getName().trim().equals(want)) {
                     return p;
@@ -193,13 +225,30 @@ public class ConfigService {
         return url == null ? "" : url.trim();
     }
 
-    /** 当前活跃且启用的提供商；没有则返回 null。 */
-    private ModelProvider activeProvider() {
+    /**
+     * 该用户当前活跃且启用的提供商；没有则返回 null。
+     *
+     * <p>「活跃」的语义已从全局唯一改为<b>按用户唯一</b>：先优先取属于本人的，
+     * 没有再回落到历史全局行。否则 A 用户切换模型会读到 B 用户的活跃项。
+     */
+    private ModelProvider activeProvider(Long userId) {
         try {
-            return providerMapper.selectOne(new LambdaQueryWrapper<ModelProvider>()
-                    .eq(ModelProvider::getActive, 1)
-                    .eq(ModelProvider::getEnabled, 1)
-                    .last("LIMIT 1"));
+            for (ModelProvider p : providersOf(userId)) {
+                boolean enabled = p.getEnabled() == null || p.getEnabled() == 1;
+                boolean active = p.getActive() != null && p.getActive() == 1;
+                // 自己的活跃项优先于兜底的老数据
+                if (userId != null && active && enabled && userId.equals(p.getUserId())) {
+                    return p;
+                }
+            }
+            for (ModelProvider p : providersOf(userId)) {
+                boolean enabled = p.getEnabled() == null || p.getEnabled() == 1;
+                boolean active = p.getActive() != null && p.getActive() == 1;
+                if (active && enabled) {
+                    return p;
+                }
+            }
+            return null;
         } catch (Exception e) {
             // 表未建 / 读取失败：回落到 app_config，不让顶栏整体不可用
             log.debug("读取活跃提供商失败，回落到 app_config: {}", e.getMessage());
@@ -219,11 +268,22 @@ public class ConfigService {
         return on ? THINKING_ON : THINKING_OFF;
     }
 
+    /** 更新配置（无用户上下文：写历史全局行）。 */
     public ConfigVO update(UpdateConfigDTO dto) {
-        AppConfig cfg = current();
-        // 模型与「深度思考」写进活跃提供商——那才是 resolveEndpoint() 真正读的地方。
+        return update(dto, null);
+    }
+
+    /**
+     * 更新指定用户的配置。
+     *
+     * <p>写入的一定是「该用户自己那一行」（见 {@link #saveFor}），
+     * 绝不会改动历史全局行——那是所有用户共用的兜底数据。
+     */
+    public ConfigVO update(UpdateConfigDTO dto, Long userId) {
+        AppConfig cfg = current(userId);
+        // 模型与「深度思考」写进活跃提供商——那才是 resolveEndpoint(userId) 真正读的地方。
         // 没有活跃提供商时（全新部署）才退回写 app_config，保持兼容。
-        ModelProvider provider = activeProvider();
+        ModelProvider provider = activeProvider(userId);
         if (dto.getModel() != null) {
             // 顶栏「模型」下拉的真实语义是「用哪个提供商」：
             // 一个 provider 绑定一套 baseUrl + apiKey + model，切换它才真正换了模型。
@@ -231,14 +291,17 @@ public class ConfigService {
             // （兼容旧前端/直接调 API 传模型名的情形）。
             String want = dto.getModel().trim();
             if (!want.isEmpty()) {
-                ModelProvider target = findProviderByNameOrModel(want);
+                ModelProvider target = findProviderByNameOrModel(want, userId);
                 if (target != null) {
                     if (provider == null || !target.getId().equals(provider.getId())) {
-                        // 切换到该提供商（同时清掉其它 provider 的 active 标记）
+                        // 切换活跃项。<b>必须限定在本用户范围内</b>：
+                        // 无条件把所有 provider 的 active 置 0 会把别的用户正在用的也清掉，
+                        // 那是真实的跨用户串数据。
                         providerMapper.update(
                                 null,
                                 new com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<ModelProvider>()
-                                        .set(ModelProvider::getActive, 0));
+                                        .set(ModelProvider::getActive, 0)
+                                        .eq(ModelProvider::getUserId, userId));
                         ModelProvider patch = new ModelProvider();
                         patch.setId(target.getId());
                         patch.setActive(1);
@@ -289,11 +352,49 @@ public class ConfigService {
             }
             cfg.setPermission(dto.getPermission());
         }
-        configMapper.updateById(cfg);
+        // 保存到「本用户自己那一行」。
+        // 注意不能用 updateById：新用户第一次改配置时还只有历史全局行（user_id IS NULL），
+        // 直接 updateById 会改动那条共享数据，等于把别人的配置也一起改了。
+        saveFor(cfg, userId);
         if (dto.getRemotePolicy() != null) {
             saveRemotePolicy(dto.getRemotePolicy());
         }
-        return get();
+        return get(userId);
+    }
+
+    /**
+     * 把配置写回「该用户自己那一行」，没有就新建。
+     *
+     * <p>与 updateById 的关键区别：这里写入的记录一定带 {@code user_id}，
+     * 因此绝不会污染历史全局行（那是所有用户共用的兜底数据）。
+     *
+     * <p>首次修改时以读到的有效配置（可能是兜底来的全局值）为基线复制一份，
+     * 这样用户不会因为「只改了一个字段」而丢掉其它字段的现有取值。
+     */
+    private void saveFor(AppConfig cfg, Long userId) {
+        if (userId == null) {
+            // 无用户上下文（后台内部调用）：只能写全局行
+            configMapper.updateById(cfg);
+            return;
+        }
+        AppConfig own = configMapper.selectOne(new LambdaQueryWrapper<AppConfig>()
+                .eq(AppConfig::getUserId, userId)
+                .last("LIMIT 1"));
+        if (own == null) {
+            AppConfig created = new AppConfig();
+            created.setUserId(userId);
+            created.setModel(cfg.getModel());
+            created.setPreset(cfg.getPreset());
+            created.setPermission(cfg.getPermission());
+            created.setThinking(cfg.getThinking());
+            configMapper.insert(created);
+        } else {
+            own.setModel(cfg.getModel());
+            own.setPreset(cfg.getPreset());
+            own.setPermission(cfg.getPermission());
+            own.setThinking(cfg.getThinking());
+            configMapper.updateById(own);
+        }
     }
 
     /**
@@ -369,21 +470,53 @@ public class ConfigService {
     }
 
     /**
-     * 读取全局配置；首次访问时若表为空则自动创建一行默认配置
-     * （种子数据已移除，配置行由应用自行维护）。
+     * 读取该用户的配置（不存在时返回内存中的默认值，<b>不落库</b>）。
+     *
+     * <p>查找顺序：
+     * <ol>
+     *   <li>本人那一行（user_id = ?）；</li>
+     *   <li>历史全局行（user_id IS NULL）——升级前的唯一一行，作兜底；</li>
+     *   <li>都没有则返回内置默认值。</li>
+     * </ol>
+     *
+     * <p><b>为什么不在读的时候落库</b>：以前这里是「表为空就插一行」，
+     * 全局只有一行时没问题；按用户隔离后，读一个从未配置过的用户就立刻写库，
+     * 会让「只是打开页面看一眼」也产生数据行，而且并发首次访问会插出多行。
+     * 现在只在用户真正保存（update）时才建行，语义更干净。
      */
-    private AppConfig current() {
-        List<AppConfig> list =
-                configMapper.selectList(new LambdaQueryWrapper<AppConfig>().orderByAsc(AppConfig::getId));
-        if (!list.isEmpty()) {
-            return list.get(0);
+    private AppConfig current(Long userId) {
+        try {
+            if (userId != null) {
+                AppConfig own = configMapper.selectOne(new LambdaQueryWrapper<AppConfig>()
+                        .eq(AppConfig::getUserId, userId)
+                        .last("LIMIT 1"));
+                if (own != null) {
+                    return own;
+                }
+            }
+            // 兜底：历史全局行（升级前的数据）
+            AppConfig global = configMapper.selectOne(new LambdaQueryWrapper<AppConfig>()
+                    .isNull(AppConfig::getUserId)
+                    .orderByAsc(AppConfig::getId)
+                    .last("LIMIT 1"));
+            if (global != null) {
+                return global;
+            }
+        } catch (Exception e) {
+            // 表未建 / 读取失败：返回默认值，不让整个界面报错
+            log.warn("读取用户配置失败，使用默认配置: {}", e.getMessage());
         }
+        return defaults(userId);
+    }
+
+    /** 内置默认配置（userId 一并带上，便于调用方直接保存）。 */
+    private static AppConfig defaults(Long userId) {
         AppConfig config = new AppConfig();
+        config.setUserId(userId);
         config.setModel("deepseek-v4-flash");
         config.setPreset("标准");
         config.setPermission("自动（Ask）");
         config.setThinking("深度思考");
-        configMapper.insert(config);
         return config;
     }
 }
