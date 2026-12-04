@@ -9,7 +9,16 @@ import { confirmDialog } from '../utils/modal.js'
 const props = defineProps({
   modelValue: { type: Boolean, default: false },
 })
-const emit = defineEmits(['update:modelValue'])
+/**
+ * 配置变更通知。
+ *
+ * <p>{@code config-changed} 用于「设置页改了会影响顶栏胶囊的东西」——
+ * 主要是模型提供商的增删/激活（顶栏的「模型」下拉读的是同一份数据）。
+ * 不通知的话用户会看到「设置里切了模型，顶栏还显示旧的」，得刷新页面才同步。
+ *
+ * <p>为什么不用轮询：它只在设置页内发生，事件通知比定时拉取精确得多。
+ */
+const emit = defineEmits(['update:modelValue', 'config-changed'])
 
 const tab = ref('model')
 
@@ -779,6 +788,8 @@ async function saveProvider() {
     showMessage(form.id ? '模型提供商已更新' : '模型提供商已添加')
     providerForm.value = null
     await loadProviders()
+    // 顶栏的「模型」下拉读同一份数据，保存后要让它同步
+    emit('config-changed')
   } catch (e) {
     showMessage(e.message, 'error')
   } finally {
@@ -828,6 +839,8 @@ async function activateProvider(row) {
     await api.activateProvider(row.id)
     await loadProviders()
     showMessage(`已切换为「${row.name}」`)
+    // 当前生效提供商变了：顶栏「模型」胶囊必须同步，否则显示的还是旧的
+    emit('config-changed')
   } catch (e) {
     showMessage(e.message, 'error')
   }
@@ -837,6 +850,8 @@ async function toggleProviderEnabled(row) {
   try {
     await api.updateProvider(row.id, { enabled: !row.enabled })
     await loadProviders()
+    // 停用会影响顶栏下拉里能看到哪些选项（停用的不显示）
+    emit('config-changed')
   } catch (e) {
     showMessage(e.message, 'error')
   }
@@ -854,6 +869,8 @@ async function removeProvider(row) {
     await api.deleteProvider(row.id)
     await loadProviders()
     showMessage('已删除')
+    // 删除可能连带切换了活跃项，顶栏要重算
+    emit('config-changed')
   } catch (e) {
     showMessage(e.message, 'error')
   }
