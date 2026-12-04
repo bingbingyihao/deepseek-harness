@@ -327,12 +327,27 @@ public class ConfigService {
             if (on == null) {
                 throw new BizException(400, "非法的深度思考取值: " + dto.getThinking());
             }
-            if (provider != null) {
+            if (provider != null && provider.getUserId() != null) {
+                // 只改「自己的」提供商。共享行（user_id IS NULL）是所有人的默认，
+                // 改它等于悄悄改了别人的配置——这里改成给用户复制一份自己的。
+                ModelProvider own = copyForUser(provider, userId);
                 ModelProvider patch = new ModelProvider();
-                patch.setId(provider.getId());
+                patch.setId(own.getId());
                 patch.setThinking(on ? 1 : 0);
                 providerMapper.updateById(patch);
-                provider.setThinking(on ? 1 : 0);
+                provider = own;
+            } else if (provider != null) {
+                // 当前生效的是共享行：不要动它，为用户复制一份再改
+                ModelProvider own = copyForUser(provider, userId);
+                if (own != null) {
+                    ModelProvider patch = new ModelProvider();
+                    patch.setId(own.getId());
+                    patch.setThinking(on ? 1 : 0);
+                    providerMapper.updateById(patch);
+                    provider = own;
+                } else {
+                    cfg.setThinking(on ? THINKING_ON : THINKING_OFF);
+                }
             } else {
                 cfg.setThinking(on ? THINKING_ON : THINKING_OFF);
             }
@@ -360,6 +375,57 @@ public class ConfigService {
             saveRemotePolicy(dto.getRemotePolicy());
         }
         return get(userId);
+    }
+
+    /**
+     * 把配置写回「该用户自己那一行」，没有就新建。
+     *
+     * <p>与 updateById 的关键区别：这里写入的记录一定带 {@code user_id}，
+     * 因此绝不会污染历史全局行（那是所有用户共用的兜底数据）。
+     *
+     * /**
+     * 把「当前生效的提供商」复制成当前用户自己的一份。
+     *
+     * <p>为什么需要它：用户可能把「系统默认」（共享行，user_id IS NULL）设为当前生效，
+     * 此时若直接修改那条记录，改的就是所有人的默认配置——属于悄悄改别人的东西。
+     * 正确做法是复制出一份属于他自己的，再改副本。
+     *
+     * @return 属于该用户的记录；userId 为空或复制失败时返回 null
+     */
+    private ModelProvider copyForUser(ModelProvider src, Long userId) {
+        if (src == null || userId == null) {
+            return null;
+        }
+        // 已经是自己的，直接返回
+        if (userId.equals(src.getUserId())) {
+            return src;
+        }
+        try {
+            ModelProvider own = new ModelProvider();
+            own.setUserId(userId);
+            own.setProviderKey(src.getProviderKey());
+            own.setName(src.getName());
+            own.setBaseUrl(src.getBaseUrl());
+            own.setApiKey(src.getApiKey());
+            own.setModel(src.getModel());
+            own.setContextWindow(src.getContextWindow());
+            own.setThinking(src.getThinking());
+            own.setEnabled(src.getEnabled());
+            // 副本直接设为活跃：用户的本意就是「继续用这个，只是改一下参数」
+            own.setActive(1);
+            providerMapper.insert(own);
+            // 清掉本人的其它活跃项，保证「每用户一个 active」
+            providerMapper.update(
+                    null,
+                    new com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<ModelProvider>()
+                            .eq(ModelProvider::getUserId, userId)
+                            .ne(ModelProvider::getId, own.getId())
+                            .set(ModelProvider::getActive, 0));
+            return own;
+        } catch (Exception e) {
+            log.warn("复制共享提供商到用户 {} 失败: {}", userId, e.getMessage());
+            return null;
+        }
     }
 
     /**

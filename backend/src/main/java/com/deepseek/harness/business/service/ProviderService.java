@@ -85,10 +85,9 @@ public class ProviderService {
      * @param userId 当前登录用户；null 表示无用户上下文，只列历史全局行
      */
     public List<ProviderVO> list(Long userId) {
-        // 只为「没有任何提供商」的库播种。按用户隔离后，播种出来的那条属于谁
-        // 由 seed 内部决定（见 ensureSeeded(userId)）。
+        // 只在「他名下一条都没有」时播种（判据见 ensureSeeded，不含共享行）
         ensureSeeded(userId);
-        return selectOwned(userId).stream().map(this::toVO).toList();
+        return selectOwned(userId).stream().map(p -> toVO(p, userId)).toList();
     }
 
     /**
@@ -106,6 +105,26 @@ public class ProviderService {
             q.and(w -> w.eq(ModelProvider::getUserId, userId).or().isNull(ModelProvider::getUserId));
         }
         return providerMapper.selectList(q.orderByAsc(ModelProvider::getId));
+    }
+
+    /**
+     * 只查「真正属于该用户」的提供商（不含 user_id IS NULL 的共享兜底行）。
+     *
+     * <p>这个区分是必须的。{@link #selectOwned} 是「可见范围」，
+     * 而这里回答的是「他名下有没有自己的配置」——两者混用会导致两个 bug：
+     * <ol>
+     *   <li>只要库里存在一条共享兜底行，新用户就以为自己"已经有提供商了"，
+     *       于是 {@code ensureSeeded} 不再为他播种，所有用户共用同一条；</li>
+     *   <li>共享行的 active 被当成"我的活跃项"，用户切换模型时彼此干扰。</li>
+     * </ol>
+     */
+    private List<ModelProvider> selectMine(Long userId) {
+        if (userId == null) {
+            return List.of();
+        }
+        return providerMapper.selectList(new LambdaQueryWrapper<ModelProvider>()
+                .eq(ModelProvider::getUserId, userId)
+                .orderByAsc(ModelProvider::getId));
     }
 
     /** 新增提供商；若该用户还没有任何活跃提供商则自动激活。 */
@@ -253,13 +272,18 @@ public class ProviderService {
     public ModelProvider active(Long userId) {
         ensureSeeded(userId);
         try {
-            for (ModelProvider p : selectOwned(userId)) {
+            // 第一轮：只认「属于本人」的活跃项。
+            // 共享行（user_id IS NULL）的 active 不代表任何人的选择，
+            // 混进这一轮会让用户切换模型时互相干扰。
+            for (ModelProvider p : selectMine(userId)) {
                 boolean on = p.getActive() != null && p.getActive() == 1;
                 boolean enabled = p.getEnabled() == null || p.getEnabled() == 1;
-                if (on && enabled && userId != null && userId.equals(p.getUserId())) {
+                if (on && enabled) {
                     return p;
                 }
             }
+            // 第二轮：兜底。本人没有任何活跃项时，才使用共享行作为默认模型。
+            // 这样「默认提供给所有用户」的那条能真正起作用，但不会盖过用户自己的选择。
             for (ModelProvider p : selectOwned(userId)) {
                 boolean on = p.getActive() != null && p.getActive() == 1;
                 boolean enabled = p.getEnabled() == null || p.getEnabled() == 1;
@@ -313,15 +337,22 @@ public class ProviderService {
     }
 
     /**
-     * 为指定用户播种默认提供商（仅在<b>该用户可见范围内</b>一条都没有时）。
+     * 为指定用户播种默认提供商。
      *
-     * <p>判据从「全局一张表是否为空」改为「该用户是否看得到任何提供商」：
-     * 否则第 2 个用户登录时因为库里已有别人的数据而不会被播种，
-     * 他的顶栏会是空的、且没有任何模型可用。
+     * <p><b>判据是「他自己名下一条都没有」，不是「他能看到什么」。</b>
+     * {@code selectOwned} 会带上 user_id IS NULL 的共享兜底行，用它做判据会导致：
+     * 只要库里存在一条共享行，任何新用户都不会被播种，所有人共用那一条——
+     * 正是「admin 的 3 个里那个没绑定的也被其他用户查出来」的成因。
+     *
+     * <p>无用户上下文（无头运行/后台内部调用）不播种：那种场景应该用 yml 配置，
+     * 凭空造一条无主记录反而会污染「共享兜底」那一行。
      */
     private void ensureSeeded(Long userId) {
+        if (userId == null) {
+            return;
+        }
         try {
-            if (!selectOwned(userId).isEmpty()) {
+            if (!selectMine(userId).isEmpty()) {
                 return;
             }
         } catch (Exception e) {
@@ -419,6 +450,18 @@ public class ProviderService {
     }
 
     private ProviderVO toVO(ModelProvider p) {
+        return toVO(p, null);
+    }
+
+    /**
+     * 实体 → 视图对象。
+     *
+     * @param userId 当前登录用户，用于标注 {@code shared}：
+     *               {@code user_id IS NULL} 的行是「默认提供给所有用户」的共享兜底，
+     *               前端需要据此区分「这是我自己的」还是「系统给的默认」，
+     *               否则用户会以为共享那条是自己建的、然后去改它。
+     */
+    private ProviderVO toVO(ModelProvider p, Long userId) {
         ProviderVO vo = new ProviderVO();
         vo.setId(p.getId());
         vo.setProviderKey(p.getProviderKey());
@@ -430,6 +473,8 @@ public class ProviderService {
         vo.setThinking(p.getThinking() != null && p.getThinking() == 1);
         vo.setEnabled(p.getEnabled() == null || p.getEnabled() == 1);
         vo.setActive(p.getActive() != null && p.getActive() == 1);
+        // 共享行：不属于任何具体用户（user_id IS NULL），对所有用户可见但不可改
+        vo.setShared(p.getUserId() == null);
         return vo;
     }
 
