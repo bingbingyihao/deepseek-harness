@@ -80,7 +80,25 @@ public class AuthController {
      * 当前登录用户信息。
      *
      * <p>前端在页面加载时用它确认「令牌还有效、我是谁」，避免拿着过期令牌去调业务接口再逐个报错。
+     *
+     * <p><b>用户端与管理端的「登录闸门」和「登录态心跳」都依赖本接口</b>：
+     * <ul>
+     *   <li>闸门（App.vue#ensureLoggedIn）：本地有令牌也要回后端验一次，
+     *       不验就会先渲染出完整界面、再被一串 401 顶回来；</li>
+     *   <li>心跳（App.vue#checkSession）：定时问一次，管理员改了口令或停用账号时能把人踢回登录页。</li>
+     * </ul>
+     *
+     * <p><b>本接口一旦缺失或改名，表现就是「每次刷新页面都跳登录页」</b>——
+     * 闸门拿不到用户信息，只能按「登录态失效」处理。回归用例见 AuthMeEndpointTest。
      */
+    @GetMapping("/me")
+    public ApiResult<Map<String, Object>> me(@RequestAttribute(name = AuthFilter.ATTR_USER_ID) Long userId) {
+        SysUser user = userService.require(userId);
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("user", UserService.toVO(user));
+        data.put("isAdmin", user.isAdmin());
+        return ApiResult.ok(data);
+    }
     /**
      * 为「浏览器直发请求」签发一个短时效令牌（需登录）。
      *
