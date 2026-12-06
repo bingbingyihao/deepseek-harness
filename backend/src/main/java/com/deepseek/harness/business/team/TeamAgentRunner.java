@@ -198,11 +198,16 @@ public class TeamAgentRunner {
 
             // 只把「值得让用户看见的过程」转成群内进度：思考与工具调用属于实现细节，
             // 全量推给群聊会让消息流变成日志墙，用户反而看不清进展。
+            // member.getModel() 是群成员面板里按成员选的模型（便宜活交给小模型）。
+            // 必须显式传进去：这个字段此前只被写入与展示，执行时从未读取，
+            // 表现为「给某成员指定了模型，跑起来还是全群同一个」。
+            // 为 null 时退回会话归属人的活跃提供商模型。
             ChatStreamService.HeadlessResult result = chatStreamService.runHeadless(
                     member.getSessionId(),
                     prompt,
                     event -> collectProgress(event, progress),
-                    Math.max(60, props.getTeamTaskTimeoutSeconds()) * 1000L);
+                    Math.max(60, props.getTeamTaskTimeoutSeconds()) * 1000L,
+                    member.getModel());
 
             long elapsed = elapsedSince(task.getCreatedAt());
             if (!result.ok()) {

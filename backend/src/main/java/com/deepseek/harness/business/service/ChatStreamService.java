@@ -432,6 +432,19 @@ public class ChatStreamService {
         /** 发起人登录名快照（与 userId 配套）。 */
         volatile String username;
 
+        /**
+         * 本次运行强制使用的模型名（可空 = 用解析出来的活跃提供商模型）。
+         *
+         * <p>目前只有项目群用：群成员面板上可以「按活儿的轻重给不同成员配不同模型」
+         * （便宜活交给小模型），那个选择存在 {@code team_member.model} 里。
+         * 它必须在这里生效——否则界面上选完、库里也存了，实际跑起来还是全群一个模型，
+         * 属于「配置看起来生效了但完全没用」的那类问题。
+         *
+         * <p>只覆盖 model 字段，baseUrl / apiKey 仍取自归属人自己的提供商：
+         * 模型名是同一个渠道内的选择，换渠道应该去换提供商而不是在这里填。
+         */
+        volatile String modelOverride;
+
         private final AtomicBoolean completed = new AtomicBoolean(false);
         private final List<Client> clients = new ArrayList<>();
         private final List<SseEvent> log = new ArrayList<>();
@@ -836,8 +849,28 @@ public class ChatStreamService {
      */
     public HeadlessResult runHeadless(
             Long sessionId, String content, Consumer<HeadlessEvent> listener, long timeoutMs) {
-        sessionService.require(sessionId);
+        return runHeadless(sessionId, content, listener, timeoutMs, null);
+    }
+
+    /**
+     * 无头运行（可指定模型覆盖）。
+     *
+     * @param modelOverride 强制使用的模型名；null/空白表示用归属人活跃提供商的模型
+     */
+    public HeadlessResult runHeadless(
+            Long sessionId, String content, Consumer<HeadlessEvent> listener, long timeoutMs, String modelOverride) {
+        var headlessSession = sessionService.require(sessionId);
         Run run = new Run(sessionId);
+        // 把会话归属人挂到 Run 上：handle() 在另一个线程执行，拿不到任何请求上下文，
+        // 而模型端点必须按「谁的数据」解析。
+        //
+        // 不设这一步的后果是 run.userId 为 null → resolveEndpoint(null)
+        // → 回退到部署级 yml 配置（默认 DeepSeek），于是用户在「设置-模型」里
+        // 选中的模型对项目群完全不生效：单会话用的是 v4.1-flash，群里却一直是 DeepSeek。
+        // 这是「两个模型我选了 A，群会话却用 B」的直接原因。
+        run.userId = headlessSession == null ? null : headlessSession.getUserId();
+        // 群成员面板可以按成员指定模型，存在 team_member.model 里，这里带上它
+        run.modelOverride = modelOverride;
         if (activeRuns.putIfAbsent(sessionId, run) != null) {
             throw new BizException(409, "该角色上一轮任务尚未结束，请等待完成后再派活");
         }
@@ -1346,8 +1379,21 @@ public class ChatStreamService {
         Long sessionId = run.sessionId;
         // 本次对话的模型端点：按发起人（run.userId）取他自己的活跃提供商。
         // handle() 在异步线程里执行，拿不到请求上下文，所以只能靠 Run 上带的 userId。
-        // 传 null 时（团队无头运行）回落到历史全局配置。
+        // 两条入口都必须把 userId 挂到 Run 上：stream() 用请求里的登录人，
+        // runHeadless() 用会话归属人（团队角色会话即建群者）。
+        // 只有历史数据 user_id 为 NULL 时才回落到全局配置。
         DeepSeekClient.Endpoint endpoint = providerService.resolveEndpoint(run.userId);
+        // 群成员可以单独指定模型（team_member.model）。这里只替换 model 名，
+        // 渠道（baseUrl/apiKey）仍用归属人的提供商。
+        if (run.modelOverride != null && !run.modelOverride.isBlank()) {
+            endpoint = new DeepSeekClient.Endpoint(
+                    endpoint.baseUrl(),
+                    endpoint.apiKey(),
+                    run.modelOverride.trim(),
+                    endpoint.thinking(),
+                    endpoint.timeoutSeconds(),
+                    endpoint.idleTimeoutSeconds());
+        }
         String resolvedModel = endpoint.model();
         ToolContext toolContext = buildToolContext(run);
         List<Map<String, Object>> messages = messageService.buildLlmMessages(sessionId);
