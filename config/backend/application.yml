@@ -5,12 +5,50 @@ server:
 spring:
   application:
     name: deepseek-harness-server
+  # Redis：限流用令牌桶（跨实例共享 + 重启不清零）。
+  # 登录态仍走无状态令牌，不依赖 Redis——迁移到 Redis 是后续分支的事。
+  # 连不上 Redis 时：登录类接口 fail-closed（503），业务接口 fail-open（放行并告警），
+  # 理由见 docs/design/rate-limit/01-requirements.md 3.4。
+  data:
+    redis:
+      host: ${REDIS_HOST:127.0.0.1}
+      port: ${REDIS_PORT:6379}
+      # 口令：由 config/init_config_sh.sh 设置的 REDIS_PASSWORD 提供（与 redis_init.sh 同源）。
+      # 留空表示「未配置口令」：本机开发通常如此；生产必须设，否则 Redis 等于无鉴权。
+      password: ${REDIS_PASSWORD:}
+      database: ${REDIS_DATABASE:0}
+      # 限流是「顺手做一次判定」，超时必须短：Redis 卡住不该拖慢整个接口。
+      # 2 秒足够一次 GETEVAL，超过就按故障降级处理。
+      timeout: 2s
+      connect-timeout: 2s
   datasource:
     # 连接信息支持环境变量覆盖：默认值仅用于本机开发，避免口令被硬编码带进生产。
+    # 部署模板里口令一律留占位符 xxx：由 config/init_config_sh.sh 统一替换，
+    # 因此本文件可以放心提交，不会把真实口令带进仓库。
     url: jdbc:mysql://${DB_HOST:localhost}:${DB_PORT:3306}/deepseek_harness
     driver-class-name: com.mysql.cj.jdbc.Driver
     username: ${DB_USERNAME:root}
-    password: ${DB_PASSWORD:123456}
+    password: ${DB_PASSWORD:xxx}
+    # 连接池必须与两处并发上限对齐，否则会出现「任务在跑、但一直卡在等连接」——
+    # 表象是模型不吐字、命令不返回，日志里却没有任何报错，最难排查。
+    #
+    #   单会话并发生成：ChatStreamService.MAX_CONCURRENT_RUNS = 16
+    #   单群并行成员：  harness.team-max-parallel       = 10
+    #
+    # 两批同时打满时最多 26 个执行线程各自取连接，所以池子按 30 给：
+    # 留几个余量给心跳、SSE 断连清理、前端轮询（会话列表/上下文占用）这些零散查询。
+    # 注意 MySQL 的 max_connections 默认 151，30 远在其下；若你调大了上面两个并发上限，
+    # 这里要同步调大（经验值：并发上限之和 + 5）。
+    hikari:
+      maximum-pool-size: ${DB_POOL_SIZE:30}
+      minimum-idle: 5
+      # 取连接超时：给足排队时间，宁可慢一点也不要直接报「无法获取连接」
+      connection-timeout: 30000
+      # 空闲连接与最长存活都远短于 MySQL 的 wait_timeout（默认 8h），
+      # 避免从池里拿到一个已被服务端掐断的死连接
+      idle-timeout: 600000
+      max-lifetime: 1200000
+      pool-name: harness-pool
   jackson:
     date-format: yyyy-MM-dd HH:mm:ss
     time-zone: Asia/Shanghai
@@ -34,16 +72,47 @@ deepseek:
 harness:
   auth-token: ${HARNESS_TOKEN:}
   auth-exempt-paths: []
+  # ---------------------------- 会话（见 docs/design/session-redis/） ----------------------------
+  # 会话签名密钥。留空时按 session-secret → auth-token → 数据目录 .session.key 三级回落，
+  # 最后一级是持久化的，因此「什么都不配」时重启也不会掉登录。
+  # 注意：一旦设置过就不要再改，改了等于让所有人重新登录（与 HARNESS_SECRET_KEY 同理）。
+  session-secret: ${HARNESS_SESSION_SECRET:}
+  session:
+    # 是否强制「令牌必须能在 Redis 里查到会话」。
+    # 关掉后退回纯签名校验（登出与强制下线失效），仅用于回滚/排障，启动时会打 WARN。
+    required: ${HARNESS_SESSION_REQUIRED:true}
+    # 活跃会话续期阈值：剩余 TTL 低于 TTL × 该值时重置为满值。
+    # 取 0.33 兼顾「活跃不掉线」与「避免每请求都写 Redis」；<=0 表示不续期。
+    renew-threshold: ${HARNESS_SESSION_RENEW_THRESHOLD:0.33}
   allowed-hosts:
     - localhost
     - 127.0.0.1
     - "::1"
-  # CORS 白名单说明：
+  # ---------------------------- 限流（见 docs/design/rate-limit/） ----------------------------
+  # 具体限额（容量、补充速率）写在代码里（rate/RateLimitRules）：限额与业务语义强绑定
+  # （比如「登录按失败次数扣、成功要清零」无法用配置表达）。这里只放开关与调参。
+  rate-limit:
+    # 总开关。关掉后所有规则放行，仅用于排障；启动时会打 WARN。
+    enabled: ${HARNESS_RATE_LIMIT_ENABLED:true}
+    # 全局倍数：把代码里的容量与速率统一放大/缩小，便于按机器规格调参。
+    multiplier: ${HARNESS_RATE_LIMIT_MULTIPLIER:1.0}
+    # Redis 不可用时，非登录接口是否放行。
+    # 登录 / 改密恒定 fail-closed（不受此项影响）：宁可暂时登不上，也不能让对方无限撞库。
+    fail-open-when-redis-down: ${HARNESS_RATE_LIMIT_FAIL_OPEN:true}
+    # 是否信任 X-Forwarded-For。默认 false：XFF 客户端可伪造，只有确认前面有可信反代时才打开。
+    # Docker 部署（经本项目 nginx 反代）建议设为 true，否则按 IP 限流会退化成「全站共用一个桶」。
+    # 打开后取 XFF 的最后一跳（可信反代追加的那个），不是第一个（客户端可控）。
+    trust-forwarded-for: ${HARNESS_TRUST_FORWARDED_FOR:false}
+    # 限流 key 总数告警阈值：超过时打 WARN，提示排查是否有扫段/异常流量。
+    key-count-warn-threshold: ${HARNESS_RATE_LIMIT_KEY_WARN:100000}
+# CORS 白名单说明：
   #   - 正常部署下前端与后端同源反代（Nginx 转发时保留含端口的 Host），CORS 不会触发；
   #   - 5173 / 48037 服务「Vite 开发直连」与「桌面端」两种既有场景，保持原样；
   #   - 8080 是 Docker 部署的对外端口：浏览器访问会带 http://<host>:8080 的 Origin，
   #     一旦反代没保留端口导致同源判定失败，就会被 CORS 拒成 403，故在此兜底；
   #     端口可用 HARNESS_HTTP_PORT 覆盖（改了 FRONTEND_PORT 时同步设置）。
+  #   - 管理端不再单列：它以 /admin/ 子路径跟随用户端一起提供（开发走 5173、
+  #     桌面版走 48037、部署走同源反代），因此不需要额外端口，也不该额外加白名单。
   cors-allowed-origins:
     - http://localhost:5173
     - http://127.0.0.1:5173
@@ -83,14 +152,16 @@ harness:
   # 单轮用户消息内允许的最大模型调用轮次（见 ChatStreamService.maxToolRounds）。
   # 作用是兜住「模型陷在工具循环里出不来」的情况；正常任务几十轮即收敛，故默认给足。
   max-tool-rounds: ${HARNESS_MAX_TOOL_ROUNDS:5000}
-  # 团队协作（项目群）：每个群在其下按群 uuid 建独立目录（shared/ + sandbox/{roleKey}/）。
+# 团队协作：每个群在其下按群 uuid 建一个共享工作目录（全群成员共用，无 per-role 沙箱）。
   # 留空则用 ${harness.data-dir}/teams；可用环境变量 HARNESS_TEAM_WORK_DIR 覆盖。
   team-work-dir: ${HARNESS_TEAM_WORK_DIR:}
-  # 单个角色 agent 单次执行的最长等待时间（秒），超时按失败处理（避免群卡在“正在处理”）。
+  # 单个成员单次执行的最长等待时间（秒），超时按失败处理（避免群卡在“正在处理”）。
   team-task-timeout-seconds: ${HARNESS_TEAM_TASK_TIMEOUT:18000}
-  # 核心调度 agent 单轮最多推进的环节数：超过就把决定权交回用户，防止一口气跑完整条流水线。
+  # 一轮用户消息内组长最多决策几次（每次 = 一批派活 + 一次复盘）；超过就把决定权交回用户。
   team-max-steps-per-turn: ${HARNESS_TEAM_MAX_STEPS:20}
-  # 拼给 agent 的群消息上下文条数（从最新往前取），避免长项目把上下文灌爆。
+  # 单批允许同时开跑的任务数上限（默认 10）：组长派得更多时超出部分顺延到下一批。
+  team-max-parallel: ${HARNESS_TEAM_MAX_PARALLEL:10}
+  # 拼给成员的群消息上下文条数（从最新往前取），避免长项目把上下文灌爆。
   team-context-messages: ${HARNESS_TEAM_CONTEXT_MESSAGES:200}
   # GMSSH 访问地址：留空表示未部署，前端不显示「打开 GMSSH」入口。
   # Docker 部署时由 compose 注入（形如 http://127.0.0.1:8081），见 docker-compose.yml 的 gmssh 段。
