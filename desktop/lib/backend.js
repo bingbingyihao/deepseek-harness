@@ -89,12 +89,36 @@ function stopBackend(child) {
   }
 }
 
-function ping(port) {
+/**
+ * 探测后端是否就绪。
+ *
+ * <p><b>为什么探的是 /api/v1/auth/health 而不是 /api/v1/config</b>：
+ * 登录功能上线后，/api/v1/config 不在 AuthFilter 的免登录白名单里，未登录一律 401。
+ * 此前这里靠 {@code statusCode < 500} 把 401 也算「就绪」才勉强能用——
+ * 那等于把「应用起来了」和「接口在拒绝我」混为一谈：后端若因别的原因持续 401/403，
+ * 桌面端会认为它健康并继续加载界面，用户看到的是一串报错而不是明确提示。
+ *
+ * <p>/api/v1/auth/health 是专为探活准备的（只回一个固定串，不查库）。
+ *
+ * @param localToken 部署层令牌（HARNESS_TOKEN）。桌面端会把它注入后端进程，
+ *     因此探活请求也必须带上同样的 X-Harness-Token——否则 LocalAccessFilter
+ *     这一层就会把健康检查本身拦成 401。为空时不带该头（与后端未配令牌时一致）。
+ */
+function ping(port, localToken) {
   return new Promise((resolve) => {
-    const req = http.get({ host: '127.0.0.1', port, path: '/api/v1/config', timeout: 1500 }, (res) => {
-      res.resume()
-      resolve(res.statusCode >= 200 && res.statusCode < 500)
-    })
+    const headers = {}
+    if (localToken) headers['X-Harness-Token'] = localToken
+    const req = http.get(
+      { host: '127.0.0.1', port, path: '/api/v1/auth/health', headers, timeout: 1500 },
+      (res) => {
+        res.resume()
+        // 只要后端能被解析到并给出 HTTP 响应就算「进程已就绪」。
+        // 仍然保留 < 500 的宽松判定而不是严格 200：探活是「等服务起来」，
+        // 不该因为探活接口之外的偶发 4xx（如反向代理配错）让启动流程卡住；
+        // 真正的健康判定由上面的专用接口承担。
+        resolve(res.statusCode >= 200 && res.statusCode < 500)
+      }
+    )
     req.on('timeout', () => {
       req.destroy()
       resolve(false)
@@ -103,12 +127,16 @@ function ping(port) {
   })
 }
 
-/** 轮询后端健康（GET /api/v1/config 有响应即认为就绪），超时或进程退出视为失败。 */
-async function waitBackendReady({ port, child, timeoutMs = 120000 }) {
+/**
+ * 轮询后端就绪（GET /api/v1/auth/health 有响应即认为就绪），超时或进程退出视为失败。
+ *
+ * @param localToken 部署层令牌，透传给 {@link ping}（桌面端默认非空）
+ */
+async function waitBackendReady({ port, child, timeoutMs = 120000, localToken }) {
   const startedAt = Date.now()
   while (Date.now() - startedAt < timeoutMs) {
     if (child.exitCode !== null) return false
-    if (await ping(port)) return true
+    if (await ping(port, localToken)) return true
     await new Promise((r) => setTimeout(r, 1000))
   }
   return false

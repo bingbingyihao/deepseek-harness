@@ -179,10 +179,21 @@ services:
       # 想在容器里操作宿主机其它目录时，把下面这行换成 - /你的/项目目录:/workspace
       - ${WORKSPACE_HOST_DIR:-./workspace}:/workspace
     healthcheck:
-      # /api/v1/config 是现成的轻量 GET 接口；未启用令牌时可直接探活
+      # 探活必须打「免登录」的 /api/v1/auth/health，不能打 /api/v1/config。
+      #
+      # 为什么：登录功能上线后，/api/v1/config 已不在 AuthFilter 的免登录白名单里
+      # （白名单只有 /auth/login 与 /auth/health），未登录访问一律 401。
+      # 而 curl -f 对 >=400 返回退出码 22 → healthcheck 持续失败 → backend 永远
+      # unhealthy → frontend 的 depends_on: service_healthy 永不满足 →
+      # docker compose up 会直接卡在起不来。
+      #
+      # /api/v1/auth/health 是专为探活准备的（只回一个固定串，不查库、不暴露业务信息）。
+      #
+      # HARNESS_TOKEN 仍要带：那是 LocalAccessFilter 的部署层令牌，
+      # 与登录态无关，配了就必须带，否则连健康检查本身都会被 401 拦掉。
       test:
         - "CMD-SHELL"
-        - "if [ -n \"$$HARNESS_TOKEN\" ]; then curl -fsS -H \"X-Harness-Token: $$HARNESS_TOKEN\" -o /dev/null http://127.0.0.1:8080/api/v1/config; else curl -fsS -o /dev/null http://127.0.0.1:8080/api/v1/config; fi"
+        - "if [ -n \"$$HARNESS_TOKEN\" ]; then curl -fsS -H \"X-Harness-Token: $$HARNESS_TOKEN\" -o /dev/null http://127.0.0.1:8080/api/v1/auth/health; else curl -fsS -o /dev/null http://127.0.0.1:8080/api/v1/auth/health; fi"
       interval: 15s
       timeout: 5s
       retries: 10

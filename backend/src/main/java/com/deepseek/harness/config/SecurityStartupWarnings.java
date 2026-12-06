@@ -65,7 +65,42 @@ public class SecurityStartupWarnings {
         } else if (!tokenConfigured) {
             log.warn("[安全] 未配置 HARNESS_TOKEN 访问令牌：仅适合本机直连的开发场景；" + "一旦经 Nginx 反代/局域网部署，请务必先设置 HARNESS_TOKEN。");
         }
+        warnOnLoginDisabled(loopbackOnly);
         logRateLimitConfig();
+    }
+
+    /**
+     * {@code harness.login-required=false} 的连带风险告警。
+     *
+     * <p>这个开关本意只有一个：<b>老部署升级过渡</b>（库里还没有 {@code sys_user}、
+     * 也没人知道初始口令时，先把账号建好再打开校验）。但它有一个容易被忽略的连带效应：
+     *
+     * <ul>
+     *   <li>关闭登录校验后，{@link AuthFilter} 与 {@link AuthGuardInterceptor} 都会直接放行，
+     *       且<b>不再设置 {@code authUserId} 请求属性</b>；</li>
+     *   <li>而所有 Controller 用的都是 {@code require(userId, id)}，其中
+     *       {@code ownerId == null} 的语义是「<b>跳过归属校验</b>」（内部链路用）；</li>
+     *   <li>于是过渡模式下归属校验整体失效——<b>所有用户看到所有人的数据</b>。</li>
+     * </ul>
+     *
+     * <p>本地开发时这无所谓；一旦是往外暴露的部署，就等于把隔离能力整体关掉了。
+     * 因此按监听范围区分级别：非回环打 ERROR（可能是误配到生产），回环仅 WARN。
+     *
+     * <p>选择「告警」而不是「启动失败」：这是过渡开关，强制拦下会让老部署彻底升不上来，
+     * 与它存在的理由相悖。但也不能默默生效——否则日志里看不出隔离已经失效。
+     */
+    private void warnOnLoginDisabled(boolean loopbackOnly) {
+        if (harnessProperties.isLoginRequired()) {
+            return;
+        }
+        String consequence = "此时所有 /api 接口都不校验登录态，且归属校验（userId==null 表示不校验）"
+                + "整体失效——任何人都能看到/修改所有人的会话、群与配置。"
+                + "该开关只用于老部署升级过渡，账号建好后请立即改回 true。";
+        if (loopbackOnly) {
+            log.warn("[安全] 登录校验已关闭（harness.login-required=false）。{}", consequence);
+        } else {
+            log.error("[安全] 登录校验已关闭（harness.login-required=false）且后端监听非回环地址！{}", consequence);
+        }
     }
 
     /**

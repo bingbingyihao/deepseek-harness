@@ -119,6 +119,9 @@ async function startRuntime() {
     port: backendPort,
     child: backendProcess,
     timeoutMs: 120000,
+    // 必须传令牌：后端启用了 HARNESS_TOKEN，探活请求不带 X-Harness-Token
+    // 会被 LocalAccessFilter 拦成 401，看起来就像「后端没起来」。
+    localToken,
   })
   if (!ready) {
     stopBackend(backendProcess)

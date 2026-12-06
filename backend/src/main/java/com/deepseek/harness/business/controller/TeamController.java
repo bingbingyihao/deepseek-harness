@@ -132,9 +132,17 @@ public class TeamController {
         return ApiResult.ok(detailView(groupService.requireByUuid(userId, uuid)));
     }
 
-    /** 删除群（连带清理消息、任务、产物、隐藏会话与工作目录）。 */
+    /**
+     * 删除群（连带清理消息、任务、产物、隐藏会话与工作目录）。
+     *
+     * <p><b>这是整组接口里破坏性最强的一个</b>：会删掉群消息、任务、产物、成员、
+     * 隐藏会话与其消息，以及群工作目录。因此归属校验必须在任何清理动作之前完成——
+     * 此前这个方法<b>没有取 userId</b>，任何登录用户拿到群 id 就能删掉别人的群。
+     */
     @DeleteMapping("/{id}")
-    public ApiResult<Void> delete(@PathVariable Long id) {
+    public ApiResult<Void> delete(
+            @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        groupService.require(userId, id);
         coordinator.stop(id);
         groupService.delete(id);
         eventHub.closeAll(id);
@@ -212,9 +220,19 @@ public class TeamController {
                 messageService.artifacts(id).stream().map(this::artifactView).toList()));
     }
 
-    /** 读单个产物的正文（前端预览）。 */
+    /**
+     * 读单个产物的正文（前端预览）。
+     *
+     * <p><b>归属校验不能只靠 {@code messageService.requireArtifact}</b>：那个方法只校验
+     * 「该产物属于这个群」，不校验「这个群属于你」。少了 {@code groupService.require}
+     * 这一句，任何登录用户拿到 (群id, 产物id) 就能读别人群里的产物正文。
+     */
     @GetMapping("/{id}/artifacts/{artifactId}")
-    public ApiResult<Map<String, Object>> artifact(@PathVariable Long id, @PathVariable Long artifactId) {
+    public ApiResult<Map<String, Object>> artifact(
+            @PathVariable Long id,
+            @PathVariable Long artifactId,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        groupService.require(userId, id);
         TeamArtifact artifact = messageService.requireArtifact(id, artifactId);
         Map<String, Object> view = artifactView(artifact);
         view.put("content", artifact.getContent());
@@ -230,7 +248,18 @@ public class TeamController {
      * <p>路径来自 {@code team_artifact.path}（登记时已限定在群工作目录内），
      * 但这里仍按「解析后必须仍在群目录内」再校验一次：登记逻辑将来若被改坏，
      * 这一层能把路径穿越挡在文件系统之前。
+     *
+     * <p><b>方法上的 {@code @GetMapping} 不能漏</b>：此前这个方法体是完整的，
+     * 却没有映射注解，于是它根本没有被注册成路由——前端
+     * （{@code frontend/src/api/index.js#artifactDownloadUrl}）与
+     * {@link AuthFilter#allowsTokenInQuery} 的 {@code /download} 后缀白名单
+     * 都在按 {@code /teams/{id}/artifacts/{aid}/download} 调它，实际必然 404。
+     *
+     * <p>这是浏览器直发的顶层导航（下载），带不上 {@code X-Auth-Token} 请求头，
+     * 因此走 {@code access_token} 查询参数：该路径以 {@code /download} 结尾，
+     * 命中 {@code TOKEN_IN_QUERY_SUFFIX}，且只接受 {@code GET}。
      */
+    @GetMapping("/{id}/artifacts/{artifactId}/download")
     public void downloadArtifact(
             @PathVariable Long id,
             @PathVariable Long artifactId,
@@ -427,18 +456,27 @@ public class TeamController {
         return ApiResult.ok();
     }
 
-    /** 封存群（只读）：封存后不再接受新消息触发调度，但记录仍可查阅。 */
+    /**
+     * 封存群（只读）：封存后不再接受新消息触发调度，但记录仍可查阅。
+     *
+     * <p>归属校验必须在 {@code coordinator.stop} 之前：否则任何登录用户都能顺手
+     * 停掉别人正在跑的调度，再把群封存掉。
+     */
     @PostMapping("/{id}/archive")
-    public ApiResult<Map<String, Object>> archive(@PathVariable Long id) {
+    public ApiResult<Map<String, Object>> archive(
+            @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        groupService.require(userId, id);
         coordinator.stop(id);
         TeamGroup group = groupService.archive(id);
         messageService.saveSystem(id, "这个群已封存，转为只读。可随时导出记录归档。");
         return ApiResult.ok(groupView(group));
     }
 
-    /** 解封群。 */
+    /** 解封群（只能解封自己的）。 */
     @PostMapping("/{id}/unarchive")
-    public ApiResult<Map<String, Object>> unarchive(@PathVariable Long id) {
+    public ApiResult<Map<String, Object>> unarchive(
+            @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        groupService.require(userId, id);
         TeamGroup group = groupService.unarchive(id);
         messageService.saveSystem(id, "群已解封，可以继续往下做。");
         return ApiResult.ok(groupView(group));

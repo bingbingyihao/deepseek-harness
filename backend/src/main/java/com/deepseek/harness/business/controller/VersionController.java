@@ -1,13 +1,16 @@
 package com.deepseek.harness.business.controller;
 
+import com.deepseek.harness.business.service.SessionService;
 import com.deepseek.harness.business.service.VersionControlService;
 import com.deepseek.harness.common.ApiResult;
+import com.deepseek.harness.config.AuthFilter;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -23,6 +26,10 @@ import org.springframework.web.bind.annotation.RestController;
  * 默认不额外限制（面向「用户主动查看自己选的工作区」），如需收敛可用
  * {@code harness.file-roots}；接口的安全边界由本地访问控制链（令牌 + Host/Origin 白名单 +
  * 默认仅回环监听）承担。
+ *
+ * <p><b>带 {@code sessionId} 的接口要做归属校验</b>：工作区路径本身没有行归属概念，
+ * 但「某个会话的快照」属于具体的人——不校验 sessionId 归属，等于让任何登录用户
+ * 换一个 id 就能看到别人会话改过哪些文件。
  */
 @RestController
 @RequestMapping("/api/v1/version")
@@ -30,6 +37,9 @@ import org.springframework.web.bind.annotation.RestController;
 public class VersionController {
 
     private final VersionControlService versionControlService;
+
+    /** 会话归属校验（{@code sessionId} 来自客户端，必须确认它属于当前登录者）。 */
+    private final SessionService sessionService;
 
     /**
      * 版本管理状态：是否启用、git 是否已安装、该工作区是否已有快照、快照数量与最近一次。
@@ -66,7 +76,14 @@ public class VersionController {
     public ApiResult<Map<String, Object>> sessionCommits(
             @RequestParam String workspacePath,
             @RequestParam(required = false) Long sessionId,
-            @RequestParam(defaultValue = "0") int limit) {
+            @RequestParam(defaultValue = "0") int limit,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        // sessionId 由客户端传入，必须校验它属于当前登录者：否则任何登录用户
+        // 换一个 sessionId 就能看到别人会话的快照清单（以及后续 file-diff 的文件内容）。
+        // sessionId 为空时表示「不按会话过滤」，不涉及他人数据，无需校验。
+        if (sessionId != null) {
+            sessionService.require(userId, sessionId);
+        }
         List<Map<String, Object>> list = versionControlService.commitsBySession(workspacePath, sessionId, limit);
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("workspacePath", workspacePath);
