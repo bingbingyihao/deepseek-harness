@@ -56,7 +56,7 @@ class AuthMeEndpointTest {
                 return u;
             }
         };
-        AuthController controller = new AuthController(stub, (TokenService) null);
+        AuthController controller = new AuthController(stub, (TokenService) null, null);
 
         var result = controller.me(7L);
         var data = result.getData();
@@ -88,7 +88,7 @@ class AuthMeEndpointTest {
             }
         };
         var mockMvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
-                        new AuthController(stub, (TokenService) null))
+                        new AuthController(stub, (TokenService) null, null))
                 .setControllerAdvice(new GlobalExceptionHandler())
                 .build();
 

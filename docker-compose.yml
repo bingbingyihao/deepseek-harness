@@ -1,8 +1,9 @@
 # ============================================================================
 # DeepSeek Harness —— Docker 一键部署编排
 #
-# 四个服务（第四个可选，见文件内 gmssh 段的 profiles 说明）：
+# 五个服务（第五个可选，见文件内 gmssh 段的 profiles 说明）：
 #   mysql       MySQL 8.0（首次启动自动建库建表，数据落卷）
+#   redis       Redis 7（限流令牌桶：跨实例共享 + 重启不清零）
 #   backend     Spring Boot 后端（容器内 8080，不对外暴露）
 #   frontend    Nginx：托管前端静态资源 + 反代 /api（对外唯一入口，默认 8080）
 #   gmssh       GMSSH 私有部署（Web 版 SSH 桌面，绕开 Nginx 直连使用）
@@ -64,6 +65,46 @@ services:
         max-file: "3"
 
   # --------------------------------------------------------------------------
+  # Redis：限流用令牌桶（跨实例共享 + 重启不清零）
+  #
+  # 为什么必须有它：进程内计数器「重启即清零」，攻击者只要等一次重启就能把限额
+  # 刷回来；多副本部署时进程内计数还会把限额翻倍。详见 docs/design/rate-limit/。
+  #
+  # 不做持久化（不挂卷）：限流状态是「短命数据」，重启后从满桶开始是合理行为，
+  # 而且丢了也不影响正确性（最坏是被多放行几秒）。持久化反而会让 RDB 文件无谓增长。
+  # --------------------------------------------------------------------------
+  redis:
+    image: ${DOCKERHUB_MIRROR:-docker.m.daocloud.io/library}/redis:7-alpine
+    container_name: ${COMPOSE_PROJECT_NAME:-deepseek-harness}-redis
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+    command:
+      - redis-server
+      # 限流 key 都是小 Hash/计数器，给 256MB 足够；超出后按 LRU 淘汰最久未用的 key
+      # （限流 key 本来就带 TTL，淘汰它们不会造成正确性问题，最坏是少限几次）
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - allkeys-lru
+      # 关闭持久化：见上面注释
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # --------------------------------------------------------------------------
   # 后端：Spring Boot，仅集群内可见（不映射端口，统一经 frontend 反代）
   # --------------------------------------------------------------------------
   backend:
@@ -80,6 +121,8 @@ services:
     depends_on:
       mysql:
         condition: service_healthy
+      redis:
+        condition: service_healthy
     environment:
       TZ: ${TZ:-Asia/Shanghai}
       # 容器内监听全部网卡，否则同网络里的 frontend 访问不到（项目默认 127.0.0.1）
@@ -89,6 +132,12 @@ services:
       DB_PORT: "3306"
       DB_USERNAME: ${DB_USERNAME:-root}
       DB_PASSWORD: ${MYSQL_ROOT_PASSWORD:?必须在 .env 中设置 MYSQL_ROOT_PASSWORD}
+      # 限流用 Redis：指向 compose 内的 redis 服务名（不是 127.0.0.1，那是容器自己）
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      # 请求经本项目 nginx 反代，X-Forwarded-For 由 nginx 追加，可以信任。
+      # 不设 true 的话按 IP 限流会退化成「全站共用一个桶」（所有请求源都是 nginx 的地址）。
+      HARNESS_TRUST_FORWARDED_FOR: "true"
       # 建库（库不存在时自动创建）+ 建表（幂等）
       SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/${MYSQL_DATABASE:-deepseek_harness}?createDatabaseIfNotExist=true&useUnicode=true&characterEncoding=utf8&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai
       SPRING_SQL_INIT_MODE: always

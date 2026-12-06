@@ -179,4 +179,59 @@ public class HarnessProperties {
      * <p>注意它<b>不</b>等于「后台管理免登录」——后台接口在任何情况下都要求 admin 角色。
      */
     private boolean loginRequired = true;
+
+    /**
+     * 限流相关配置（对应 {@code harness.rate-limit.*}，见 docs/design/rate-limit/）。
+     *
+     * <p>这里只放「开关与调参」，具体限额（容量、补充速率）写在
+     * {@code rate/RateLimitRules} 里：限额与代码语义强绑定（比如「登录按失败次数扣」
+     * 不可能通过配置表达），放 yml 只会让人以为改数字就能改语义。
+     */
+    private RateLimit rateLimit = new RateLimit();
+
+    /** 限流配置。 */
+    @Data
+    public static class RateLimit {
+
+        /**
+         * 总开关，默认开启。
+         *
+         * <p>关掉后所有规则放行，仅用于排障。启动时会打 WARN——
+         * 不这样的话「限流被关了」这件事在日志里看不出来。
+         */
+        private boolean enabled = true;
+
+        /**
+         * 全局倍数：把代码里声明的容量与速率统一放大/缩小。
+         *
+         * <p>存在理由：容量与速率是「什么算滥用」的语义常量，写死在代码里更可读；
+         * 但机器规格差异（4 核 vs 32 核）需要微调，给一个全局倍数比逐条改代码更实际。
+         *
+         * <p>取值需 &gt; 0；配置成 0 或负数时按 1.0 处理（见 {@code RateLimitRules}）。
+         */
+        private double multiplier = 1.0;
+
+        /**
+         * Redis 不可用时，<b>非登录接口</b>是否放行。
+         *
+         * <p>登录 / 改密接口<b>不受此项影响</b>：它们恒定 fail-closed（Redis 挂了就 503）。
+         * 理由是登录是唯一能拿到凭证的入口，宁可暂时登不上，也不能让对方无限撞库；
+         * 而业务接口因为限流组件故障整体 503，影响面远大于「被多刷几次」。
+         */
+        private boolean failOpenWhenRedisDown = true;
+
+        /**
+         * 是否信任 {@code X-Forwarded-For}（默认不信任）。
+         *
+         * <p>部署在 nginx 后面时 {@code getRemoteAddr()} 永远是 nginx 的地址，
+         * 按 IP 限流会退化成「全站共用一个桶」。但 XFF 是客户端可伪造的，
+         * 所以默认关掉，确认前面有可信反代时再打开。
+         *
+         * <p>打开后取 XFF 的<b>最后一跳</b>（由可信反代追加的那个），不是第一个（客户端可控）。
+         */
+        private boolean trustForwardedFor = false;
+
+        /** 限流 key 总数告警阈值：超过时打 WARN，提示排查是否有扫段/异常流量。 */
+        private int keyCountWarnThreshold = 100_000;
+    }
 }

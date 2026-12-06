@@ -50,6 +50,12 @@ const emit = defineEmits([
   'open-profile',
   // 退出登录
   'logout',
+  // 请求关闭移动端侧栏抽屉（桌面端无副作用）。
+  //
+  // 三处会触发它：打开项目群、聚焦搜索框、点右上角关闭按钮。
+  // 之前漏在 defineEmits 里声明，eslint 的 vue/require-explicit-emits 会持续报警——
+  // 这类警告平时只是噪音，但一旦与真正的错误混在一起就很难扫出来，所以补齐。
+  'close-nav',
 ])
 const keyword = ref('')
 // 搜索框元素引用：供 Ctrl+K 快捷键聚焦（见 defineExpose 的 focusSearch）
