@@ -19,6 +19,7 @@ dos2unix install.sh
 dos2unix start_backend.sh
 dos2unix start_front.sh
 dos2unix stop.sh
+dos2unix redis_init.sh
 dos2unix nginx_mod.sh
 dos2unix nginx_mod_https.sh
 dos2unix sync_nginx.sh
