@@ -35,6 +35,18 @@ public class TokenService {
 
     private static final String HMAC_ALG = "HmacSHA256";
 
+    /** 常规会话令牌的作用域：登录后签发，可访问全部接口（后台路径仍需 admin 角色）。 */
+    public static final String SCOPE_SESSION = "session";
+
+    /**
+     * 下载专用短时效令牌的作用域：<b>只允许访问下载类路径</b>。
+     *
+     * <p>这类令牌会被拼进 URL（{@code <img src>} 与顶层导航加不上请求头），因此必然会进入
+     * 访问日志、浏览器历史与 Referer。若不加作用域限制，这枚「为下载而生」的令牌
+     * 就成了一个 60 秒有效的通用令牌——能读到日志的人可以顺手拿它调业务接口。
+     */
+    public static final String SCOPE_DOWNLOAD = "download";
+
     private final byte[] signingKey;
 
     private final long ttlMillis;
@@ -80,15 +92,15 @@ public class TokenService {
      * @return 形如 {@code xxx.yyy.zzz} 的令牌串
      */
     public String issue(Long userId, String username, int tokenVersion) {
-        return issue(userId, username, tokenVersion, ttlMillis);
+        return issue(userId, username, tokenVersion, ttlMillis, SCOPE_SESSION);
     }
 
     /** 签发指定有效期的令牌（毫秒）。 */
-    private String issue(Long userId, String username, int tokenVersion, long ttlMillis) {
+    private String issue(Long userId, String username, int tokenVersion, long ttlMillis, String scope) {
         long now = System.currentTimeMillis();
         String payload = String.format(
-                "{\"sub\":%d,\"username\":%s,\"tv\":%d,\"iat\":%d,\"exp\":%d}",
-                userId, jsonString(username), tokenVersion, now / 1000, (now + ttlMillis) / 1000);
+                "{\"sub\":%d,\"username\":%s,\"tv\":%d,\"scope\":%s,\"iat\":%d,\"exp\":%d}",
+                userId, jsonString(username), tokenVersion, jsonString(scope), now / 1000, (now + ttlMillis) / 1000);
         String encodedPayload = base64Url(payload.getBytes(StandardCharsets.UTF_8));
         String signingInput = HEADER + "." + encodedPayload;
         return signingInput + "." + base64Url(hmac(signingInput));
@@ -110,14 +122,7 @@ public class TokenService {
      * @param seconds 有效期秒数（调用方按「够浏览器发出这一次请求」给值）
      */
     public String issueShortLived(Long userId, String username, int tokenVersion, long seconds) {
-        long ttl = Math.max(1, seconds) * 1000L;
-        long now = System.currentTimeMillis();
-        String payload = String.format(
-                "{\"sub\":%d,\"username\":%s,\"tv\":%d,\"iat\":%d,\"exp\":%d}",
-                userId, jsonString(username), tokenVersion, now / 1000, (now + ttl) / 1000);
-        String encodedPayload = base64Url(payload.getBytes(StandardCharsets.UTF_8));
-        String signingInput = HEADER + "." + encodedPayload;
-        return signingInput + "." + base64Url(hmac(signingInput));
+        return issue(userId, username, tokenVersion, Math.max(1, seconds) * 1000L, SCOPE_DOWNLOAD);
     }
 
     /**
@@ -161,7 +166,9 @@ public class TokenService {
             return null;
         }
         Long tv = longField(payload, "tv");
-        return new Claims(sub, tv == null ? 0 : tv.intValue());
+        // 历史令牌没有 scope 字段：按完整会话令牌处理，避免升级瞬间把所有人踢下线。
+        String scope = stringField(payload, "scope");
+        return new Claims(sub, tv == null ? 0 : tv.intValue(), scope == null ? SCOPE_SESSION : scope);
     }
 
     /**
@@ -169,8 +176,44 @@ public class TokenService {
      *
      * @param userId 用户 id
      * @param tokenVersion 签发时的令牌版本（与库里的当前值比对，不一致说明口令已改）
+     * @param scope 作用域，见 {@link #SCOPE_SESSION} / {@link #SCOPE_DOWNLOAD}
      */
-    public record Claims(Long userId, int tokenVersion) {}
+    public record Claims(Long userId, int tokenVersion, String scope) {
+
+        /** 是否为「只能用来看下载类接口」的短时效令牌。 */
+        public boolean isDownloadOnly() {
+            return SCOPE_DOWNLOAD.equals(scope);
+        }
+    }
+
+    /**
+     * 从载荷里取字符串字段（同样极简：值由本服务签发，格式可控）。
+     *
+     * <p>取不到、或不是字符串字面量时返回 {@code null}，由调用方决定默认值。
+     */
+    private static String stringField(String payload, String name) {
+        int idx = payload.indexOf("\"" + name + "\":");
+        if (idx < 0) {
+            return null;
+        }
+        int start = idx + name.length() + 3;
+        if (start >= payload.length() || payload.charAt(start) != '"') {
+            return null;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = start + 1; i < payload.length(); i++) {
+            char c = payload.charAt(i);
+            if (c == '\\' && i + 1 < payload.length()) {
+                sb.append(payload.charAt(++i));
+                continue;
+            }
+            if (c == '"') {
+                return sb.toString();
+            }
+            sb.append(c);
+        }
+        return null;
+    }
 
     /** 从载荷里取数字字段（极简解析：本服务的载荷由自己签发，格式可控，无需通用 JSON 解析器）。 */
     private static Long longField(String payload, String name) {

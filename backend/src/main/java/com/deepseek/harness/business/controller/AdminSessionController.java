@@ -12,6 +12,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -101,8 +102,15 @@ public class AdminSessionController {
         return ApiResult.ok();
     }
 
-    /** 恢复被软删除的会话（只能恢复自己的）。 */
-    @GetMapping("/{id}/restore")
+    /**
+     * 恢复被软删除的会话（只能恢复自己的）。
+     *
+     * <p>用 <b>POST</b> 而不是 GET：这是一个改变状态的写操作。写成 GET 的实际风险
+     * 不只是「语义不规范」——GET 会被浏览器预取、被爬虫/安全扫描器批量请求、
+     * 被 {@code <img>}/{@code <link>} 这类零成本标签触发，一次误扫就能把回收站条目全部恢复；
+     * 另外将来若有任何防线按 method 分流，GET 写操作会默默绕开它。
+     */
+    @PostMapping("/{id}/restore")
     public ApiResult<Object> restore(
             @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
         // 恢复对象是已软删除的会话，require 视其为不存在，故归属校验走 getIncludingDeleted

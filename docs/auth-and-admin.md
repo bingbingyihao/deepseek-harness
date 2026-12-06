@@ -216,17 +216,75 @@ cd admin    && npm install && npm run dev   # 管理端 5174
 > 为什么不直接在收到 404 的接口上兜底：用户可能只是**看着**那个会话不操作，
 > 不发消息就不会有请求，也就永远发现不了。所以必须有心跳主动探测。
 
-### 4.4 两道防线的分工
+### 4.3.6 两种令牌与作用域（scope）
 
-| 过滤器 | 职责 | 挡什么 |
-| --- | --- | --- |
-| `LocalAccessFilter`（既有） | 部署层：令牌 + Host/Origin 白名单 | DNS Rebinding、CSRF、裸奔到公网 |
-| `AuthFilter`（新增） | 业务层：登录态 + 角色 | 未登录访问、越权进后台 |
+令牌载荷里带 `scope` 字段，**同一套签名、两种用途**：
+
+| scope | 签发入口 | 有效期 | 允许访问 |
+| --- | --- | --- | --- |
+| `session` | `POST /auth/login` | 7 天（`auth-token-ttl-hours`） | 全部接口（后台路径另需 admin 角色） |
+| `download` | `POST /auth/download-token` | 60 秒 | **仅下载类路径** |
+
+下载令牌存在的理由：导出 ZIP、产物下载、图片预览都是浏览器**直接发起**的
+（顶层导航或 `<img src>`），加不上 `X-Auth-Token` 请求头，只认请求头就必然 401。
+
+**为什么必须限制作用域**：这枚令牌一定会被拼进 URL，因而进入访问日志、浏览器历史与
+Referer。若它是个「通用令牌」，能读到日志的人就能拿它调业务接口——
+等于用一个为下载而生的机制开了一个 60 秒有效的后门。
+现在它出现在非下载路径上会直接 401（见 `AuthFilter` 里的 `claims.isDownloadOnly()` 分支）。
+
+另两条相关约束：
+
+- **只有 GET 接受查询参数令牌**。写操作（PUT/POST/DELETE）永远不认 URL 里的令牌，
+  否则一个 `<img src>` 就能触发写操作，等于开了 CSRF 通道。
+- 查询参数令牌只在白名单路径上生效（精确清单 + `/export`、`/download` 后缀），
+  其余接口一律要求走请求头。
+
+升级兼容：历史令牌没有 `scope` 字段，按 `session` 处理，因此升级瞬间不会把所有人踢下线。
+### 4.4 三层防线的分工
+
+| 层 | 组件 | 职责 | 挡什么 |
+| --- | --- | --- | --- |
+| 部署层 | `LocalAccessFilter`（既有） | 令牌 + Host/Origin 白名单 | DNS Rebinding、CSRF、裸奔到公网 |
+| 业务层 | `AuthFilter` | 登录态 + 角色 | 未登录访问、越权进后台 |
+| 兜底层 | `AuthGuardInterceptor` | 「进了 Controller 却没有身份」一律 401 | 上游过滤器漏设身份时的静默越权 |
 
 顺序上 `AuthFilter` 排在 `LocalAccessFilter` **之后**：先确认请求来自可信入口，再谈身份。
 
 放行清单是**白名单式**的（只有 `/api/v1/auth/login` 与 `/auth/health` 豁免）：
 漏掉一个接口的后果是「多要一次登录」，而不是「裸奔」。
+
+#### 4.4.1 路径归一化：所有判定的共同地基
+
+两个过滤器与拦截器都通过 `common/RequestPaths#normalize` 判断「这条请求是不是 `/api`」。
+它统一处理三类变形，缺任何一类都会让判定与实际路由不一致：
+
+| 变形 | 例子 | 不处理的后果 |
+| --- | --- | --- |
+| 百分号转义 | `/%61pi/v1/sessions` | 判定成「非 API」→ 整体放行 |
+| matrix 参数 | `/api;x/v1/sessions` | 同上（`/api;x` 不以 `/api/` 开头） |
+| `.` / `..` 段 | `/foo/../api/v1/sessions` | 白名单前缀被意外扩大 |
+
+解码失败或 `..` 溢出到根之上时**原样返回**，从而必然不匹配任何白名单项 → 走完整校验。
+这是 fail-closed 的实现方式：异常路径往更严格的一侧走。
+
+> **这是一次真实事故**。`AuthFilter` 最初用未解码的 `getRequestURI()` 判断前缀，
+> 实测未登录即可通过 `/%61pi/v1/sessions`、`/api;x/v1/admin/users` 读取全部会话、
+> 后台账号列表、服务器清单与任意目录的文件列表。
+> `LocalAccessFilter` 早年踩过同一个坑并写好了归一化与测试，但新增的 `AuthFilter`
+> 没有复用那份经验，于是同一个洞在业务层复发了。
+> **现在两者共用同一份实现，并各自有回归用例**
+> （`LocalAccessFilterTest` / `AuthFilterPathBypassTest` / `RequestPathsTest`）。
+
+#### 4.4.2 为什么还要 `AuthGuardInterceptor`
+
+业务 Controller 普遍使用 `@RequestAttribute(required = false) Long userId`，
+而 `SessionService#require(ownerId, id)` 把 `ownerId == null` 定义成「不过滤（内部链路用）」。
+两个设计各自合理，合起来却是一条隐形越权通道：**只要上游没设身份，归属校验就被跳过，
+而且不报错、不打日志**——这正是上面那次事故的二阶影响（不只是能进门，而是能读所有人的会话）。
+
+拦截器把这件事从「静默越权」变成「明确 401」，并记一条 warn 便于发现过滤器链路的缺口。
+它不替代 `AuthFilter`，是最后一道保险。
 
 ### 4.5 会话归属人隔离
 
@@ -273,14 +331,25 @@ Token 消耗数据来自 `GET /api/v1/me/token-usage`，**不接受 `userId` 参
 | 环境变量 | 说明 | 默认 |
 | --- | --- | --- |
 | `HARNESS_AUTH_TOKEN_TTL_HOURS` | 登录令牌有效期（小时） | `168`（7 天） |
-| `HARNESS_LOGIN_REQUIRED` | 是否开启登录校验 | `true` |
+| `HARNESS_LOGIN_REQUIRED` | 是否要求登录态（见下方语义） | `true` |
 | `HARNESS_TOKEN` | 部署层访问令牌（**兼作 JWT 签名密钥**） | 空 |
+| `harness.auth-exempt-paths` | 部署层豁免前缀；填 `/api` 类前缀会被忽略并报错 | 空 |
 
 > **务必设置 `HARNESS_TOKEN`**。不设时 JWT 签名密钥是进程内随机生成的，
 > 后果是**每次重启所有登录状态失效**（日志里会有 WARN 提示）。
 
-`HARNESS_LOGIN_REQUIRED=false` 仅用于老部署升级过渡（先建好账号再打开），
-它**不**等于「后台免登录」——`/api/v1/admin/**` 在任何情况下都要求 admin 角色。
+**`HARNESS_LOGIN_REQUIRED=false` 的确切语义**：只表示「不校验登录态」，
+用于老部署升级过渡（先把账号建好再打开）。它**不**等于「后台免登录」——
+`/api/v1/admin/**` 在任何情况下都要求 admin 身份，未携带有效管理员令牌访问后台一律 403。
+
+> 此前实现是「开关打开就直接放行」，把后台也一起开出去了，与文档承诺不一致；
+> 现在角色判定提到开关之前，两者行为一致了。
+
+**`harness.auth-exempt-paths` 的自保**：这是部署层的前缀豁免清单，填什么就放行什么。
+一旦填了 `/api`（或 `/api/v1`、`/api/xx`），等于关掉令牌 / Host / Origin 三道防线，
+而配置文件里看不出任何异常。因此启动时会校验：**命中则以 ERROR 记日志并忽略该项**，
+该前缀恢复默认校验。选择「报错并剔除」而不是「启动失败」，
+是因为安全兜底不该让服务起不来，但也不能让它默默生效。
 
 ---
 
@@ -353,6 +422,35 @@ run('npm run build', ADMIN, { ADMIN_BASE: '/admin/' }) // 管理端 → resource
 `scripts/verify-token-record.ps1`：跑一轮真实对话并检查 `token_usage` 是否落库
 （**需要有效的模型 API Key**；Key 无效时对话本身会失败，该检查会被跳过）。
 
+### 鉴权绕过回归（`fix/auth-bypass` 分支新增）
+
+单测（`mvn test`，共 617 项全绿）中有三组专门钉住这条链路：
+
+| 测试类 | 覆盖 |
+| --- | --- |
+| `RequestPathsTest` | 归一化器：编码、matrix 参数、`.`/`..`、反斜杠、多重斜杠、非法转义、`..` 溢出 |
+| `AuthFilterPathBypassTest` | 每条绕过向量必须 401；白名单仍生效；下载令牌作用域；过渡模式下后台仍需 admin |
+| `LocalAccessFilterTest` | 部署层同样的变形不得绕过（既有用例，改为共用归一化器后仍全绿） |
+
+实机验证（后端 8081，不带任何令牌）：
+
+| 请求 | 修复前 | 修复后 |
+| --- | --- | --- |
+| `GET /api/v1/sessions` | 401 | 401 |
+| `GET /%61pi/v1/sessions` | **200 + 全会话** | **401** |
+| `GET /api;x/v1/sessions` | **200 + 全会话** | **401** |
+| `GET /%61pi/v1/admin/users` | **200 + 账号列表** | **401** |
+| `GET /api;x/v1/admin/users` | **200 + 账号列表** | **401** |
+| `GET /%61pi/v1/settings/servers` | **200 + 服务器清单** | **401** |
+| `GET /%61pi/v1/files/list?root=...` | **200 + 磁盘目录** | **401** |
+
+正向链路（必须没被修坏）：
+
+- 合法令牌 + 编码路径 → 200（归一化不是「一律拒绝」）；
+- 普通用户访问后台（含编码变体）→ 403；
+- 下载令牌调业务接口 → 401；
+- `/api/v1/auth/health` → 200。
+
 ---
 
 ## 八、已知限制
@@ -373,3 +471,13 @@ run('npm run build', ADMIN, { ADMIN_BASE: '/admin/' }) // 管理端 → resource
 6. 历史数据（本次改动之前的对话）没有 `token_usage` 记录，后台统计从启用后开始累计。
 7. **个人中心的用量数据来自 `token_usage`**，因此它同样只覆盖启用统计之后的调用；
    在这之前发生的对话不会补记。
+8. **没有任何形式限流**（登录爆破、BCrypt CPU 打满、SSE 长连接数均无上限）。
+   计划在下一个分支 `feat/rate-limit` 用 Redis 令牌桶实现。
+   **注意：限流不能替代鉴权**——它只削峰，不判身份。
+9. **登录态仍在进程内签名密钥上**：不配 `HARNESS_TOKEN` 时，重启即全员掉线。
+   计划在限流分支之后把登录态迁移到 Redis，做到重启不掉登录。
+10. **`file-roots` 默认为空 + `root` 由客户端指定**：任何**已登录**用户都能读写
+    该进程可及的任意文件（含数据目录里的主密钥）。当前仅靠「登录 + 部署层防线」约束，
+    尚未按用户收敛。这是「用户隔离」分支的待办之一。
+11. **MCP Server / 技能 / 对象存储 / 图片识别 / 远程服务器 / 工作区 / 项目群仍是全局共享**：
+    任意普通用户能看到并复用管理员配置的 SSH 凭据等。同样属于「用户隔离」分支的待办。
