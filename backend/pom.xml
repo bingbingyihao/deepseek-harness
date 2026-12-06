@@ -30,7 +30,7 @@
             <artifactId>spring-boot-starter-web</artifactId>
         </dependency>
 
-<!-- MyBatis-Plus -->
+        <!-- MyBatis-Plus -->
         <dependency>
             <groupId>com.baomidou</groupId>
             <artifactId>mybatis-plus-spring-boot3-starter</artifactId>
@@ -78,8 +78,8 @@
             <version>0.2.20</version>
         </dependency>
 
-<!-- 邮件：初始管理员账号与口令通过邮件投递给部署方（见 MailService / harness.mail.*）。
-             只用到 JavaMailSenderImpl 这一个发信工具，不涉及任何收信能力。 -->
+        <!-- 邮件：初始管理员账号与口令通过邮件投递给部署方（见 MailService / harness.mail.*）。
+                     只用到 JavaMailSenderImpl 这一个发信工具，不涉及任何收信能力。 -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-mail</artifactId>
@@ -93,7 +93,7 @@
         </dependency>
 
         <!-- Test -->
-<dependency>
+        <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-test</artifactId>
             <scope>test</scope>
@@ -103,7 +103,7 @@
              原因：starter-security 会顺手接管全部请求的认证链（默认弹 Basic 认证、写一串
              filter），与本项目现有的 LocalAccessFilter（令牌 + Host/Origin 白名单）会打架；
              这里只需要 BCryptPasswordEncoder 这一个工具类。 -->
-<dependency>
+        <dependency>
             <groupId>org.springframework.security</groupId>
             <artifactId>spring-security-crypto</artifactId>
         </dependency>
@@ -123,15 +123,14 @@
             <resource>
                 <directory>src/main/resources</directory>
             </resource>
-<!-- 桌面模式下后端通过 spring.sql.init 自动建库建表，需把 schema.sql 放到 classpath 根。
-                 顺带把「历史库补列」脚本也打进去：老库升级时要在容器/客户端里执行它，
-                 放在 classpath 里便于随包分发与排查（不参与自动执行）。 -->
+            <!-- 桌面模式下后端通过 spring.sql.init 自动建库建表，需把 schema.sql 放到 classpath 根。
+                             顺带把「历史库补列」脚本也打进去：老库升级时要在容器/客户端里执行它，
+                             放在 classpath 里便于随包分发与排查（不参与自动执行）。 -->
             <resource>
                 <directory>doc</directory>
                 <targetPath>.</targetPath>
                 <includes>
                     <include>schema.sql</include>
-                    <include>migrate-upgrade.sql</include>
                 </includes>
             </resource>
         </resources>

@@ -12,13 +12,6 @@
  File Encoding         : 65001
 
 Date: 06/12/2026 17:34:55
-
- 注意（重要）：本文件是「幂等建表脚本」，只在库/表不存在时初始化结构。
- 所有语句均为 CREATE TABLE IF NOT EXISTS，绝不含 DROP / TRUNCATE ——
- 因为桌面端与 Docker 部署都会在每次启动时执行它
- （--spring.sql.init.mode=always），一旦带上 DROP，重启就会把用户的
- 会话记录、账号、记忆等全部清空。表结构变更请另行编写迁移脚本，
- 不要改回「先 DROP 再 CREATE」的写法。
 */
 
 SET NAMES utf8mb4;
@@ -415,11 +408,3 @@ CREATE TABLE IF NOT EXISTS `workspace`  (
 ) ENGINE = InnoDB CHARACTER SET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT = '工作区表（按用户隔离）' ROW_FORMAT = Dynamic;
 
 SET FOREIGN_KEY_CHECKS = 1;
-
--- 历史库补列
--- ----------
--- 本文件只在「表不存在」时建表（CREATE TABLE IF NOT EXISTS），因此老库升级后
--- 缺的列不会自动补上。请在升级时执行同目录下的 migrate-upgrade.sql：
---     docker exec -i <mysql容器> mysql -uroot -p<口令> <库名> < backend/doc/migrate-upgrade.sql
--- 它幂等（可重复执行），会补齐 user_id / deleted_at 等列与相关索引。
--- 不执行的表现：启动后列表接口报 Unknown column 'user_id' in 'field list'。
