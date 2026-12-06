@@ -123,12 +123,15 @@
             <resource>
                 <directory>src/main/resources</directory>
             </resource>
-            <!-- 桌面模式下后端通过 spring.sql.init 自动建库建表，需把 schema.sql 放到 classpath 根 -->
+<!-- 桌面模式下后端通过 spring.sql.init 自动建库建表，需把 schema.sql 放到 classpath 根。
+                 顺带把「历史库补列」脚本也打进去：老库升级时要在容器/客户端里执行它，
+                 放在 classpath 里便于随包分发与排查（不参与自动执行）。 -->
             <resource>
                 <directory>doc</directory>
                 <targetPath>.</targetPath>
                 <includes>
                     <include>schema.sql</include>
+                    <include>migrate-upgrade.sql</include>
                 </includes>
             </resource>
         </resources>

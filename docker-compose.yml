@@ -27,8 +27,19 @@
 name: ${COMPOSE_PROJECT_NAME:-deepseek-harness}
 
 services:
-  # --------------------------------------------------------------------------
+# --------------------------------------------------------------------------
   # MySQL：首次启动用 schema.sql 自动建表（/docker-entrypoint-initdb.d 只在该卷为空时执行）
+  #
+  # ⚠ 关于 MYSQL_ROOT_PASSWORD：它**只在数据卷为空（首次初始化）时生效**。
+  #   卷已存在时改 .env 里的口令不会同步到库里，后端会因认证失败起不来：
+  #     Access denied for user 'root'@'172.18.x.x' (using password: YES)
+  #   此时二选一：
+  #     a) 把 .env 改回卷内真实口令（不想动数据时最省事）；
+  #     b) 进容器把 root 口令改成 .env 里的值（保留数据）：
+  #        docker exec -e MYSQL_PWD=<旧口令> <容器> mysql -uroot \
+  #          -e "ALTER USER 'root'@'%' IDENTIFIED BY '<新口令>'; ALTER USER 'root'@'localhost' IDENTIFIED BY '<新口令>'; FLUSH PRIVILEGES;"
+  #   不要为了让它能起来而 docker compose down -v —— 那会把库里的会话与账号一起删掉。
+  # --------------------------------------------------------------------------
   # --------------------------------------------------------------------------
   mysql:
     image: ${DOCKERHUB_MIRROR:-docker.m.daocloud.io/library}/mysql:8.0
@@ -170,7 +181,7 @@ services:
       #   从别的机器访问   HARNESS_GMSSH_URL=http://<服务器IP>:8081
       # 刻意不默认填 8081：没跑 gmssh 的用户会看到一个必然打不开的按钮，
       # 不如让「有没有这个入口」由部署方明确决定。
-HARNESS_GMSSH_URL: ${HARNESS_GMSSH_URL:-}
+      HARNESS_GMSSH_URL: ${HARNESS_GMSSH_URL:-}
       # 邮件：初始管理员账号与口令通过邮件投递给部署方（见 MailService / harness.mail.*）。
       # 不配置也能启动，只是凭据不会发出去（也不会打印到控制台）。
       HARNESS_MAIL_HOST: ${HARNESS_MAIL_HOST:-smtp.qq.com}
