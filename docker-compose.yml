@@ -58,7 +58,7 @@ services:
       timeout: 5s
       retries: 12
       start_period: 40s
-logging:
+    logging:
       driver: json-file
       options:
         max-size: "10m"
@@ -103,6 +103,7 @@ logging:
       options:
         max-size: "10m"
         max-file: "3"
+
   # --------------------------------------------------------------------------
   # 后端：Spring Boot，仅集群内可见（不映射端口，统一经 frontend 反代）
   # --------------------------------------------------------------------------
@@ -116,7 +117,7 @@ logging:
         APT_MIRROR: ${APT_MIRROR:-https://mirrors.aliyun.com/ubuntu}
     image: local/deepseek-harness-backend:${IMAGE_TAG:-latest}
     container_name: ${COMPOSE_PROJECT_NAME:-deepseek-harness}-backend
-restart: unless-stopped
+    restart: unless-stopped
     depends_on:
       mysql:
         condition: service_healthy
