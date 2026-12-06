@@ -927,6 +927,16 @@ public class TeamCoordinator {
         return value == null ? "" : value;
     }
 
+    /**
+     * 取群的归属人 id（模型配置按用户隔离，后台链路必须显式带上它）。
+     *
+     * <p>历史群（user_id 为 NULL）返回 {@code null}，此时 {@code resolveEndpoint(null)}
+     * 会回退到部署级 yml 配置——与升级前的行为一致，不会让老群突然调度不了。
+     */
+    private Long ownerOf(TeamGroup group) {
+        return group == null ? null : group.getUserId();
+    }
+
     private String brief(Exception e) {
         String message = e.getMessage();
         return message == null || message.isBlank() ? e.getClass().getSimpleName() : message;
@@ -953,7 +963,16 @@ public class TeamCoordinator {
 
         AtomicReference<String> contentRef = new AtomicReference<>("");
         AtomicReference<String> noticeRef = new AtomicReference<>(null);
-        DeepSeekClient.Endpoint endpoint = providerService.resolveEndpoint();
+        // 必须按群主解析端点，不能调用无参的 resolveEndpoint()。
+        //
+        // 无参版本等价于 resolveEndpoint(null)，而 userId 为 null 时的语义是
+        // 「沿用部署级 yml 配置（DEEPSEEK_API_KEY）」——它压根不看用户在「设置-模型提供商」
+        // 里配了什么。于是会出现：用户明明配置并激活了模型，单会话对话正常，
+        // 一进项目群却永远提示「我这边一时连不上模型」。
+        //
+        // 模型配置自 user-isolation 改造后是按 user_id 隔离的，群调度属于「无登录上下文
+        // 的后台链路」，必须显式把归属人传下来，否则读不到该用户自己的配置。
+        DeepSeekClient.Endpoint endpoint = providerService.resolveEndpoint(ownerOf(group));
         try {
             deepSeekClient.streamChat(
                     endpoint,

@@ -65,9 +65,14 @@ public class CommandExplainService {
     private final ProviderService providerService;
     private final DeepSeekClient deepSeekClient;
 
-    /** 调用模型解释命令（走缓存）。 */
+    /**
+     * 调用模型解释命令（走缓存，按部署级配置解析模型）。
+     *
+     * <p>仅供无用户上下文的内部链路使用；面向用户的入口请用
+     * {@link #explain(String, boolean, Long)}，否则用户自己配的模型不会生效。
+     */
     public String explain(String command) {
-        return explain(command, false);
+        return explain(command, false, null);
     }
 
     /**
@@ -75,20 +80,23 @@ public class CommandExplainService {
      *
      * @param refresh true 表示跳过缓存强制重新解释（前端「重新解释」按钮）
      */
-    public String explain(String command, boolean refresh) {
+    public String explain(String command, boolean refresh, Long ownerId) {
         if (command == null || command.isBlank()) {
             throw new BizException(400, "待解释的命令不能为空");
         }
         // 先脱敏再计算 key：缓存里只留脱敏后的解释，避免明文口令驻留内存
         String masked = CommandMask.mask(command.trim());
-        String key = normalizeKey(masked);
+        // 缓存 key 必须带用户维度：模型提供商按 user_id 隔离，
+        // 不同用户可能用不同的模型。不带维度的话 A 的解释会被 B 直接命中，
+        // 既可能答非所问，也让「我换了模型解释却没变」变得无法解释。
+        String key = (ownerId == null ? "shared" : String.valueOf(ownerId)) + "|" + normalizeKey(masked);
         if (!refresh) {
             String cached = cache.get(key);
             if (cached != null) {
                 return cached;
             }
         }
-        String result = callModel(masked);
+        String result = callModel(masked, ownerId);
         // 只在拿到完整文本后才写缓存：流式过程中 put 会存进半截内容
         if (result != null && !result.isBlank() && !result.startsWith("（模型未返回")) {
             cache.put(key, result);
@@ -119,8 +127,10 @@ public class CommandExplainService {
     }
 
     /** 真正调用模型（解释属于轻量辅助功能，强制关闭深度思考以降延迟与开销）。 */
-    private String callModel(String maskedCommand) {
-        DeepSeekClient.Endpoint base = providerService.resolveEndpoint();
+    private String callModel(String maskedCommand, Long ownerId) {
+        // 按调用者解析端点：无参版本等价于 resolveEndpoint(null)，
+        // 会退化成部署级 yml 配置，用户自己配的模型不生效。
+        DeepSeekClient.Endpoint base = providerService.resolveEndpoint(ownerId);
         DeepSeekClient.Endpoint endpoint = new DeepSeekClient.Endpoint(
                 base.baseUrl(), base.apiKey(), base.model(), false, base.timeoutSeconds(), base.idleTimeoutSeconds());
 

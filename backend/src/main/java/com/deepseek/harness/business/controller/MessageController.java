@@ -299,7 +299,8 @@ public class MessageController {
             @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
         sessionService.require(userId, sessionId);
         // refresh=true 时跳过进程内 LRU 缓存，用于「重新解释」或换模型后重问
-        String explanation = commandExplainService.explain(dto.getCommand(), Boolean.TRUE.equals(dto.getRefresh()));
+        String explanation =
+                commandExplainService.explain(dto.getCommand(), Boolean.TRUE.equals(dto.getRefresh()), userId);
         return ApiResult.ok(explanation);
     }
 

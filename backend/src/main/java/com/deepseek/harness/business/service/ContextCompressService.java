@@ -60,6 +60,22 @@ public class ContextCompressService {
      *
      * @return 压缩后的上下文占用（供前端立即刷新占用条）
      */
+    /**
+     * 取会话归属人 id；会话不存在时返回 {@code null}（交由 sessionService.require 抛 404）。
+     *
+     * <p>历史会话 user_id 可能为 NULL，此时回退到部署级配置，与升级前行为一致。
+     */
+    private Long ownerOf(Long sessionId) {
+        try {
+            var session = sessionService.require(sessionId);
+            return session == null ? null : session.getUserId();
+        } catch (Exception e) {
+            // 归属人只是「用谁家的模型」这一件事，取不到不该让压缩整体失败：
+            // 下面 sessionService.require 会给出准确的 404 文案。
+            return null;
+        }
+    }
+
     public ContextVO compress(Long sessionId) {
         sessionService.require(sessionId);
         if (chatStreamService.isRunning(sessionId)) {
@@ -77,13 +93,13 @@ public class ContextCompressService {
         }
         double beforeK = messageService.getContext(sessionId).getUsed();
         String transcript = clip(buildTranscript(context), maxTranscriptChars());
-        String summary = summarize(transcript);
+        String summary = summarize(transcript, ownerOf(sessionId));
         String stats = statsJson(beforeK, summary, covered);
         messageService.save(
                 sessionId,
                 MessageService.ROLE_SUMMARY,
                 summary,
-                providerService.resolveEndpoint().model(),
+                providerService.resolveEndpoint(ownerOf(sessionId)).model(),
                 null,
                 null,
                 stats,
@@ -95,9 +111,15 @@ public class ContextCompressService {
         return after;
     }
 
-    /** 调用当前生效模型生成压缩摘要（强制关闭深度思考：摘要不需要推理链，可显著降低耗时）。 */
-    private String summarize(String transcript) {
-        DeepSeekClient.Endpoint base = providerService.resolveEndpoint();
+    /**
+     * 调用当前生效模型生成压缩摘要（强制关闭深度思考：摘要不需要推理链，可显著降低耗时）。
+     *
+     * <p>端点必须按<b>会话归属人</b>解析：模型提供商自 user-isolation 改造后是按 user_id
+     * 隔离的，用无参 {@code resolveEndpoint()} 会退化成部署级 yml 配置（DEEPSEEK_API_KEY），
+     * 于是「用户配了模型、压缩却连不上」——与项目群调度是同一个坑。
+     */
+    private String summarize(String transcript, Long ownerId) {
+        DeepSeekClient.Endpoint base = providerService.resolveEndpoint(ownerId);
         DeepSeekClient.Endpoint endpoint = new DeepSeekClient.Endpoint(
                 base.baseUrl(), base.apiKey(), base.model(), false, base.timeoutSeconds(), base.idleTimeoutSeconds());
 
