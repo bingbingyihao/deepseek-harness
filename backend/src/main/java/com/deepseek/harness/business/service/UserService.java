@@ -41,6 +41,19 @@ public class UserService {
 
     private static final int MAX_PASSWORD_LEN = 72; // BCrypt 只取前 72 字节，超出部分静默失效，必须显式拒绝
 
+    /** 用户名最大长度。 */
+    public static final int MAX_USERNAME_LEN = 64;
+
+    /**
+     * 用户名允许的字符集。
+     *
+     * <p><b>为什么抽成公开常量</b>：{@code SysUserSeeder} 会自动生成用户名，
+     * 它不经过 {@link #validateUsername}，但生成的名字<b>必须</b>能通过同一套规则——
+     * 否则会出现「日志给了账号，登录却说格式非法」这种极难排查的问题。
+     * 把正则放在这里、让 seeder 直接复用它，是避免两份规则漂移的唯一办法。
+     */
+    public static final java.util.regex.Pattern USERNAME_PATTERN = java.util.regex.Pattern.compile("[A-Za-z0-9_.@-]+");
+
     private final SysUserMapper sysUserMapper;
 
     private final BCryptPasswordEncoder encoder = new BCryptPasswordEncoder(BCRYPT_STRENGTH);
@@ -261,11 +274,11 @@ public class UserService {
         if (username == null || username.isBlank()) {
             throw new BizException(400, "用户名不能为空");
         }
-        if (username.length() > 64) {
-            throw new BizException(400, "用户名过长（最多 64 字符）");
+        if (username.length() > MAX_USERNAME_LEN) {
+            throw new BizException(400, "用户名过长（最多 " + MAX_USERNAME_LEN + " 字符）");
         }
         // 只允许常见字符：用户名会出现在日志与后台表格里，放开特殊字符只会引入转义与伪装问题
-        if (!username.matches("[A-Za-z0-9_.@-]+")) {
+        if (!USERNAME_PATTERN.matcher(username).matches()) {
             throw new BizException(400, "用户名只能包含字母、数字、下划线、点、@ 与短横线");
         }
     }
