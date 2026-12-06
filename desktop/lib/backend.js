@@ -51,22 +51,24 @@ function spawnBackend(jar, settings, backendPort, logFile, localToken) {
   if (localToken) env.HARNESS_TOKEN = localToken
   if (settings.mysqlUser) env.SPRING_DATASOURCE_USERNAME = settings.mysqlUser
   if (settings.mysqlPassword != null) env.SPRING_DATASOURCE_PASSWORD = settings.mysqlPassword
-  // 邮件（初始管理员凭据投递）：不配置时后端会跳过发信，不影响启动。
-  // 这些值刻意不从 settings.json 读，而是沿用后端 application.yml 的 harness.mail.*：
-  // 桌面安装包会把 yml 一起打进 jar，配一次即可，无需在每台机器上再填一遍。
-  // 仍支持用环境变量覆盖，便于临时指向别的 SMTP 或收件人。
-  for (const key of [
-    'HARNESS_MAIL_HOST',
-    'HARNESS_MAIL_PORT',
-    'HARNESS_MAIL_USERNAME',
-    'HARNESS_MAIL_PASSWORD',
-    'HARNESS_MAIL_TO',
-    'HARNESS_MAIL_SSL',
-    'HARNESS_MAIL_LOGIN_URL',
-    'HARNESS_MAIL_ENABLED',
-  ]) {
-    if (process.env[key]) env[key] = process.env[key]
+  // 邮件（初始管理员凭据投递）：由设置界面填写，存 settings.json 后在此注入环境变量。
+  // 优先级：settings.json 里填了就用它，否则回落到宿主环境变量（便于运维临时覆盖）。
+  // 两者都没有 = 后端跳过发信，不影响启动。
+  const MAIL_ENV = {
+    HARNESS_MAIL_HOST: 'mailHost',
+    HARNESS_MAIL_PORT: 'mailPort',
+    HARNESS_MAIL_USERNAME: 'mailUsername',
+    HARNESS_MAIL_PASSWORD: 'mailPassword',
+    HARNESS_MAIL_TO: 'mailTo',
+    HARNESS_MAIL_LOGIN_URL: 'mailLoginUrl',
   }
+  for (const [envKey, settingKey] of Object.entries(MAIL_ENV)) {
+    const v = settings[settingKey]
+    if (v != null && String(v).trim() !== '') env[envKey] = String(v).trim()
+  }
+  // 布尔项单独处理：false 也是有意义的值（465/587 的 SSL 开关），不能按「非空」判断
+  if (settings.mailSsl != null) env.HARNESS_MAIL_SSL = settings.mailSsl ? 'true' : 'false'
+  if (settings.mailEnabled != null) env.HARNESS_MAIL_ENABLED = settings.mailEnabled ? 'true' : 'false'
   const child = spawn(javaExecutable(), args, { env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
   child.stdout.pipe(logStream)
   child.stderr.pipe(logStream)

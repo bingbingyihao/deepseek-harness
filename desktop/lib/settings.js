@@ -10,12 +10,25 @@ const DEFAULTS = {
   mysqlUser: 'root',
   mysqlPassword: '123456',
   apiKey: '',
+  // ---------------------------- 邮件（初始管理员凭据投递） ----------------------------
+  // 用途：首次建号时把随机生成的「用户名 + 口令」发到下面配置的收件人。
+  // 未启用或没收件人 = 不发信，不影响启动。
+  mailEnabled: false,
+  mailHost: 'smtp.qq.com',
+  mailPort: 465,
+  mailUsername: '',
+  mailPassword: '',
+  mailTo: '',
+  // 465 端口是隐式 SSL；改用 587 走 STARTTLS 时设为 false
+  mailSsl: true,
+  // 邮件正文里的登录入口，留空则不写
+  mailLoginUrl: '',
   configured: false,
 }
 
-// 敏感字段（MySQL 口令 / API Key）在可用时用系统级加密（Windows DPAPI）落盘：
+// 敏感字段（MySQL 口令 / API Key / SMTP 授权码）在可用时用系统级加密（Windows DPAPI）落盘：
 // 值形如 enc:v1:<base64>；不可用时退回明文（并保持旧明文可读，下次保存自动迁移）。
-const SECRET_FIELDS = ['mysqlPassword', 'apiKey']
+const SECRET_FIELDS = ['mysqlPassword', 'apiKey', 'mailPassword']
 const ENC_PREFIX = 'enc:v1:'
 
 function encryptionAvailable() {

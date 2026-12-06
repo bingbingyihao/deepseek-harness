@@ -25,6 +25,14 @@
       background: #fff; font: inherit; cursor: pointer; margin-left: 10px;
     }
     button.primary { background: #4f6ef7; border-color: #4f6ef7; color: #fff; }
+    /* 复选框行：不要继承 label span 的固定 90px 宽度 */
+    label.check { display: flex; align-items: center; }
+    label.check input { width: auto; margin-right: 6px; }
+    label span.inline { display: inline; width: auto; }
+    .warn {
+      margin-top: 14px; padding: 10px 12px; border-radius: 4px;
+      background: #fff4e5; border: 1px solid #f0c27b; color: #8a5a00; font-size: 13px;
+    }
   </style>
 </head>
 <body>
@@ -42,6 +50,26 @@
   <label><span>API Key</span><input id="apiKey" placeholder="sk-..." /></label>
   <p class="tip">留空则沿用本机已配置的 DEEPSEEK_API_KEY 环境变量（如有）。可前往 platform.deepseek.com 获取。</p>
 
+  <h2>邮件通知（可选）</h2>
+  <label class="check"><input id="mailEnabled" type="checkbox" /><span class="inline">启用邮件</span></label>
+  <p class="tip">
+    开启后，系统首次创建管理员账号时，会把随机生成的<b>用户名与口令</b>发到下面的收件邮箱。
+    不开启则不发信（凭据也不会打印到控制台），可稍后在「重新配置」里再填。
+  </p>
+  <label><span>SMTP 主机</span><input id="mailHost" placeholder="smtp.qq.com" /></label>
+  <label><span>端口</span><input id="mailPort" type="number" placeholder="465" /></label>
+  <label><span>发件邮箱</span><input id="mailUsername" placeholder="your-account@qq.com" /></label>
+  <label><span>授权码</span><input id="mailPassword" type="password" placeholder="SMTP 授权码" /></label>
+  <label><span>收件邮箱</span><input id="mailTo" placeholder="多个用英文逗号分隔" /></label>
+  <label><span>登录地址</span><input id="mailLoginUrl" placeholder="可留空" /></label>
+  <label class="check"><input id="mailSsl" type="checkbox" /><span class="inline">使用 SSL（465 端口勾选，587 端口取消）</span></label>
+  <p class="tip">
+    QQ 邮箱的「授权码」<b>不是邮箱登录密码</b>：需先在 QQ 邮箱「设置 → 账户 → POP3/IMAP/SMTP 服务」开启后生成。
+    授权码保存在本机（系统支持时加密存储），不会写进安装包或代码仓库。
+  </p>
+
+  <div id="mailWarn" class="warn" hidden></div>
+
   <div class="actions">
     <button id="skip">跳过，使用默认配置</button>
     <button id="quit">退出</button>
@@ -57,14 +85,56 @@
       $('user').value = s.mysqlUser
       $('password').value = s.mysqlPassword || ''
       $('apiKey').value = s.apiKey || ''
-      $('save').onclick = () =>
+      // 邮件配置回填（旧版 settings.json 没有这些字段，默认值已由 settings.js 兜住）
+      $('mailEnabled').checked = s.mailEnabled === true
+      $('mailHost').value = s.mailHost || 'smtp.qq.com'
+      $('mailPort').value = s.mailPort || 465
+      $('mailUsername').value = s.mailUsername || ''
+      $('mailPassword').value = s.mailPassword || ''
+      $('mailTo').value = s.mailTo || ''
+      $('mailLoginUrl').value = s.mailLoginUrl || ''
+      $('mailSsl').checked = s.mailSsl !== false
+
+      /** 勾了「启用邮件」但没填齐时给出提示并拦住保存：否则用户会以为配好了却收不到信。 */
+      function mailProblem() {
+        if (!$('mailEnabled').checked) return ''
+        const username = $('mailUsername').value.trim()
+        const password = $('mailPassword').value
+        const to = $('mailTo').value.trim()
+        if (!username || !password || !to) {
+          return '已勾选「启用邮件」，请填写发件邮箱、授权码与收件邮箱（三项都必填）。'
+        }
+        // 只做最基础的结构检查，真正的可达性由后端发信时验证
+        if (!username.includes('@')) return '发件邮箱格式不正确，应形如 your-account@qq.com。'
+        if (!to.includes('@')) return '收件邮箱格式不正确，应形如 someone@qq.com。'
+        return ''
+      }
+
+      $('save').onclick = () => {
+        const problem = mailProblem()
+        const warn = $('mailWarn')
+        if (problem) {
+          warn.textContent = problem
+          warn.hidden = false
+          return
+        }
+        warn.hidden = true
         window.harness.saveSettings({
           mysqlHost: $('host').value.trim(),
           mysqlPort: parseInt($('port').value, 10),
           mysqlUser: $('user').value.trim(),
           mysqlPassword: $('password').value,
           apiKey: $('apiKey').value.trim(),
+          mailEnabled: $('mailEnabled').checked,
+          mailHost: $('mailHost').value.trim(),
+          mailPort: parseInt($('mailPort').value, 10),
+          mailUsername: $('mailUsername').value.trim(),
+          mailPassword: $('mailPassword').value,
+          mailTo: $('mailTo').value.trim(),
+          mailLoginUrl: $('mailLoginUrl').value.trim(),
+          mailSsl: $('mailSsl').checked,
         })
+      }
       $('skip').onclick = () => window.harness.skipSettings()
       $('quit').onclick = () => window.harness.quit()
     })()
