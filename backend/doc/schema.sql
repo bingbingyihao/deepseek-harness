@@ -11,7 +11,14 @@
  Target Server Version : 80029
  File Encoding         : 65001
 
- Date: 06/12/2026 17:34:55
+Date: 06/12/2026 17:34:55
+
+ 注意（重要）：本文件是「幂等建表脚本」，只在库/表不存在时初始化结构。
+ 所有语句均为 CREATE TABLE IF NOT EXISTS，绝不含 DROP / TRUNCATE ——
+ 因为桌面端与 Docker 部署都会在每次启动时执行它
+ （--spring.sql.init.mode=always），一旦带上 DROP，重启就会把用户的
+ 会话记录、账号、记忆等全部清空。表结构变更请另行编写迁移脚本，
+ 不要改回「先 DROP 再 CREATE」的写法。
 */
 
 SET NAMES utf8mb4;
@@ -20,8 +27,7 @@ SET FOREIGN_KEY_CHECKS = 0;
 -- ----------------------------
 -- Table structure for agent_memory
 -- ----------------------------
-DROP TABLE IF EXISTS `agent_memory`;
-CREATE TABLE `agent_memory`  (
+CREATE TABLE IF NOT EXISTS `agent_memory`  (
   `id` bigint NOT NULL AUTO_INCREMENT COMMENT '主键',
   `user_id` bigint NULL DEFAULT NULL COMMENT '归属用户（sys_user.id）；NULL=历史数据，普通用户不可见',
   `scope` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'default' COMMENT '归属范围（单用户固定 default）',
@@ -43,8 +49,7 @@ CREATE TABLE `agent_memory`  (
 -- ----------------------------
 -- Table structure for app_config
 -- ----------------------------
-DROP TABLE IF EXISTS `app_config`;
-CREATE TABLE `app_config`  (
+CREATE TABLE IF NOT EXISTS `app_config`  (
   `id` bigint NOT NULL AUTO_INCREMENT COMMENT '主键',
   `user_id` bigint NULL DEFAULT NULL COMMENT '归属用户（sys_user.id）；NULL=历史全局配置，仅作兜底',
   `model` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'deepseek-v4-flash' COMMENT '当前模型',
@@ -58,8 +63,7 @@ CREATE TABLE `app_config`  (
 -- ----------------------------
 -- Table structure for chat_message
 -- ----------------------------
-DROP TABLE IF EXISTS `chat_message`;
-CREATE TABLE `chat_message`  (
+CREATE TABLE IF NOT EXISTS `chat_message`  (
   `id` bigint NOT NULL AUTO_INCREMENT COMMENT '主键',
   `session_id` bigint NOT NULL COMMENT '所属会话 id（chat_session.id）',
   `role` varchar(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL COMMENT '消息角色：user / assistant / tool',
@@ -79,8 +83,7 @@ CREATE TABLE `chat_message`  (
 -- ----------------------------
 -- Table structure for chat_session
 -- ----------------------------
-DROP TABLE IF EXISTS `chat_session`;
-CREATE TABLE `chat_session`  (
+CREATE TABLE IF NOT EXISTS `chat_session`  (
   `id` bigint NOT NULL AUTO_INCREMENT COMMENT '主键',
   `uuid` varchar(36) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL COMMENT '会话唯一标识（URL 中使用，由后端生成）',
   `user_id` bigint NULL DEFAULT NULL COMMENT '归属人 id（sys_user.id；NULL=升级前的历史无主会话，不对普通用户可见）',
@@ -101,8 +104,7 @@ CREATE TABLE `chat_session`  (
 -- ----------------------------
 -- Table structure for mcp_server
 -- ----------------------------
-DROP TABLE IF EXISTS `mcp_server`;
-CREATE TABLE `mcp_server`  (
+CREATE TABLE IF NOT EXISTS `mcp_server`  (
   `id` bigint NOT NULL AUTO_INCREMENT COMMENT '主键',
   `user_id` bigint NULL DEFAULT NULL COMMENT '归属用户（sys_user.id）；NULL=历史数据，普通用户不可见',
   `name` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL COMMENT '显示名称',
@@ -121,8 +123,7 @@ CREATE TABLE `mcp_server`  (
 -- ----------------------------
 -- Table structure for model_provider
 -- ----------------------------
-DROP TABLE IF EXISTS `model_provider`;
-CREATE TABLE `model_provider`  (
+CREATE TABLE IF NOT EXISTS `model_provider`  (
   `id` bigint NOT NULL AUTO_INCREMENT COMMENT '主键',
   `user_id` bigint NULL DEFAULT NULL COMMENT '归属用户（sys_user.id）；NULL=历史全局配置，仅作兜底',
   `provider_key` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL COMMENT '内置预设 key 或 custom',
@@ -142,8 +143,7 @@ CREATE TABLE `model_provider`  (
 -- ----------------------------
 -- Table structure for object_storage
 -- ----------------------------
-DROP TABLE IF EXISTS `object_storage`;
-CREATE TABLE `object_storage`  (
+CREATE TABLE IF NOT EXISTS `object_storage`  (
   `id` bigint NOT NULL AUTO_INCREMENT COMMENT '主键',
   `user_id` bigint NULL DEFAULT NULL COMMENT '归属用户（sys_user.id）；NULL=历史数据，普通用户不可见',
   `endpoint` varchar(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT 'S3 兼容 endpoint，如 https://oss-cn-hangzhou.aliyuncs.com',
@@ -162,8 +162,7 @@ CREATE TABLE `object_storage`  (
 -- ----------------------------
 -- Table structure for remote_policy
 -- ----------------------------
-DROP TABLE IF EXISTS `remote_policy`;
-CREATE TABLE `remote_policy`  (
+CREATE TABLE IF NOT EXISTS `remote_policy`  (
   `id` bigint NOT NULL AUTO_INCREMENT COMMENT '主键',
   `user_id` bigint NULL DEFAULT NULL COMMENT '归属用户（sys_user.id）；NULL=历史数据，普通用户不可见',
   `mode` varchar(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT '逐条确认' COMMENT '策略：逐条确认 / 只读自动 / 统一允许',
@@ -175,8 +174,7 @@ CREATE TABLE `remote_policy`  (
 -- ----------------------------
 -- Table structure for remote_server
 -- ----------------------------
-DROP TABLE IF EXISTS `remote_server`;
-CREATE TABLE `remote_server`  (
+CREATE TABLE IF NOT EXISTS `remote_server`  (
   `id` bigint NOT NULL AUTO_INCREMENT COMMENT '主键',
   `user_id` bigint NULL DEFAULT NULL COMMENT '归属用户（sys_user.id）；NULL=历史数据，普通用户不可见',
   `name` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL COMMENT '展示名（如 prod-web）',
@@ -199,8 +197,7 @@ CREATE TABLE `remote_server`  (
 -- ----------------------------
 -- Table structure for skill
 -- ----------------------------
-DROP TABLE IF EXISTS `skill`;
-CREATE TABLE `skill`  (
+CREATE TABLE IF NOT EXISTS `skill`  (
   `id` bigint NOT NULL AUTO_INCREMENT COMMENT '主键',
   `user_id` bigint NULL DEFAULT NULL COMMENT '归属用户（sys_user.id）；NULL=历史数据，普通用户不可见',
   `name` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL COMMENT '技能名称',
@@ -215,8 +212,7 @@ CREATE TABLE `skill`  (
 -- ----------------------------
 -- Table structure for ssh_audit_log
 -- ----------------------------
-DROP TABLE IF EXISTS `ssh_audit_log`;
-CREATE TABLE `ssh_audit_log`  (
+CREATE TABLE IF NOT EXISTS `ssh_audit_log`  (
   `id` bigint NOT NULL AUTO_INCREMENT COMMENT '主键',
   `session_id` bigint NULL DEFAULT NULL COMMENT '会话 id',
   `server_id` bigint NULL DEFAULT NULL COMMENT '目标服务器 id',
@@ -238,8 +234,7 @@ CREATE TABLE `ssh_audit_log`  (
 -- ----------------------------
 -- Table structure for sys_user
 -- ----------------------------
-DROP TABLE IF EXISTS `sys_user`;
-CREATE TABLE `sys_user`  (
+CREATE TABLE IF NOT EXISTS `sys_user`  (
   `id` bigint NOT NULL AUTO_INCREMENT COMMENT '主键',
   `username` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL COMMENT '登录名（唯一，大小写不敏感）',
   `password_hash` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL COMMENT '口令 BCrypt 摘要（永不回传明文）',
@@ -259,8 +254,7 @@ CREATE TABLE `sys_user`  (
 -- ----------------------------
 -- Table structure for team_artifact
 -- ----------------------------
-DROP TABLE IF EXISTS `team_artifact`;
-CREATE TABLE `team_artifact`  (
+CREATE TABLE IF NOT EXISTS `team_artifact`  (
   `id` bigint NOT NULL AUTO_INCREMENT COMMENT '主键',
   `group_id` bigint NOT NULL COMMENT '所属群 id（team_group.id）',
   `task_id` bigint NULL DEFAULT NULL COMMENT '产出该产物的任务 id（team_task.id）',
@@ -278,8 +272,7 @@ CREATE TABLE `team_artifact`  (
 -- ----------------------------
 -- Table structure for team_group
 -- ----------------------------
-DROP TABLE IF EXISTS `team_group`;
-CREATE TABLE `team_group`  (
+CREATE TABLE IF NOT EXISTS `team_group`  (
   `id` bigint NOT NULL AUTO_INCREMENT COMMENT '主键',
   `user_id` bigint NULL DEFAULT NULL COMMENT '归属用户（sys_user.id）；NULL=历史数据，普通用户不可见',
   `uuid` varchar(36) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL COMMENT '群唯一标识（URL 中使用，由后端生成）',
@@ -301,8 +294,7 @@ CREATE TABLE `team_group`  (
 -- ----------------------------
 -- Table structure for team_member
 -- ----------------------------
-DROP TABLE IF EXISTS `team_member`;
-CREATE TABLE `team_member`  (
+CREATE TABLE IF NOT EXISTS `team_member`  (
   `id` bigint NOT NULL AUTO_INCREMENT COMMENT '主键',
   `group_id` bigint NOT NULL COMMENT '所属群 id（team_group.id）',
   `role_key` varchar(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL COMMENT '角色标识（manager / r1 / r2 …）',
@@ -326,8 +318,7 @@ CREATE TABLE `team_member`  (
 -- ----------------------------
 -- Table structure for team_message
 -- ----------------------------
-DROP TABLE IF EXISTS `team_message`;
-CREATE TABLE `team_message`  (
+CREATE TABLE IF NOT EXISTS `team_message`  (
   `id` bigint NOT NULL AUTO_INCREMENT COMMENT '主键',
   `group_id` bigint NOT NULL COMMENT '所属群 id（team_group.id）',
   `role` varchar(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL COMMENT '消息角色：user / manager / agent / system / plan',
@@ -344,8 +335,7 @@ CREATE TABLE `team_message`  (
 -- ----------------------------
 -- Table structure for team_task
 -- ----------------------------
-DROP TABLE IF EXISTS `team_task`;
-CREATE TABLE `team_task`  (
+CREATE TABLE IF NOT EXISTS `team_task`  (
   `id` bigint NOT NULL AUTO_INCREMENT COMMENT '主键',
   `group_id` bigint NOT NULL COMMENT '所属群 id（team_group.id）',
   `round` int NOT NULL DEFAULT 1 COMMENT '迭代轮次（用户每次提新意见 +1）',
@@ -368,8 +358,7 @@ CREATE TABLE `team_task`  (
 -- ----------------------------
 -- Table structure for token_usage
 -- ----------------------------
-DROP TABLE IF EXISTS `token_usage`;
-CREATE TABLE `token_usage`  (
+CREATE TABLE IF NOT EXISTS `token_usage`  (
   `id` bigint NOT NULL AUTO_INCREMENT COMMENT '主键',
   `session_id` bigint NULL DEFAULT NULL COMMENT '所属会话 id（chat_session.id）',
   `session_uuid` varchar(36) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT '会话 uuid 快照（会话被彻底删除后仍可追溯）',
@@ -393,8 +382,7 @@ CREATE TABLE `token_usage`  (
 -- ----------------------------
 -- Table structure for vision_config
 -- ----------------------------
-DROP TABLE IF EXISTS `vision_config`;
-CREATE TABLE `vision_config`  (
+CREATE TABLE IF NOT EXISTS `vision_config`  (
   `id` bigint NOT NULL AUTO_INCREMENT COMMENT '主键',
   `user_id` bigint NULL DEFAULT NULL COMMENT '归属用户（sys_user.id）；NULL=历史数据，普通用户不可见',
   `enabled` tinyint NOT NULL DEFAULT 0 COMMENT '是否启用图片识别工具：1 是 / 0 否',
@@ -416,8 +404,7 @@ CREATE TABLE `vision_config`  (
 -- ----------------------------
 -- Table structure for workspace
 -- ----------------------------
-DROP TABLE IF EXISTS `workspace`;
-CREATE TABLE `workspace`  (
+CREATE TABLE IF NOT EXISTS `workspace`  (
   `id` bigint NOT NULL AUTO_INCREMENT COMMENT '主键',
   `user_id` bigint NULL DEFAULT NULL COMMENT '归属用户（sys_user.id）；NULL=历史数据，普通用户不可见',
   `name` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL COMMENT '工作区名称',

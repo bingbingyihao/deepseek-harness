@@ -1,6 +1,7 @@
 package com.deepseek.harness.business.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.deepseek.harness.business.config.MailProperties;
 import com.deepseek.harness.business.dao.SysUserMapper;
 import com.deepseek.harness.business.pojo.entity.SysUser;
 import java.security.SecureRandom;
@@ -24,13 +25,17 @@ import org.springframework.stereotype.Component;
  * <b>只需要爆破一维</b>。限流（见 {@code rate/RateLimitRules}）虽然把成功率压得很低，
  * 但把攻击面从二维压到一维本身就是不该留的便宜。
  *
- * <p>现在两者都随机，且<b>只在本次启动日志里打印一次</b>：
+ * <p>现在两者都随机，且<b>只通过邮件发给配置好的收件人</b>（见 {@code harness.mail.*}）：
  *
  * <ul>
- *   <li>能读到日志的人（部署方本人）才拿得到，源码泄露不等于账号可登；
- *   <li>不落库明文、不写文件，日志是唯一出口；
+ *   <li>只有能读那个邮箱的人（部署方本人）才拿得到，源码泄露不等于账号可登；
+ *   <li>不落库明文、不写文件，<b>也不再打印到日志/控制台</b>——
+ *       日志是「谁都能看到」的公共出口，容器/桌面端的日志更是常被随手贴出来求助；
  *   <li>首次登录后应立刻改掉，改完再重启也不会被重置（见下）。
  * </ul>
+ *
+ * <p>邮件发不出去时只记一条 WARN（含脱敏后的收件人与失败原因），<b>绝不打印口令</b>，
+ * 也<b>绝不因此中断建号或启动</b>：账号已经建好了，凭据可以走数据库/重置流程找回。
  *
  * <h2>只在「一个管理员都没有」时创建</h2>
  *
@@ -103,6 +108,10 @@ public class SysUserSeeder implements ApplicationRunner {
 
     private final SysUserMapper sysUserMapper;
 
+    private final MailService mailService;
+
+    private final MailProperties mailProperties;
+
     @Override
     public void run(org.springframework.boot.ApplicationArguments args) {
         try {
@@ -156,23 +165,34 @@ public class SysUserSeeder implements ApplicationRunner {
         admin.setRole(SysUser.ROLE_ADMIN);
         admin.setStatus(SysUser.STATUS_ENABLED);
         admin.setTokenVersion(0);
-        admin.setRemark("初始管理员（用户名与口令均由系统随机生成，请首次登录后修改）");
+        admin.setRemark("初始管理员（用户名与口令均由系统随机生成，已通过邮件发送，请首次登录后修改）");
         sysUserMapper.insert(admin);
 
-        // 醒目打印：这是部署方唯一一次拿到凭据的机会。
-        // 不改用日志文件/输出文件，是为了避免「随机凭据被写进某个长期留存的文件」。
-        log.warn("");
-        log.warn("================ 已创建初始管理员 ================");
-        log.warn("  用户名：{}", username);
-        log.warn("  口令  ：{}", password);
-        log.warn("");
-        log.warn("  二者均由系统随机生成，仅在本启动日志中出现一次 —— 请立刻保存这段日志。");
-        log.warn("  用户名不再是固定的 admin；丢失后只能直连数据库修改（见 docs/auth-and-admin.md）。");
-        log.warn("  登录后请在「用户管理」里改成自己记得的用户名与口令。");
-        log.warn("  改完之后这条日志即失效（重启不会重新生成，也不会重置你的凭据）。");
-        log.warn("==================================================");
-        log.warn("");
+        // 凭据出口：邮件（harness.mail.*）。
+        // 不再打印到日志/控制台——控制台是「谁都能看到」的公共出口，
+        // 而邮件只有部署方自己能读。发信失败不抛异常，绝不能因此影响建号。
+        boolean mailed = mailService.sendAdminCredentials(username, password, loginUrl());
+        if (mailed) {
+            log.info("已创建初始管理员，账号与口令已通过邮件发送至配置的收件人（见 harness.mail.to）。");
+        } else {
+            // 邮件没发出去时的兜底提示：只说「去邮箱看」会让人白等。
+            // 这里刻意仍不打印口令明文——凭据必须走配置好的私密通道。
+            log.warn("已创建初始管理员，但凭据邮件未能发出（见上方 WARN 原因）。");
+            log.warn("请检查 harness.mail.* 配置（SMTP 地址、授权码、收件人）后，");
+            log.warn("从数据库中该账号记录（sys_user.username = {}）或按 docs/auth-and-admin.md 重置口令。", username);
+        }
         return admin;
+    }
+
+    /**
+     * 登录入口地址：优先取配置的 {@code harness.mail.login-url}。
+     *
+     * <p>留空时返回 {@code null}（邮件里就不写入口），而不是猜一个 localhost：
+     * 部署在服务器上时猜错的地址比没有地址更误导人。
+     */
+    private String loginUrl() {
+        String url = mailProperties.getLoginUrl();
+        return (url == null || url.isBlank()) ? null : url.trim();
     }
 
     /**

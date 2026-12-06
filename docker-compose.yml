@@ -170,7 +170,17 @@ services:
       #   从别的机器访问   HARNESS_GMSSH_URL=http://<服务器IP>:8081
       # 刻意不默认填 8081：没跑 gmssh 的用户会看到一个必然打不开的按钮，
       # 不如让「有没有这个入口」由部署方明确决定。
-      HARNESS_GMSSH_URL: ${HARNESS_GMSSH_URL:-}
+HARNESS_GMSSH_URL: ${HARNESS_GMSSH_URL:-}
+      # 邮件：初始管理员账号与口令通过邮件投递给部署方（见 MailService / harness.mail.*）。
+      # 不配置也能启动，只是凭据不会发出去（也不会打印到控制台）。
+      HARNESS_MAIL_HOST: ${HARNESS_MAIL_HOST:-smtp.qq.com}
+      HARNESS_MAIL_PORT: ${HARNESS_MAIL_PORT:-465}
+      HARNESS_MAIL_USERNAME: ${HARNESS_MAIL_USERNAME:-}
+      HARNESS_MAIL_PASSWORD: ${HARNESS_MAIL_PASSWORD:-}
+      HARNESS_MAIL_TO: ${HARNESS_MAIL_TO:-}
+      HARNESS_MAIL_SSL: ${HARNESS_MAIL_SSL:-true}
+      HARNESS_MAIL_LOGIN_URL: ${HARNESS_MAIL_LOGIN_URL:-}
+      HARNESS_MAIL_ENABLED: ${HARNESS_MAIL_ENABLED:-true}
     volumes:
       # 主密钥与临时会话目录：必须持久化，否则容器重建后已存的服务器密码全部失效
       - backend-data:/data

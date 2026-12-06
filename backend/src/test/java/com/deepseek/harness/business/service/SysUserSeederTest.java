@@ -13,6 +13,7 @@ import static org.mockito.Mockito.when;
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.conditions.Wrapper;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
+import com.deepseek.harness.business.config.MailProperties;
 import com.deepseek.harness.business.dao.SysUserMapper;
 import com.deepseek.harness.business.pojo.entity.SysUser;
 import java.util.HashSet;
@@ -42,6 +43,12 @@ class SysUserSeederTest {
 
     private SysUserSeeder seeder;
 
+    /** 发信服务的 mock：被测逻辑只关心『有没有调用发信』，不需要真连 SMTP。 */
+    private MailService mailService;
+
+    /** 邮件配置（控制邮件是否启用、以及登录入口地址）。 */
+    private MailProperties mailProperties;
+
     /** 记录 insert 进来的实体，便于断言。 */
     private final AtomicReference<SysUser> inserted = new AtomicReference<>();
 
@@ -53,8 +60,10 @@ class SysUserSeederTest {
             TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), ""), SysUser.class);
         }
         sysUserMapper = mock(SysUserMapper.class);
+        mailService = mock(MailService.class);
+        mailProperties = new MailProperties();
         inserted.set(null);
-        seeder = new SysUserSeeder(sysUserMapper);
+        seeder = new SysUserSeeder(sysUserMapper, mailService, mailProperties);
     }
 
     /** 造一个「库里还没有任何管理员、也没有 admin 账号」的 mapper。 */
@@ -135,6 +144,63 @@ class SysUserSeederTest {
         // 口令必须是 BCrypt 摘要，绝不能是明文
         assertTrue(saved.getPasswordHash().startsWith("$2"), "口令必须已哈希");
         assertEquals(1, inserted.get() == saved ? 1 : 0);
+        assertEquals(1, inserted.get() == saved ? 1 : 0);
+    }
+
+    /**
+     * 建号成功后必须调用发信，且发信时传的是<b>明文口令</b>与<b>刚建出的用户名</b>。
+     *
+     * <p>这条是「凭据走邮件」这个新出口的核心断言：邮件是唯一出口，
+     * 一旦这里漏调，部署方就再也拿不到随机口令（控制台已经不再打印）。
+     */
+    @Test
+    void 建号成功后发送凭据邮件() {
+        givenEmptyDatabase();
+        mailProperties.setLoginUrl("https://example.com");
+
+        seeder.seed();
+
+        // 抓取实际传给发信服务的参数，校验「用户名对得上、口令是明文而非摘要」
+        ArgumentCaptor<String> userCaptor = ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<String> pwdCaptor = ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<String> urlCaptor = ArgumentCaptor.forClass(String.class);
+        verify(mailService, times(1))
+                .sendAdminCredentials(userCaptor.capture(), pwdCaptor.capture(), urlCaptor.capture());
+
+        assertEquals(inserted.get().getUsername(), userCaptor.getValue(), "邮件里的用户名必须是刚建出的那个");
+        assertEquals(
+                SysUserSeeder.randomPassword().length(), pwdCaptor.getValue().length(), "邮件里应为明文口令（长度与生成规则一致）");
+        // 明文口令绝不能等于库里的摘要（发错成摘要等于让人拿它登录，必然失败）
+        assertTrue(!"".equals(pwdCaptor.getValue()));
+        assertTrue(!inserted.get().getPasswordHash().equals(pwdCaptor.getValue()), "传给邮件的必须是明文口令，不能是 BCrypt 摘要");
+        assertEquals("https://example.com", urlCaptor.getValue(), "配置了 login-url 时应透传给邮件");
+    }
+
+    /** 未配置 login-url 时传 null（而不是空串或猜出来的 localhost）。 */
+    @Test
+    void 未配置登录入口时传null() {
+        givenEmptyDatabase();
+
+        seeder.seed();
+
+        ArgumentCaptor<String> urlCaptor = ArgumentCaptor.forClass(String.class);
+        verify(mailService).sendAdminCredentials(any(), any(), urlCaptor.capture());
+        assertNull(urlCaptor.getValue(), "未配置 login-url 时应为 null，邮件里就不写入口");
+    }
+
+    /**
+     * 已有管理员时<b>绝不发信</b>。
+     *
+     * <p>否则每次重启都给邮箱投一封「初始管理员已创建」的邮件，
+     * 而账号根本没变——既泄露「系统被重启了」，也会让人误以为口令被重置。
+     */
+    @Test
+    void 已有管理员时不发信() {
+        when(sysUserMapper.selectCount(any())).thenReturn(1L);
+
+        seeder.seed();
+
+        verify(mailService, times(0)).sendAdminCredentials(any(), any(), any());
     }
 
     /**

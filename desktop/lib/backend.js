@@ -14,8 +14,9 @@ function javaExecutable() {
 /**
  * 以“桌面模式参数”拉起 Spring Boot 后端：
  *  - 动态端口，且强制只监听回环地址（127.0.0.1），不暴露到局域网
- *  - 数据源指向本机 MySQL，createDatabaseIfNotExist=true（库不存在自动创建）
- *  - spring.sql.init 自动执行 classpath:schema.sql（幂等，建表）
+ *  - 数据源指向本机 MySQL，createDatabaseIfNotExist=true（<b>库不存在才创建，已存在则原样沿用</b>）
+ *  - spring.sql.init 自动执行 classpath:schema.sql：该脚本全部是
+ *    CREATE TABLE IF NOT EXISTS，<b>不含 DROP</b>，因此重启不会清空已有数据
  *  - apiKey 非空时通过环境变量 DEEPSEEK_API_KEY 注入（与现有读取机制一致）
  *  - localToken 非空时通过 HARNESS_TOKEN 注入：后端据此要求所有 /api 请求携带 X-Harness-Token
  *  - 数据库账号口令通过 SPRING_DATASOURCE_USERNAME/PASSWORD 环境变量注入，
@@ -50,6 +51,22 @@ function spawnBackend(jar, settings, backendPort, logFile, localToken) {
   if (localToken) env.HARNESS_TOKEN = localToken
   if (settings.mysqlUser) env.SPRING_DATASOURCE_USERNAME = settings.mysqlUser
   if (settings.mysqlPassword != null) env.SPRING_DATASOURCE_PASSWORD = settings.mysqlPassword
+  // 邮件（初始管理员凭据投递）：不配置时后端会跳过发信，不影响启动。
+  // 这些值刻意不从 settings.json 读，而是沿用后端 application.yml 的 harness.mail.*：
+  // 桌面安装包会把 yml 一起打进 jar，配一次即可，无需在每台机器上再填一遍。
+  // 仍支持用环境变量覆盖，便于临时指向别的 SMTP 或收件人。
+  for (const key of [
+    'HARNESS_MAIL_HOST',
+    'HARNESS_MAIL_PORT',
+    'HARNESS_MAIL_USERNAME',
+    'HARNESS_MAIL_PASSWORD',
+    'HARNESS_MAIL_TO',
+    'HARNESS_MAIL_SSL',
+    'HARNESS_MAIL_LOGIN_URL',
+    'HARNESS_MAIL_ENABLED',
+  ]) {
+    if (process.env[key]) env[key] = process.env[key]
+  }
   const child = spawn(javaExecutable(), args, { env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
   child.stdout.pipe(logStream)
   child.stderr.pipe(logStream)
