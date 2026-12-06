@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
@@ -42,6 +43,7 @@ class SessionServiceTeamSessionFilterTest {
     private TeamMemberMapper teamMemberMapper;
     private WorkspaceMapper workspaceMapper;
     private SessionService service;
+    private com.deepseek.harness.business.team.TeamWorkspaceService teamWorkspaceService;
 
     @BeforeEach
     @SuppressWarnings("unchecked")
@@ -60,6 +62,9 @@ class SessionServiceTeamSessionFilterTest {
         WorkspaceService workspaceService = new WorkspaceService(workspaceMapper, teamMemberMapper, tempSessionService);
         RemoteServerService remoteServerService = mock(RemoteServerService.class);
         ObjectProvider<ChatStreamService> chatStreamProvider = mock(ObjectProvider.class);
+        // 群目录判定：默认所有路径都不在群目录下（即「不是角色会话」），
+        // 需要模拟「群目录下的路径」的用例自行覆盖 isTeamPath 的返回值。
+        teamWorkspaceService = mock(com.deepseek.harness.business.team.TeamWorkspaceService.class);
 
         service = new SessionService(
                 sessionMapper,
@@ -69,6 +74,7 @@ class SessionServiceTeamSessionFilterTest {
                 workspaceService,
                 remoteServerService,
                 tempSessionService,
+                teamWorkspaceService,
                 chatStreamProvider);
     }
 
@@ -183,5 +189,96 @@ class SessionServiceTeamSessionFilterTest {
         when(sessionMapper.selectById(8L)).thenReturn(s);
 
         assertNull(service.get(8L).getWorkspacePath());
+    }
+
+    // ---------------- 回收站：不能出现项目群的角色会话 ----------------
+
+    /**
+     * 删群后，角色会话不能被回收站列出来。
+     *
+     * <p>为什么这条必须钉死：{@code TeamGroupService#delete} 处理每个成员的隐藏会话时
+     * 走的是 {@code SessionService#delete}，而那是<b>软删除</b>（只置 {@code deleted_at}）。
+     * 于是每删一个群，回收站就冒出十几条「组长 / 帮手1 / 帮手2…」。
+     *
+     * <p>而这些条目<b>无法被正确处置</b>：群记录与群工作目录已随删群物理删除，
+     * 单独恢复只会得到一个指向不存在目录的僵尸会话；「恢复整个群」也没有入口
+     * （{@code team_group} 没有软删除、不进回收站）。用户只能挨个彻底删除。
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void 回收站不包含已删群的角色会话() {
+        // 群已删：成员行随之消失，反查不到任何角色会话 id
+        when(teamMemberMapper.selectAllTeamSessionIds()).thenReturn(List.of());
+
+        ChatSession mine = session(1L, "我自己的会话");
+        mine.setDeletedAt(LocalDateTime.now());
+        mine.setWorkspaceId(10L);
+        ChatSession roleSession = session(2L, "组长");
+        roleSession.setDeletedAt(LocalDateTime.now());
+        roleSession.setWorkspaceId(20L); // 指向群目录下的沙箱
+
+        Workspace myWs = new Workspace();
+        myWs.setId(10L);
+        myWs.setPath("/home/me/my-project");
+        Workspace teamWs = new Workspace();
+        teamWs.setId(20L);
+        teamWs.setPath("/data/teams/grp-uuid");
+        when(workspaceMapper.selectBatchIds(any())).thenReturn(List.of(myWs, teamWs));
+        // 注意：workspacePathsOf 走的是 selectBatchIds（一次批量查），不是 selectById
+        // 只有群目录下的路径被判定为「角色会话」
+        when(teamWorkspaceService.isTeamPath("/data/teams/grp-uuid")).thenReturn(true);
+        when(teamWorkspaceService.isTeamPath("/home/me/my-project")).thenReturn(false);
+
+        when(sessionMapper.selectList(any(Wrapper.class))).thenReturn(List.of(mine, roleSession));
+
+        List<SessionVO> deleted = service.listDeleted(null);
+
+        assertEquals(1, deleted.size(), "回收站应只剩用户自己的会话");
+        assertEquals(1L, deleted.get(0).getId(), "留下的必须是用户自己的那条");
+    }
+
+    /** 主列表同样要挡住「已删群」的残留角色会话（成员行已没了，只能靠路径判定）。 */
+    @Test
+    @SuppressWarnings("unchecked")
+    void 主列表不包含已删群的角色会话() {
+        when(teamMemberMapper.selectAllTeamSessionIds()).thenReturn(List.of());
+
+        ChatSession mine = session(1L, "我的会话");
+        mine.setWorkspaceId(10L);
+        ChatSession roleSession = session(2L, "帮手1");
+        roleSession.setWorkspaceId(20L);
+
+        Workspace myWs = new Workspace();
+        myWs.setId(10L);
+        myWs.setPath("/home/me/proj");
+        Workspace teamWs = new Workspace();
+        teamWs.setId(20L);
+        teamWs.setPath("/data/teams/grp-uuid");
+        when(workspaceMapper.selectBatchIds(any())).thenReturn(List.of(myWs, teamWs));
+        // 注意：workspacePathsOf 走的是 selectBatchIds（一次批量查），不是 selectById
+        when(teamWorkspaceService.isTeamPath("/data/teams/grp-uuid")).thenReturn(true);
+        when(teamWorkspaceService.isTeamPath("/home/me/proj")).thenReturn(false);
+
+        when(sessionMapper.selectList(any(Wrapper.class))).thenReturn(List.of(mine, roleSession));
+
+        List<SessionVO> items = service.list(null);
+
+        assertEquals(1, items.size());
+        assertEquals(1L, items.get(0).getId());
+    }
+
+    /**
+     * 群<b>还在</b>时，角色会话仍由「成员表反查」挡掉——路径判定只是补充，
+     * 不能替代它（{@code team-work-dir} 可被配置成任意目录，只靠路径会误伤）。
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void 群仍在时角色会话仍由成员表排除() {
+        when(teamMemberMapper.selectAllTeamSessionIds()).thenReturn(List.of(2L));
+        when(sessionMapper.selectList(any(Wrapper.class))).thenReturn(List.of(session(1L, "我的会话")));
+
+        service.list(null);
+
+        verify(teamMemberMapper).selectAllTeamSessionIds();
     }
 }

@@ -323,30 +323,60 @@ public class TeamController {
      * 群事件流（常驻）：调度过程中的消息、成员状态、计划、任务进度都从这里推。
      *
      * <p>与单会话的 SSE 不同，这条连接是<b>长期存在</b>的：群可能几分钟没事发生，
-     * @GetMapping(value = "/{id}/events", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-     * public SseEmitter events(
-     * @PathVariable Long id,
-     * @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId,
-     * HttpServletResponse response) {
-     * groupService.require(userId, id);
-     * // 与 MessageController 一致：显式关闭中间层缓冲，否则 nginx 会把流攒着不发
-     * response.setHeader("X-Accel-Buffering", "no");
-     * response.setHeader("Cache-Control", "no-cache");
-     * SseEmitter emitter = new SseEmitter(SSE_TIMEOUT);
-     * // 连接名额由 RateLimitInterceptor 占用，三条终止路径都要释放
-     * releaseSseSlotWhenDone(emitter, userId);
-     * emitter.onError(e -> log.debug("群 {} 的事件流连接异常: {}", id, e.getMessage()));
-     * emitter.onCompletion(() -> log.debug("群 {} 的事件流连接关闭", id));
-     * eventHub.attach(id, emitter);
-     * // 连上就立即告诉前端当前状态，避免「连上了但不知道有没有在跑」的空白期
-     * try {
-     * emitter.send(SseEmitter.event().name("hello").data(Map.of("running", coordinator.isRunning(id))));
-     * } catch (Exception e) {
-     * log.debug("群 {} 的事件流首帧发送失败: {}", id, e.getMessage());
-     * }
-     * return emitter;
-     * }
+     * 也可能连续推十几条。前端进入群页就接上，离开就断开，断了重连会自动回放进行中的过程
+     * （回放由 {@code TeamEventHub#attach} 负责，只回放「本轮已发生的事」，不是全部历史）。
      *
+     * <p><b>这个方法曾被整块注释掉，导致前端 {@code GET /teams/{id}/events} 必然 500</b>：
+     * 路由不存在时 Spring 会把它当成静态资源去解析，抛
+     * {@code NoResourceFoundException: No static resource api/v1/teams/{id}/events}。
+     * 表现是进群页就报 500、群内消息与成员状态完全不动，而侧栏的全局流
+     * （{@code /events/all}）却是好的——极易被误判成「后端没起来」。
+     *
+     * <p>恢复时注意两点，缺一个就会出问题：
+     * <ol>
+     *   <li>必须 {@code groupService.require(userId, id)}：事件流会推送群内全部过程，
+     *       不校验归属等于让人订阅别人的群；</li>
+     *   <li>连接名额的释放要接在 emitter 的三条终止路径上（见
+     *       {@link #releaseSseSlotWhenDone}），否则用户关几次页面就再也开不了流。</li>
+     * </ol>
+     */
+    @GetMapping(value = "/{id}/events", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public SseEmitter events(
+            @PathVariable Long id,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId,
+            jakarta.servlet.http.HttpServletRequest request,
+            HttpServletResponse response) {
+        groupService.require(userId, id);
+        // 与 MessageController 一致：显式关闭中间层缓冲，否则 nginx 会把流攒着不发
+        response.setHeader("X-Accel-Buffering", "no");
+        response.setHeader("Cache-Control", "no-cache");
+        SseEmitter emitter = new SseEmitter(SSE_TIMEOUT);
+        // 连接名额由 RateLimitInterceptor 占用，三条终止路径都要释放。
+        // 必须先 markHandedOver 再注册回调，否则 afterCompletion 会在异步刚开启时
+        // 就把名额还回去（长连接还在跑，等于放宽了限额）。
+        com.deepseek.harness.business.rate.RateLimitInterceptor.markHandedOver(request);
+        releaseSseSlotWhenDone(emitter, request);
+        emitter.onError(e -> {
+            eventHub.detach(id, emitter);
+            log.debug("群 {} 的事件流连接异常: {}", id, e.getMessage());
+        });
+        emitter.onCompletion(() -> {
+            eventHub.detach(id, emitter);
+            log.debug("群 {} 的事件流连接关闭", id);
+        });
+        emitter.onTimeout(() -> eventHub.detach(id, emitter));
+        // attach 内部会先把「本轮已发生的调度过程」回放给它，再接上实时推送
+        eventHub.attach(id, emitter);
+        // 连上就立即告诉前端当前状态，避免「连上了但不知道有没有在跑」的空白期
+        try {
+            emitter.send(SseEmitter.event().name("hello").data(Map.of("running", coordinator.isRunning(id))));
+        } catch (Exception e) {
+            log.debug("群 {} 的事件流首帧发送失败: {}", id, e.getMessage());
+        }
+        return emitter;
+    }
+
+    /**
      * /**
      * 给 SSE 连接的三条终止路径都挂上「释放连接名额」。
      *
@@ -371,7 +401,6 @@ public class TeamController {
         emitter.onError(e -> release.run());
     }
 
-    /** 当前是否有调度在跑（前端刷新后用于判断是否要接续显示「进行中」）。 */
     /** 当前是否有调度在跑（前端刷新后用于判断是否要接续显示「进行中」）。 */
     @GetMapping("/{id}/status")
     public ApiResult<Map<String, Object>> status(

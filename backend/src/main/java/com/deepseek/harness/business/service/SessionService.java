@@ -38,6 +38,15 @@ public class SessionService {
     private final TempSessionService tempSessionService;
 
     /**
+     * 群工作区判定：用于把「项目群角色会话」排除出列表与回收站。
+     *
+     * <p>不能只靠 {@code team_member} 反查：删群时成员行先被删掉，
+     * 角色会话的 {@code session_id} 就再也对不上任何成员了。而它们的工作区路径
+     * 始终位于群父目录之下，用 {@link TeamWorkspaceService#isTeamPath} 判定才可靠。
+     */
+    private final com.deepseek.harness.business.team.TeamWorkspaceService teamWorkspaceService;
+
+    /**
      * 懒加载引用：SessionService ↔ ChatStreamService 存在构造环，用 ObjectProvider 打破；
      * 仅在删除/清空需要中断生成时才真正解析。
      */
@@ -73,8 +82,10 @@ public class SessionService {
             wrapper.eq(ChatSession::getWorkspaceId, workspaceId);
         }
         excludeTeamSessions(wrapper);
-        List<ChatSession> rows = sessionMapper.selectList(wrapper);
-        Map<Long, String> pathByWorkspace = workspacePathsOf(rows);
+        List<ChatSession> queried = sessionMapper.selectList(wrapper);
+        Map<Long, String> pathByWorkspace = workspacePathsOf(queried);
+        // 与回收站同一套兜底：群被删除后成员行已不存在，只能靠工作区路径识别残留角色会话
+        List<ChatSession> rows = dropDeletedGroupSessions(queried, pathByWorkspace);
         return rows.stream()
                 .map(s -> toVO(s, s.getWorkspaceId() == null ? null : pathByWorkspace.get(s.getWorkspaceId())))
                 .toList();
@@ -106,7 +117,25 @@ public class SessionService {
         return sessionMapper.selectCount(new LambdaQueryWrapper<ChatSession>().isNull(ChatSession::getUserId));
     }
 
-    /** 把「属于某个项目群角色的会话 id」排除出查询（无群/无成员时不做任何过滤）。 */
+    /**
+     * 把「项目群角色会话」排除出查询（{@code list} 与 {@code listDeleted} 共用）。
+     *
+     * <p>两条判据缺一不可，它们覆盖的正是同一件事的两个阶段：
+     *
+     * <ol>
+     *   <li><b>仍在群里</b>：{@code team_member.session_id} 能反查到 → 排除。
+     *       这是最直接的口径，群还在时一定命中；</li>
+     *   <li><b>群已被删</b>：成员行随 {@code TeamGroupService#delete} 一起删掉了，
+     *       上面那条再也匹配不到；但角色会话的工作区路径仍在群父目录之下，
+     *       用 {@link com.deepseek.harness.business.team.TeamWorkspaceService#isTeamPath}
+     *       判定即可。少了这一条，每删一个群，回收站就会多出十几条
+     *       「组长 / 帮手1 / 帮手2…」的僵尸条目。</li>
+     * </ol>
+     *
+     * <p>注意不能反过来只靠路径判定：{@code team-work-dir} 可被配置成任意目录，
+     * 若用户把自己的项目目录配成了群父目录，他自己的正常会话也会被误排除。
+     * 因此路径只在「反查不到成员」时作为补充判据。
+     */
     private void excludeTeamSessions(LambdaQueryWrapper<ChatSession> wrapper) {
         try {
             List<Long> teamSessionIds = teamMemberMapper.selectAllTeamSessionIds();
@@ -117,6 +146,28 @@ public class SessionService {
             // 查不到就不过滤：宁可多显示几条，也不要因为一张辅助表读失败导致会话列表整页空白
             log.warn("排除项目群角色会话失败，本次按不过滤处理: {}", e.getMessage());
         }
+    }
+
+    /**
+     * 过滤掉「群已被删除、但会话工作区仍在群目录下」的残留角色会话。
+     *
+     * <p>这是 {@link #excludeTeamSessions} 的路径兜底，只作用于已经查出来的结果集
+     * （回收站条目通常只有个位数，一次内存过滤的代价可以忽略）。
+     *
+     * <p>判定用「路径是否落在群父目录内」而不是「目录是否还存在」：
+     * 删群会把目录一起删掉，此时会话反而是最需要被隐藏的那一刻。
+     */
+    private List<ChatSession> dropDeletedGroupSessions(List<ChatSession> rows, Map<Long, String> pathByWorkspace) {
+        if (rows == null || rows.isEmpty()) {
+            return rows;
+        }
+        return rows.stream()
+                .filter(session -> {
+                    String path =
+                            session.getWorkspaceId() == null ? null : pathByWorkspace.get(session.getWorkspaceId());
+                    return !teamWorkspaceService.isTeamPath(path);
+                })
+                .toList();
     }
 
     public SessionVO get(Long id) {
@@ -665,6 +716,14 @@ public class SessionService {
      * <p>回收站同样要按人隔离：别人的已删除会话不该出现在我的回收站里——
      * 那不仅是信息泄漏，还会让人误删/误恢复别人的数据（恢复按钮就在这一列表上）。
      *
+     * <p><b>必须与 {@link #list} 一样排除项目群的角色会话</b>（{@link #excludeTeamSessions}）。
+     * 删群时每个成员的隐藏会话都会被 {@link #delete} 软删除，若不排除，用户每删一个群，
+     * 回收站就凭空冒出十几条「组长 / 帮手1 / 帮手2…」的角色会话。
+     *
+     * <p>而且这些条目<b>不该被用户单独恢复</b>：它们的群记录、群工作目录已在删群时一起清掉，
+     * 单独恢复只会得到一个指向不存在目录的僵尸会话；反过来「恢复群」也不存在对应入口。
+     * 既然群本身不进回收站（{@code team_group} 是物理删除），角色会话也不该进。
+     *
      * @param ownerId 归属人 id；null 表示不过滤（内部链路用）
      */
     public List<SessionVO> listDeleted(Long ownerId) {
@@ -672,8 +731,12 @@ public class SessionService {
                 .isNotNull(ChatSession::getDeletedAt)
                 .orderByDesc(ChatSession::getDeletedAt);
         applyOwner(wrapper, ownerId);
-        List<ChatSession> rows = sessionMapper.selectList(wrapper);
-        Map<Long, String> pathByWorkspace = workspacePathsOf(rows);
+        excludeTeamSessions(wrapper);
+        List<ChatSession> queried = sessionMapper.selectList(wrapper);
+        Map<Long, String> pathByWorkspace = workspacePathsOf(queried);
+        // 群已被删除时成员行已经没了，excludeTeamSessions 反查不到；
+        // 这里按「工作区仍在群父目录下」再兜一次，避免僵尸角色会话涌进回收站。
+        List<ChatSession> rows = dropDeletedGroupSessions(queried, pathByWorkspace);
         Map<Long, String> nameByServer = remoteServerService.namesOf(rows.stream()
                 .map(ChatSession::getServerId)
                 .filter(java.util.Objects::nonNull)

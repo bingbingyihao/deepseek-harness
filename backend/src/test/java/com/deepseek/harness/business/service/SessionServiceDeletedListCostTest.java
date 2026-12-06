@@ -81,6 +81,7 @@ class SessionServiceDeletedListCostTest {
                 workspaceService,
                 remoteServerService,
                 tempSessionService,
+                mock(com.deepseek.harness.business.team.TeamWorkspaceService.class),
                 chatStreamProvider);
     }
 

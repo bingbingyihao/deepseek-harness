@@ -183,11 +183,23 @@ function closePreview() {
         <div v-if="!artifacts.length" class="side-empty">
           还没有产出。做出来的文档、表格、代码文件都会出现在这里。
         </div>
-        <button
+<!--
+          外层不能用 <button>：里面还嵌着一个「下载」按钮，而 button 套 button 是无效 HTML，
+          Vue 编译期就会报 warning，浏览器解析时还可能把嵌套的按钮提到外面、
+          导致点击区域与事件全部错位（download 的 @click.stop 也拦不住）。
+
+          改写成 div + role="button"：键盘可达性（Tab 聚焦、Enter/Space 触发）用
+          tabindex 与 @keydown 补回来，样式沿用小节里的 .artifact-row。
+        -->
+        <div
           v-for="artifact in artifacts"
           :key="artifact.id"
           class="artifact-row"
+          role="button"
+          tabindex="0"
           @click="openArtifact(artifact)"
+          @keydown.enter.prevent="openArtifact(artifact)"
+          @keydown.space.prevent="openArtifact(artifact)"
         >
           <AppIcon name="file-text" :size="14" />
           <div class="artifact-main">
@@ -197,8 +209,8 @@ function closePreview() {
             >
           </div>
           <!-- 单文件下载：产物面板本来就列着每个文件，点它就该能直接拿走。
-               用 button 而不是 <a href>：原本 <a> 嵌在 <button> 里是无效 HTML；
-               而且下载需要先取短时效令牌（直链带不上 X-Auth-Token 请求头）。 -->
+               这里保持 <button>（外层已是 div），@click.stop 才不会被「打开预览」抢走；
+               下载需要先取短时效令牌，所以不能用裸 <a href>。 -->
           <button
             type="button"
             class="artifact-download"
@@ -208,7 +220,7 @@ function closePreview() {
             <AppIcon name="download" :size="13" />
           </button>
           <AppIcon name="eye" :size="13" class="artifact-eye" />
-        </button>
+        </div>
       </template>
     </div>
 
@@ -476,7 +488,9 @@ function closePreview() {
   overflow-y: auto;
 }
 
-/* 产出行 */
+/* 产出行
+   元素已从 <button> 改为 div[role=button]（内部含下载按钮，button 不能嵌套），
+   因此需要显式补上原来由 button 默认样式提供的 cursor 与焦点轮廓。 */
 .artifact-row {
   display: flex;
   align-items: center;
@@ -487,11 +501,18 @@ function closePreview() {
   border-radius: var(--dsw-radius-md);
   text-align: left;
   color: var(--dsw-text-2);
+  cursor: pointer;
   transition: background 0.13s;
 }
 
 .artifact-row:hover {
   background: var(--dsw-bg-hover);
+}
+
+/* 键盘可达：div 不会自带聚焦环，用 focus-visible 只对键盘焦点显示 */
+.artifact-row:focus-visible {
+  outline: 2px solid var(--dsw-accent);
+  outline-offset: -2px;
 }
 
 .artifact-main {

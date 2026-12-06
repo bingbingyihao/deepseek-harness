@@ -147,7 +147,6 @@ public class TeamEventHub {
      */
     public synchronized void attach(Long groupId, SseEmitter emitter) {
         ensureHeartbeat();
-        ensureHeartbeat();
         Channel channel = channel(groupId);
         for (Event event : channel.log) {
             if (!sendTo(emitter, event.name(), event.data())) {
@@ -157,6 +156,23 @@ public class TeamEventHub {
         }
         channel.clients.add(emitter);
     }
+
+    /**
+     * 摘掉该群下的一个客户端（连接关闭 / 超时 / 出错时调用）。
+     *
+     * <p>必须先摘下再 {@code complete()}：{@code onCompletion} 回调自身也会调到这里，
+     * 若先 complete 再摘，回调里那次 detach 会与本次并发改 {@code clients} 列表。
+     * 用 {@link java.util.List#remove}（按身份比较）而不是按下标删——
+     * 列表长度随时在变，下标是错的锚点。
+     */
+    public synchronized void detach(Long groupId, SseEmitter emitter) {
+        Channel channel = channels.get(groupId);
+        if (channel == null) {
+            return;
+        }
+        channel.clients.remove(emitter);
+    }
+
     /** 记录事件并广播给该群所有存活客户端。 */
     public synchronized void publish(Long groupId, String name, Object data) {
         Channel channel = channel(groupId);
