@@ -2022,7 +2022,7 @@ async function onDeleteTeam(team) {
     showMessage(e.message || '删除项目群失败', 'error')
     return
   }
-showMessage(`已将项目群「${team.title || '新项目'}」移入最近删除`)
+  showMessage(`已将项目群「${team.title || '新项目'}」移入最近删除`)
   // 群现在是软删除：数据都还在，只是从主列表里消失。
   // 刷新群列表即可；会话/工作区列表不必重拉（角色会话仍属于该群，不单独展示）。
   await refreshTeams()

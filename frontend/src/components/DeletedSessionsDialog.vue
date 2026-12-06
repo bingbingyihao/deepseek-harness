@@ -39,8 +39,7 @@ async function load() {
       api.getDeletedSessions(),
       api.getDeletedTeams(),
     ])
-    const sessionItems =
-      sessions.status === 'fulfilled' ? sessions.value?.items || [] : []
+    const sessionItems = sessions.status === 'fulfilled' ? sessions.value?.items || [] : []
     const teamItems = teams.status === 'fulfilled' ? teams.value?.items || [] : []
     if (sessions.status === 'rejected') {
       console.warn('getDeletedSessions failed:', sessions.reason)
@@ -100,7 +99,7 @@ watch(
 )
 
 async function onRestore(item) {
-  if (!item?.id || busyId.value) return
+if (!item?.id || busyKey.value) return
   // 群与会话的 id 各自独立自增，可能撞号，因此 busyKey 带上 kind
   const key = `${item.kind}_${item.id}`
   busyKey.value = key
@@ -187,11 +186,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
               <span>删除会话或项目群后会先出现在这里，可以随时恢复。</span>
             </div>
             <div v-else class="deleted-list">
-              <div
-                v-for="item in items"
-                :key="`${item.kind}_${item.id}`"
-                class="deleted-item"
-              >
+              <div v-for="item in items" :key="`${item.kind}_${item.id}`" class="deleted-item">
                 <div class="deleted-item-main">
                   <span class="deleted-item-title">
                     <!-- 类型标签：群与会话混在一屏，不标类型用户分不清这一条删的是什么 -->
