@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.deepseek.harness.business.config.HarnessProperties;
 import com.deepseek.harness.config.AuthFilter;
+import jakarta.servlet.DispatcherType;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.mock.web.MockHttpServletRequest;
@@ -36,11 +37,13 @@ class RateLimitInterceptorTest {
     void setUp() {
         props = new HarnessProperties();
         limiter = new InMemoryRateLimiter(props);
-        interceptor = new RateLimitInterceptor(limiter, props);
+        interceptor = new RateLimitInterceptor(limiter, props, new ChatConcurrencyGuard(limiter, props));
     }
 
     private MockHttpServletRequest request(String method, String uri, Long userId) {
         MockHttpServletRequest req = new MockHttpServletRequest(method, uri);
+        // 默认按「客户端真正发起的这一次」构造：异步派发的用例会显式改掉它。
+        req.setDispatcherType(DispatcherType.REQUEST);
         if (userId != null) {
             req.setAttribute(AuthFilter.ATTR_USER_ID, userId);
         }
@@ -174,5 +177,83 @@ class RateLimitInterceptorTest {
         for (int i = 0; i < 100; i++) {
             assertTrue(interceptor.preHandle(request("POST", uri, 1L), new MockHttpServletResponse(), new Object()));
         }
+    }
+
+    // ---------------- 名额泄漏（这两个用例钉住的就是「会话删了还提示最多 3 个并发」） ----------------
+
+    /**
+     * 异步派发不能再占一次名额。
+     *
+     * <p>SSE 请求会经历两次派发：REQUEST 进 Controller 拿 emitter，结束后容器再以 ASYNC
+     * 补一次收尾。若 ASYNC 也占位，一次对话会吃掉 2 个名额而关闭回调只还 1 个，
+     * 每轮净泄漏 1 个——聊 3 轮后该用户永久被拒，且<b>与是否还有会话、任务在不在跑都无关</b>。
+     */
+    @Test
+    void 异步派发不重复占名额() throws Exception {
+        String uri = "/api/v1/sessions/12/messages";
+        MockHttpServletRequest first = request("POST", uri, 1L);
+        assertTrue(interceptor.preHandle(first, new MockHttpServletResponse(), new Object()));
+        assertEquals(1, limiter.slotCount(RateLimitRules.CHAT_CONCURRENT, "1"), "REQUEST 派发应占 1 个名额");
+
+        // 同一次请求的 ASYNC 收尾派发：属性还在，但不应再占名额
+        MockHttpServletRequest async = request("POST", uri, 1L);
+        async.setDispatcherType(DispatcherType.ASYNC);
+        assertTrue(interceptor.preHandle(async, new MockHttpServletResponse(), new Object()));
+        assertEquals(1, limiter.slotCount(RateLimitRules.CHAT_CONCURRENT, "1"), "ASYNC 派发不能重复占位");
+    }
+
+    /**
+     * 占位后若请求异常结束（没拿到 emitter），名额必须被兜底归还。
+     *
+     * <p>这是第二条泄漏来源：{@code sessionService.require} 抛 404/403、
+     * 同会话并发抛 409、全局许可抛 429 都在「占位之后、注册关闭回调之前」。
+     * 没有 {@code afterCompletion} 兜底时，每失败一次就永久吃掉一个名额。
+     */
+    @Test
+    void 请求异常结束时归名额() throws Exception {
+        String uri = "/api/v1/sessions/12/messages";
+        MockHttpServletRequest req = request("POST", uri, 1L);
+        assertTrue(interceptor.preHandle(req, new MockHttpServletResponse(), new Object()));
+        assertEquals(1, limiter.slotCount(RateLimitRules.CHAT_CONCURRENT, "1"));
+
+        // 异常路径：Controller 从未接管（没有 markHandedOver）
+        interceptor.afterCompletion(req, new MockHttpServletResponse(), new Object(), new RuntimeException("boom"));
+        assertEquals(0, limiter.slotCount(RateLimitRules.CHAT_CONCURRENT, "1"), "异常结束必须归还名额");
+    }
+
+    /**
+     * 已交给 emitter 的长连接，{@code afterCompletion} 不能提前归还名额。
+     *
+     * <p>否则任务还在跑、名额已经还了，限额等于失效（同一用户能开无限个并发任务）。
+     */
+    @Test
+    void 已交接的名额不由afterCompletion提前归还() throws Exception {
+        String uri = "/api/v1/sessions/12/messages";
+        MockHttpServletRequest req = request("POST", uri, 1L);
+        assertTrue(interceptor.preHandle(req, new MockHttpServletResponse(), new Object()));
+
+        // Controller 成功接管：注册了 emitter 关闭回调
+        RateLimitInterceptor.markHandedOver(req);
+        interceptor.afterCompletion(req, new MockHttpServletResponse(), new Object(), null);
+        assertEquals(1, limiter.slotCount(RateLimitRules.CHAT_CONCURRENT, "1"), "长连接未结束前不能归还名额");
+    }
+
+    /**
+     * 反复「发起 → 异常结束」不应累积泄漏。
+     *
+     * <p>这条直接复现用户报的现象：连续多轮之后仍能正常发起，而不是在第 4 轮被拒。
+     */
+    @Test
+    void 反复异常结束不累积泄漏() throws Exception {
+        String uri = "/api/v1/sessions/12/messages";
+        int rounds = RateLimitRules.CHAT_CONCURRENT.capacity() * 3;
+        for (int i = 0; i < rounds; i++) {
+            MockHttpServletRequest req = request("POST", uri, 1L);
+            assertTrue(
+                    interceptor.preHandle(req, new MockHttpServletResponse(), new Object()),
+                    "第 " + (i + 1) + " 轮应放行（名额不该被前几轮泄漏吃掉）");
+            interceptor.afterCompletion(req, new MockHttpServletResponse(), new Object(), new RuntimeException("x"));
+        }
+        assertEquals(0, limiter.slotCount(RateLimitRules.CHAT_CONCURRENT, "1"), "全部结束后名额应回到 0");
     }
 }
