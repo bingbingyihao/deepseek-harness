@@ -1,6 +1,7 @@
 package com.deepseek.harness.config;
 
 import com.deepseek.harness.business.config.HarnessProperties;
+import com.deepseek.harness.common.RequestPaths;
 import jakarta.servlet.Filter;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
@@ -11,14 +12,11 @@ import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Locale;
 import lombok.RequiredArgsConstructor;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
-import org.springframework.web.util.UriUtils;
 
 /**
  * 本地访问控制过滤器（默认作用于<b>全部</b>请求，fail-closed）。
@@ -97,53 +95,14 @@ public class LocalAccessFilter implements Filter {
     }
 
     /**
-     * 归一化后的请求路径：解码百分号转义、统一反斜杠，使其与 Tomcat 路由所用路径一致。
+     * 归一化后的请求路径：统一走共享的 {@link RequestPaths}。
      *
-     * <p>仅用于豁免路径判定。解码失败（非法转义）时原样返回，从而不匹配任何豁免项、
-     * 走完整校验（宁可多校验，不可漏校验）。
+     * <p>本类原先自带一份归一化实现，而新增的 {@code AuthFilter} 没有抄过去，
+     * 于是同一个「未解码路径就能绕过校验」的洞在业务层复发了。
+     * 现在两边共用同一份实现——同一条规则只留一处，才不会漂移。
      */
     private String normalizedPath(HttpServletRequest req) {
-        String raw = req.getRequestURI();
-        if (raw == null || raw.isEmpty()) {
-            return "";
-        }
-        String decoded;
-        try {
-            decoded = UriUtils.decode(raw, StandardCharsets.UTF_8);
-        } catch (Exception e) {
-            return raw;
-        }
-        return normalizeSegments(decoded.replace('\\', '/'));
-    }
-
-    /**
-     * 归一化路径中的 {@code .} 与 {@code ..} 段，与 Tomcat 路由前的路径处理保持一致。
-     *
-     * <p>必要性：若豁免判定只看字符串前缀，{@code /public/../api/v1/config} 会因以豁免前缀开头
-     * 而被放行，但 Tomcat 会把它归一化为 {@code /api/v1/config} 交给高权限控制器——豁免范围被意外扩大。
-     * 含越界 {@code ..}（溢出到根之上）时返回原值，从而不匹配任何豁免项、走完整校验。
-     */
-    private static String normalizeSegments(String path) {
-        if (path.indexOf('.') < 0) {
-            return path;
-        }
-        List<String> out = new ArrayList<>();
-        boolean trailingSlash = path.endsWith("/");
-        for (String segment : path.split("/", -1)) {
-            if (segment.isEmpty() || ".".equals(segment)) {
-                continue;
-            }
-            if ("..".equals(segment)) {
-                if (out.isEmpty()) {
-                    // 溢出到根之上：无法安全归一化，交由完整校验处理
-                    return path;
-                }
-                out.remove(out.size() - 1);
-                continue;
-            }
-            out.add(segment);
-        }
-        return "/" + String.join("/", out) + (trailingSlash && !out.isEmpty() ? "/" : "");
+        return RequestPaths.normalize(req.getRequestURI());
     }
     /**
      * 是否为配置声明的豁免路径（前缀匹配；列表默认为空，即所有请求都校验）。
