@@ -68,6 +68,18 @@ deepseek:
 harness:
   auth-token: ${HARNESS_TOKEN:}
   auth-exempt-paths: []
+  # ---------------------------- 会话（见 docs/design/session-redis/） ----------------------------
+  # 会话签名密钥。留空时按 session-secret → auth-token → 数据目录 .session.key 三级回落，
+  # 最后一级是持久化的，因此「什么都不配」时重启也不会掉登录。
+  # 注意：一旦设置过就不要再改，改了等于让所有人重新登录（与 HARNESS_SECRET_KEY 同理）。
+  session-secret: ${HARNESS_SESSION_SECRET:}
+  session:
+    # 是否强制「令牌必须能在 Redis 里查到会话」。
+    # 关掉后退回纯签名校验（登出与强制下线失效），仅用于回滚/排障，启动时会打 WARN。
+    required: ${HARNESS_SESSION_REQUIRED:true}
+    # 活跃会话续期阈值：剩余 TTL 低于 TTL × 该值时重置为满值。
+    # 取 0.33 兼顾「活跃不掉线」与「避免每请求都写 Redis」；<=0 表示不续期。
+    renew-threshold: ${HARNESS_SESSION_RENEW_THRESHOLD:0.33}
   allowed-hosts:
     - localhost
     - 127.0.0.1

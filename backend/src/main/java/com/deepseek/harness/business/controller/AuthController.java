@@ -5,6 +5,8 @@ import com.deepseek.harness.business.rate.LoginAttemptGuard;
 import com.deepseek.harness.business.rate.RateLimitRules;
 import com.deepseek.harness.business.service.TokenService;
 import com.deepseek.harness.business.service.UserService;
+import com.deepseek.harness.business.session.SessionStore;
+import com.deepseek.harness.business.session.SessionStore.SessionStoreUnavailableException;
 import com.deepseek.harness.common.ApiResult;
 import com.deepseek.harness.common.BizException;
 import com.deepseek.harness.config.AuthFilter;
@@ -36,6 +38,9 @@ public class AuthController {
     private final TokenService tokenService;
     /** 登录失败计数：登录限流按「失败次数」而不是「请求次数」，逻辑见 LoginAttemptGuard。 */
     private final LoginAttemptGuard loginAttemptGuard;
+    /** 会话存储：登录时写入、登出时吊销，是「令牌可被撤销」的事实来源。 */
+    private final com.deepseek.harness.business.session.SessionStore sessionStore;
+
     /**
      * 下载用短时效令牌的有效期（秒）。
      *
@@ -43,6 +48,9 @@ public class AuthController {
      * 之后大文件是持续传输，不再重复校验。60 秒足够，也短到没有留存价值。
      */
     private static final long DOWNLOAD_TOKEN_SECONDS = 60;
+
+    /** 会话 id 的随机源（256 位，不可猜测——能猜出 sid 就能删掉别人的会话）。 */
+    private static final java.security.SecureRandom SESSION_RANDOM = new java.security.SecureRandom();
 
     /** 登录请求体。 */
     public record LoginDTO(String username, String password) {}
@@ -105,15 +113,45 @@ public class AuthController {
         //    否则用户忘口令试了 4 次、第 5 次蒙对后，改好口令仍被旧计数锁 15 分钟。
         loginAttemptGuard.clearFailures(username);
 
+        // 5) 建立会话：先落 Redis，再签发带 sid 的令牌。
+        //
+        //    顺序不能反：若先签发后落库，中间这一瞬的令牌在 Redis 里查不到会话，
+        //    用户拿到手就是个「立即失效」的令牌。先写会话，令牌一定有效。
+        //
+        //    sid 由这里生成而不是让 TokenService 自己造：签发与存储必须用**同一个值**，
+        //    交给两个组件各自生成迟早会不一致。
+        String sid = newSessionId();
+        try {
+            sessionStore.create(
+                    sid, user.getId(), user.getUsername(), user.tokenVersionOrZero(), tokenService.ttlMillis());
+        } catch (SessionStore.SessionStoreUnavailableException e) {
+            // 会话存储不可用：登录失败，且必须说清原因。
+            // 此时**不能**退化成「签个不带会话的令牌」——那等于绕过刚建立的撤销能力。
+            log.error("登录时会话存储不可用，拒绝本次登录: {}", e.getMessage());
+            throw new BizException(503, "会话服务暂时不可用，登录已临时关闭，请稍后重试");
+        }
+
         // 令牌里带上该用户当前的版本号：改密/重置口令后版本 +1，旧令牌会自动失效
-        String token = tokenService.issue(user.getId(), user.getUsername(), user.tokenVersionOrZero());
+        String token = tokenService.issue(user.getId(), user.getUsername(), user.tokenVersionOrZero(), sid);
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("token", token);
         data.put("user", UserService.toVO(user));
         // 前端据此决定「登录后进用户端还是后台」；用户端也可以据此显示「进入后台」入口
         data.put("isAdmin", user.isAdmin());
-        log.info("用户 {} 登录成功（角色 {}）", user.getUsername(), user.getRole());
+        log.info("用户 {} 登录成功（角色 {}，会话 {}）", user.getUsername(), user.getRole(), sid);
         return ApiResult.ok(data);
+    }
+
+    /**
+     * 生成会话 id。
+     *
+     * <p>用 256 位随机数（Base64URL 无填充）：它会被放进令牌载荷并作为 Redis key 的一部分，
+     * 必须不可猜测——可猜测的 sid 等于让别人拿到「删除你的会话」的能力。
+     */
+    private static String newSessionId() {
+        byte[] raw = new byte[32];
+        SESSION_RANDOM.nextBytes(raw);
+        return java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(raw);
     }
 
     /**
@@ -154,12 +192,17 @@ public class AuthController {
      *
      * <p>有效期 60 秒：足够浏览器把下载请求发出去（大文件是发出后持续传输，
      * 校验只在请求开始时做一次），又短到没有留存价值。
+     *
+     * <p><b>必须沿用发起人的 sid</b>：否则「登出后 60 秒内的下载链接仍然可用」——
+     * 那正是会话撤销要解决的问题，留这个后门等于白做。
      */
     @PostMapping("/download-token")
-    public ApiResult<Map<String, Object>> downloadToken(@RequestAttribute(name = AuthFilter.ATTR_USER_ID) Long userId) {
+    public ApiResult<Map<String, Object>> downloadToken(
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID) Long userId,
+            @RequestAttribute(name = AuthFilter.ATTR_SESSION_ID) String sid) {
         SysUser user = userService.require(userId);
         String token = tokenService.issueShortLived(
-                user.getId(), user.getUsername(), user.tokenVersionOrZero(), DOWNLOAD_TOKEN_SECONDS);
+                user.getId(), user.getUsername(), user.tokenVersionOrZero(), sid, DOWNLOAD_TOKEN_SECONDS);
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("token", token);
         data.put("expiresIn", DOWNLOAD_TOKEN_SECONDS);
@@ -206,12 +249,21 @@ public class AuthController {
     /**
      * 登出。
      *
-     * <p><b>无状态令牌没有真正的「服务端失效」</b>：这里只是给前端一个明确的语义
-     * （前端删掉本地令牌即可）。若将来需要强制下线某个会话，得引入令牌黑名单或改短有效期，
-     * 那是另一件事，不做在这一版里。
+     * <p><b>现在是真的登出</b>：从 Redis 删除该会话，令牌立即失效。
+     * 此前是无状态令牌，这里只返回 ok、前端删掉本地令牌而已——
+     * 令牌若已泄露（截图、日志、共享机器），登出<b>不会</b>让它失效。
+     *
+     * <p>删除失败不影响本次返回：前端无论如何都要清本地登录态，
+     * 而残留的会话会在 TTL 到期后自然消失。但会记 ERROR——
+     * 这说明「用户以为登出了，其实服务端还认这枚令牌」。
      */
     @PostMapping("/logout")
-    public ApiResult<Void> logout() {
+    public ApiResult<Void> logout(@RequestAttribute(name = AuthFilter.ATTR_SESSION_ID) String sid) {
+        try {
+            sessionStore.revoke(sid);
+        } catch (SessionStoreUnavailableException e) {
+            log.error("[会话] 登出时删除会话 {} 失败，该令牌在 TTL 到期前仍然有效: {}", sid, e.getMessage());
+        }
         return ApiResult.ok();
     }
 }

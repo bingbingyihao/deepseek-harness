@@ -3,7 +3,6 @@ package com.deepseek.harness.business.service;
 import com.deepseek.harness.common.BizException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.security.SecureRandom;
 import java.util.Base64;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
@@ -11,16 +10,23 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
 /**
- * 无状态登录令牌（JWT HS256 的极简实现）。
+ * 登录令牌（JWT HS256 的极简实现）——<b>只负责签发与验签</b>，不判断会话是否仍有效。
  *
  * <p><b>为什么不引第三方 JWT 库</b>：本项目只需要「签发 + 校验」两件事，
  * 而 HS256 的实现就是「base64url(header).base64url(payload).HMAC-SHA256」三步，
  * 十几行就能写完，且不引入一个需要长期跟进安全公告的依赖（见 README 的依赖面考量）。
  * 若将来需要 RS256 / 密钥轮换 / 标准 claim 校验，再换库并不难——两者的载荷格式是兼容的。
  *
- * <p><b>签名密钥从哪来</b>：优先取 {@code harness.auth-token}（已有部署都设了它）；
- * 没设时由一个随机种子 + 进程启动时间派生。后者的后果是<b>重启后旧令牌全部失效</b>
- * （所有人需要重新登录）——这是安全的默认值，但要让部署方知道。
+ * <p><b>职责边界（重要）</b>：本类只回答「这枚令牌是不是我签的、过期没有」，
+ * <b>不回答</b>「这枚令牌对应的登录是否仍然有效」。后者由
+ * {@code business.session.SessionStore} 负责——令牌载荷里带 {@code sid}，
+ * Redis 里查不到该会话即视为已登出/被吊销。分成两层是为了让「验签」保持纯 CPU 操作：
+ * 伪造令牌连一次 Redis IO 都消耗不到。
+ *
+ * <p><b>签名密钥从哪来</b>：见 {@code SessionSecretResolver}——按
+ * {@code session-secret} → {@code auth-token} → 数据目录密钥文件 三级回落。
+ * 最后一级是<b>持久化</b>的，因此「什么都没配」时重启也不会掉登录
+ * （旧实现用进程内随机种子，重启即全员掉线）。
  *
  * <p><b>有效期</b>：默认 7 天（{@code harness.auth-token-ttl-hours}）。
  * 后台管理端与用户端共用同一套令牌，因此调短会同时影响两边。
@@ -51,56 +57,50 @@ public class TokenService {
 
     private final long ttlMillis;
 
-    public TokenService(com.deepseek.harness.business.config.HarnessProperties props) {
-        this.signingKey = resolveKey(props);
+    /**
+     * @param props 配置
+     * @param secretResolver 签名密钥来源（三级回落 + 密钥文件持久化）。
+     *     <b>不再自己解析密钥</b>：那样只能在「配置了没有」这两种情况里选，
+     *     而我们需要「都没配置时也不掉登录」——那需要把密钥落盘，属于另一件事。
+     */
+    public TokenService(
+            com.deepseek.harness.business.config.HarnessProperties props,
+            com.deepseek.harness.business.session.SessionSecretResolver secretResolver) {
+        this.signingKey = secretResolver.key();
         long hours = props.getAuthTokenTtlHours() > 0 ? props.getAuthTokenTtlHours() : 168L;
         this.ttlMillis = hours * 3600_000L;
     }
 
-    /**
-     * 解析签名密钥。
-     *
-     * <p>用 SHA-256 把任意长度的配置串派生成 32 字节定长密钥：HMAC 本身允许任意长度密钥，
-     * 但定长能避免「配了 3 个字符的弱口令」这类误用，也让签发与校验的密钥表示完全一致。
-     */
-    private static byte[] resolveKey(com.deepseek.harness.business.config.HarnessProperties props) {
-        String configured = props.getAuthToken();
-        if (configured == null || configured.isBlank()) {
-            // 没配令牌时用随机种子：重启即失效，但绝不退化成「写死的默认密钥」
-            byte[] seed = new byte[32];
-            new SecureRandom().nextBytes(seed);
-            log.warn("未配置 harness.auth-token，登录令牌将使用随机密钥：服务重启后所有登录状态失效");
-            return sha256(seed);
-        }
-        return sha256(configured.trim().getBytes(StandardCharsets.UTF_8));
+    /** 令牌满值 TTL（毫秒）。会话存储用它设置同一份有效期，两者必须一致。 */
+    public long ttlMillis() {
+        return ttlMillis;
     }
-
-    private static byte[] sha256(byte[] input) {
-        try {
-            return MessageDigest.getInstance("SHA-256").digest(input);
-        } catch (Exception e) {
-            throw new IllegalStateException("初始化登录令牌密钥失败", e);
-        }
-    }
-
     /**
-     * 签发令牌。
+     * 签发会话令牌。
      *
      * @param userId 用户 id
      * @param username 登录名（放进载荷便于后台日志排查，但<b>权限判定一律回库查</b>，不信任令牌里的角色）
      * @param tokenVersion 该用户当前的令牌版本（改密后 +1，旧令牌自然失效）
+     * @param sid 会话 id：<b>由调用方生成</b>并同时写入 {@code SessionStore}。
+     *     令牌里带 sid 是「会话可被撤销」的前提——Redis 里没有该 sid 时令牌立即作废。
      * @return 形如 {@code xxx.yyy.zzz} 的令牌串
      */
-    public String issue(Long userId, String username, int tokenVersion) {
-        return issue(userId, username, tokenVersion, ttlMillis, SCOPE_SESSION);
+    public String issue(Long userId, String username, int tokenVersion, String sid) {
+        return issue(userId, username, tokenVersion, ttlMillis, SCOPE_SESSION, sid);
     }
 
     /** 签发指定有效期的令牌（毫秒）。 */
-    private String issue(Long userId, String username, int tokenVersion, long ttlMillis, String scope) {
+    private String issue(Long userId, String username, int tokenVersion, long ttlMillis, String scope, String sid) {
         long now = System.currentTimeMillis();
         String payload = String.format(
-                "{\"sub\":%d,\"username\":%s,\"tv\":%d,\"scope\":%s,\"iat\":%d,\"exp\":%d}",
-                userId, jsonString(username), tokenVersion, jsonString(scope), now / 1000, (now + ttlMillis) / 1000);
+                "{\"sub\":%d,\"username\":%s,\"tv\":%d,\"scope\":%s,\"sid\":%s,\"iat\":%d,\"exp\":%d}",
+                userId,
+                jsonString(username),
+                tokenVersion,
+                jsonString(scope),
+                jsonString(sid),
+                now / 1000,
+                (now + ttlMillis) / 1000);
         String encodedPayload = base64Url(payload.getBytes(StandardCharsets.UTF_8));
         String signingInput = HEADER + "." + encodedPayload;
         return signingInput + "." + base64Url(hmac(signingInput));
@@ -119,10 +119,12 @@ public class TokenService {
      *       用户版本校验（改密后立刻失效）。本实现采用这一种。</li>
      * </ul>
      *
+     * @param sid 发起人的会话 id。<b>必须沿用</b>，不能为空——否则「登出后 60 秒内的
+     *     下载链接仍然可用」，会话撤销就留了个后门。
      * @param seconds 有效期秒数（调用方按「够浏览器发出这一次请求」给值）
      */
-    public String issueShortLived(Long userId, String username, int tokenVersion, long seconds) {
-        return issue(userId, username, tokenVersion, Math.max(1, seconds) * 1000L, SCOPE_DOWNLOAD);
+    public String issueShortLived(Long userId, String username, int tokenVersion, String sid, long seconds) {
+        return issue(userId, username, tokenVersion, Math.max(1, seconds) * 1000L, SCOPE_DOWNLOAD, sid);
     }
 
     /**
@@ -168,7 +170,11 @@ public class TokenService {
         Long tv = longField(payload, "tv");
         // 历史令牌没有 scope 字段：按完整会话令牌处理，避免升级瞬间把所有人踢下线。
         String scope = stringField(payload, "scope");
-        return new Claims(sub, tv == null ? 0 : tv.intValue(), scope == null ? SCOPE_SESSION : scope);
+        // 会话 id：升级前签发的老令牌没有这个字段，值为 null。
+        // 调用方据此区分「老令牌」与「新令牌」——前者无法在 Redis 里查到会话，
+        // 按未登录处理（见 docs/design/session-redis/ 第九节「升级影响」）。
+        String sid = stringField(payload, "sid");
+        return new Claims(sub, tv == null ? 0 : tv.intValue(), scope == null ? SCOPE_SESSION : scope, sid);
     }
 
     /**
@@ -177,12 +183,23 @@ public class TokenService {
      * @param userId 用户 id
      * @param tokenVersion 签发时的令牌版本（与库里的当前值比对，不一致说明口令已改）
      * @param scope 作用域，见 {@link #SCOPE_SESSION} / {@link #SCOPE_DOWNLOAD}
+     * @param sid 会话 id；<b>可能为 null</b>（升级前签发的历史令牌）
      */
-    public record Claims(Long userId, int tokenVersion, String scope) {
+    public record Claims(Long userId, int tokenVersion, String scope, String sid) {
 
         /** 是否为「只能用来看下载类接口」的短时效令牌。 */
         public boolean isDownloadOnly() {
             return SCOPE_DOWNLOAD.equals(scope);
+        }
+
+        /**
+         * 是否为「没有会话 id 的历史令牌」。
+         *
+         * <p>这类令牌诞生于本分支之前，Redis 里没有对应会话，因此无法被撤销——
+         * 必须按未登录处理，否则「登出即失效」就形同虚设。
+         */
+        public boolean isLegacyWithoutSession() {
+            return sid == null || sid.isBlank();
         }
     }
 

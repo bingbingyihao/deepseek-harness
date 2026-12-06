@@ -189,6 +189,49 @@ public class HarnessProperties {
      */
     private RateLimit rateLimit = new RateLimit();
 
+    /**
+     * 会话存储相关配置（对应 {@code harness.session.*}，见 docs/design/session-redis/）。
+     */
+    private Session session = new Session();
+
+    /**
+     * 会话签名密钥（环境变量 {@code HARNESS_SESSION_SECRET}）。
+     *
+     * <p><b>与 {@code harness.auth-token} 的关系</b>：两者都能当会话签名密钥，
+     * 取值优先级为 {@code session-secret} → {@code auth-token} → 数据目录密钥文件。
+     * 保留 {@code auth-token} 这一级是为了让「已经设了 HARNESS_TOKEN 的老部署」
+     * 升级后不用改任何配置。
+     *
+     * <p><b>与 {@code crypto-key} 的区别</b>：那个是「存储加密」主密钥，
+     * 这个是「会话签名」密钥，用途不同、旋转时机不同，因此分开存——
+     * 换存储密钥不该导致全员掉线，反之亦然。
+     */
+    private String sessionSecret = "";
+
+    /** 会话配置。 */
+    @Data
+    public static class Session {
+
+        /**
+         * 是否强制「令牌必须能在 Redis 里查到会话」。
+         *
+         * <p>默认开启。关掉后退回「纯签名校验」的老行为——令牌一经签发就在有效期内始终可用，
+         * 登出与强制下线随之失效。<b>只用于回滚/排障</b>，启动时会打 WARN。
+         */
+        private boolean required = true;
+
+        /**
+         * 活跃会话的续期阈值（占 TTL 的比例）。
+         *
+         * <p>剩余 TTL 低于 {@code TTL × 该值} 时把 TTL 重置回满值。
+         * 取 0.33 的理由：既让活跃用户不掉线，又避免「每个请求都写 Redis」的写放大——
+         * 只有约 1/3 的请求（且是间隔较久的那些）会真正触发续期。
+         *
+         * <p>配成 0 或负数表示不续期（用户到点必掉线）；配成 &gt;=1 等于每次请求都续。
+         */
+        private double renewThreshold = 0.33;
+    }
+
     /** 限流配置。 */
     @Data
     public static class RateLimit {

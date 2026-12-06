@@ -63,7 +63,11 @@ class AuthFilterPathBypassTest {
     }
 
     private AuthFilter filter(HarnessProperties props) {
-        return new AuthFilter(props, new TokenService(props), userStub());
+        return new AuthFilter(
+                props,
+                com.deepseek.harness.business.session.TestTokens.tokenService(props),
+                userStub(),
+                new com.deepseek.harness.business.session.InMemorySessionStore());
     }
 
     private MockHttpServletRequest request(String method, String uri) {
@@ -196,8 +200,11 @@ class AuthFilterPathBypassTest {
     @Test
     void 下载令牌不能在业务接口上使用() throws Exception {
         HarnessProperties props = props();
-        TokenService tokens = new TokenService(props);
-        String downloadToken = tokens.issueShortLived(1L, "u", 0, 60);
+        TokenService tokens = com.deepseek.harness.business.session.TestTokens.tokenService(props);
+        var sessionStore = new com.deepseek.harness.business.session.InMemorySessionStore();
+        // 先建一个真实会话：下载令牌必须带 sid，且 Redis 里要有对应会话才能通过校验
+        sessionStore.create("sid-dl", 1L, "u", 0, 3_600_000L);
+        String downloadToken = tokens.issueShortLived(1L, "u", 0, "sid-dl", 60);
 
         // 用真实用户服务桩之外的路：这里只关心「是否被作用域拦住」，故用户不存在也无所谓，
         // 但为了让断言精确，给一个能通过 findById 的桩。
@@ -213,7 +220,7 @@ class AuthFilterPathBypassTest {
                 return u;
             }
         };
-        AuthFilter filter = new AuthFilter(props, tokens, stub);
+        AuthFilter filter = new AuthFilter(props, tokens, stub, sessionStore);
 
         MockHttpServletRequest biz = request("GET", "/api/v1/sessions");
         biz.addHeader(AuthFilter.TOKEN_HEADER, downloadToken);
@@ -234,7 +241,6 @@ class AuthFilterPathBypassTest {
         assertTrue(dlChain.invoked, "下载令牌应能在下载类路径上使用");
         assertEquals(1L, dl.getAttribute(AuthFilter.ATTR_USER_ID));
     }
-
     /** 下载令牌也不能靠 GET 之外的写方法 + 查询参数混过去。 */
     @Test
     void 写方法不接受查询参数令牌() throws Exception {

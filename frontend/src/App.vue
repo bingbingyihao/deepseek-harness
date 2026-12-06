@@ -71,6 +71,15 @@ const navOpen = ref(false) // 左侧会话抽屉是否展开
 const needLogin = ref(!isLoggedIn())
 
 /**
+ * 服务暂时不可用的提示文案（空串表示没有该状态）。
+ *
+ * <p>与「登录失效」严格区分：Redis 故障时会话校验返回 503，此时令牌是好的，
+ * 不该清登录态、也不该让用户重新输口令——只提示稍后重试。
+ * 若把它当 401 处理，Redis 抖动几秒就会让所有在线用户被踢回登录页。
+ */
+const serviceUnavailable = ref('')
+
+/**
  * 是否正在向后端校验令牌（只在「本地有令牌」时为 true）。
  *
  * <p><b>为什么需要这个中间态</b>：此前初值只看「本地有没有令牌」，于是本地留着一个
@@ -3028,11 +3037,29 @@ async function ensureLoggedIn() {
     needLogin.value = false
     return true
   } catch (e) {
-    // 401/403 都按「需要重新登录」处理；网络错误也退回登录页（避免卡在空白界面）。
-    // 这里静默跳转：刚打开页面就弹一句「登录已过期」是最干扰体验的提示，
-    // 而后端重启导致的令牌失效（未配固定 auth-token 时必然如此）对它毫无信息量。
-    clearAuth()
-    needLogin.value = true
+    // 先分清「登录真的失效」与「服务暂时不可用」——这两者必须区别对待：
+    //
+    //   · 401/403：令牌确实无效（登出、被吊销、改密、停用）→ 清登录态、回登录页；
+    //   · 503：会话/限流服务暂时不可用（Redis 故障）→ **保留令牌**，提示稍后重试。
+    //     若这里也 clearAuth()，Redis 抖动几秒就会让所有用户被踢回登录页，
+    //     而他们的令牌其实完好——误导，且造成集体重新登录。
+    //   · 其它（网络中断、后端重启中）→ 同样保留令牌，回登录页只会让用户白输一次口令。
+    if (e.status === 401 || e.status === 403) {
+      clearAuth()
+      serviceUnavailable.value = ''
+      needLogin.value = true
+      return false
+    }
+    if (e.status === 503) {
+      // 服务不可用：保留令牌、不跳登录页。整页会渲染「服务暂时不可用」提示，
+      // 用户可以手动重试；恢复后无需重新输口令。
+      serviceUnavailable.value = e.message || '服务暂时不可用，请稍后重试'
+      needLogin.value = false
+      return false
+    }
+    // 网络层失败：本地有令牌就仍进界面，让后续请求自行报错；
+    // 没有令牌则只能回登录页。
+    needLogin.value = !isLoggedIn()
     return false
   }
 }
@@ -3113,9 +3140,19 @@ async function checkSession() {
       authFailCount++
       if (authFailCount >= AUTH_FAIL_THRESHOLD) {
         // 不传 reason：回登录页本身已经足够明确，不必再弹「已失效」
+        serviceUnavailable.value = ''
         handleSessionExpired('')
       }
+      return
     }
+    if (e.status === 503) {
+      // 服务不可用：只展示提示，**不踢人**、不清登录态。
+      // 心跳会继续每秒跑，服务恢复后自动清掉提示——用户无需手动刷新。
+      serviceUnavailable.value = e.message || '服务暂时不可用，请稍后重试'
+      return
+    }
+    // 其它错误（网络中断等）：留到下一轮再试，同时清掉可能已过期的提示
+    serviceUnavailable.value = ''
   }
 }
 
@@ -3243,6 +3280,10 @@ onBeforeUnmount(() => {
   -->
   <div v-if="authChecking" class="auth-checking">
     <span class="auth-checking-text">正在恢复登录状态…</span>
+  </div>
+  <!-- 服务暂时不可用（会话/限流服务故障）：不渲染业务界面，也不跳登录页 -->
+  <div v-else-if="serviceUnavailable" class="auth-checking">
+    <span class="auth-checking-text">{{ serviceUnavailable }}</span>
   </div>
   <!-- 未登录：整页只显示登录卡片，不渲染任何业务界面 -->
   <LoginPage v-else-if="needLogin" @success="onLoginSuccess" />
