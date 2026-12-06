@@ -4,6 +4,7 @@ import com.deepseek.harness.business.config.HarnessProperties;
 import com.deepseek.harness.business.pojo.entity.SysUser;
 import com.deepseek.harness.business.service.TokenService;
 import com.deepseek.harness.business.service.UserService;
+import com.deepseek.harness.common.RequestPaths;
 import jakarta.servlet.Filter;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
@@ -38,6 +39,27 @@ import org.springframework.stereotype.Component;
  * <p><b>角色判定一律回库查</b>，不信任令牌里的内容：令牌只用来确定「你是谁」，
  * 「你是不是管理员」必须看当前数据库状态——否则管理员被降级后，他手里的旧令牌
  * 仍然能进后台，直到 7 天后过期。
+ *
+ * <h2>关于路径判定（这里踩过一次真实的洞）</h2>
+ *
+ * <p>本类曾经用 <b>未解码</b> 的 {@code request.getRequestURI()} 判断「是不是 /api 请求」，
+ * 且判定方向是「不像 /api 就直接放行」。而 Tomcat 在路由阶段会把 {@code /%61pi/v1/...}
+ * 解码成 {@code /api/v1/...}、把 {@code /api;x/v1/...} 的 matrix 参数剥掉，
+ * 然后正常分发到 Controller。结果是：**给 URL 加一点变形就能跳过整个登录校验**，
+ * 实测可未登录读取全部会话、后台账号列表、服务器清单与任意目录的文件列表。
+ *
+ * <p>现在的做法有两条硬约束，改动时不要退化：
+ *
+ * <ol>
+ *   <li><b>路径必须先归一化</b>：统一走 {@link RequestPaths#normalize}，
+ *       与 {@link LocalAccessFilter} 用同一份实现（同一条规则只留一份实现）。
+ *   <li><b>判定方向必须是 fail-closed</b>：默认要求登录，只有显式白名单才豁免。
+ *       不依赖「路径长得像不像 API」来决定是否设防。
+ * </ol>
+ *
+ * <p>此外 {@code /api/v1/admin/**} 的角色校验<b>提到登录开关之前</b>：
+ * {@code loginRequired=false} 只是「老部署升级过渡时先不校验登录态」，
+ * 不能顺带把后台开出去（与文档承诺一致）。
  */
 @Slf4j
 @Component
@@ -51,6 +73,9 @@ public class AuthFilter implements Filter {
     /** 请求属性里存放当前用户 id 的 key（Controller 用 {@code @RequestAttribute} 取）。 */
     public static final String ATTR_USER_ID = "authUserId";
 
+    /** 后台接口的统一前缀。 */
+    public static final String ADMIN_PREFIX = "/api/v1/admin/";
+
     /**
      * 查询参数形式的令牌名（仅下载类路径接受）。
      *
@@ -59,7 +84,7 @@ public class AuthFilter implements Filter {
     public static final String TOKEN_QUERY_PARAM = "access_token";
 
     /**
-     * 允许从查询参数取令牌的路径后缀/前缀。
+     * 允许从查询参数取令牌的路径（精确匹配）。
      *
      * <p>这些路径的共同点：<b>由浏览器直接发起</b>（顶层导航或 img src），
      * 前端无法给它们加自定义请求头。清单是白名单式——新增下载类接口必须显式登记，
@@ -67,33 +92,12 @@ public class AuthFilter implements Filter {
      */
     private static final Set<String> TOKEN_IN_QUERY_PATHS = Set.of("/api/v1/files/export", "/api/v1/files/preview");
 
-    /** 下载类路径的前缀匹配（带路径参数的，如 /sessions/{id}/export）。 */
+    /** 下载类路径的后缀匹配（带路径参数的，如 /sessions/{id}/export）。 */
     private static final Set<String> TOKEN_IN_QUERY_SUFFIX = Set.of(
             // 会话导出 /api/v1/sessions/{id}/export
             "/export",
             // 项目群产物下载 /api/v1/teams/{id}/artifacts/{aid}/download
             "/download");
-
-    /**
-     * 该路径是否接受「查询参数里的令牌」。
-     *
-     * <p>判断刻意保守：命中精确路径，或以 {@code /export}、{@code /download} 结尾。
-     * 用结尾匹配是因为这些接口的 URL 都带 id 路径参数，无法逐一枚举。
-     */
-    private static boolean allowsTokenInQuery(String path) {
-        if (path == null || path.isEmpty()) {
-            return false;
-        }
-        if (TOKEN_IN_QUERY_PATHS.contains(path)) {
-            return true;
-        }
-        for (String suffix : TOKEN_IN_QUERY_SUFFIX) {
-            if (path.endsWith(suffix)) {
-                return true;
-            }
-        }
-        return false;
-    }
 
     /** 无需登录即可访问的路径（精确匹配）。 */
     private static final Set<String> PUBLIC_EXACT = Set.of(
@@ -109,6 +113,51 @@ public class AuthFilter implements Filter {
     private final TokenService tokenService;
     private final UserService userService;
 
+    /**
+     * 该路径是否属于「免登录」白名单。
+     *
+     * <p><b>入参必须是 {@link RequestPaths#normalize} 归一化后的路径</b>：
+     * 传原始 URI 会让 {@code /%61pi/v1/auth/login/../me} 之类的变形骗过白名单判定。
+     * 暴露为 public static 是给 {@code AuthGuardInterceptor} 复用，避免两处各写一份。
+     */
+    public static boolean isPublicPath(String normalizedPath) {
+        if (normalizedPath == null || normalizedPath.isEmpty()) {
+            return false;
+        }
+        if (PUBLIC_EXACT.contains(normalizedPath)) {
+            return true;
+        }
+        for (String prefix : PUBLIC_PREFIX) {
+            if (normalizedPath.startsWith(prefix)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 该路径是否接受「查询参数里的令牌」。
+     *
+     * <p>判断刻意保守：命中精确路径，或以 {@code /export}、{@code /download} 结尾。
+     * 用结尾匹配是因为这些接口的 URL 都带 id 路径参数，无法逐一枚举。
+     *
+     * <p>入参同样是归一化后的路径。
+     */
+    public static boolean allowsTokenInQuery(String normalizedPath) {
+        if (normalizedPath == null || normalizedPath.isEmpty()) {
+            return false;
+        }
+        if (TOKEN_IN_QUERY_PATHS.contains(normalizedPath)) {
+            return true;
+        }
+        for (String suffix : TOKEN_IN_QUERY_SUFFIX) {
+            if (normalizedPath.endsWith(suffix)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     @Override
     public void doFilter(ServletRequest request, ServletResponse response, FilterChain chain)
             throws IOException, ServletException {
@@ -121,8 +170,12 @@ public class AuthFilter implements Filter {
             return;
         }
 
-        String path = req.getRequestURI() == null ? "" : req.getRequestURI();
-        // 只对 /api 生效：静态资源、前端路由、错误页都不归这里管
+        // 归一化：解码 %61、剥掉 ;matrix 参数、归一化 . 与 ..，与 Tomcat 路由用的路径一致。
+        // 这里是本类最关键的一行——去掉它，/ %61pi 之类的变形会让整个登录校验失效。
+        String path = RequestPaths.normalize(req.getRequestURI());
+
+        // 只对 /api 生效：静态资源、前端路由、错误页（/error 转发）都不归这里管。
+        // 因为 path 已归一化，/%61pi/... 与 /api;x/... 在这一步之前就已经被识别为 /api/...。
         if (!path.startsWith("/api/")) {
             chain.doFilter(request, response);
             return;
@@ -131,31 +184,50 @@ public class AuthFilter implements Filter {
             chain.doFilter(request, response);
             return;
         }
-        // 登录校验可整体关闭（老部署升级过渡用，见 HarnessProperties.loginRequired）
-        if (!props.isLoginRequired()) {
-            chain.doFilter(request, response);
-            return;
-        }
 
-        // 取令牌：优先请求头；取不到时，<b>仅对下载类路径</b>允许从查询参数读。
+        // 取令牌：优先请求头；取不到时，仅对下载类 GET 路径允许从查询参数读。
         //
         // 为什么要有查询参数这条路径：导出 ZIP / 产物下载 / 图片预览都是浏览器直接发起的
         // 顶层导航或 <img src>，无法附加自定义请求头，只认请求头就必然 401。
         //
-        // 为什么限定路径而不是全接口放开：URL 会进访问日志、浏览器历史、Referer。
-        // 长效令牌一旦出现在 URL 里就等于长期凭证泄露；这类路径上用的是
-        // 前端临时申请的短时效令牌（见 TokenService#issueShortLived），
-        // 窗口只有几十秒。其余接口仍严格要求走请求头。
+        // 为什么限定路径 + 限定 GET：URL 会进访问日志、浏览器历史、Referer。
+        // 用一个 <img src> 就能触发的请求绝不能是写操作，否则等于开了 CSRF 通道。
         String token = req.getHeader(TOKEN_HEADER);
-        if ((token == null || token.isBlank()) && allowsTokenInQuery(path)) {
+        if ((token == null || token.isBlank()) && "GET".equalsIgnoreCase(req.getMethod()) && allowsTokenInQuery(path)) {
             token = req.getParameter(TOKEN_QUERY_PARAM);
         }
+
+        // 登录校验可整体关闭（老部署升级过渡用，见 HarnessProperties.loginRequired）。
+        //
+        // 但它<b>不等于「后台免登录」</b>：/api/v1/admin/** 在任何情况下都要求 admin 角色。
+        // 所以这个分支是「不要求登录态，但带了有效令牌仍然认出身份」——
+        // 没带令牌（或令牌无效）访问后台一律 403，而不是放行。
+        if (!props.isLoginRequired()) {
+            SysUser optional = userOf(tokenService.verify(token));
+            if (path.startsWith(ADMIN_PREFIX) && (optional == null || !optional.isAdmin())) {
+                writeJson(resp, HttpServletResponse.SC_FORBIDDEN, 403, "后台接口需要管理员身份");
+                return;
+            }
+            if (optional != null) {
+                req.setAttribute(ATTR_USER_ID, optional.getId());
+            }
+            chain.doFilter(request, response);
+            return;
+        }
+
         TokenService.Claims claims = tokenService.verify(token);
         if (claims == null) {
             writeJson(resp, HttpServletResponse.SC_UNAUTHORIZED, 401, "未登录或登录已过期，请重新登录");
             return;
         }
-        SysUser user = userService.findById(claims.userId());
+        // 下载专用令牌只能用于下载类路径。
+        // 它会被拼进 URL，必然进入访问日志/浏览器历史/Referer——若不限作用域，
+        // 这枚「为下载而生」的令牌就成了 60 秒有效的通用令牌。
+        if (claims.isDownloadOnly() && !allowsTokenInQuery(path)) {
+            writeJson(resp, HttpServletResponse.SC_UNAUTHORIZED, 401, "该令牌仅限下载使用，请重新登录");
+            return;
+        }
+        SysUser user = userOf(claims);
         if (user == null) {
             // 令牌签名有效但用户已被删除：按登录失效处理，而不是 500
             writeJson(resp, HttpServletResponse.SC_UNAUTHORIZED, 401, "账号不存在，请重新登录");
@@ -174,8 +246,8 @@ public class AuthFilter implements Filter {
         }
         // 后台接口在登录之上再叠一层管理员校验：/api/v1/admin/** 一律要求 admin 角色。
         // 放在过滤器里而不是每个 Controller 各写一遍，是为了让「新增后台接口忘了加注解」
-        // 不会变成越权入口。
-        if (path.startsWith("/api/v1/admin/") && !user.isAdmin()) {
+        // 不会变成越权入口（AdminUserController 的注释就是这么承诺的）。
+        if (path.startsWith(ADMIN_PREFIX) && !user.isAdmin()) {
             writeJson(resp, HttpServletResponse.SC_FORBIDDEN, 403, "需要管理员权限");
             return;
         }
@@ -184,16 +256,9 @@ public class AuthFilter implements Filter {
         chain.doFilter(request, response);
     }
 
-    private boolean isPublicPath(String path) {
-        if (PUBLIC_EXACT.contains(path)) {
-            return true;
-        }
-        for (String prefix : PUBLIC_PREFIX) {
-            if (path.startsWith(prefix)) {
-                return true;
-            }
-        }
-        return false;
+    /** 由令牌载荷取出用户（令牌无效或用户已删除时返回 {@code null}，不抛异常）。 */
+    private SysUser userOf(TokenService.Claims claims) {
+        return claims == null ? null : userService.findById(claims.userId());
     }
 
     /** 与 ApiResult 同构的错误响应，让前端能用同一套解析逻辑处理。 */

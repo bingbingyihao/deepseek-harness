@@ -150,7 +150,8 @@ export const adminApi = {
     request(`/admin/sessions?includeDeleted=${includeDeleted ? 'true' : 'false'}`),
   sessionDetail: (id) => request(`/admin/sessions/${id}`),
   deleteSession: (id) => request(`/admin/sessions/${id}`, { method: 'DELETE' }),
-  restoreSession: (id) => request(`/admin/sessions/${id}/restore`),
+// 恢复是写操作，必须 POST：GET 会被浏览器预取 / 扫描器批量请求，一次误扫就能把回收站全恢复
+  restoreSession: (id) => request(`/admin/sessions/${id}/restore`, { method: 'POST' }),
   purgeSession: (id) => request(`/admin/sessions/${id}/purge`, { method: 'DELETE' }),
 
   // ---------- Token 消耗 ----------
