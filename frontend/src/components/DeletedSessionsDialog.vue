@@ -17,21 +17,78 @@ const emit = defineEmits(['close', 'restored'])
 
 const items = ref([])
 const loading = ref(false)
-// 正在处理的会话 id：按行禁用按钮，避免同一行被连点两次
-const busyId = ref(null)
+// 正在处理的条目（`${kind}_${id}`）：按行禁用按钮，避免同一行被连点两次。
+// 必须带 kind——群和会话的 id 各自独立自增，撞号是正常情况。
+const busyKey = ref(null)
 
+/**
+ * 读取回收站：会话 + 项目群，合并成一个列表。
+ *
+ * <p>为什么群也要在这里：一个群有 9~10 个角色会话，删群时若把角色会话逐条放进来，
+ * 用户看到的是十几条「组长 / 帮手1 / 帮手2……」，既认不出属于哪个群，
+ * 单独恢复也只会得到指向已清理目录的空壳。群的正确粒度是「一条记录」，
+ * 恢复时连同成员、消息、任务、产物整组回来。
+ *
+ * <p>两个请求并行：它们是独立资源，串行只会让弹窗白等一个 RTT。
+ * 任一失败都不该让整个列表空掉——用 allSettled 分别兜底。
+ */
 async function load() {
   loading.value = true
   try {
-    const res = await api.getDeletedSessions()
-    items.value = res?.items || []
+    const [sessions, teams] = await Promise.allSettled([
+      api.getDeletedSessions(),
+      api.getDeletedTeams(),
+    ])
+    const sessionItems =
+      sessions.status === 'fulfilled' ? sessions.value?.items || [] : []
+    const teamItems = teams.status === 'fulfilled' ? teams.value?.items || [] : []
+    if (sessions.status === 'rejected') {
+      console.warn('getDeletedSessions failed:', sessions.reason)
+    }
+    if (teams.status === 'rejected') {
+      console.warn('getDeletedTeams failed:', teams.reason)
+    }
+    // 统一按删除时间倒序：用户最关心「我刚删的那个」，两类混排才是真实的操作顺序
+    items.value = [
+      ...teamItems.map((t) => ({ ...t, kind: 'team' })),
+      ...sessionItems.map((s) => ({ ...s, kind: 'session' })),
+    ].sort((a, b) => deletedTime(b) - deletedTime(a))
   } catch (e) {
-    console.warn('getDeletedSessions failed:', e)
+    console.warn('load deleted failed:', e)
     showMessage(e.message || '读取最近删除失败', 'error')
     items.value = []
   } finally {
     loading.value = false
   }
+}
+
+/** 删除时间戳（群用 deletedAt，会话用 updatedAt 兜底），用于混排排序。 */
+function deletedTime(item) {
+  const raw = item?.deletedAt || item?.updatedAt
+  if (!raw) return 0
+  const t = Date.parse(raw)
+  return Number.isNaN(t) ? 0 : t
+}
+
+/** 该条目是不是项目群。 */
+function isTeam(item) {
+  return item?.kind === 'team'
+}
+
+/** 列表标题上展示的类型标签。 */
+function kindLabel(item) {
+  return isTeam(item) ? '项目群' : '会话'
+}
+
+/** 条目的展示标题。 */
+function titleOf(item) {
+  if (isTeam(item)) return item.title || '未命名项目群'
+  return item.title || '新会话'
+}
+
+/** 恢复提示里用的名称。 */
+function nameOf(item) {
+  return isTeam(item) ? `项目群「${titleOf(item)}」` : `会话「${titleOf(item)}」`
 }
 
 // 每次打开都重新拉：其他标签页/窗口可能刚删了东西进来
@@ -44,42 +101,56 @@ watch(
 
 async function onRestore(item) {
   if (!item?.id || busyId.value) return
-  busyId.value = item.id
+  // 群与会话的 id 各自独立自增，可能撞号，因此 busyKey 带上 kind
+  const key = `${item.kind}_${item.id}`
+  busyKey.value = key
   try {
-    await api.restoreSession(item.id)
-    showMessage(`已恢复会话「${item.title || '新会话'}」`)
-    items.value = items.value.filter((s) => s.id !== item.id)
-    // 通知父组件刷新会话列表，恢复的会话要立刻出现在侧栏
+    if (isTeam(item)) {
+      await api.restoreTeam(item.id)
+    } else {
+      await api.restoreSession(item.id)
+    }
+    showMessage(`已恢复${nameOf(item)}`)
+    items.value = items.value.filter((s) => !(s.id === item.id && s.kind === item.kind))
+    // 通知父组件刷新列表，恢复的东西要立刻出现在侧栏
     emit('restored')
   } catch (e) {
-    console.warn('restoreSession failed:', e)
+    console.warn('restore failed:', e)
     showMessage(`恢复失败：${e.message}`, 'error')
   } finally {
-    busyId.value = null
+    busyKey.value = null
   }
 }
 
 async function onPurge(item) {
-  if (!item?.id || busyId.value) return
+  if (!item?.id || busyKey.value) return
+  // 群的彻底删除会连工作目录一起递归删掉，措辞必须把这一点说清楚
+  const detail = isTeam(item)
+    ? `将永久删除这个项目群的全部记录：成员、聊天记录、任务、产物，以及它在磁盘上的工作目录。\n\n`
+    : `将永久删除会话「${titleOf(item)}」及其全部对话记录，无法恢复。\n\n`
   const ok = await confirmDialog({
     title: '彻底删除',
-    message:
-      `将永久删除会话「${item.title || '新会话'}」及其全部对话记录，无法恢复。\n\n` +
-      '如果只是想让它从侧栏消失，用「恢复」旁边的删除就已经够了。确定彻底删除吗？',
+    message: `${detail}此操作不可恢复。确定彻底删除吗？`,
     danger: true,
     confirmText: '彻底删除',
   })
   if (!ok) return
-  busyId.value = item.id
+  const key = `${item.kind}_${item.id}`
+  busyKey.value = key
   try {
-    await api.purgeSession(item.id)
+    if (isTeam(item)) {
+      await api.purgeTeam(item.id)
+    } else {
+      await api.purgeSession(item.id)
+    }
     showMessage('已彻底删除')
-    items.value = items.value.filter((s) => s.id !== item.id)
+    items.value = items.value.filter((s) => !(s.id === item.id && s.kind === item.kind))
+    emit('restored')
   } catch (e) {
-    console.warn('purgeSession failed:', e)
+    console.warn('purge failed:', e)
     showMessage(`彻底删除失败：${e.message}`, 'error')
   } finally {
-    busyId.value = null
+    busyKey.value = null
   }
 }
 
@@ -102,7 +173,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
           <div class="deleted-head">
             <span class="deleted-icon"><AppIcon name="trash" :size="16" /></span>
             <span class="deleted-title">最近删除</span>
-            <span class="deleted-sub">删掉的会话还能恢复，彻底删除后不可找回</span>
+            <span class="deleted-sub">删掉的会话与项目群还能恢复，彻底删除后不可找回</span>
             <button class="deleted-close" title="关闭" @click="emit('close')">
               <AppIcon name="x" :size="15" />
             </button>
@@ -113,28 +184,39 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
             <div v-else-if="!items.length" class="deleted-empty">
               <AppIcon name="trash" :size="22" />
               <p>最近删除是空的</p>
-              <span>删除会话后会先出现在这里，可以随时恢复。</span>
+              <span>删除会话或项目群后会先出现在这里，可以随时恢复。</span>
             </div>
             <div v-else class="deleted-list">
-              <div v-for="item in items" :key="item.id" class="deleted-item">
+              <div
+                v-for="item in items"
+                :key="`${item.kind}_${item.id}`"
+                class="deleted-item"
+              >
                 <div class="deleted-item-main">
-                  <span class="deleted-item-title">{{ item.title || '新会话' }}</span>
+                  <span class="deleted-item-title">
+                    <!-- 类型标签：群与会话混在一屏，不标类型用户分不清这一条删的是什么 -->
+                    <span class="deleted-item-kind" :class="`kind-${item.kind}`">{{
+                      kindLabel(item)
+                    }}</span>
+                    {{ titleOf(item) }}
+                  </span>
                   <span class="deleted-item-meta">
                     {{ item.time || '' }}
-                    <template v-if="item.workspacePath"> · 有工作区</template>
+                    <template v-if="isTeam(item)"> · 含成员、消息、任务与产物</template>
+                    <template v-else-if="item.workspacePath"> · 有工作区</template>
                   </span>
                 </div>
                 <div class="deleted-item-actions">
                   <button
                     class="deleted-btn primary"
-                    :disabled="busyId === item.id"
+                    :disabled="busyKey === `${item.kind}_${item.id}`"
                     @click="onRestore(item)"
                   >
                     恢复
                   </button>
                   <button
                     class="deleted-btn danger"
-                    :disabled="busyId === item.id"
+                    :disabled="busyKey === `${item.kind}_${item.id}`"
                     @click="onPurge(item)"
                   >
                     彻底删除
@@ -279,6 +361,27 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+.deleted-item-kind {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 500;
+  vertical-align: 1px;
+}
+
+/* 项目群与普通会话在视觉上就能分开：群是一个「整体」，删错了代价更大 */
+.deleted-item-kind.kind-team {
+  background: color-mix(in srgb, var(--dsw-accent) 16%, transparent);
+  color: var(--dsw-accent-hover);
+}
+
+.deleted-item-kind.kind-session {
+  background: var(--dsw-bg-surface-2);
+  color: var(--dsw-text-3);
 }
 
 .deleted-item-title {

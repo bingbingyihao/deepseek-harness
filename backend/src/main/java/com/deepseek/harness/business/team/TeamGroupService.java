@@ -83,7 +83,27 @@ public class TeamGroupService {
     public List<TeamGroup> listAll(Long userId) {
         LambdaQueryWrapper<TeamGroup> wrapper = new LambdaQueryWrapper<>();
         Ownership.mine(wrapper, TeamGroup::getUserId, userId);
+        // 已进「最近删除」的群不出现在主列表：它们有自己的展示位置（回收站）
+        wrapper.isNull(TeamGroup::getDeletedAt);
         return groupMapper.selectList(wrapper.orderByDesc(TeamGroup::getUpdatedAt));
+    }
+
+    /**
+     * 「最近删除」的群（按删除时间倒序）。
+     *
+     * <p><b>为什么群要作为一条记录进回收站，而不是把角色会话逐条放进去</b>：
+     * 一个群带 9~10 个角色会话（组长 + 帮手）。若逐条展示，用户看到的是十几条
+     * 「组长 / 帮手1 / 帮手2……」，既认不出它们是同一个群，也无法正确处理——
+     * 单独恢复某个角色会话只会得到一个群记录已不存在、工作目录已被清理的空壳。
+     * 群的正确粒度是「整组」，恢复时连同成员、消息、任务、产物一起回来。
+     *
+     * @param ownerId 归属人 id；null 表示不过滤（后台全局视图用）
+     */
+    public List<TeamGroup> listDeleted(Long ownerId) {
+        LambdaQueryWrapper<TeamGroup> wrapper = new LambdaQueryWrapper<>();
+        Ownership.mine(wrapper, TeamGroup::getUserId, ownerId);
+        wrapper.isNotNull(TeamGroup::getDeletedAt);
+        return groupMapper.selectList(wrapper.orderByDesc(TeamGroup::getDeletedAt));
     }
 
     /**
@@ -101,16 +121,33 @@ public class TeamGroupService {
     /** 读取群；不存在时 404（<b>不做归属校验</b>，见 {@link #require(Long, Long)}）。 */
     public TeamGroup require(Long groupId) {
         TeamGroup group = groupMapper.selectById(groupId);
+        // 已软删除的群对正常链路等同于不存在：否则「删掉了还能点进去」
+        if (group == null || group.getDeletedAt() != null) {
+            throw new BizException(404, "群不存在");
+        }
+        return group;
+    }
+
+    /**
+     * 读取群，<b>包括</b>已软删除的（回收站的恢复 / 彻底删除用）。
+     *
+     * <p>与 {@link #require(Long)} 分开而不是加 boolean 参数：两者语义相反，
+     * 混在一个方法里迟早会有某个调用点漏传参数，把已删除的群当正常群放出去。
+     */
+    public TeamGroup requireIncludingDeleted(Long ownerId, Long groupId) {
+        TeamGroup group = groupMapper.selectById(groupId);
         if (group == null) {
             throw new BizException(404, "群不存在");
         }
+        Ownership.assertOwned(group.getUserId(), ownerId, "群不存在");
         return group;
     }
 
     /** 按 uuid 读取群（URL 深链用）。 */
     public TeamGroup requireByUuid(String uuid) {
         TeamGroup group = groupMapper.selectOne(new LambdaQueryWrapper<TeamGroup>().eq(TeamGroup::getUuid, uuid));
-        if (group == null) {
+        // 深链同样不该打开一个已删除的群
+        if (group == null || group.getDeletedAt() != null) {
             throw new BizException(404, "群不存在");
         }
         return group;
@@ -557,14 +594,84 @@ public class TeamGroupService {
     }
 
     /**
-     * 删除群及其全部数据：群消息、任务、产物、成员、隐藏会话与其消息、群工作目录。
+     * 删除群：<b>软删除</b>，移入「最近删除」。
      *
-     * <p>隐藏会话必须一起删：它们的工作区指向群目录，留下就是一堆
-     * 永远进不去的空会话；同时它们占着 {@code chat_session} 表，会让侧栏出现幽灵条目。
+     * <p>这里什么都不真删——群记录、成员、消息、任务、产物、隐藏会话、群工作目录
+     * 全部原样保留，只把 {@code team_group.deleted_at} 打上时间戳。真正清理由
+     * {@link #purge(Long)} 负责，且只有用户明确点「彻底删除」才会走到。
+     *
+     * <p><b>为什么改成软删除</b>：原先是物理删除，一次手滑就永久失去整群的
+     * 消息、任务、产物与工作目录，而且没有任何找回入口。用户通常是在群跑了很久、
+     * 攒了一堆交付物之后才误点删除，代价与「删错一个空会话」完全不对等。
+     *
+     * <p><b>为什么不在删除时把角色会话也软删除</b>：那正是之前回收站被
+     * 「组长 / 帮手1 / 帮手2…」灌满的原因。角色会话是群的内部组成部分，
+     * 生命周期跟随群——群在回收站里作为<b>一条记录</b>出现，角色会话跟着它一起隐身，
+     * 恢复时一起回来。逐个展示与逐个恢复都会得到指向空目录的僵尸会话。
      */
     @Transactional
     public void delete(Long groupId) {
         TeamGroup group = require(groupId);
+        group.setDeletedAt(LocalDateTime.now());
+        group.setUpdatedAt(LocalDateTime.now());
+        groupMapper.updateById(group);
+        log.info("群 {} 已移入最近删除（可恢复）", groupId);
+    }
+
+    /**
+     * 从「最近删除」恢复一个群。
+     *
+     * <p>因为删除只打了标记，这里只需把 {@code deleted_at} 清空，成员/消息/任务/产物/
+     * 工作目录都还在原处。少数情况下群工作目录可能已被外部清理，此时群仍可恢复，
+     * 只是下次调度时工作目录会被重新创建。
+     *
+     * <p>必须用 UpdateWrapper 显式 {@code SET deleted_at = NULL}：MyBatis-Plus 默认
+     * 字段策略是 NOT_NULL，{@code updateById} 会把值为 null 的字段整段跳过，
+     * 于是「恢复」变成一次什么都没改的空写——用户点了恢复、提示成功，
+     * 群却依旧留在最近删除里。这与 {@code SessionService#restore} 踩的是同一个坑。
+     */
+    @Transactional
+    public TeamGroup restore(Long groupId) {
+        TeamGroup group = groupMapper.selectById(groupId);
+        if (group == null) {
+            throw new BizException(404, "群不存在");
+        }
+        if (group.getDeletedAt() == null) {
+            // 已经恢复过（例如连点两次）：直接返回当前状态，不报错
+            return group;
+        }
+        LocalDateTime now = LocalDateTime.now();
+        int updated = groupMapper.update(
+                null,
+                new com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<TeamGroup>()
+                        .eq(TeamGroup::getId, groupId)
+                        .set(TeamGroup::getDeletedAt, null)
+                        .set(TeamGroup::getUpdatedAt, now));
+        if (updated == 0) {
+            throw new BizException(404, "群不存在");
+        }
+        group.setDeletedAt(null);
+        group.setUpdatedAt(now);
+        log.info("群 {} 已从最近删除中恢复", groupId);
+        return group;
+    }
+
+    /**
+     * 彻底删除（不可恢复）：物理清除群及其全部数据。
+     *
+     * <p>只允许对<b>已软删除</b>的群生效——否则一个误发的请求就能跳过回收站直接毁掉数据。
+     * 这与 {@code SessionService#purge} 是同一套约束。
+     */
+    @Transactional
+    public void purge(Long groupId) {
+        TeamGroup group = groupMapper.selectById(groupId);
+        if (group == null) {
+            // 已被彻底删除：幂等返回，避免前端重复点击时报错
+            return;
+        }
+        if (group.getDeletedAt() == null) {
+            throw new BizException(409, "该群不在最近删除中，请先删除再彻底删除");
+        }
         for (TeamMember member : members(groupId)) {
             deleteHiddenSession(member);
         }
@@ -576,7 +683,7 @@ public class TeamGroupService {
         if (StringUtils.hasText(group.getUuid())) {
             teamWorkspaceService.deleteGroupDir(group.getUuid());
         }
-        log.info("已删除群 {}", groupId);
+        log.info("已彻底删除群 {}", groupId);
     }
 
     /**

@@ -525,12 +525,19 @@ function isTeamExpanded(teamId) {
   return !!keyword.value.trim() || expandedTeamKeys.has(teamId)
 }
 
-/** 删除项目群：与删除会话同样的确认 + 回传，具体清理（消息/任务/产物/沙箱）由后端完成。 */
+/**
+ * 删除项目群：确认后交给父组件调接口。
+ *
+ * <p>群是软删除——删除只是把它移入「最近删除」，成员、消息、任务、产物与工作目录都还在，
+ * 随时可恢复。因此文案不能说「不可恢复」，那会让人以为点下去就再也找不回来了。
+ */
 async function onDeleteTeam(team) {
   const name = team.title || '该项目群'
   const ok = await confirmDialog({
     title: '删除项目群',
-    message: `删除项目群「${name}」？群内消息、任务、交付产物与沙箱目录都会一并清理，且不可恢复。`,
+    message:
+      `将项目群「${name}」移入最近删除？\n\n` +
+      '群内成员、消息、任务与交付产物都会保留，可随时在「最近删除」里恢复。',
     danger: true,
     confirmText: '删除',
   })

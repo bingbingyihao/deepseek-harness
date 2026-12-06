@@ -133,11 +133,13 @@ public class TeamController {
     }
 
     /**
-     * 删除群（连带清理消息、任务、产物、隐藏会话与工作目录）。
+     * 删除群：<b>软删除</b>，移入「最近删除」，可恢复。
      *
-     * <p><b>这是整组接口里破坏性最强的一个</b>：会删掉群消息、任务、产物、成员、
-     * 隐藏会话与其消息，以及群工作目录。因此归属校验必须在任何清理动作之前完成——
-     * 此前这个方法<b>没有取 userId</b>，任何登录用户拿到群 id 就能删掉别人的群。
+     * <p>真正清理数据的是 {@code DELETE /{id}/purge}，只有用户明确点「彻底删除」才会走到。
+     *
+     * <p>删除时要停掉正在跑的调度、断开该群的事件流：群已不可访问，
+     * 后台还在跑只会往一个用户看不见的地方写数据，白烧 token。
+     * 但<b>不断开也不清数据</b>——恢复后连接会由前端重新建立。
      */
     @DeleteMapping("/{id}")
     public ApiResult<Void> delete(
@@ -145,6 +147,47 @@ public class TeamController {
         groupService.require(userId, id);
         coordinator.stop(id);
         groupService.delete(id);
+        eventHub.closeAll(id);
+        return ApiResult.ok();
+    }
+
+    /**
+     * 「最近删除」的群列表。
+     *
+     * <p>群作为<b>一条记录</b>出现在回收站，而不是把它下面那 9~10 个角色会话逐条列出：
+     * 角色会话是群的内部组成部分，生命周期跟随群；逐条展示既认不出属于哪个群，
+     * 单独恢复也只会得到指向已清理目录的空壳会话。
+     */
+    @GetMapping("/deleted")
+    public ApiResult<ItemsVO<Map<String, Object>>> listDeleted(
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        List<Map<String, Object>> items =
+                groupService.listDeleted(userId).stream().map(this::groupView).toList();
+        return ApiResult.ok(new ItemsVO<>(items));
+    }
+
+    /** 从「最近删除」恢复一个群（连同成员、消息、任务、产物一起回来）。 */
+    @PostMapping("/{id}/restore")
+    public ApiResult<Map<String, Object>> restore(
+            @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        // 恢复的对象是已软删除的群，require 会把「已删除」当成不存在，
+        // 因此这里用 requireIncludingDeleted 做归属校验，再交给 restore 执行。
+        groupService.requireIncludingDeleted(userId, id);
+        return ApiResult.ok(groupView(groupService.restore(id)));
+    }
+
+    /**
+     * 彻底删除群（不可恢复）：物理清除群、成员、消息、任务、产物、角色会话与工作目录。
+     *
+     * <p>用独立的 {@code /purge} 而不是给 DELETE 加参数：这是两件危险程度完全不同的事，
+     * 让它们在 URL 上就分开，读代码与读访问日志时都不会混淆。
+     */
+    @DeleteMapping("/{id}/purge")
+    public ApiResult<Void> purge(
+            @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        // 同上：purge 的对象是已软删除的群
+        groupService.requireIncludingDeleted(userId, id);
+        groupService.purge(id);
         eventHub.closeAll(id);
         return ApiResult.ok();
     }
@@ -593,7 +636,7 @@ public class TeamController {
         return view;
     }
 
-    /** 群视图。 */
+    /** 群视图。回收站也用它，因此带上 deletedAt 与 deleted 标记。 */
     private Map<String, Object> groupView(TeamGroup group) {
         Map<String, Object> view = new LinkedHashMap<>();
         view.put("id", group.getId());
@@ -605,6 +648,12 @@ public class TeamController {
         view.put("planUpdatedAt", group.getPlanUpdatedAt());
         view.put("createdAt", group.getCreatedAt());
         view.put("updatedAt", group.getUpdatedAt());
+        // 回收站需要：删除时间、是否已删除、以及「这条是群不是会话」的显式标记。
+        // 前端把群与会话放在同一个「最近删除」列表里渲染，靠 kind 区分点击行为
+        // （群点进去是 /team/{uuid}，会话点进去是 /chat/{uuid}）。
+        view.put("deletedAt", group.getDeletedAt());
+        view.put("deleted", group.getDeletedAt() != null);
+        view.put("kind", "team");
         return view;
     }
 

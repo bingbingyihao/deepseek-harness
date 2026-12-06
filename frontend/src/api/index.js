@@ -306,6 +306,12 @@ export const api = {
   renameTeam: (id, title) =>
     request(`/teams/${id}`, { method: 'PATCH', body: JSON.stringify({ title }) }),
   deleteTeam: (id) => request(`/teams/${id}`, { method: 'DELETE' }),
+  // 最近删除的群：群作为「一条记录」进回收站，而不是把它下面十几个角色会话逐条列出
+  getDeletedTeams: () => request('/teams/deleted'),
+  // 恢复群（连同成员、消息、任务、产物一起回来）
+  restoreTeam: (id) => request(`/teams/${id}/restore`, { method: 'POST' }),
+  // 彻底删除群（不可恢复）
+  purgeTeam: (id) => request(`/teams/${id}/purge`, { method: 'DELETE' }),
   // 群消息（limit 缺省取全量；长群可分页取最近 N 条）
   // 群消息（limit 缺省取全量；长群可分页取最近 N 条）
   getTeamMessages: (id, limit = 0) =>

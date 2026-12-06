@@ -289,7 +289,8 @@ CREATE TABLE `team_group`  (
   `plan_json` mediumtext CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL COMMENT '组长拟定的计划 JSON（goal + milestones）',
   `plan_updated_at` datetime NULL DEFAULT NULL COMMENT '计划最后更新时间',
   `status` varchar(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'active' COMMENT '群状态：active 进行中 / archived 已封存',
-  `server_id` bigint NULL DEFAULT NULL COMMENT '群绑定的远程服务器 id（远程操作环节用；空=未绑定）',
+`server_id` bigint NULL DEFAULT NULL COMMENT '群绑定的远程服务器 id（远程操作环节用；空=未绑定）',
+  `deleted_at` datetime NULL DEFAULT NULL COMMENT '软删除时间；NULL=未删除。删除群先进「最近删除」，可恢复或彻底删除',
   `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
   `updated_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '更新时间',
   PRIMARY KEY (`id`) USING BTREE,
@@ -427,3 +428,20 @@ CREATE TABLE `workspace`  (
 ) ENGINE = InnoDB CHARACTER SET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT = '工作区表（按用户隔离）' ROW_FORMAT = Dynamic;
 
 SET FOREIGN_KEY_CHECKS = 1;
+
+-- ============================================================
+-- 历史库补列：项目群软删除
+-- ============================================================
+-- 删除群由「物理删除」改为「软删除」后，team_group 需要新增 deleted_at。
+-- 不执行这条迁移，群列表查询会报 Unknown column 'deleted_at'，
+-- 表现为「一进项目群页面就 500」。
+--
+-- 幂等写法：MySQL 8.0.29+ 支持 ADD COLUMN IF NOT EXISTS；
+-- 更早版本报 1060(列已存在) 时忽略即可。
+--
+--   ALTER TABLE team_group
+--       ADD COLUMN deleted_at datetime NULL DEFAULT NULL
+--           COMMENT '软删除时间；NULL=未删除。删除群先进「最近删除」，可恢复或彻底删除'
+--           AFTER server_id;
+--
+-- 升级前已被物理删除的群无法找回（那些行已不存在）——本迁移只影响之后的删除行为。

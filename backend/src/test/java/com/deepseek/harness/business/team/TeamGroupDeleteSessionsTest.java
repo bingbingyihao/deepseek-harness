@@ -36,11 +36,16 @@ import org.junit.jupiter.api.Test;
  * 删除群时「成员会话必须被连带清理」的约束。
  *
  * <p>为什么值得单测：这些会话是后端为每个成员建的<b>隐藏会话</b>，用户在界面上看不到它们的生命周期，
- * 因此一旦删群时漏掉，残留的 {@code chat_session} 行没有任何入口可以发现或清理——
+ * 因此一旦清理时漏掉，残留的 {@code chat_session} 行没有任何入口可以发现或清理——
  * 表现为侧栏里永远躺着几条点进去就报错的幽灵会话，而用户根本不知道它们从哪来。
  *
- * <p>同样重要的是「删群整体不该因为某一条会话删不掉而失败」：删到一半抛异常会让群记录还在，
+ * <p>同样重要的是「清理整体不该因为某一条会话删不掉而失败」：删到一半抛异常会让群记录还在，
  * 却已经丢了部分成员会话，比彻底不删更难收拾。
+ *
+ * <p><b>注意这些用例针对的是 {@code purge}（彻底删除），不是 {@code delete}</b>：
+ * 群里改成软删除后，{@code delete} 只打 {@code deleted_at} 标记、不碰任何数据；
+ * 真正的物理清理（成员会话、消息、任务、产物、工作目录）发生在用户点「彻底删除」时。
+ * 把两者混在一处会让「回收站里的群是空壳」这类问题重新出现。
  */
 class TeamGroupDeleteSessionsTest {
 
@@ -95,6 +100,19 @@ class TeamGroupDeleteSessionsTest {
         return group;
     }
 
+    /**
+     * 以「已软删除」的状态彻底删除群。
+     *
+     * <p>purge 只在群已进回收站时允许（否则一个误发的请求就能跳过回收站直接毁数据），
+     * 因此这里先把返回的群标记为已删除。
+     */
+    private void purgeDeletedGroup(long groupId) {
+        TeamGroup g = group(groupId);
+        g.setDeletedAt(LocalDateTime.now().minusMinutes(1));
+        when(groupMapper.selectById(groupId)).thenReturn(g);
+        service.purge(groupId);
+    }
+
     private TeamMember member(long groupId, String roleKey, Long sessionId, Long workspaceId) {
         TeamMember member = new TeamMember();
         member.setGroupId(groupId);
@@ -119,7 +137,7 @@ class TeamGroupDeleteSessionsTest {
                         member(groupId, "r1", 102L, 11L),
                         member(groupId, "r2", 103L, 11L)));
 
-        service.delete(groupId);
+        purgeDeletedGroup(groupId);
 
         verify(sessionService).delete(101L);
         verify(sessionService).delete(102L);
@@ -136,7 +154,7 @@ class TeamGroupDeleteSessionsTest {
         doThrow(new RuntimeException("会话不存在")).when(sessionService).delete(201L);
         when(sessionMapper.selectById(201L)).thenReturn(null);
 
-        service.delete(groupId);
+        purgeDeletedGroup(groupId);
 
         // 群本身仍要被删掉
         verify(groupMapper).deleteById(groupId);
@@ -153,7 +171,7 @@ class TeamGroupDeleteSessionsTest {
         alive.setId(301L);
         when(sessionMapper.selectById(301L)).thenReturn(alive);
 
-        service.delete(groupId);
+        purgeDeletedGroup(groupId);
 
         verify(sshAuditLogMapper, never()).delete(any(Wrapper.class));
     }
@@ -165,7 +183,7 @@ class TeamGroupDeleteSessionsTest {
         when(groupMapper.selectById(groupId)).thenReturn(group(groupId));
         when(memberMapper.selectList(any(Wrapper.class))).thenReturn(List.of(member(groupId, "r1", 401L, 41L)));
 
-        service.delete(groupId);
+        purgeDeletedGroup(groupId);
 
         verify(sshAuditLogMapper).delete(any(Wrapper.class));
     }
@@ -177,7 +195,7 @@ class TeamGroupDeleteSessionsTest {
         when(groupMapper.selectById(groupId)).thenReturn(group(groupId));
         when(memberMapper.selectList(any(Wrapper.class))).thenReturn(List.of(member(groupId, "r1", null, null)));
 
-        service.delete(groupId);
+        purgeDeletedGroup(groupId);
 
         verify(sessionService, never()).delete(anyLong());
         verify(groupMapper).deleteById(groupId);
@@ -191,7 +209,7 @@ class TeamGroupDeleteSessionsTest {
         when(groupMapper.selectById(groupId)).thenReturn(group);
         when(memberMapper.selectList(any(Wrapper.class))).thenReturn(List.of());
 
-        service.delete(groupId);
+        purgeDeletedGroup(groupId);
 
         verify(memberMapper).delete(any(Wrapper.class));
         verify(messageMapper).delete(any(Wrapper.class));
@@ -255,7 +273,7 @@ class TeamGroupDeleteSessionsTest {
         when(memberMapper.selectList(any(Wrapper.class)))
                 .thenReturn(List.of(member(groupId, TeamRoles.MANAGER, 501L, 51L), member(groupId, "r1", 502L, 51L)));
 
-        service.delete(groupId);
+        purgeDeletedGroup(groupId);
 
         verify(sessionService, times(2)).delete(anyLong());
         verify(sshAuditLogMapper, times(2)).delete(any(Wrapper.class));

@@ -2010,8 +2010,9 @@ async function onNewTeam() {
 /**
  * 删除项目群：确认由侧栏完成，这里只负责调接口与收尾。
  *
- * <p>删的是「当前正在看的群」时要退回对话区：否则内容区会停在一个已经不存在的群上，
- * 后续任何刷新都会 404。
+ * <p>群是<b>软删除</b>（进「最近删除」，可恢复），但删掉后它就不可访问了，
+ * 因此「当前正在看的群」被删时要退回对话区——否则内容区停在已不可访问的群上，
+ * 后续任何刷新都会 404。想找回就去最近删除里恢复。
  */
 async function onDeleteTeam(team) {
   const uuid = team?.uuid || ''
@@ -2021,10 +2022,10 @@ async function onDeleteTeam(team) {
     showMessage(e.message || '删除项目群失败', 'error')
     return
   }
-  showMessage(`已删除项目群「${team.title || '新项目'}」`)
-  // 删群会连带清理各角色会话与其沙箱工作区：会话/工作区列表必须一起刷新，
-  // 否则侧栏会留着已不存在的条目（点进去 404），用户只能手动刷新页面
-  await Promise.all([refreshTeams(), refreshSessions(), refreshWorkspaces()])
+showMessage(`已将项目群「${team.title || '新项目'}」移入最近删除`)
+  // 群现在是软删除：数据都还在，只是从主列表里消失。
+  // 刷新群列表即可；会话/工作区列表不必重拉（角色会话仍属于该群，不单独展示）。
+  await refreshTeams()
   if (uuid && uuid === activeTeamUuid.value) closeTeam()
 }
 
