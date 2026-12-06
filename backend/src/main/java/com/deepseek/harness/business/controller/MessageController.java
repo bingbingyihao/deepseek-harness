@@ -7,6 +7,7 @@ import com.deepseek.harness.business.pojo.dto.ToolDecisionDTO;
 import com.deepseek.harness.business.pojo.vo.ItemsVO;
 import com.deepseek.harness.business.pojo.vo.MessageVO;
 import com.deepseek.harness.business.pojo.vo.PageVO;
+import com.deepseek.harness.business.rate.RateLimitInterceptor;
 import com.deepseek.harness.business.service.ChatStreamService;
 import com.deepseek.harness.business.service.CommandExplainService;
 import com.deepseek.harness.business.service.MessageService;
@@ -132,14 +133,18 @@ public class MessageController {
             @RequestParam(required = false, defaultValue = "false") boolean loaded,
             @RequestHeader(value = "Last-Event-ID", required = false) String lastEventId,
             @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId,
+            jakarta.servlet.http.HttpServletRequest request,
             HttpServletResponse response) {
         // 续播会把正在生成的增量实时推给调用方，归属校验必须在开流之前
         sessionService.require(userId, sessionId);
         disableProxyBuffering(response);
         long[] parsed = parseCursor(cursor == null || cursor.isBlank() ? lastEventId : cursor);
         SseEmitter emitter = chatStreamService.resume(sessionId, parsed[0], parsed[1], loaded);
-        // SSE 连接名额由 RateLimitInterceptor 占用，这里负责释放（三条终止路径都挂）
-        releaseSseSlotWhenDone(emitter, userId);
+        // SSE 连接名额由 RateLimitInterceptor 占用，这里负责转交给 emitter 的关闭回调。
+        // 必须先 markHandedOver 再注册回调：漏了前者，afterCompletion 会在异步刚开启时
+        // 就把名额还回去（长连接还在跑，等于放宽了限额）。
+        RateLimitInterceptor.markHandedOver(request);
+        releaseSseSlotWhenDone(emitter, request);
         return emitter;
     }
 
@@ -149,20 +154,31 @@ public class MessageController {
      * <p>与并发生成名额同理：只挂 {@code onCompletion} 会漏掉「浏览器直接关页面」
      * （走 {@code onError}）与「服务端超时」（走 {@code onTimeout}），
      * 泄漏的名额会让用户再也开不了新的事件流。
+     *
+     * <p>释放走 {@code Lease#releaseOnce()}：emitter 的三条回调可能同时触发，
+     * 拦截器的 {@code afterCompletion} 也会兜一次，因此必须幂等。
      */
-    private void releaseSseSlotWhenDone(SseEmitter emitter, Long userId) {
-        if (userId == null) {
+    private void releaseSseSlotWhenDone(SseEmitter emitter, jakarta.servlet.http.HttpServletRequest request) {
+        com.deepseek.harness.business.rate.ChatConcurrencyGuard.Lease lease =
+                leaseOf(request, com.deepseek.harness.business.rate.RateLimitInterceptor.SSE_SLOT_LEASE);
+        if (lease == null) {
+            // 没有占用名额（如续播路径未占位）：不注册任何回调，避免空转
             return;
         }
-        java.util.concurrent.atomic.AtomicBoolean released = new java.util.concurrent.atomic.AtomicBoolean(false);
-        Runnable release = () -> {
-            if (released.compareAndSet(false, true)) {
-                chatConcurrencyGuard.releaseSse(userId);
-            }
-        };
+        Runnable release = lease::releaseOnce;
         emitter.onCompletion(release);
         emitter.onTimeout(release);
         emitter.onError(e -> release.run());
+    }
+
+    /** 从请求属性取出名额租约；不存在或类型不符时返回 {@code null}。 */
+    private static com.deepseek.harness.business.rate.ChatConcurrencyGuard.Lease leaseOf(
+            jakarta.servlet.http.HttpServletRequest request, String attr) {
+        if (request == null) {
+            return null;
+        }
+        Object lease = request.getAttribute(attr);
+        return lease instanceof com.deepseek.harness.business.rate.ChatConcurrencyGuard.Lease l ? l : null;
     }
 
     /**
@@ -217,9 +233,13 @@ public class MessageController {
         // 登录校验关闭时该属性不存在，此时 username 为 null，统计里归入「(未记录)」。
         SseEmitter emitter = chatStreamService.stream(sessionId, content, userId, usernameOf(userId));
         // 并发生成名额由 RateLimitInterceptor 在 preHandle 里占用（它拿不到 emitter，
-        // 只能打标记），这里负责注册释放：三条终止路径都要释放，
-        // 否则「浏览器直接关页面」这条最常见的路径不会归名额，用户会被永久限流。
-        releaseChatSlotWhenDone(emitter, userId);
+        // 只能打标记），这里负责把名额转交给 emitter 的关闭回调：三条终止路径都要释放，
+        // 否则「浏览器直接关页面」这条最常见的路径不会归还名额，用户会被永久限流。
+        //
+        // 必须先 markHandedOver：它告诉 afterCompletion「这条流会被 emitter 自己释放」，
+        // 否则拦截器会在异步刚开启时就提前归还名额（任务仍在跑，等于放宽了限额）。
+        RateLimitInterceptor.markHandedOver(request);
+        releaseChatSlotWhenDone(emitter, request);
         return emitter;
     }
 
@@ -230,19 +250,17 @@ public class MessageController {
      * 浏览器直接关闭页面对应的是 {@code onError} 或 {@code onTimeout}。
      * 只挂一条就会出现「用户关了几个页面后再也发不了消息」。
      *
-     * <p>释放本身是幂等的（Redis 侧 DECR 到 &lt;=0 会删 key，
-     * 下方的 {@code released} 标记保证同一连接不重复 DECR）。
+     * <p>释放必须幂等：三条回调可能同时触发，拦截器的 {@code afterCompletion} 也会兜一次。
+     * 由 {@code Lease#releaseOnce()} 统一保证「一次占位只减一次」。
      */
-    private void releaseChatSlotWhenDone(SseEmitter emitter, Long userId) {
-        if (userId == null) {
+    private void releaseChatSlotWhenDone(SseEmitter emitter, jakarta.servlet.http.HttpServletRequest request) {
+        com.deepseek.harness.business.rate.ChatConcurrencyGuard.Lease lease =
+                leaseOf(request, com.deepseek.harness.business.rate.RateLimitInterceptor.CHAT_SLOT_LEASE);
+        if (lease == null) {
+            // 没有占用名额（如限流总开关关闭）：不注册回调，避免空转
             return;
         }
-        java.util.concurrent.atomic.AtomicBoolean released = new java.util.concurrent.atomic.AtomicBoolean(false);
-        Runnable release = () -> {
-            if (released.compareAndSet(false, true)) {
-                chatConcurrencyGuard.release(userId);
-            }
-        };
+        Runnable release = lease::releaseOnce;
         emitter.onCompletion(release);
         emitter.onTimeout(release);
         emitter.onError(e -> release.run());

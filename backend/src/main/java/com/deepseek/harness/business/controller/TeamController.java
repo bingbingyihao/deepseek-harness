@@ -323,18 +323,20 @@ public class TeamController {
      *
      * <p>只挂 {@code onCompletion} 会漏掉「浏览器直接关页面」（走 {@code onError}）
      * 与「服务端超时」（走 {@code onTimeout}），泄漏的名额会让用户再也开不了新的事件流。
-     * 用 {@code AtomicBoolean} 保证同一连接只 DECR 一次（Redis 计数被重复减会变成负数）。
+     *
+     * <p>释放走 {@code Lease#releaseOnce()}：三条回调可能同时触发，拦截器的
+     * {@code afterCompletion} 也会兜一次，因此必须幂等——重复 DECR 会让计数变负，
+     * 用户反而获得超额名额。
      */
-    private void releaseSseSlotWhenDone(SseEmitter emitter, Long userId) {
-        if (userId == null) {
+    private void releaseSseSlotWhenDone(SseEmitter emitter, jakarta.servlet.http.HttpServletRequest request) {
+        Object attr = request == null
+                ? null
+                : request.getAttribute(com.deepseek.harness.business.rate.RateLimitInterceptor.SSE_SLOT_LEASE);
+        if (!(attr instanceof com.deepseek.harness.business.rate.ChatConcurrencyGuard.Lease lease)) {
+            // 没有占用名额（限流关闭或非 REQUEST 派发）：不注册回调，避免空转
             return;
         }
-        java.util.concurrent.atomic.AtomicBoolean released = new java.util.concurrent.atomic.AtomicBoolean(false);
-        Runnable release = () -> {
-            if (released.compareAndSet(false, true)) {
-                chatConcurrencyGuard.releaseSse(userId);
-            }
-        };
+        Runnable release = lease::releaseOnce;
         emitter.onCompletion(release);
         emitter.onTimeout(release);
         emitter.onError(e -> release.run());
@@ -365,12 +367,16 @@ public class TeamController {
     @GetMapping(value = "/events/all", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter eventsAll(
             @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId,
+            jakarta.servlet.http.HttpServletRequest request,
             HttpServletResponse response) {
         response.setHeader("X-Accel-Buffering", "no");
         response.setHeader("Cache-Control", "no-cache");
         SseEmitter emitter = new SseEmitter(SSE_TIMEOUT);
-        // 连接名额由 RateLimitInterceptor 占用，三条终止路径都要释放
-        releaseSseSlotWhenDone(emitter, userId);
+        // 连接名额由 RateLimitInterceptor 占用，这里转交给 emitter 的三条终止路径。
+        // 先 markHandedOver 再注册回调：否则 afterCompletion 会在异步刚开启时
+        // 就提前归还名额（长连接还在跑，等于放宽了限额）。
+        com.deepseek.harness.business.rate.RateLimitInterceptor.markHandedOver(request);
+        releaseSseSlotWhenDone(emitter, request);
         emitter.onCompletion(() -> {
             eventHub.detachGlobal(emitter);
             log.debug("全局群事件流连接关闭");

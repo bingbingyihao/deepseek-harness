@@ -2,6 +2,7 @@ package com.deepseek.harness.business.rate;
 
 import com.deepseek.harness.business.config.HarnessProperties;
 import com.deepseek.harness.config.AuthFilter;
+import jakarta.servlet.DispatcherType;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
@@ -25,7 +26,7 @@ import org.springframework.web.servlet.HandlerInterceptor;
  * <p>按「失败次数」限流的两条（登录、改密）不在这里——它们需要知道「认证结果是成功还是失败」，
  * 拦截器拿不到这个信息。那两条由 {@link LoginAttemptGuard} 在 Controller 内处理。
  *
- * <p>按「请求速率」限流当前<ul>
+ * <p>按「请求速率」限流当前有两类：<ul>
  *   <li>{@code chat:running}：生成任务并发数（进 SSE 前占位，任务结束释放）；</li>
  *   <li>{@code sse:conn}：SSE 长连接数（进流占位，关闭回调释放）。</li>
  * </ul>
@@ -33,6 +34,27 @@ import org.springframework.web.servlet.HandlerInterceptor;
  * <p><b>为什么这两条都选「并发计数」而不是「速率」</b>：
  * 一条消息可能让 agent 跑几分钟，正常用户不会中途再发，用速率限会误伤；
  * 而 SSE 是常驻连接，本来就没有「频率」可言——真正的风险是「连接数」。
+ *
+ * <h2>名额的「占一次、减一次」保障（这里修过一个导致永久限流的缺陷）</h2>
+ *
+ * <p>占位发生在 {@code preHandle}，但<b>两处都必须收紧</b>，否则名额会静默泄漏：
+ *
+ * <ol>
+ *   <li><b>只认 {@link DispatcherType#REQUEST}。</b>
+ *       SSE 用的是 Servlet 异步模型：REQUEST 派发进 Controller 拿到 {@code SseEmitter} 后开启异步，
+ *       流结束时容器再以 ASYNC 派发一次收尾，而 Spring MVC 在这两次派发中都会调用
+ *       {@code preHandle}。不判定派发类型的话，一次对话会占 2 个名额；而 emitter 的关闭回调
+ *       只减 1 个，于是每聊一轮就净泄漏 1 个名额，累计到上限后
+ *       <b>哪怕会话全删干净、也没有任何任务在跑</b>，新对话依旧报「同时进行的任务过多」。</li>
+ *   <li><b>{@code afterCompletion} 必须兜底释放。</b>
+ *       占位成功之后、把名额交给 emitter 之前，有几条路径会直接抛异常：
+ *       {@code sessionService.require} 的 404/403、同会话并发的 409、全局许可的 429。
+ *       它们既不会产生 emitter，也就不会触发任何关闭回调。没有兜底时每失败一次
+ *       就永久吃掉一个名额——现象与上一条完全一样，所以两条必须一起修。</li>
+ * </ol>
+ *
+ * <p>兜底与 emitter 回调可能同时触发，因此释放统一走
+ * {@link ChatConcurrencyGuard.Lease#releaseOnce()}（幂等）。
  */
 @Slf4j
 @Component
@@ -41,11 +63,19 @@ public class RateLimitInterceptor implements HandlerInterceptor {
 
     private final RateLimiter limiter;
     private final HarnessProperties props;
+    private final ChatConcurrencyGuard chatConcurrencyGuard;
 
     @Override
     public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler)
             throws IOException {
         if (!props.getRateLimit().isEnabled()) {
+            return true;
+        }
+        // 只有「客户端真正发起的这一次」才占名额。
+        //
+        // ASYNC 是 SSE 流结束时容器补的一次收尾派发，它不代表新任务；
+        // 若在这里也占位，一次对话会占掉两个名额却只释放一个 —— 详见类注释第 1 条。
+        if (request.getDispatcherType() != DispatcherType.REQUEST) {
             return true;
         }
         // 预检不触达业务方法，不计入
@@ -70,8 +100,10 @@ public class RateLimitInterceptor implements HandlerInterceptor {
                 return false;
             }
             // 名额已占用 → 必须保证释放。
-            // SSE 的释放由 Controller 侧的关闭回调负责（handler 拿不到 emitter），
-            // 这里用请求属性打标记，避免 Controller 重复判断。
+            // 正常路径由 Controller 注册到 emitter 的关闭回调；异常路径由 afterCompletion 兜底。
+            // 两者共用同一个租约，因此不会重复 DECR。
+            ChatConcurrencyGuard.Lease lease = chatConcurrencyGuard.newLease(userId, true);
+            request.setAttribute(SSE_SLOT_LEASE, lease);
             request.setAttribute(SSE_SLOT_ACQUIRED, Boolean.TRUE);
             return true;
         }
@@ -82,10 +114,41 @@ public class RateLimitInterceptor implements HandlerInterceptor {
                 reject(response, RateLimitRules.CHAT_CONCURRENT, "同时进行的任务过多，请等待当前任务结束或先停止其中一个");
                 return false;
             }
+            ChatConcurrencyGuard.Lease lease = chatConcurrencyGuard.newLease(userId, false);
+            request.setAttribute(CHAT_SLOT_LEASE, lease);
             request.setAttribute(CHAT_SLOT_ACQUIRED, Boolean.TRUE);
             return true;
         }
         return true;
+    }
+
+    /**
+     * 请求收尾兜底：把本次请求占用的名额还回去。
+     *
+     * <p>为什么必须有这一步：名额是在 {@code preHandle} 占的，而「把名额交给 emitter 的关闭回调」
+     * 是 Controller 才做的事。中间任何一步抛异常（404/403/409/429）都不会产生 emitter，
+     * 于是关闭回调永远不会注册、名额永远不会归还。这类泄漏不会自愈，
+     * 用户看到的正是「会话都删了、任务早结束了，还是提示最多 3 个并发」。
+     *
+     * <p>对真正进入 SSE 的长连接，{@code afterCompletion} 在异步开启时就已触发
+     * （此时任务仍在跑），所以<b>不能</b>在这里无条件释放——否则长连接还没结束、
+     * 名额就已经还回去了，等于把限额放宽成「同时能开无限个」。
+     * 判断依据是 Controller 是否调过 {@link #markHandedOver}：调过就说明名额已交给
+     * emitter 的关闭回调，这里跳过；没调过（异常路径）则说明没人会释放，这里兜底。
+     */
+    @Override
+    public void afterCompletion(
+            HttpServletRequest request, HttpServletResponse response, Object handler, Exception ex) {
+        ChatConcurrencyGuard.Lease lease = leaseOf(request);
+        if (lease == null) {
+            return;
+        }
+        if (isHandedOver(request)) {
+            // 已交给 emitter 的关闭回调：由它在那条连接真正结束时释放。
+            // 这里绝不能减，否则长连接还在跑就把名额还了。
+            return;
+        }
+        lease.releaseOnce();
     }
 
     /** 请求属性：本请求是否占用了 SSE 名额（供 Controller 决定要不要注册释放回调）。 */
@@ -93,6 +156,41 @@ public class RateLimitInterceptor implements HandlerInterceptor {
 
     /** 请求属性：本请求是否占用了并发生成名额。 */
     public static final String CHAT_SLOT_ACQUIRED = "rateLimit.chatSlotAcquired";
+
+    /** 请求属性：SSE 名额租约（幂等释放凭据）。 */
+    public static final String SSE_SLOT_LEASE = "rateLimit.sseSlotLease";
+
+    /** 请求属性：并发生成名额租约。 */
+    public static final String CHAT_SLOT_LEASE = "rateLimit.chatSlotLease";
+
+    /** 请求属性：名额已被 Controller 接管（交由 emitter 关闭回调释放）。 */
+    private static final String SLOT_HANDED_OVER = "rateLimit.slotHandedOver";
+
+    /**
+     * 标记「本次请求占用的名额已交给 emitter 的关闭回调」。
+     *
+     * <p>Controller 在成功拿到 emitter 并注册完回调之后必须调用一次；
+     * 不调用会让 {@code afterCompletion} 提前归还名额（限额被放宽），
+     * 调用两次无副作用。
+     */
+    public static void markHandedOver(HttpServletRequest request) {
+        if (request != null) {
+            request.setAttribute(SLOT_HANDED_OVER, Boolean.TRUE);
+        }
+    }
+
+    /** 取出本次请求对应的租约（没有占用时返回 {@code null}）。 */
+    private static ChatConcurrencyGuard.Lease leaseOf(HttpServletRequest request) {
+        Object lease = request.getAttribute(CHAT_SLOT_LEASE);
+        if (lease == null) {
+            lease = request.getAttribute(SSE_SLOT_LEASE);
+        }
+        return lease instanceof ChatConcurrencyGuard.Lease l ? l : null;
+    }
+
+    private static boolean isHandedOver(HttpServletRequest request) {
+        return Boolean.TRUE.equals(request.getAttribute(SLOT_HANDED_OVER));
+    }
 
     /**
      * SSE 路径判定。
