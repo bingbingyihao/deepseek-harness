@@ -40,7 +40,7 @@ class ImageRecognitionServiceEndpointTest {
         config.setMaxImages(6);
         config.setTimeoutSeconds(5);
         config.setAllowRemote(0);
-        when(service.load()).thenReturn(config);
+        when(service.load(null)).thenReturn(config);
         return service;
     }
 

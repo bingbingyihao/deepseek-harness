@@ -22,19 +22,26 @@ public class McpServerService {
     private final ObjectMapper objectMapper;
     private final McpManager mcpManager;
 
-    public List<McpServerVO> list() {
-        return mapper.selectList(new LambdaQueryWrapper<McpServer>().orderByAsc(McpServer::getId)).stream()
+    /** 我的 MCP 配置（设置页）。 */
+    public List<McpServerVO> list(Long userId) {
+        LambdaQueryWrapper<McpServer> wrapper = new LambdaQueryWrapper<>();
+        Ownership.mine(wrapper, McpServer::getUserId, userId);
+        return mapper.selectList(wrapper.orderByAsc(McpServer::getId)).stream()
                 .map(this::toVO)
                 .toList();
     }
 
     /** 启用的 MCP Server（运行时按此列表建立连接并注入工具）。 */
-    public List<McpServer> listEnabled() {
-        return mapper.selectList(
-                new LambdaQueryWrapper<McpServer>().eq(McpServer::getEnabled, 1).orderByAsc(McpServer::getId));
+    /** 启用的 MCP Server（我的 + 历史全局，见 Ownership#owned）。 */
+    public List<McpServer> listEnabled(Long userId) {
+        LambdaQueryWrapper<McpServer> wrapper = new LambdaQueryWrapper<>();
+        Ownership.owned(wrapper, McpServer::getUserId, userId);
+        return mapper.selectList(wrapper.eq(McpServer::getEnabled, 1).orderByAsc(McpServer::getId));
     }
 
-    public McpServerVO create(McpServer server) {
+    public McpServerVO create(McpServer server, Long userId) {
+        // 归属由服务端写入，不接受请求体里的 userId
+        server.setUserId(userId);
         validate(server);
         if (server.getEnabled() == null) server.setEnabled(1);
         if (server.getTransport() == null || server.getTransport().isBlank()) {
@@ -44,8 +51,8 @@ public class McpServerService {
         return toVO(server);
     }
 
-    public McpServerVO update(Long id, McpServer patch) {
-        McpServer server = require(id);
+    public McpServerVO update(Long id, McpServer patch, Long userId) {
+        McpServer server = require(id, userId);
         if (patch.getName() != null) server.setName(patch.getName());
         if (patch.getTransport() != null) server.setTransport(patch.getTransport());
         if (patch.getCommand() != null) server.setCommand(patch.getCommand());
@@ -61,13 +68,25 @@ public class McpServerService {
         return toVO(server);
     }
 
-    public void delete(Long id) {
-        require(id);
+    public void delete(Long id, Long userId) {
+        require(id, userId);
         mapper.deleteById(id);
         // 删除后关闭仍驻留的 stdio/http 会话，避免孤儿子进程
         mcpManager.invalidate(id);
     }
 
+    /**
+     * 取一条属于该用户的 MCP 配置；不属于时抛 404（不是 403）。
+     *
+     * <p>设置页的所有读写入口都必须用它。
+     */
+    public McpServer require(Long id, Long userId) {
+        McpServer server = require(id);
+        Ownership.assertOwned(server.getUserId(), userId, "MCP Server 不存在: " + id);
+        return server;
+    }
+
+    /** 取实体（不做归属校验；调用方须自行确认归属，见 {@link #require(Long, Long)}）。 */
     public McpServer require(Long id) {
         if (id == null) {
             throw new BizException(400, "缺少 MCP Server id");

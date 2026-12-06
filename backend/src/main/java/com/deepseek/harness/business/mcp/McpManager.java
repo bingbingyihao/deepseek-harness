@@ -50,9 +50,12 @@ public class McpManager {
      * 产出全部启用的 MCP Server 的 OpenAI tools 定义。
      * 单个 Server 连接/加载失败不影响其它 Server（记录日志并跳过）。
      */
-    public List<Map<String, Object>> toolDefinitions() {
+    public List<Map<String, Object>> toolDefinitions(Long userId) {
         List<Map<String, Object>> defs = new ArrayList<>();
-        for (McpServer server : serverMapper.selectList(null)) {
+        var wrapper = new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<McpServer>();
+        // 「我的」+ 历史全局（升级前的 MCP 配置是全局的，严格过滤会让老部署「工具全没了」）
+        com.deepseek.harness.business.service.Ownership.owned(wrapper, McpServer::getUserId, userId);
+        for (McpServer server : serverMapper.selectList(wrapper)) {
             if (server.getEnabled() == null || server.getEnabled() != 1) {
                 continue;
             }
@@ -84,14 +87,27 @@ public class McpManager {
         return name != null && name.startsWith(TOOL_PREFIX);
     }
 
-    /** 执行 MCP 工具，返回纯文本结果。 */
-    public String callTool(String fullName, JsonNode args) {
+    /**
+     * 执行 MCP 工具，返回纯文本结果。
+     *
+     * <p><b>必须校验 server 归属</b>，不能只靠 {@link #toolDefinitions} 过滤列表：
+     * 工具名形如 {@code mcp__<serverId>__<tool>}，而模型完全可以凭空生成一个
+     * {@code mcp__11__exec}（工作区里的恶意文件、或提示注入都能做到）。
+     * 只过滤可见性 = 留了一个「知道 id 就能用」的后门。
+     *
+     * <p>这与「下载令牌要 scope」是同一类问题：<b>过滤可见性 ≠ 阻断访问</b>。
+     *
+     * @param userId 发起人；null 表示不校验归属（内部链路/无头运行，见 ToolContext#userId 的说明）
+     */
+    public String callTool(String fullName, JsonNode args, Long userId) {
         long serverId = serverIdOf(fullName);
         String toolName = toolNameOf(fullName);
         McpServer server = serverMapper.selectById(serverId);
         if (server == null) {
             throw new BizException(404, "MCP Server 不存在或已被删除: " + serverId);
         }
+        com.deepseek.harness.business.service.Ownership.assertOwned(
+                server.getUserId(), userId, "MCP Server 不存在或已被删除: " + serverId);
         if (server.getEnabled() == null || server.getEnabled() != 1) {
             throw new BizException(400, "MCP Server 已停用: " + server.getName());
         }

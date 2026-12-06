@@ -74,7 +74,7 @@ class WorkspaceServiceSandboxFilterTest {
             return List.of(workspace(1L, "my-project"));
         });
 
-        List<WorkspaceVO> items = service.list();
+        List<WorkspaceVO> items = service.list(null);
 
         assertEquals(1, items.size(), "用户自己的工作区应正常返回");
         assertTrue(captured.get() instanceof LambdaQueryWrapper);
@@ -95,7 +95,7 @@ class WorkspaceServiceSandboxFilterTest {
             return List.of(workspace(1L, "ws"));
         });
 
-        service.list();
+        service.list(null);
 
         assertFalse(
                 ((LambdaQueryWrapper<Workspace>) captured.get()).getSqlSegment().contains("NOT IN"));
@@ -108,7 +108,7 @@ class WorkspaceServiceSandboxFilterTest {
         when(teamMemberMapper.selectAllTeamWorkspaceIds()).thenReturn(new ArrayList<>());
         when(workspaceMapper.selectList(any(Wrapper.class))).thenReturn(List.of(workspace(1L, "ws")));
 
-        assertEquals(1, service.list().size());
+        assertEquals(1, service.list(null).size());
     }
 
     /**

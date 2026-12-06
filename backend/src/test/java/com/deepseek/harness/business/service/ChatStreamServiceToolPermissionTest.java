@@ -171,14 +171,14 @@ class ChatStreamServiceToolPermissionTest {
 
         assertFalse(result.ok(), "MCP 工具属写类，只读权限下必须拒绝");
         assertTrue(containsPermissionHint(result));
-        Mockito.verify(mcpManager, Mockito.never()).callTool(anyString(), any());
+        Mockito.verify(mcpManager, Mockito.never()).callTool(anyString(), any(), any());
     }
 
     @Test
     void 全部允许下MCP工具正常调用() {
         McpManager mcpManager = Mockito.mock(McpManager.class);
         when(mcpManager.isMcpTool(anyString())).thenReturn(true);
-        when(mcpManager.callTool(anyString(), any())).thenReturn("mcp 结果");
+        when(mcpManager.callTool(anyString(), any(), any())).thenReturn("mcp 结果");
         ToolRegistry registry = new ToolRegistry(List.of());
         ChatStreamService service = new ChatStreamService(
                 null,
@@ -201,7 +201,7 @@ class ChatStreamServiceToolPermissionTest {
 
         assertTrue(result.ok());
         assertEquals("mcp 结果", result.content());
-        Mockito.verify(mcpManager).callTool(anyString(), any());
+        Mockito.verify(mcpManager).callTool(anyString(), any(), any());
     }
 
     @Test

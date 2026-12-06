@@ -92,8 +92,8 @@ public class VisionConfigService {
     }
 
     /** 读取配置视图（不存在时自动创建默认行，便于前端直接编辑）。 */
-    public VisionConfigVO get() {
-        return toVO(getOrCreate());
+    public VisionConfigVO get(Long userId) {
+        return toVO(getOrCreate(userId));
     }
 
     /**
@@ -101,8 +101,8 @@ public class VisionConfigService {
      *
      * <p>启用图片识别时要求 baseUrl 与 model 均已填写；未启用则允许留空保存草稿。
      */
-    public VisionConfigVO save(VisionSaveDTO dto) {
-        VisionConfig config = getOrCreate();
+    public VisionConfigVO save(VisionSaveDTO dto, Long userId) {
+        VisionConfig config = getOrCreate(userId);
         if (dto.getProviderKey() != null && StringUtils.hasText(dto.getProviderKey())) {
             config.setProviderKey(dto.getProviderKey().trim());
         }
@@ -150,9 +150,9 @@ public class VisionConfigService {
     }
 
     /** 是否已启用图片识别（表不可用时视为未启用，不影响其它功能）。 */
-    public boolean isEnabled() {
+    public boolean isEnabled(Long userId) {
         try {
-            return isEnabled(getOrCreate());
+            return isEnabled(getOrCreate(userId));
         } catch (Exception e) {
             log.warn("读取图片识别配置失败，按未启用处理: {}", e.getMessage());
             return false;
@@ -165,9 +165,9 @@ public class VisionConfigService {
      * <p>用于判断是否把 recognize_image 工具下发给模型；Key 是否可用留到实际调用时校验
      * （Key 可由当前对话提供商回退提供）。
      */
-    public boolean isUsable() {
+    public boolean isUsable(Long userId) {
         try {
-            VisionConfig config = getOrCreate();
+            VisionConfig config = getOrCreate(userId);
             return isEnabled(config)
                     && StringUtils.hasText(config.getBaseUrl())
                     && StringUtils.hasText(config.getModel());
@@ -178,22 +178,32 @@ public class VisionConfigService {
     }
 
     /** 读取配置原文（供识别服务组装端点与限额）。 */
-    public VisionConfig load() {
-        return getOrCreate();
+    public VisionConfig load(Long userId) {
+        return getOrCreate(userId);
     }
 
     private boolean isEnabled(VisionConfig config) {
         return config.getEnabled() != null && config.getEnabled() == 1;
     }
 
-    /** 单行配置的读取；表为空时插入默认行（默认关闭，避免未配置就暴露工具）。 */
-    private VisionConfig getOrCreate() {
-        List<VisionConfig> rows = mapper.selectList(null);
+    /**
+     * 读取「我的」配置；没有则新建一行默认配置（默认关闭，避免未配置就暴露工具）。
+     *
+     * <p><b>不能用 {@code selectList(null).get(0)}</b>：那会读到别人的配置
+     * （顺序不确定），是本次隔离要修掉的核心问题之一。
+     *
+     * <p>也不回落到历史全局行：写入方向必须严格限定在「我的」，
+     * 否则会改掉共享行、进而改掉所有人的默认值。
+     */
+    private VisionConfig getOrCreate(Long userId) {
+        List<VisionConfig> rows = selectMine(userId);
         if (!rows.isEmpty()) {
             normalize(rows.get(0));
             return rows.get(0);
         }
         VisionConfig config = new VisionConfig();
+        // 归属由服务端写入
+        config.setUserId(userId);
         config.setEnabled(0);
         config.setProviderKey("qwen");
         config.setName("通义千问 VL");
@@ -206,6 +216,13 @@ public class VisionConfigService {
         config.setAllowRemote(0);
         mapper.insert(config);
         return config;
+    }
+
+    /** 只查「我的」那行（userId 为 null 时不加条件，供内部链路使用）。 */
+    private List<VisionConfig> selectMine(Long userId) {
+        var wrapper = new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<VisionConfig>();
+        Ownership.mine(wrapper, VisionConfig::getUserId, userId);
+        return mapper.selectList(wrapper.orderByAsc(VisionConfig::getId));
     }
 
     /** 兜底补齐历史行中缺失/越界的字段（不写库，仅在内存中修正展示与使用值）。 */

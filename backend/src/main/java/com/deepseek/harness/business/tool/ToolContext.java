@@ -14,16 +14,25 @@ import java.nio.file.Path;
  * @param cancelToken 可选的取消令牌：用户点击「停止」时可终止在途的阻塞工具（如前台命令），可为 null
  * @param serverId 当前会话绑定的远程服务器 id；为 null 表示未绑定，此时所有 ssh_* 工具一律拒绝执行
  *     （fail-closed，绝不退化成「操作本地」或「默认服务器」）
+ * @param userId 发起本轮对话的用户 id（可为 null：团队协作等无头运行场景没有登录用户）。
+ *     <b>工具访问「按用户隔离」的数据时必须用它</b>——例如记忆（memory_save）、MCP 工具。
+ *     为空时这些工具按「不过滤」处理（内部链路语义），因此无头场景不会读到某个具体用户的私有数据。
  */
-public record ToolContext(Path root, Long sessionId, DeepSeekClient.CancelToken cancelToken, Long serverId) {
+public record ToolContext(
+        Path root, Long sessionId, DeepSeekClient.CancelToken cancelToken, Long serverId, Long userId) {
 
     /**
-     * 兼容构造：未绑定远程服务器的场景（本地文件/命令类工具与既有单测）。
+     * 兼容构造：未绑定远程服务器、也没有用户上下文（本地文件/命令类工具与既有单测）。
      *
      * <p>显式提供而非依赖补全，是为了让「不传 serverId 就没有远程能力」在代码里一目了然。
      */
     public ToolContext(Path root, Long sessionId, DeepSeekClient.CancelToken cancelToken) {
-        this(root, sessionId, cancelToken, null);
+        this(root, sessionId, cancelToken, null, null);
+    }
+
+    /** 兼容构造：已绑定服务器但没有用户上下文。 */
+    public ToolContext(Path root, Long sessionId, DeepSeekClient.CancelToken cancelToken, Long serverId) {
+        this(root, sessionId, cancelToken, serverId, null);
     }
 
     /** 是否已绑定远程服务器（ssh_* 工具的唯一执行前提）。 */

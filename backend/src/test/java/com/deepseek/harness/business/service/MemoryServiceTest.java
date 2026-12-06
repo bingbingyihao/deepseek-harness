@@ -34,6 +34,9 @@ import org.mockito.ArgumentCaptor;
  */
 class MemoryServiceTest {
 
+    /** 测试用固定用户 id：隔离逻辑都围绕它断言。 */
+    private static final Long TEST_USER_ID = 7L;
+
     private final AgentMemoryMapper mapper = mock(AgentMemoryMapper.class);
 
     private MemoryService service() {
@@ -43,6 +46,10 @@ class MemoryServiceTest {
     private AgentMemory memory(String content, String category, int hits, int enabled) {
         AgentMemory m = new AgentMemory();
         m.setId(1L);
+        // 归属人必须是当前测试用户：隔离生效后，userId 为 null 的记忆对普通用户不可见。
+        // 这里若留空，所有「查得到」的断言都会因为过滤而失败 —— 那与真实行为一致，
+        // 所以测试数据必须带上归属，而不是放宽生产代码。
+        m.setUserId(TEST_USER_ID);
         m.setScope(MemoryService.DEFAULT_SCOPE);
         m.setCategory(category);
         m.setContent(content);
@@ -63,7 +70,7 @@ class MemoryServiceTest {
     void 注入文案必须声明不是指令且冲突时以用户当前要求为准() {
         stubList(List.of(memory("偏好使用 pnpm", "tool", 3, 1)));
 
-        String block = service().injectionBlock();
+        String block = service().injectionBlock(TEST_USER_ID);
 
         assertNotNull(block);
         assertTrue(block.contains("偏好使用 pnpm"), block);
@@ -76,7 +83,7 @@ class MemoryServiceTest {
     void 无记忆时不注入任何内容() {
         stubList(List.of());
 
-        assertNull(service().injectionBlock());
+        assertNull(service().injectionBlock(TEST_USER_ID));
     }
 
     @Test
@@ -85,7 +92,7 @@ class MemoryServiceTest {
                 .thenThrow(new RuntimeException("Table 'agent_memory' doesn't exist"));
 
         // 记忆是增强项：建表脚本未执行时不应阻断对话
-        assertNull(service().injectionBlock());
+        assertNull(service().injectionBlock(TEST_USER_ID));
     }
 
     @Test
@@ -96,7 +103,7 @@ class MemoryServiceTest {
         }
         stubList(many);
 
-        String block = service().injectionBlock();
+        String block = service().injectionBlock(TEST_USER_ID);
 
         assertNotNull(block);
         // 预算是硬约束：宁可少注入，也不能挤占对话上下文
@@ -113,7 +120,7 @@ class MemoryServiceTest {
         }
         stubList(many);
 
-        String block = service().injectionBlock();
+        String block = service().injectionBlock(TEST_USER_ID);
 
         assertNotNull(block);
         long lines = block.lines().filter(l -> l.startsWith("- [")).count();
@@ -127,7 +134,7 @@ class MemoryServiceTest {
         AgentMemory existing = memory("偏好使用 pnpm", "tool", 2, 1);
         when(mapper.selectOne(any(Wrapper.class))).thenReturn(existing);
 
-        String result = service().remember("偏好使用 pnpm", "tool", 1L);
+        String result = service().remember("偏好使用 pnpm", "tool", 1L, TEST_USER_ID);
 
         verify(mapper, times(1)).incrementHits(existing.getId());
         verify(mapper, never()).insert(any(AgentMemory.class));
@@ -152,8 +159,8 @@ class MemoryServiceTest {
                 "访问密钥 AKIAIOSFODNN7EXAMPLE",
                 "password=SuperSecret123",
                 "token: ghp_abcdefghijklmnop")) {
-            BizException e =
-                    assertThrows(BizException.class, () -> service.remember(secret, "env", 1L), "应拒绝：" + secret);
+            BizException e = assertThrows(
+                    BizException.class, () -> service.remember(secret, "env", 1L, TEST_USER_ID), "应拒绝：" + secret);
             assertTrue(e.getMessage().contains("敏感信息"), e.getMessage());
         }
         verify(mapper, never()).insert(any(AgentMemory.class));
@@ -164,7 +171,7 @@ class MemoryServiceTest {
         MemoryService service = service();
         String tooLong = "习".repeat(MemoryService.MAX_CONTENT_CHARS + 1);
 
-        BizException e = assertThrows(BizException.class, () -> service.remember(tooLong, "habit", 1L));
+        BizException e = assertThrows(BizException.class, () -> service.remember(tooLong, "habit", 1L, TEST_USER_ID));
 
         assertTrue(e.getMessage().contains(String.valueOf(MemoryService.MAX_CONTENT_CHARS)), e.getMessage());
         verify(mapper, never()).insert(any(AgentMemory.class));
@@ -174,15 +181,15 @@ class MemoryServiceTest {
     void 空内容与非法分类被拒绝() {
         MemoryService service = service();
 
-        assertThrows(BizException.class, () -> service.remember("   ", "habit", 1L));
-        assertThrows(BizException.class, () -> service.remember("正常内容", "不存在的分类", 1L));
+        assertThrows(BizException.class, () -> service.remember("   ", "habit", 1L, TEST_USER_ID));
+        assertThrows(BizException.class, () -> service.remember("正常内容", "不存在的分类", 1L, TEST_USER_ID));
     }
 
     @Test
     void 正常写入成功并落库为启用状态() {
         when(mapper.selectOne(any(Wrapper.class))).thenReturn(null);
 
-        String result = service().remember("偏好使用 pnpm 而不是 npm", "tool", 7L);
+        String result = service().remember("偏好使用 pnpm 而不是 npm", "tool", 7L, TEST_USER_ID);
 
         ArgumentCaptor<AgentMemory> captor = ArgumentCaptor.forClass(AgentMemory.class);
         verify(mapper).insert(captor.capture());
@@ -202,7 +209,7 @@ class MemoryServiceTest {
     void 缺省分类回退为habit() {
         when(mapper.selectOne(any(Wrapper.class))).thenReturn(null);
 
-        service().remember("习惯先跑单测", null, 1L);
+        service().remember("习惯先跑单测", null, 1L, TEST_USER_ID);
 
         ArgumentCaptor<AgentMemory> captor = ArgumentCaptor.forClass(AgentMemory.class);
         verify(mapper).insert(captor.capture());
@@ -226,7 +233,8 @@ class MemoryServiceTest {
         when(mapper.selectById(88L)).thenReturn(memory("习惯先跑单测", "habit", 1, 1));
         when(mapper.selectOne(any(Wrapper.class))).thenReturn(other);
 
-        BizException e = assertThrows(BizException.class, () -> service().update(88L, "偏好使用 pnpm", null, null));
+        BizException e =
+                assertThrows(BizException.class, () -> service().update(88L, "偏好使用 pnpm", null, null, TEST_USER_ID));
 
         assertTrue(e.getMessage().contains("已存在内容相同的记忆"), e.getMessage());
     }
@@ -239,7 +247,9 @@ class MemoryServiceTest {
         when(mapper.selectOne(any(Wrapper.class))).thenReturn(self);
 
         // 命中行就是自己：应正常保存而不是报重复
-        assertEquals(88L, service().update(88L, "偏好使用 pnpm", null, null).getId());
+        assertEquals(
+                88L,
+                service().update(88L, "偏好使用 pnpm", null, null, TEST_USER_ID).getId());
         verify(mapper).updateById(any(AgentMemory.class));
     }
 
@@ -249,10 +259,10 @@ class MemoryServiceTest {
         when(mapper.selectById(1L)).thenReturn(target);
 
         MemoryService service = service();
-        service.update(1L, null, null, false);
+        service.update(1L, null, null, false, TEST_USER_ID);
         assertEquals(0, target.getEnabled());
 
-        service.update(1L, null, null, true);
+        service.update(1L, null, null, true, TEST_USER_ID);
         assertEquals(1, target.getEnabled());
         verify(mapper, times(2)).updateById(any(AgentMemory.class));
     }
@@ -262,7 +272,7 @@ class MemoryServiceTest {
         stubList(List.of(memory("偏好使用 pnpm", "tool", 3, 1)));
         when(mapper.selectCount(any(Wrapper.class))).thenReturn(1L);
 
-        service().stats();
+        service().stats(TEST_USER_ID);
 
         // 打开设置页 ≠ 记忆被使用：统计不应污染 last_used_at
         verify(mapper, never()).touchLastUsed(any());
@@ -272,7 +282,7 @@ class MemoryServiceTest {
     void 真实注入时刷新最近使用时间() {
         stubList(List.of(memory("偏好使用 pnpm", "tool", 3, 1)));
 
-        service().injectionBlock();
+        service().injectionBlock(TEST_USER_ID);
 
         verify(mapper, times(1)).touchLastUsed(any());
     }
@@ -284,24 +294,26 @@ class MemoryServiceTest {
 
         assertEquals(
                 404,
-                assertThrows(BizException.class, () -> service.update(1L, "x", null, null))
+                assertThrows(BizException.class, () -> service.update(1L, "x", null, null, TEST_USER_ID))
                         .getCode());
         assertEquals(
-                404, assertThrows(BizException.class, () -> service.delete(1L)).getCode());
+                404,
+                assertThrows(BizException.class, () -> service.delete(1L, TEST_USER_ID))
+                        .getCode());
     }
 
     @Test
     void 搜索关键词为空时返回全部() {
         stubList(List.of(memory("偏好使用 pnpm", "tool", 1, 1)));
 
-        assertEquals(1, service().search("").size());
-        assertEquals(1, service().search(null).size());
+        assertEquals(1, service().search("", TEST_USER_ID).size());
+        assertEquals(1, service().search(null, TEST_USER_ID).size());
     }
 
     @Test
     void 清空全部返回删除条数() {
         when(mapper.delete(any(Wrapper.class))).thenReturn(2);
 
-        assertEquals(2, service().clear());
+        assertEquals(2, service().clear(TEST_USER_ID));
     }
 }

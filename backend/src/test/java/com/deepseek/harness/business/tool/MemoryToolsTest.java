@@ -107,7 +107,7 @@ class MemoryToolsTest {
     @Test
     void 保存时把当前会话作为来源一并写入() throws Exception {
         MemoryService service = mock(MemoryService.class);
-        when(service.remember(any(), any(), any())).thenReturn("已记录记忆：偏好使用 pnpm");
+        when(service.remember(any(), any(), any(), any())).thenReturn("已记录记忆：偏好使用 pnpm");
         MemorySaveTool tool = saveTool(service);
 
         ToolResult result =
@@ -115,14 +115,14 @@ class MemoryToolsTest {
 
         assertTrue(result.ok(), result.content());
         // 来源会话 id 用于页面「跳回核查这条记忆从哪来」
-        verify(service).remember(eq("偏好使用 pnpm"), any(), eq(42L));
+        verify(service).remember(eq("偏好使用 pnpm"), any(), eq(42L), any());
         assertTrue(result.content().contains("已记录记忆"), result.content());
     }
 
     @Test
     void 单条校验失败不吞掉_回传原因让模型可自我修正() throws Exception {
         MemoryService service = mock(MemoryService.class);
-        when(service.remember(any(), any(), any())).thenThrow(new BizException(400, "记忆内容疑似包含密钥/口令等敏感信息，已拒绝记录"));
+        when(service.remember(any(), any(), any(), any())).thenThrow(new BizException(400, "记忆内容疑似包含密钥/口令等敏感信息，已拒绝记录"));
         MemorySaveTool tool = saveTool(service);
 
         ToolResult result =
@@ -151,7 +151,7 @@ class MemoryToolsTest {
         memory.setCategory("tool");
         memory.setHits(3);
         memory.setEnabled(1);
-        when(service.search(any())).thenReturn(List.of(memory));
+        when(service.search(any(), any())).thenReturn(List.of(memory));
 
         ToolResult result = searchTool(service).execute(null, MAPPER.createObjectNode());
 
@@ -164,7 +164,7 @@ class MemoryToolsTest {
     @Test
     void 无记忆时给出可读提示而不是空结果() {
         MemoryService service = mock(MemoryService.class);
-        when(service.search(any())).thenReturn(List.of());
+        when(service.search(any(), any())).thenReturn(List.of());
 
         ToolResult result = searchTool(service).execute(null, MAPPER.createObjectNode());
 
@@ -180,7 +180,7 @@ class MemoryToolsTest {
         memory.setCategory("habit");
         memory.setHits(1);
         memory.setEnabled(0);
-        when(service.search(any())).thenReturn(List.of(memory));
+        when(service.search(any(), any())).thenReturn(List.of(memory));
 
         ToolResult result = searchTool(service).execute(null, MAPPER.createObjectNode());
 
@@ -190,10 +190,10 @@ class MemoryToolsTest {
     @Test
     void 检索不写入任何内容() {
         MemoryService service = mock(MemoryService.class);
-        when(service.search(any())).thenReturn(List.of());
+        when(service.search(any(), any())).thenReturn(List.of());
 
         searchTool(service).execute(null, MAPPER.createObjectNode());
 
-        verify(service, never()).remember(any(), any(), any());
+        verify(service, never()).remember(any(), any(), any(), any());
     }
 }

@@ -130,8 +130,11 @@ public class MemorySaveTool implements Tool {
             }
             String content = item.path("content").asText("");
             String category = item.path("category").asText(MemoryService.DEFAULT_CATEGORY);
+            // ctx 可能为 null（内部链路/单测）：此时 userId 与 sessionId 都为 null = 不过滤
+            Long sessionId = ctx == null ? null : ctx.sessionId();
+            Long userId = ctx == null ? null : ctx.userId();
             try {
-                messages.add("· " + memoryService.remember(content, category, ctx.sessionId()));
+                messages.add("· " + memoryService.remember(content, category, sessionId, userId));
             } catch (Exception e) {
                 // 单条失败（超长/敏感信息/分类非法）不吞掉：明确回传让模型自己修正措辞后重试
                 messages.add("· 记录失败：" + e.getMessage());

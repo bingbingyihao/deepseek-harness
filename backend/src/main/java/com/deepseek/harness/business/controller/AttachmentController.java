@@ -2,6 +2,7 @@ package com.deepseek.harness.business.controller;
 
 import com.deepseek.harness.business.service.ObjectStorageService;
 import com.deepseek.harness.common.ApiResult;
+import com.deepseek.harness.config.AuthFilter;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -14,6 +15,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestPart;
 import org.springframework.web.bind.annotation.RestController;
@@ -41,8 +43,10 @@ public class AttachmentController {
 
     /** 上传附件到对象存储。 */
     @PostMapping
-    public ApiResult<Map<String, Object>> upload(@RequestPart("file") MultipartFile file) {
-        return ApiResult.ok(objectStorageService.uploadAttachment(file));
+    public ApiResult<Map<String, Object>> upload(
+            @RequestPart("file") MultipartFile file,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        return ApiResult.ok(objectStorageService.uploadAttachment(file, userId));
     }
 
     /**

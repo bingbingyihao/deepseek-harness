@@ -40,8 +40,10 @@ public class WorkspaceService {
      * <p>这些沙箱仍然照常工作：角色 agent 的会话仍绑定它们，文件/命令类工具仍以它们为根，
      * 只是不出现在「用户可选的工作区」清单里。
      */
-    public List<WorkspaceVO> list() {
-        LambdaQueryWrapper<Workspace> wrapper = new LambdaQueryWrapper<Workspace>().orderByAsc(Workspace::getId);
+    public List<WorkspaceVO> list(Long userId) {
+        LambdaQueryWrapper<Workspace> wrapper = new LambdaQueryWrapper<>();
+        Ownership.mine(wrapper, Workspace::getUserId, userId);
+        wrapper.orderByAsc(Workspace::getId);
         List<Long> sandboxIds = teamMemberMapper.selectAllTeamWorkspaceIds();
         if (sandboxIds != null && !sandboxIds.isEmpty()) {
             wrapper.notIn(Workspace::getId, sandboxIds);
@@ -50,13 +52,14 @@ public class WorkspaceService {
     }
 
     /** 工作区详情。 */
-    public WorkspaceVO get(Long id) {
-        return toVO(require(id));
+    public WorkspaceVO get(Long id, Long userId) {
+        return toVO(require(id, userId));
     }
 
     /** 新建工作区（名称必填，根目录路径可空）。 */
-    public WorkspaceVO create(String name, String path) {
+    public WorkspaceVO create(String name, String path, Long userId) {
         Workspace workspace = new Workspace();
+        workspace.setUserId(userId);
         workspace.setName(name.trim());
         workspace.setPath(path == null || path.isBlank() ? null : path.trim());
         workspace.setCreatedAt(LocalDateTime.now());
@@ -70,7 +73,7 @@ public class WorkspaceService {
      * <p>新会话选择文件夹时调用：同一文件夹只对应一个工作区，多个会话可共享；
      * 工作区由会话承载，删除其最后一个会话时会被清理（见 SessionService.delete）。
      */
-    public Workspace findOrCreateByPath(String path) {
+    public Workspace findOrCreateByPath(String path, Long userId) {
         if (path == null || path.isBlank()) {
             throw new BizException(400, "请选择工作区文件夹");
         }
@@ -84,12 +87,16 @@ public class WorkspaceService {
             throw new BizException(400, "目录不存在或不可访问: " + base);
         }
         String absolute = base.toString();
-        Workspace existing =
-                workspaceMapper.selectOne(new LambdaQueryWrapper<Workspace>().eq(Workspace::getPath, absolute));
+        // 复用条件必须带上 user_id：否则 A 建过某个目录后，B 会「复用」A 的那条工作区记录，
+        // 之后 A 删掉它会把 B 的会话一起打断。同一路径在两个用户下是两条独立记录。
+        LambdaQueryWrapper<Workspace> query = new LambdaQueryWrapper<Workspace>().eq(Workspace::getPath, absolute);
+        Ownership.mine(query, Workspace::getUserId, userId);
+        Workspace existing = workspaceMapper.selectOne(query);
         if (existing != null) {
             return existing;
         }
         Workspace workspace = new Workspace();
+        workspace.setUserId(userId);
         workspace.setName(baseName(base.getFileName()));
         workspace.setPath(absolute);
         workspace.setCreatedAt(LocalDateTime.now());
@@ -157,8 +164,8 @@ public class WorkspaceService {
     }
 
     /** 更新工作区（名称 / 根目录路径）。 */
-    public WorkspaceVO update(Long id, UpdateWorkspaceDTO dto) {
-        Workspace workspace = require(id);
+    public WorkspaceVO update(Long id, UpdateWorkspaceDTO dto, Long userId) {
+        Workspace workspace = require(id, userId);
         if (dto.getName() != null && !dto.getName().isBlank()) {
             workspace.setName(dto.getName().trim());
         }
@@ -184,6 +191,18 @@ public class WorkspaceService {
     }
 
     /** 读取工作区实体；不存在时抛出 404。 */
+    /**
+     * 取一条属于该用户的工作区；不属于时抛 404（不是 403）。
+     *
+     * <p>设置页入口用它；内部链路（如按会话已解析出的 workspaceId）用无参版本。
+     */
+    public Workspace require(Long id, Long userId) {
+        Workspace workspace = require(id);
+        Ownership.assertOwned(workspace.getUserId(), userId, "工作区不存在");
+        return workspace;
+    }
+
+    /** 取实体（不做归属校验；调用方须自行确认归属，见 {@link #require(Long, Long)}）。 */
     public Workspace require(Long id) {
         Workspace workspace = workspaceMapper.selectById(id);
         if (workspace == null) {
