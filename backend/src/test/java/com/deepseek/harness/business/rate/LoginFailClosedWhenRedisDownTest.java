@@ -7,7 +7,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.deepseek.harness.business.config.HarnessProperties;
 import com.deepseek.harness.business.controller.AuthController;
 import com.deepseek.harness.business.pojo.entity.SysUser;
-import com.deepseek.harness.business.service.TokenService;
 import com.deepseek.harness.business.service.UserService;
 import com.deepseek.harness.common.BizException;
 import org.junit.jupiter.api.Test;
@@ -95,7 +94,11 @@ class LoginFailClosedWhenRedisDownTest {
             }
         };
 
-        AuthController controller = new AuthController(userService, new TokenService(props), guard);
+        AuthController controller = new AuthController(
+                userService,
+                com.deepseek.harness.business.session.TestTokens.tokenService(props),
+                guard,
+                new com.deepseek.harness.business.session.InMemorySessionStore());
 
         BizException thrown = org.junit.jupiter.api.Assertions.assertThrows(
                 BizException.class, () -> controller.login(new AuthController.LoginDTO("alice", "pw"), request()));

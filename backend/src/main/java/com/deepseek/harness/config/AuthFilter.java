@@ -73,6 +73,14 @@ public class AuthFilter implements Filter {
     /** 请求属性里存放当前用户 id 的 key（Controller 用 {@code @RequestAttribute} 取）。 */
     public static final String ATTR_USER_ID = "authUserId";
 
+    /**
+     * 请求属性里存放当前会话 id 的 key。
+     *
+     * <p>登出、下载令牌签发这类需要「针对本次登录」的操作要用它——
+     * 只有 userId 是不够的：一个用户可能同时在多台设备登录。
+     */
+    public static final String ATTR_SESSION_ID = "authSessionId";
+
     /** 后台接口的统一前缀。 */
     public static final String ADMIN_PREFIX = "/api/v1/admin/";
 
@@ -112,6 +120,8 @@ public class AuthFilter implements Filter {
     private final HarnessProperties props;
     private final TokenService tokenService;
     private final UserService userService;
+    /** 会话存储：验签之后用它确认「这次登录是否仍然有效」（登出/被吊销后查不到）。 */
+    private final com.deepseek.harness.business.session.SessionStore sessionStore;
 
     /**
      * 该路径是否属于「免登录」白名单。
@@ -227,6 +237,28 @@ public class AuthFilter implements Filter {
             writeJson(resp, HttpServletResponse.SC_UNAUTHORIZED, 401, "该令牌仅限下载使用，请重新登录");
             return;
         }
+        // ---- 第二道：会话是否仍然有效（Redis） ----
+        //
+        // 验签通过只说明「这枚令牌是我签的、还没过期」，并不说明「这次登录仍然有效」。
+        // 登出、被管理员强制下线、改密都会删掉 Redis 里的会话，此时令牌应当立即作废。
+        //
+        // 注意这三种结果是不同的，绝不能混为一谈：
+        //   · 会话存在           → 通过
+        //   · 会话确认不存在     → 401（用户会看到「请重新登录」，这是对的）
+        //   · Redis 查询失败     → 503（服务不可用，前端不清登录态）
+        //
+        // 把「查不到」当成「不存在」是本分支最危险的写法：Redis 抖动几秒就会让
+        // 全员被踢回登录页，而他们的令牌其实是好的。
+        SessionOutcome outcome = resolveSession(claims);
+        if (outcome.isStoreDown()) {
+            writeJson(resp, HttpServletResponse.SC_SERVICE_UNAVAILABLE, 503, "会话服务暂时不可用，请稍后重试（你的登录状态未失效）");
+            return;
+        }
+        if (outcome.session() == null) {
+            writeJson(resp, HttpServletResponse.SC_UNAUTHORIZED, 401, "登录已失效，请重新登录");
+            return;
+        }
+
         SysUser user = userOf(claims);
         if (user == null) {
             // 令牌签名有效但用户已被删除：按登录失效处理，而不是 500
@@ -252,8 +284,87 @@ public class AuthFilter implements Filter {
             return;
         }
 
+        // 活跃即续期：只在剩余 TTL 低于阈值时真正写 Redis（见 SessionStore#touch）。
+        //
+        // 两个前提不能漏：
+        //   1) 只在「会话校验开启」时续期——回滚模式（required=false）下根本没有会话可续，
+        //      此时还去写 Redis 会让回滚手段本身依赖 Redis，等于没回滚；
+        //   2) 续期是「尽力而为」：失败不影响本次请求（会话此刻仍然有效），
+        //      实现里已吞掉异常，绝不能让续期失败把正常请求变成 500。
+        if (props.getSession().isRequired()) {
+            sessionStore.touch(
+                    claims.sid(), tokenService.ttlMillis(), props.getSession().getRenewThreshold());
+        }
+
         req.setAttribute(ATTR_USER_ID, user.getId());
+        req.setAttribute(ATTR_SESSION_ID, claims.sid());
         chain.doFilter(request, response);
+    }
+
+    /**
+     * 查询会话，并把「不存在」与「查不到」区分开。
+     *
+     * <p>{@code required=false} 时退化为纯签名校验（回滚开关，见
+     * {@code harness.session.required}）。此时返回一个占位结果，
+     * 让上层逻辑不必到处判空——session id 缺失只影响登出与下载令牌，不影响鉴权。
+     */
+    private SessionOutcome resolveSession(TokenService.Claims claims) {
+        if (!props.getSession().isRequired()) {
+            return SessionOutcome.passed(new com.deepseek.harness.business.session.SessionRecord(
+                    claims.sid(), claims.userId(), null, claims.tokenVersion(), 0L, 0L));
+        }
+        if (claims.isLegacyWithoutSession()) {
+            // 升级前签发的老令牌：没有 sid，Redis 里必然没有会话。
+            // 按「不存在」处理（401），让用户重新登录一次——这是本分支唯一的一次性代价。
+            log.debug("拒绝无会话 id 的历史令牌（userId={}），请重新登录", claims.userId());
+            return SessionOutcome.absent();
+        }
+        try {
+            var session = sessionStore.find(claims.sid());
+            return session == null ? SessionOutcome.absent() : SessionOutcome.passed(session);
+        } catch (com.deepseek.harness.business.session.SessionStore.SessionStoreUnavailableException e) {
+            log.error("[会话] 校验会话失败，本次请求按服务不可用处理（503）: {}", e.getMessage());
+            return SessionOutcome.unavailable();
+        }
+    }
+
+    /**
+     * 会话查询的三态结果。
+     *
+     * <p>用普通类而不是 record：组件名 {@code unavailable} 会与静态工厂方法
+     * {@code unavailable()} 生成同名访问器，编译期就会冲突。
+     */
+    private static final class SessionOutcome {
+
+        private final com.deepseek.harness.business.session.SessionRecord session;
+
+        private final boolean storeDown;
+
+        private SessionOutcome(com.deepseek.harness.business.session.SessionRecord session, boolean storeDown) {
+            this.session = session;
+            this.storeDown = storeDown;
+        }
+
+        static SessionOutcome passed(com.deepseek.harness.business.session.SessionRecord session) {
+            return new SessionOutcome(session, false);
+        }
+
+        static SessionOutcome absent() {
+            return new SessionOutcome(null, false);
+        }
+
+        /** 存储不可用（区别于「会话不存在」，调用方必须返回 503）。 */
+        static SessionOutcome unavailable() {
+            return new SessionOutcome(null, true);
+        }
+
+        com.deepseek.harness.business.session.SessionRecord session() {
+            return session;
+        }
+
+        boolean isStoreDown() {
+            return storeDown;
+        }
     }
 
     /** 由令牌载荷取出用户（令牌无效或用户已删除时返回 {@code null}，不抛异常）。 */
