@@ -129,6 +129,15 @@ public class TeamEventHub {
         for (SseEmitter emitter : clients) {
             if (sendTo(emitter, "heartbeat", java.util.Map.of("ts", System.currentTimeMillis()))) {
                 alive.add(emitter);
+            } else {
+                // 发不出去 = 对端已断开（关页面/刷新）。
+                // 必须 complete 一次：SseEmitter 只有走完 complete / completeWithError / 超时
+                // 三种终点之一，才会触发 onCompletion / onError，而连接名额的释放正是挂在
+                // 那些回调上的。只从列表摘掉而不 complete，Redis 里的 sse:conn 计数就永远不减，
+                // 累计到上限（20）后所有新连接一律 429 —— 症状是「同时打开的事件流过多」，
+                // 而用户其实一个都没开。emitter 的 timeout 传的是 0（永不超时），
+                // 因此也不存在「靠超时兜底」这条路。
+                completeQuiet(emitter);
             }
         }
         clients.clear();
@@ -184,6 +193,9 @@ public class TeamEventHub {
         for (SseEmitter emitter : channel.clients) {
             if (sendTo(emitter, name, data)) {
                 alive.add(emitter);
+            } else {
+                // 同 beatClients：摘掉之前必须 complete，否则名额释放回调不会触发
+                completeQuiet(emitter);
             }
         }
         channel.clients.clear();
@@ -198,8 +210,10 @@ public class TeamEventHub {
      * <p>为什么包一层而不是原样转发：全局连接上同时流着多个群的事件，
      * 不标明来源的话前端无从判断这条状态该落到侧栏哪一行。
      *
-     * <p>顺带做一次存活清理：发失败的连接（页面关闭/刷新）直接从列表摘掉，
-     * 不必等 onCompletion 回调——它与 publish 存在时序竞争。
+     * <p>顺带做一次存活清理：发失败的连接（页面关闭/刷新）会被摘掉。
+     * <b>但摘掉时必须同时 {@code complete()} 一次</b>——这里的清理与
+     * {@code onCompletion} 回调是<b>互补</b>而非「不必等它」的关系：
+     * 回调负责归还连接名额，不发 complete 就等于把名额永久漏掉。
      */
     private void broadcastGlobal(Long groupId, String name, Object data) {
         if (globalClients.isEmpty()) {
@@ -217,6 +231,10 @@ public class TeamEventHub {
             if (ownerId != null && ownerId.equals(userId)) {
                 if (sendTo(emitter, "team-event", envelope)) {
                     alive.add(emitter);
+                } else {
+                    // 与 beatClients 同理：发送失败说明对端已断开，必须 complete 一次
+                    // 才会触发 onCompletion / onError，进而归还连接名额。
+                    completeQuiet(emitter);
                 }
             } else {
                 // 不是他的群：连接依然保留（其它群的事件还要推给他）

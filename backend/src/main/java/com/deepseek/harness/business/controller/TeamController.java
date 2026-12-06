@@ -377,7 +377,6 @@ public class TeamController {
     }
 
     /**
-     * /**
      * 给 SSE 连接的三条终止路径都挂上「释放连接名额」。
      *
      * <p>只挂 {@code onCompletion} 会漏掉「浏览器直接关页面」（走 {@code onError}）

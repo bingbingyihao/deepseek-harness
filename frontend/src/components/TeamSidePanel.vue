@@ -183,7 +183,7 @@ function closePreview() {
         <div v-if="!artifacts.length" class="side-empty">
           还没有产出。做出来的文档、表格、代码文件都会出现在这里。
         </div>
-<!--
+        <!--
           外层不能用 <button>：里面还嵌着一个「下载」按钮，而 button 套 button 是无效 HTML，
           Vue 编译期就会报 warning，浏览器解析时还可能把嵌套的按钮提到外面、
           导致点击区域与事件全部错位（download 的 @click.stop 也拦不住）。
