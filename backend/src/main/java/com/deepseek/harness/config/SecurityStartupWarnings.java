@@ -1,13 +1,17 @@
 package com.deepseek.harness.config;
 
 import com.deepseek.harness.business.config.HarnessProperties;
+import com.deepseek.harness.business.rate.RateLimitRules;
 import com.deepseek.harness.common.RequestPaths;
+import java.util.ArrayList;
 import java.util.List;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.autoconfigure.web.ServerProperties;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
+import org.springframework.data.redis.connection.RedisConnection;
+import org.springframework.data.redis.connection.RedisConnectionFactory;
 import org.springframework.stereotype.Component;
 
 /**
@@ -18,7 +22,8 @@ import org.springframework.stereotype.Component;
  *       文件读写、命令执行等接口将可被局域网内任意方触达；
  *   <li>顺带提示令牌缺失时建议仅用于本机直连开发；
  *   <li>{@code harness.auth-exempt-paths} 出现 {@code /api} 类前缀时<b>报错并剔除该项</b>，
- *       见 {@link #sanitizeExemptPaths()}。
+ *       见 {@link #sanitizeExemptPaths()}；
+ *   <li>打印生效的限流配置并探测一次 Redis，见 {@link #logRateLimitConfig()}。
  * </ul>
  */
 @Component
@@ -27,7 +32,11 @@ import org.springframework.stereotype.Component;
 public class SecurityStartupWarnings {
 
     private final HarnessProperties harnessProperties;
+
     private final ServerProperties serverProperties;
+
+    /** 用于启动时探测一次连通性：Redis 不可用时登录会 503，必须让人在日志里看到原因。 */
+    private final RedisConnectionFactory redisConnectionFactory;
 
     /**
      * 启动即净化豁免清单，<b>早于任何请求</b>。
@@ -56,6 +65,57 @@ public class SecurityStartupWarnings {
         } else if (!tokenConfigured) {
             log.warn("[安全] 未配置 HARNESS_TOKEN 访问令牌：仅适合本机直连的开发场景；" + "一旦经 Nginx 反代/局域网部署，请务必先设置 HARNESS_TOKEN。");
         }
+        logRateLimitConfig();
+    }
+
+    /**
+     * 打印生效的限流配置，并探测 Redis 可达性。
+     *
+     * <p><b>为什么必须打印</b>：限流是那种「配置错了也不会报错」的功能——
+     * 开关被关掉、倍数被配成 0、XFF 策略选错，全都表现为「功能正常但限流不生效」。
+     * 启动日志是唯一能让人一眼核对的地方。
+     *
+     * <p><b>为什么探测 Redis</b>：Redis 不可用时登录接口是 fail-closed，
+     * 部署方会看到「登不上」但不知道为什么。启动时先探一次，日志里直接给出原因。
+     */
+    private void logRateLimitConfig() {
+        HarnessProperties.RateLimit cfg = harnessProperties.getRateLimit();
+        if (!cfg.isEnabled()) {
+            log.warn("[限流] 已关闭（harness.rate-limit.enabled=false）——仅适用于排障，生产环境不应关闭");
+            return;
+        }
+        log.info(
+                "[限流] 已启用：倍数={}，信任 X-Forwarded-For={}，Redis 故障时业务接口={}",
+                cfg.getMultiplier(),
+                cfg.isTrustForwardedFor(),
+                cfg.isFailOpenWhenRedisDown() ? "放行(fail-open)" : "拒绝(fail-closed)");
+        if (!cfg.isTrustForwardedFor()) {
+            log.info("[限流] 按 IP 限流将使用 getRemoteAddr()。若部署在 nginx 之后，"
+                    + "所有请求会共用同一个桶（退化为全局限流），此时应设 HARNESS_TRUST_FORWARDED_FOR=true");
+        }
+        for (var rule : RateLimitRules.all()) {
+            var effective = rule.scaled(cfg.getMultiplier());
+            log.info(
+                    "[限流] 规则 {}：容量 {}，平均 {} 秒补满一枚，Redis 故障时={}",
+                    effective.id(),
+                    effective.capacity(),
+                    String.format("%.0f", (double) effective.windowSeconds() / effective.capacity()),
+                    effective.failClosed() ? "拒绝" : "放行");
+        }
+        probeRedis();
+    }
+
+    /** 探测一次 Redis：连不上就在启动日志里明确说出来，而不是等用户登录失败才发现。 */
+    private void probeRedis() {
+        try (RedisConnection connection = redisConnectionFactory.getConnection()) {
+            log.info("[限流] Redis 连接正常（{}）", connection.ping());
+        } catch (Exception e) {
+            log.error(
+                    "[限流] Redis 连接失败：{}。登录与改密接口将拒绝（fail-closed），"
+                            + "其余接口按 fail-open-when-redis-down 配置处理。"
+                            + "请检查 REDIS_HOST / REDIS_PORT / REDIS_PASSWORD",
+                    e.getMessage());
+        }
     }
 
     /**
@@ -75,7 +135,7 @@ public class SecurityStartupWarnings {
         if (configured == null || configured.isEmpty()) {
             return;
         }
-        List<String> kept = new java.util.ArrayList<>();
+        List<String> kept = new ArrayList<>();
         for (String raw : configured) {
             if (raw == null || raw.isBlank()) {
                 continue;

@@ -1,10 +1,14 @@
 package com.deepseek.harness.business.controller;
 
 import com.deepseek.harness.business.pojo.entity.SysUser;
+import com.deepseek.harness.business.rate.LoginAttemptGuard;
+import com.deepseek.harness.business.rate.RateLimitRules;
 import com.deepseek.harness.business.service.TokenService;
 import com.deepseek.harness.business.service.UserService;
 import com.deepseek.harness.common.ApiResult;
+import com.deepseek.harness.common.BizException;
 import com.deepseek.harness.config.AuthFilter;
+import jakarta.servlet.http.HttpServletRequest;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import lombok.RequiredArgsConstructor;
@@ -30,7 +34,8 @@ public class AuthController {
 
     private final UserService userService;
     private final TokenService tokenService;
-
+    /** 登录失败计数：登录限流按「失败次数」而不是「请求次数」，逻辑见 LoginAttemptGuard。 */
+    private final LoginAttemptGuard loginAttemptGuard;
     /**
      * 下载用短时效令牌的有效期（秒）。
      *
@@ -62,9 +67,44 @@ public class AuthController {
      * <p>返回令牌与用户信息。用户信息里不含任何口令相关字段。
      */
     @PostMapping("/login")
-    public ApiResult<Map<String, Object>> login(@RequestBody LoginDTO dto) {
-        SysUser user =
-                userService.authenticate(dto == null ? null : dto.username(), dto == null ? null : dto.password());
+    public ApiResult<Map<String, Object>> login(@RequestBody LoginDTO dto, HttpServletRequest request) {
+        String username = dto == null ? null : dto.username();
+        String password = dto == null ? null : dto.password();
+
+        // 1) 先查锁定（只读，不扣令牌）。
+        //    必须放在 authenticate 之前：BCrypt 校验本身要花 50~100ms CPU，
+        //    而这个成本在「判断口令对不对」之前就已经产生。先拦下来才能省掉这笔开销，
+        //    否则限流只是「限制尝试次数」，挡不住「用失败请求烧 CPU」。
+        LoginAttemptGuard.LockState lock = loginAttemptGuard.checkLocked(request, username);
+        if (lock.limiterDown()) {
+            // 限流组件不可用：登录必须拒绝，且要给出<b>真实原因</b>。
+            // 若放行到 BCrypt，用户会看到「用户名或口令错误」——那是误导，
+            // 而且撞库防护恰好在最需要的时候失效。503 也能让部署方立刻发现问题。
+            throw new BizException(503, "限流服务暂时不可用，登录已临时关闭，请稍后重试或联系管理员");
+        }
+        if (lock.locked()) {
+            throw new BizException(429, "登录失败次数过多，请在 " + lock.retryAfterSeconds() + " 秒后重试");
+        }
+
+        SysUser user;
+        try {
+            // 2) 到这里才花 BCrypt 的 CPU
+            user = userService.authenticate(username, password);
+        } catch (BizException e) {
+            // 3) 失败才扣令牌（按失败次数限流，不是按请求次数）。
+            //    统一话术由 UserService 保证；这里只负责计数，不改变返回内容，
+            //    避免「被限流」与「口令错」的差异被用来探测账号是否存在。
+            LoginAttemptGuard.LockState now = loginAttemptGuard.recordFailure(request, username);
+            if (now.locked()) {
+                log.warn("账号 {} 登录失败次数过多，已触发限流（{} 秒）", username, now.retryAfterSeconds());
+            }
+            throw e;
+        }
+
+        // 4) 成功：清掉该账号的失败计数。
+        //    否则用户忘口令试了 4 次、第 5 次蒙对后，改好口令仍被旧计数锁 15 分钟。
+        loginAttemptGuard.clearFailures(username);
+
         // 令牌里带上该用户当前的版本号：改密/重置口令后版本 +1，旧令牌会自动失效
         String token = tokenService.issue(user.getId(), user.getUsername(), user.tokenVersionOrZero());
         Map<String, Object> data = new LinkedHashMap<>();
@@ -126,12 +166,40 @@ public class AuthController {
         return ApiResult.ok(data);
     }
 
-    /** 修改自己的口令（需登录）。 */
+    /**
+     * 修改自己的口令（需登录）。
+     *
+     * <p><b>这里也要记限流</b>：该接口接受旧口令，等于给了「拿着别人令牌试口令」的通道。
+     * 按用户 id 计数（不按 IP：这一步已经知道是谁了，按用户更准，
+     * 也避免同一 NAT 下一个人试错锁住全公司）。
+     *
+     * <p>只记<b>失败</b>，成功时清掉——与登录同理：改成功后不该还留着旧计数。
+     */
     @PostMapping("/change-password")
     public ApiResult<Void> changePassword(
             @RequestAttribute(name = AuthFilter.ATTR_USER_ID) Long userId, @RequestBody ChangePasswordDTO dto) {
-        userService.changeOwnPassword(
-                userId, dto == null ? null : dto.oldPassword(), dto == null ? null : dto.newPassword());
+        // 先查是否已被锁：旧口令校验同样要跑 BCrypt，先拦下来才能省掉这笔 CPU
+        int remaining = loginAttemptGuard.peekPasswordAttempts(userId);
+        if (remaining < 0) {
+            // 与登录一致：限流组件不可用时拒绝，并说明真实原因（不改密 = 不能验证旧口令）
+            throw new BizException(503, "限流服务暂时不可用，修改口令已临时关闭，请稍后重试");
+        }
+        if (remaining == 0) {
+            throw new BizException(
+                    429, "旧口令尝试次数过多，请在 " + RateLimitRules.PASSWORD_ACCOUNT.retryAfterSeconds(0) + " 秒后重试");
+        }
+        try {
+            userService.changeOwnPassword(
+                    userId, dto == null ? null : dto.oldPassword(), dto == null ? null : dto.newPassword());
+        } catch (BizException e) {
+            // 只有「原口令不正确」算凭证失败；「新口令太短」这类校验错误不该计入，
+            // 否则用户被自己的弱口令校验错误锁住，无法改密。
+            if (e.getMessage() != null && e.getMessage().contains("原口令")) {
+                loginAttemptGuard.recordPasswordFailure(userId);
+            }
+            throw e;
+        }
+        loginAttemptGuard.clearPasswordFailures(userId);
         return ApiResult.ok();
     }
 

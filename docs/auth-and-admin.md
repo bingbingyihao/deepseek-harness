@@ -324,16 +324,80 @@ Referer。若它是个「通用令牌」，能读到日志的人就能拿它调�
 Token 消耗数据来自 `GET /api/v1/me/token-usage`，**不接受 `userId` 参数**——
 身份只来自登录令牌。允许前端传 userId 等于把「看谁的用量」交给客户端决定。
 
+### 4.7 限流（Redis 令牌桶）
+
+完整设计见 `docs/design/rate-limit/`。这里只列运维需要知道的结论。
+
+#### 4.7.1 五条规则
+
+| 规则 | 维度 | 容量 | 语义 |
+| --- | --- | --- | --- |
+| `login:ip` | 客户端 IP | 10 / 15min | 按**失败次数**扣，挡住单机撞库 |
+| `login:account` | 用户名（小写） | 5 / 15min | 按**失败次数**扣，挡住「换 IP 打同一账号」 |
+| `password:account` | 用户 id | 5 / 15min | 按**失败次数**扣，挡住「拿别人令牌试旧口令」 |
+| `chat:running` | 用户 id | 3（并发） | **并发生成任务数**，不是速率 |
+| `sse:conn` | 用户 id | 20（并发） | **SSE 长连接数** |
+
+两条设计要点，改动时别退化：
+
+- **登录按「失败」扣而不是「请求」扣**：正常用户一天登录三五次，按请求扣会误伤；
+  而攻击者一旦成功就不再需要登录，按请求扣等于惩罚正常用户、放过攻击者。
+  成功登录时会把该账号的计数**清零**（否则用户忘口令试几次后改好密码仍被锁）。
+- **`chat:running` / `sse:conn` 是并发计数而非速率**：一条消息可能让 agent 跑几分钟，
+  正常用户不会中途再发；用速率限会把「连续追问几个短问题」这种正常用法拦掉。
+
+#### 4.7.2 Redis 不可用时的行为（已实测）
+
+| 接口 | 行为 | 原因 |
+| --- | --- | --- |
+| 登录 / 改密 | **503**「限流服务暂时不可用」 | 这是唯一能验证凭证的入口，宁可暂时登不上，也不能让对方无限撞库；503 也能让部署方立刻发现问题 |
+| 其余业务接口 | 放行 + WARN 日志（60 秒限频） | 限流组件故障导致业务整体 503，影响面远大于「被多刷几次」 |
+
+> 这里修过一个真实缺陷：此前 `peek()` 在 Redis 故障时兜底返回「满桶」，
+> 于是登录被放行到 BCrypt，最终返回**「口令错误」**——把「Redis 挂了」伪装成
+> 「你口令输错了」，撞库防护在最该生效时静默失效。
+> 现在 `peek()` 用**负数**表示「取不到数据」，回归用例见
+> `LoginFailClosedWhenRedisDownTest`。
+
+#### 4.7.3 按 IP 限流的那个坑：`X-Forwarded-For`
+
+部署在 nginx 后面时 `getRemoteAddr()` 永远是 nginx 的地址——按它限流会让
+**全站共用一个桶**，攻击者打 10 次就把所有用户锁在门外。
+
+因此提供 `harness.rate-limit.trust-forwarded-for`：
+
+- `false`（默认）：只用 `getRemoteAddr()`。安全的一侧——会退化成共用桶，但不会被伪造头绕过；
+- `true`：取 XFF 的**最后一跳**（由可信反代追加的那个）。
+
+**为什么是最后一跳**：nginx 用 `$proxy_add_x_forwarded_for` 是把客户端声称的值
+**追加**在前面，即 `X-Forwarded-For: <客户端自己写的>, <真实 IP>`。
+取第一个 = 取攻击者自己写的那一个，他每次换个假 IP 就绕过限额了。
+
+docker-compose 部署已自动设 `HARNESS_TRUST_FORWARDED_FOR=true`；裸跑后端时保持默认 `false`。
+
+#### 4.7.4 运维可见性
+
+启动日志会逐条打印生效的规则与 Redis 连通性（`[限流]` 前缀），例如：
+
+```
+[限流] 已启用：倍数=1.0，信任 X-Forwarded-For=false，Redis 故障时业务接口=放行(fail-open)
+[限流] 规则 login:account：容量 5，平均 180 秒补满一枚，Redis 故障时=拒绝
+[限流] Redis 连接正常（PONG）
+```
+
+Redis 里的 key 形如 `rl:<规则id>:<后缀>`，每个都有 TTL（回满耗时 × 2），
+不会永久堆积；`rl:chat:running:*` / `rl:sse:conn:*` 是计数器（String），
+其余是令牌桶（Hash，字段 `tokens` / `ts`）。
 ---
 
 ## 五、配置项
 
-| 环境变量 | 说明 | 默认 |
-| --- | --- | --- |
-| `HARNESS_AUTH_TOKEN_TTL_HOURS` | 登录令牌有效期（小时） | `168`（7 天） |
-| `HARNESS_LOGIN_REQUIRED` | 是否要求登录态（见下方语义） | `true` |
-| `HARNESS_TOKEN` | 部署层访问令牌（**兼作 JWT 签名密钥**） | 空 |
 | `harness.auth-exempt-paths` | 部署层豁免前缀；填 `/api` 类前缀会被忽略并报错 | 空 |
+| `REDIS_HOST` / `REDIS_PORT` | 限流用 Redis 地址（compose 内自动指向 redis 服务） | `127.0.0.1` / `6379` |
+| `HARNESS_RATE_LIMIT_ENABLED` | 限流总开关（关闭时启动打 WARN） | `true` |
+| `HARNESS_RATE_LIMIT_MULTIPLIER` | 限额全局倍数（按机器规格调参） | `1.0` |
+| `HARNESS_RATE_LIMIT_FAIL_OPEN` | Redis 故障时非登录接口是否放行（见 4.7.2） | `true` |
+| `HARNESS_TRUST_FORWARDED_FOR` | 是否信任 `X-Forwarded-For`（见 4.7.3） | `false` |
 
 > **务必设置 `HARNESS_TOKEN`**。不设时 JWT 签名密钥是进程内随机生成的，
 > 后果是**每次重启所有登录状态失效**（日志里会有 WARN 提示）。
@@ -424,7 +488,7 @@ run('npm run build', ADMIN, { ADMIN_BASE: '/admin/' }) // 管理端 → resource
 
 ### 鉴权绕过回归（`fix/auth-bypass` 分支新增）
 
-单测（`mvn test`，共 617 项全绿）中有三组专门钉住这条链路：
+单测（`mvn test`，共 670 项全绿）中有三组专门钉住这条链路：
 
 | 测试类 | 覆盖 |
 | --- | --- |
@@ -471,9 +535,12 @@ run('npm run build', ADMIN, { ADMIN_BASE: '/admin/' }) // 管理端 → resource
 6. 历史数据（本次改动之前的对话）没有 `token_usage` 记录，后台统计从启用后开始累计。
 7. **个人中心的用量数据来自 `token_usage`**，因此它同样只覆盖启用统计之后的调用；
    在这之前发生的对话不会补记。
-8. **没有任何形式限流**（登录爆破、BCrypt CPU 打满、SSE 长连接数均无上限）。
-   计划在下一个分支 `feat/rate-limit` 用 Redis 令牌桶实现。
+8. **限流已实现**（`feat/rate-limit` 分支，见 `docs/design/rate-limit/` 与本文 4.7 节）。
+   仍有边界：撞库防护只<b>拖时间</b>，真正的防线是强口令 + 及时停用账号；
+   限流对「已登录用户恶意消耗」只能减速，配额（quota）体系不在本版范围内。
    **注意：限流不能替代鉴权**——它只削峰，不判身份。
+9. **登录态仍在进程内签名密钥上**：不配 `HARNESS_TOKEN` 时，重启即全员掉线。
+   计划在限流分支之后把登录态迁移到 Redis，做到重启不掉登录。
 9. **登录态仍在进程内签名密钥上**：不配 `HARNESS_TOKEN` 时，重启即全员掉线。
    计划在限流分支之后把登录态迁移到 Redis，做到重启不掉登录。
 10. **`file-roots` 默认为空 + `root` 由客户端指定**：任何**已登录**用户都能读写

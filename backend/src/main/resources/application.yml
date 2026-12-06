@@ -5,6 +5,20 @@ server:
 spring:
   application:
     name: deepseek-harness-server
+  # Redis：限流用令牌桶（跨实例共享 + 重启不清零）。
+  # 登录态仍走无状态令牌，不依赖 Redis——迁移到 Redis 是后续分支的事。
+  # 连不上 Redis 时：登录类接口 fail-closed（503），业务接口 fail-open（放行并告警），
+  # 理由见 docs/design/rate-limit/01-requirements.md 3.4。
+  data:
+    redis:
+      host: ${REDIS_HOST:127.0.0.1}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+      database: ${REDIS_DATABASE:0}
+      # 限流是「顺手做一次判定」，超时必须短：Redis 卡住不该拖慢整个接口。
+      # 2 秒足够一次 GETEVAL，超过就按故障降级处理。
+      timeout: 2s
+      connect-timeout: 2s
   datasource:
     # 连接信息支持环境变量覆盖：默认值仅用于本机开发，避免口令被硬编码带进生产。
     url: jdbc:mysql://${DB_HOST:localhost}:${DB_PORT:3306}/deepseek_harness
@@ -58,6 +72,23 @@ harness:
     - localhost
     - 127.0.0.1
     - "::1"
+  # ---------------------------- 限流（见 docs/design/rate-limit/） ----------------------------
+  # 具体限额（容量、补充速率）写在代码里（rate/RateLimitRules）：限额与业务语义强绑定
+  # （比如「登录按失败次数扣、成功要清零」无法用配置表达）。这里只放开关与调参。
+  rate-limit:
+    # 总开关。关掉后所有规则放行，仅用于排障；启动时会打 WARN。
+    enabled: ${HARNESS_RATE_LIMIT_ENABLED:true}
+    # 全局倍数：把代码里的容量与速率统一放大/缩小，便于按机器规格调参。
+    multiplier: ${HARNESS_RATE_LIMIT_MULTIPLIER:1.0}
+    # Redis 不可用时，非登录接口是否放行。
+    # 登录 / 改密恒定 fail-closed（不受此项影响）：宁可暂时登不上，也不能让对方无限撞库。
+    fail-open-when-redis-down: ${HARNESS_RATE_LIMIT_FAIL_OPEN:true}
+    # 是否信任 X-Forwarded-For。默认 false：XFF 客户端可伪造，只有确认前面有可信反代时才打开。
+    # Docker 部署（经本项目 nginx 反代）建议设为 true，否则按 IP 限流会退化成「全站共用一个桶」。
+    # 打开后取 XFF 的最后一跳（可信反代追加的那个），不是第一个（客户端可控）。
+    trust-forwarded-for: ${HARNESS_TRUST_FORWARDED_FOR:false}
+    # 限流 key 总数告警阈值：超过时打 WARN，提示排查是否有扫段/异常流量。
+    key-count-warn-threshold: ${HARNESS_RATE_LIMIT_KEY_WARN:100000}
 # CORS 白名单说明：
   #   - 正常部署下前端与后端同源反代（Nginx 转发时保留含端口的 Host），CORS 不会触发；
   #   - 5173 / 48037 服务「Vite 开发直连」与「桌面端」两种既有场景，保持原样；

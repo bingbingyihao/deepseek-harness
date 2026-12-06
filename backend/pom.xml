@@ -96,11 +96,20 @@
              原因：starter-security 会顺手接管全部请求的认证链（默认弹 Basic 认证、写一串
              filter），与本项目现有的 LocalAccessFilter（令牌 + Host/Origin 白名单）会打架；
              这里只需要 BCryptPasswordEncoder 这一个工具类。 -->
-        <dependency>
+<dependency>
             <groupId>org.springframework.security</groupId>
             <artifactId>spring-security-crypto</artifactId>
         </dependency>
-</dependencies>
+
+        <!-- Redis：限流用令牌桶（跨实例共享 + 重启不清零）。
+             只引 data-redis，不引 spring-session：登录态仍走无状态令牌，
+             迁移到 Redis 是后续分支的事（见 docs/design/rate-limit/）。
+             配置了 spring.data.redis.* 后自动装配 RedisConnectionFactory 与 StringRedisTemplate。 -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-redis</artifactId>
+        </dependency>
+    </dependencies>
 
     <build>
         <resources>

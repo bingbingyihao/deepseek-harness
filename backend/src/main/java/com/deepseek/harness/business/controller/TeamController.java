@@ -66,6 +66,8 @@ public class TeamController {
     private final TeamEventHub eventHub;
     private final TeamExportService exportService;
     private final TeamTaskMapper taskMapper;
+    /** SSE 连接名额的释放（占用在 RateLimitInterceptor，释放在这里——只有这里拿得到 emitter）。 */
+    private final com.deepseek.harness.business.rate.ChatConcurrencyGuard chatConcurrencyGuard;
 
     /**
      * 群列表。
@@ -273,27 +275,53 @@ public class TeamController {
      * 群事件流（常驻）：调度过程中的消息、成员状态、计划、任务进度都从这里推。
      *
      * <p>与单会话的 SSE 不同，这条连接是<b>长期存在</b>的：群可能几分钟没事发生，
-     * 也可能连续推十几条。前端进入群页就接上，离开就断开，断了重连会自动回放进行中的过程。
+     * @GetMapping(value = "/{id}/events", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+     * public SseEmitter events(
+     * @PathVariable Long id,
+     * @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId,
+     * HttpServletResponse response) {
+     * groupService.require(id);
+     * // 与 MessageController 一致：显式关闭中间层缓冲，否则 nginx 会把流攒着不发
+     * response.setHeader("X-Accel-Buffering", "no");
+     * response.setHeader("Cache-Control", "no-cache");
+     * SseEmitter emitter = new SseEmitter(SSE_TIMEOUT);
+     * // 连接名额由 RateLimitInterceptor 占用，三条终止路径都要释放
+     * releaseSseSlotWhenDone(emitter, userId);
+     * emitter.onError(e -> log.debug("群 {} 的事件流连接异常: {}", id, e.getMessage()));
+     * emitter.onCompletion(() -> log.debug("群 {} 的事件流连接关闭", id));
+     * eventHub.attach(id, emitter);
+     * // 连上就立即告诉前端当前状态，避免「连上了但不知道有没有在跑」的空白期
+     * try {
+     * emitter.send(SseEmitter.event().name("hello").data(Map.of("running", coordinator.isRunning(id))));
+     * } catch (Exception e) {
+     * log.debug("群 {} 的事件流首帧发送失败: {}", id, e.getMessage());
+     * }
+     * return emitter;
+     * }
+     *
+     * /**
+     * 给 SSE 连接的三条终止路径都挂上「释放连接名额」。
+     *
+     * <p>只挂 {@code onCompletion} 会漏掉「浏览器直接关页面」（走 {@code onError}）
+     * 与「服务端超时」（走 {@code onTimeout}），泄漏的名额会让用户再也开不了新的事件流。
+     * 用 {@code AtomicBoolean} 保证同一连接只 DECR 一次（Redis 计数被重复减会变成负数）。
      */
-    @GetMapping(value = "/{id}/events", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public SseEmitter events(@PathVariable Long id, HttpServletResponse response) {
-        groupService.require(id);
-        // 与 MessageController 一致：显式关闭中间层缓冲，否则 nginx 会把流攒着不发
-        response.setHeader("X-Accel-Buffering", "no");
-        response.setHeader("Cache-Control", "no-cache");
-        SseEmitter emitter = new SseEmitter(SSE_TIMEOUT);
-        emitter.onError(e -> log.debug("群 {} 的事件流连接异常: {}", id, e.getMessage()));
-        emitter.onCompletion(() -> log.debug("群 {} 的事件流连接关闭", id));
-        eventHub.attach(id, emitter);
-        // 连上就立即告诉前端当前状态，避免「连上了但不知道有没有在跑」的空白期
-        try {
-            emitter.send(SseEmitter.event().name("hello").data(Map.of("running", coordinator.isRunning(id))));
-        } catch (Exception e) {
-            log.debug("群 {} 的事件流首帧发送失败: {}", id, e.getMessage());
+    private void releaseSseSlotWhenDone(SseEmitter emitter, Long userId) {
+        if (userId == null) {
+            return;
         }
-        return emitter;
+        java.util.concurrent.atomic.AtomicBoolean released = new java.util.concurrent.atomic.AtomicBoolean(false);
+        Runnable release = () -> {
+            if (released.compareAndSet(false, true)) {
+                chatConcurrencyGuard.releaseSse(userId);
+            }
+        };
+        emitter.onCompletion(release);
+        emitter.onTimeout(release);
+        emitter.onError(e -> release.run());
     }
 
+    /** 当前是否有调度在跑（前端刷新后用于判断是否要接续显示「进行中」）。 */
     /** 当前是否有调度在跑（前端刷新后用于判断是否要接续显示「进行中」）。 */
     @GetMapping("/{id}/status")
     public ApiResult<Map<String, Object>> status(@PathVariable Long id) {
@@ -315,10 +343,14 @@ public class TeamController {
      * 当成「id = events」的路由竞争，语义上也不属于某一个群。
      */
     @GetMapping(value = "/events/all", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public SseEmitter eventsAll(HttpServletResponse response) {
+    public SseEmitter eventsAll(
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId,
+            HttpServletResponse response) {
         response.setHeader("X-Accel-Buffering", "no");
         response.setHeader("Cache-Control", "no-cache");
         SseEmitter emitter = new SseEmitter(SSE_TIMEOUT);
+        // 连接名额由 RateLimitInterceptor 占用，三条终止路径都要释放
+        releaseSseSlotWhenDone(emitter, userId);
         emitter.onCompletion(() -> {
             eventHub.detachGlobal(emitter);
             log.debug("全局群事件流连接关闭");
