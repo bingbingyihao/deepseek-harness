@@ -18,7 +18,7 @@ function friendlyMessage(status, serverMessage) {
   // 后端业务错误的 message 是中文且具体，直接用
   if (serverMessage && /[\u4e00-\u9fa5]/.test(serverMessage)) return serverMessage
   if (status === 0) return '连不上后端服务，请确认服务正在运行、地址和端口正确'
-if (status === 401) return '登录状态已失效，请重新登录'
+  if (status === 401) return '登录状态已失效，请重新登录'
   if (status === 403) return '没有访问权限：该操作需要更高权限'
   if (status === 404) return '要访问的资源不存在（可能已被删除）'
   if (status === 413) return '内容太大，超出了服务端允许的上限'

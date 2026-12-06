@@ -57,6 +57,8 @@ public class MessageController {
     private final SshAuditService sshAuditService;
     /** 用户服务：仅用于取发起人登录名做统计快照。 */
     private final com.deepseek.harness.business.service.UserService userService;
+    /** 并发生成名额的释放（占用在 RateLimitInterceptor，释放在这里，因为只有这里拿得到 emitter）。 */
+    private final com.deepseek.harness.business.rate.ChatConcurrencyGuard chatConcurrencyGuard;
 
     /** 会话消息列表（按发送顺序；只能读自己的会话）。 */
     @GetMapping
@@ -135,7 +137,32 @@ public class MessageController {
         sessionService.require(userId, sessionId);
         disableProxyBuffering(response);
         long[] parsed = parseCursor(cursor == null || cursor.isBlank() ? lastEventId : cursor);
-        return chatStreamService.resume(sessionId, parsed[0], parsed[1], loaded);
+        SseEmitter emitter = chatStreamService.resume(sessionId, parsed[0], parsed[1], loaded);
+        // SSE 连接名额由 RateLimitInterceptor 占用，这里负责释放（三条终止路径都挂）
+        releaseSseSlotWhenDone(emitter, userId);
+        return emitter;
+    }
+
+    /**
+     * 给 SSE 连接的三条终止路径都挂上「释放连接名额」。
+     *
+     * <p>与并发生成名额同理：只挂 {@code onCompletion} 会漏掉「浏览器直接关页面」
+     * （走 {@code onError}）与「服务端超时」（走 {@code onTimeout}），
+     * 泄漏的名额会让用户再也开不了新的事件流。
+     */
+    private void releaseSseSlotWhenDone(SseEmitter emitter, Long userId) {
+        if (userId == null) {
+            return;
+        }
+        java.util.concurrent.atomic.AtomicBoolean released = new java.util.concurrent.atomic.AtomicBoolean(false);
+        Runnable release = () -> {
+            if (released.compareAndSet(false, true)) {
+                chatConcurrencyGuard.releaseSse(userId);
+            }
+        };
+        emitter.onCompletion(release);
+        emitter.onTimeout(release);
+        emitter.onError(e -> release.run());
     }
 
     /**
@@ -179,6 +206,7 @@ public class MessageController {
             @PathVariable Long sessionId,
             @Valid @RequestBody SendMessageDTO dto,
             @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId,
+            jakarta.servlet.http.HttpServletRequest request,
             HttpServletResponse response) {
         // 归属校验必须在开流之前：这是「向别人会话写数据」，比读更严重
         sessionService.require(userId, sessionId);
@@ -187,7 +215,37 @@ public class MessageController {
         log.info("收到会话 {} 的流式对话请求（前 200 字）: {}", sessionId, abbreviate(content));
         // userId 既用于归属判定（上面已校验），也用于 token 消耗记录。
         // 登录校验关闭时该属性不存在，此时 username 为 null，统计里归入「(未记录)」。
-        return chatStreamService.stream(sessionId, content, userId, usernameOf(userId));
+        SseEmitter emitter = chatStreamService.stream(sessionId, content, userId, usernameOf(userId));
+        // 并发生成名额由 RateLimitInterceptor 在 preHandle 里占用（它拿不到 emitter，
+        // 只能打标记），这里负责注册释放：三条终止路径都要释放，
+        // 否则「浏览器直接关页面」这条最常见的路径不会归名额，用户会被永久限流。
+        releaseChatSlotWhenDone(emitter, userId);
+        return emitter;
+    }
+
+    /**
+     * 给 SSE 的三种终止路径都挂上「释放并发名额」。
+     *
+     * <p>为什么三条都要挂：{@code onCompletion} 只在正常完成时触发；
+     * 浏览器直接关闭页面对应的是 {@code onError} 或 {@code onTimeout}。
+     * 只挂一条就会出现「用户关了几个页面后再也发不了消息」。
+     *
+     * <p>释放本身是幂等的（Redis 侧 DECR 到 &lt;=0 会删 key，
+     * 下方的 {@code released} 标记保证同一连接不重复 DECR）。
+     */
+    private void releaseChatSlotWhenDone(SseEmitter emitter, Long userId) {
+        if (userId == null) {
+            return;
+        }
+        java.util.concurrent.atomic.AtomicBoolean released = new java.util.concurrent.atomic.AtomicBoolean(false);
+        Runnable release = () -> {
+            if (released.compareAndSet(false, true)) {
+                chatConcurrencyGuard.release(userId);
+            }
+        };
+        emitter.onCompletion(release);
+        emitter.onTimeout(release);
+        emitter.onError(e -> release.run());
     }
 
     /** 取发起人登录名（统计快照用）；查不到时返回 null，绝不影响对话本身。 */
