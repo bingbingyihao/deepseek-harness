@@ -1351,12 +1351,11 @@ public class ChatStreamService {
         String resolvedModel = endpoint.model();
         ToolContext toolContext = buildToolContext(run);
         List<Map<String, Object>> messages = messageService.buildLlmMessages(sessionId);
-        // 把启用的技能指令注入为额外 system 消息
-        injectEnabledSkills(messages);
-        // 全局记忆（跨会话的用户偏好）注入为独立 system 消息：放在技能之后，
+        // 把启用的技能指令注入为额外 system 消息（只注入「我的」+ 历史全局，见 SkillService）
+        injectEnabledSkills(messages, run.userId);
         // 全局记忆（跨会话的用户偏好）注入为独立 system 消息：放在技能之后，
         // 语义上属于「背景画像」而非「用户规则」，两者冲突时以技能/用户当前要求为准
-        injectMemories(messages);
+        injectMemories(messages, run.userId);
         // 工作模式：决定本次「拿到哪些工具、怎么用」，并注入一条执行方式说明。
         // 排在技能/记忆之后——它描述本轮怎么干活，与用户当前指令冲突时让位。
         // 工作模式决定本次「拿到哪些工具、怎么用」，按发起人的配置取
@@ -1375,12 +1374,12 @@ public class ChatStreamService {
                 .toList());
         // 图片识别工具（recognize_image）属于只读能力，但只在「设置-图片识别」已启用且配置完整时
         // 才下发给模型；未配置时模型看不到该工具，避免它反复调用一个必然失败的工具
-        if (!visionAvailable()) {
+        if (!visionAvailable(run.userId)) {
             toolDefs.removeIf(def -> RecognizeImageTool.NAME.equals(functionNameOf(def)));
         }
         // MCP Server 工具随对话动态接入（权限允许写操作时暴露）
         if (capabilities.contains(ToolRegistry.CAP_WRITE)) {
-            toolDefs.addAll(mcpManager.toolDefinitions());
+            toolDefs.addAll(mcpManager.toolDefinitions(run.userId));
         }
         return new Prepared(endpoint, resolvedModel, toolContext, messages, toolDefs);
     }
@@ -2018,7 +2017,9 @@ public class ChatStreamService {
                 return rejectByPermission(run, call.name(), "MCP 写类工具");
             }
             try {
-                return ToolResult.ok(mcpManager.callTool(call.name(), args));
+                // 必须带 userId：callTool 内部会校验该 server 是否属于当前用户，
+                // 否则模型凭空生成一个 mcp__<别人的id>__exec 就能用别人的 MCP 配置。
+                return ToolResult.ok(mcpManager.callTool(call.name(), args, run.userId));
             } catch (Exception e) {
                 log.warn("MCP 工具 {} 执行失败: {}", call.name(), e.getMessage());
                 return ToolResult.error("MCP 工具执行失败: " + e.getMessage());
@@ -2138,8 +2139,8 @@ public class ChatStreamService {
         return mcpManager.isMcpTool(call.name());
     }
     /** 把启用的技能注入为额外 system 消息（紧随默认系统提示之后）。 */
-    private void injectEnabledSkills(List<Map<String, Object>> messages) {
-        List<Skill> skills = skillService.listEnabled();
+    private void injectEnabledSkills(List<Map<String, Object>> messages, Long userId) {
+        List<Skill> skills = skillService.listEnabled(userId);
         if (skills.isEmpty()) {
             return;
         }
@@ -2169,10 +2170,10 @@ public class ChatStreamService {
      * <p>包内可见（而非 private）以便同包单测直接断言注入位置与内容，
      * 与 {@link Run} 放宽可见性的理由一致：提示词链路最容易「静默失效」。
      */
-    void injectMemories(List<Map<String, Object>> messages) {
+    void injectMemories(List<Map<String, Object>> messages, Long userId) {
         String block;
         try {
-            block = memoryService.injectionBlock();
+            block = memoryService.injectionBlock(userId);
         } catch (Exception e) {
             // 记忆是增强项：任何异常都不应阻断本轮对话
             log.warn("读取记忆失败，本次对话不注入记忆: {}", e.getMessage());
@@ -2223,9 +2224,9 @@ public class ChatStreamService {
         messages.add(Map.of("role", "system", "content", block));
     }
     /** 图片识别是否可用（未启用/配置不完整/表不可用时返回 false，按不可用处理）。 */
-    private boolean visionAvailable() {
+    private boolean visionAvailable(Long userId) {
         try {
-            return imageRecognitionService.isUsable();
+            return imageRecognitionService.isUsable(userId);
         } catch (Exception e) {
             log.debug("检查图片识别可用性失败（按不可用处理）: {}", e.getMessage());
             return false;
@@ -2545,7 +2546,7 @@ public class ChatStreamService {
                 log.warn("解析工作区目录失败: {}", e.getMessage());
             }
         }
-        return new ToolContext(root, sessionId, run.token, session.getServerId());
+        return new ToolContext(root, sessionId, run.token, session.getServerId(), run.userId);
     }
 
     /**

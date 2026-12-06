@@ -40,21 +40,32 @@ public class RemoteServerService {
     private final RemoteServerMapper mapper;
     private final CryptoService cryptoService;
 
-    public List<RemoteServerVO> list() {
-        return mapper.selectList(new LambdaQueryWrapper<RemoteServer>().orderByAsc(RemoteServer::getId)).stream()
+    /** 我的服务器列表（设置页）。 */
+    public List<RemoteServerVO> list(Long userId) {
+        LambdaQueryWrapper<RemoteServer> wrapper = new LambdaQueryWrapper<>();
+        Ownership.mine(wrapper, RemoteServer::getUserId, userId);
+        return mapper.selectList(wrapper.orderByAsc(RemoteServer::getId)).stream()
                 .map(RemoteServerVO::of)
                 .toList();
     }
 
     /** 对模型可见的服务器清单（仅 id + 名称 + 备注，供系统提示与前端选择器使用）。 */
-    public List<RemoteServer> listEnabled() {
-        return mapper.selectList(new LambdaQueryWrapper<RemoteServer>()
-                .eq(RemoteServer::getEnabled, 1)
-                .orderByAsc(RemoteServer::getId));
+    /**
+     * 对模型可见的服务器清单（仅 id + 名称 + 备注）。
+     *
+     * <p>用 {@link Ownership#owned}（我的 + 历史全局）：升级前的服务器是全局的，
+     * 严格按 user_id 过滤会让老部署「服务器全部消失」。
+     */
+    public List<RemoteServer> listEnabled(Long userId) {
+        LambdaQueryWrapper<RemoteServer> wrapper = new LambdaQueryWrapper<>();
+        Ownership.owned(wrapper, RemoteServer::getUserId, userId);
+        return mapper.selectList(wrapper.eq(RemoteServer::getEnabled, 1).orderByAsc(RemoteServer::getId));
     }
 
-    public RemoteServerVO create(RemoteServerSaveDTO dto) {
+    public RemoteServerVO create(RemoteServerSaveDTO dto, Long userId) {
         RemoteServer server = new RemoteServer();
+        // 归属由服务端写入，不接受请求体里的 userId
+        server.setUserId(userId);
         server.setName(requireText(dto.getName(), "请输入服务器名称"));
         server.setHost(requireText(dto.getHost(), "请输入主机地址").trim());
         server.setPort(normalizePort(dto.getPort()));
@@ -78,8 +89,8 @@ public class RemoteServerService {
      * <p>连接目标（host/port/username）变更时清空已确认的 host key 指纹：指纹与「哪台机器」绑定，
      * 换了目标还沿用旧指纹等于把校验关掉。
      */
-    public RemoteServerVO update(Long id, RemoteServerSaveDTO dto) {
-        RemoteServer server = require(id);
+    public RemoteServerVO update(Long id, RemoteServerSaveDTO dto, Long userId) {
+        RemoteServer server = require(id, userId);
         boolean targetChanged = false;
         if (StringUtils.hasText(dto.getName())) {
             server.setName(dto.getName().trim());
@@ -155,8 +166,8 @@ public class RemoteServerService {
         return RemoteServerVO.of(server);
     }
 
-    public void delete(Long id) {
-        require(id);
+    public void delete(Long id, Long userId) {
+        require(id, userId);
         mapper.deleteById(id);
     }
 
@@ -165,8 +176,8 @@ public class RemoteServerService {
      *
      * <p>只在用户明确确认指纹后调用；指纹与连接目标绑定，变更目标会清空（见 {@link #update}）。
      */
-    public RemoteServerVO confirmHostKey(Long id, String fingerprint) {
-        RemoteServer server = require(id);
+    public RemoteServerVO confirmHostKey(Long id, String fingerprint, Long userId) {
+        RemoteServer server = require(id, userId);
         String fp = requireText(fingerprint, "缺少 host key 指纹").trim();
         if (!fp.startsWith("SHA256:")) {
             throw new BizException(400, "host key 指纹格式应为 SHA256:xxx");
@@ -178,7 +189,24 @@ public class RemoteServerService {
         return RemoteServerVO.of(server);
     }
 
-    /** 取实体（内部用；含密文字段，<b>不得</b>直接序列化返回给前端）。 */
+    /**
+     * 取一条属于该用户的服务器；不属于时抛 404（不是 403 —— 那会泄漏存在性）。
+     *
+     * <p>设置页的所有读写入口都必须用这个重载；只有内部链路
+     * （已经通过会话归属校验的 ssh 工具）才用无参版本。
+     */
+    public RemoteServer require(Long id, Long userId) {
+        RemoteServer server = require(id);
+        Ownership.assertOwned(server.getUserId(), userId, "服务器不存在: " + id);
+        return server;
+    }
+
+    /**
+     * 取实体（内部用；含密文字段，<b>不得</b>直接序列化返回给前端）。
+     *
+     * <p><b>不做归属校验</b>：调用方必须自己已确认「这个 serverId 属于当前会话的归属人」。
+     * 设置页入口请用 {@link #require(Long, Long)}。
+     */
     public RemoteServer require(Long id) {
         if (id == null) {
             throw new BizException(400, "缺少服务器 id");

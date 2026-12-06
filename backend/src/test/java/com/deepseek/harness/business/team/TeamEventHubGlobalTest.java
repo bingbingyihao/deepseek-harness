@@ -8,6 +8,8 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
+import com.deepseek.harness.business.dao.TeamGroupMapper;
+import com.deepseek.harness.business.pojo.entity.TeamGroup;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -37,6 +39,17 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
  */
 class TeamEventHubGlobalTest {
 
+    /** 群归属查询桩：全局推送按「这个群属于谁」过滤，测试里统一归给 1L。 */
+    private final TeamGroupMapper groupMapper = mock(TeamGroupMapper.class);
+
+    /** 让所有群的归属人都是 1L，与 attachGlobal(emitter, 1L) 对齐。 */
+    private void groupsOwnedBy(long userId) {
+        TeamGroup g = new TeamGroup();
+        g.setUserId(userId);
+        org.mockito.Mockito.when(groupMapper.selectById(org.mockito.ArgumentMatchers.anyLong()))
+                .thenReturn(g);
+    }
+
     /**
      * 取回某个 emitter 收到的全部事件文本。
      *
@@ -59,9 +72,10 @@ class TeamEventHubGlobalTest {
     /** 全局订阅者能收到「任意群」的事件，且载荷带上 groupId。 */
     @Test
     void 全局订阅者能收到任意群的事件() throws Exception {
-        TeamEventHub hub = new TeamEventHub();
+        groupsOwnedBy(1L);
+        TeamEventHub hub = new TeamEventHub(groupMapper);
         SseEmitter global = mock(SseEmitter.class);
-        hub.attachGlobal(global);
+        hub.attachGlobal(global, 1L);
 
         // 两个不同的群：模拟「用户打开的是 1 号群，2 号群在后台推进」
         hub.publish(1L, "plan", Map.of("current", "写提纲"));
@@ -77,16 +91,18 @@ class TeamEventHubGlobalTest {
     /** 没有全局订阅者时，publish 不该抛异常（绝大多数时候没人连这条流）。 */
     @Test
     void 无全局订阅者时发布不报错() {
-        TeamEventHub hub = new TeamEventHub();
+        groupsOwnedBy(1L);
+        TeamEventHub hub = new TeamEventHub(groupMapper);
         assertDoesNotThrow(() -> hub.publish(9L, "member", Map.of("roleKey", "r1")));
     }
 
     /** 摘掉之后的连接不再收到事件（避免向已断开的页面反复写）。 */
     @Test
     void 摘掉的连接不再收到事件() throws Exception {
-        TeamEventHub hub = new TeamEventHub();
+        groupsOwnedBy(1L);
+        TeamEventHub hub = new TeamEventHub(groupMapper);
         SseEmitter global = mock(SseEmitter.class);
-        hub.attachGlobal(global);
+        hub.attachGlobal(global, 1L);
 
         hub.detachGlobal(global);
         hub.publish(1L, "done", Map.of("running", false));
@@ -98,11 +114,12 @@ class TeamEventHubGlobalTest {
     /** 群内订阅与全局订阅互不影响：群内只收本群，全局收全部。 */
     @Test
     void 群内订阅只收本群而全局收全部() throws Exception {
-        TeamEventHub hub = new TeamEventHub();
+        groupsOwnedBy(1L);
+        TeamEventHub hub = new TeamEventHub(groupMapper);
         SseEmitter inGroup = mock(SseEmitter.class);
         SseEmitter global = mock(SseEmitter.class);
         hub.attach(1L, inGroup);
-        hub.attachGlobal(global);
+        hub.attachGlobal(global, 1L);
 
         hub.publish(1L, "message", Map.of("marker", "一号群的活"));
         hub.publish(2L, "message", Map.of("marker", "二号群的活"));

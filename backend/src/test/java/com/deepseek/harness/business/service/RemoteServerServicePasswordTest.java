@@ -69,7 +69,7 @@ class RemoteServerServicePasswordTest {
         RemoteServer server = existing(crypto.encrypt(OLD_SECRET));
         Mockito.when(mapper.selectById(1L)).thenReturn(server);
 
-        service.update(1L, dto("new-secret", true));
+        service.update(1L, dto("new-secret", true), null);
 
         String saved = server.getPasswordCipher();
         assertNotEquals("", saved, "本次请求带了新密码，不应把已保存的密码清空");
@@ -84,7 +84,7 @@ class RemoteServerServicePasswordTest {
         server.setKeyPath("/home/deploy/.ssh/id_rsa");
         Mockito.when(mapper.selectById(1L)).thenReturn(server);
 
-        service.update(1L, dto(null, true));
+        service.update(1L, dto(null, true), null);
 
         assertEquals("", server.getPasswordCipher());
     }
@@ -95,7 +95,7 @@ class RemoteServerServicePasswordTest {
         RemoteServer server = existing(crypto.encrypt(OLD_SECRET));
         Mockito.when(mapper.selectById(1L)).thenReturn(server);
 
-        BizException ex = assertThrows(BizException.class, () -> service.update(1L, dto(null, true)));
+        BizException ex = assertThrows(BizException.class, () -> service.update(1L, dto(null, true), null));
 
         assertTrue(ex.getMessage().contains("密码"), "报错应明确指向密码字段，而不是让人去猜哪里没填: " + ex.getMessage());
         // 关键：校验失败必须一条 UPDATE 都没发出去，否则库里就成了「密码为空」的坏配置
@@ -111,7 +111,7 @@ class RemoteServerServicePasswordTest {
         RemoteServer server = existing(oldCipher);
         Mockito.when(mapper.selectById(1L)).thenReturn(server);
 
-        service.update(1L, dto("", false));
+        service.update(1L, dto("", false), null);
 
         assertEquals(oldCipher, server.getPasswordCipher(), "留空表示保持原值");
     }

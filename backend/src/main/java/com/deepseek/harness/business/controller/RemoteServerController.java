@@ -5,6 +5,7 @@ import com.deepseek.harness.business.pojo.vo.RemoteServerVO;
 import com.deepseek.harness.business.service.RemoteServerService;
 import com.deepseek.harness.business.service.SshSessionManager;
 import com.deepseek.harness.common.ApiResult;
+import com.deepseek.harness.config.AuthFilter;
 import java.util.List;
 import java.util.Map;
 import lombok.RequiredArgsConstructor;
@@ -14,6 +15,7 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
@@ -34,23 +36,30 @@ public class RemoteServerController {
     private final SshSessionManager sshSessionManager;
 
     @GetMapping
-    public ApiResult<List<RemoteServerVO>> list() {
-        return ApiResult.ok(remoteServerService.list());
+    public ApiResult<List<RemoteServerVO>> list(
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        return ApiResult.ok(remoteServerService.list(userId));
     }
 
     @PostMapping
-    public ApiResult<RemoteServerVO> create(@RequestBody RemoteServerSaveDTO dto) {
-        return ApiResult.ok(remoteServerService.create(dto));
+    public ApiResult<RemoteServerVO> create(
+            @RequestBody RemoteServerSaveDTO dto,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        return ApiResult.ok(remoteServerService.create(dto, userId));
     }
 
     @PatchMapping("/{id}")
-    public ApiResult<RemoteServerVO> update(@PathVariable Long id, @RequestBody RemoteServerSaveDTO dto) {
-        return ApiResult.ok(remoteServerService.update(id, dto));
+    public ApiResult<RemoteServerVO> update(
+            @PathVariable Long id,
+            @RequestBody RemoteServerSaveDTO dto,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        return ApiResult.ok(remoteServerService.update(id, dto, userId));
     }
 
     @DeleteMapping("/{id}")
-    public ApiResult<Void> delete(@PathVariable Long id) {
-        remoteServerService.delete(id);
+    public ApiResult<Void> delete(
+            @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        remoteServerService.delete(id, userId);
         return ApiResult.ok();
     }
 
@@ -65,7 +74,10 @@ public class RemoteServerController {
      * <p>已确认过指纹的服务器走严格模式：指纹不符会直接失败，不会返回一个「可以确认」的新指纹。
      */
     @PostMapping("/{id}/test")
-    public ApiResult<Map<String, String>> testConnection(@PathVariable Long id) {
+    public ApiResult<Map<String, String>> testConnection(
+            @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        // 先校验归属：否则可以拿别人的 serverId 去探测主机指纹（等于知道对方有哪些机器）
+        remoteServerService.require(id, userId);
         return ApiResult.ok(sshSessionManager.testConnection(id));
     }
 
@@ -76,7 +88,10 @@ public class RemoteServerController {
      * 不匹配直接拒绝，密码不会发出去。
      */
     @PostMapping("/{id}/host-key")
-    public ApiResult<RemoteServerVO> confirmHostKey(@PathVariable Long id, @RequestBody Map<String, String> body) {
-        return ApiResult.ok(remoteServerService.confirmHostKey(id, body.get("fingerprint")));
+    public ApiResult<RemoteServerVO> confirmHostKey(
+            @PathVariable Long id,
+            @RequestBody Map<String, String> body,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        return ApiResult.ok(remoteServerService.confirmHostKey(id, body.get("fingerprint"), userId));
     }
 }

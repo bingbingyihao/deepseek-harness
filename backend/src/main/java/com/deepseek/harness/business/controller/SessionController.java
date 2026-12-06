@@ -179,7 +179,7 @@ public class SessionController {
             @RequestBody BindServerDTO dto,
             @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
         sessionService.require(userId, id);
-        return ApiResult.ok(sessionService.bindServer(id, dto.getServerId()));
+        return ApiResult.ok(sessionService.bindServer(id, dto.getServerId(), userId));
     }
 
     /**

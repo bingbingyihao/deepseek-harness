@@ -211,7 +211,7 @@ public class SessionService {
         session.setUuid(UUID.randomUUID().toString());
         session.setUserId(ownerId);
         session.setTitle(title == null ? "" : title.trim());
-        session.setWorkspaceId(resolveWorkspaceId(path));
+        session.setWorkspaceId(resolveWorkspaceId(path, ownerId));
         session.setCreatedAt(LocalDateTime.now());
         session.setUpdatedAt(LocalDateTime.now());
         sessionMapper.insert(session);
@@ -237,7 +237,7 @@ public class SessionService {
         session.setUuid(uuid);
         session.setUserId(ownerId);
         session.setTitle(title == null ? "" : title.trim());
-        session.setWorkspaceId(resolveWorkspaceId(workDir.toString()));
+        session.setWorkspaceId(resolveWorkspaceId(workDir.toString(), ownerId));
         LocalDateTime now = LocalDateTime.now();
         session.setCreatedAt(now);
         session.setUpdatedAt(now);
@@ -253,11 +253,11 @@ public class SessionService {
     }
 
     /** 为新会话绑定工作区文件夹（按路径复用），返回工作区 id。 */
-    private Long resolveWorkspaceId(String path) {
+    private Long resolveWorkspaceId(String path, Long ownerId) {
         if (path == null || path.isBlank()) {
             return null;
         }
-        Workspace workspace = workspaceService.findOrCreateByPath(path);
+        Workspace workspace = workspaceService.findOrCreateByPath(path, ownerId);
         return workspace.getId();
     }
 
@@ -270,7 +270,7 @@ public class SessionService {
     public SessionVO bindWorkspace(Long id, String path) {
         ChatSession session = require(id);
         Long oldWorkspaceId = session.getWorkspaceId();
-        Long newWorkspaceId = resolveWorkspaceId(path);
+        Long newWorkspaceId = resolveWorkspaceId(path, session.getUserId());
         session.setWorkspaceId(newWorkspaceId);
         session.setUpdatedAt(LocalDateTime.now());
         sessionMapper.updateById(session);
@@ -327,7 +327,7 @@ public class SessionService {
             throw new BizException(500, "复制产物失败: " + e.getMessage());
         }
 
-        Long newWorkspaceId = resolveWorkspaceId(target.toString());
+        Long newWorkspaceId = resolveWorkspaceId(target.toString(), session.getUserId());
         session.setWorkspaceId(newWorkspaceId);
         session.setUpdatedAt(LocalDateTime.now());
         sessionMapper.updateById(session);
@@ -514,10 +514,20 @@ public class SessionService {
      * <p>绑定发生在用户侧（设置或会话顶栏），不经过模型：服务器身份是整个远程能力的信任根，
      * 若让它受模型输出影响，工作区里的恶意文件就能诱导模型操作任意机器。
      */
-    public SessionVO bindServer(Long id, Long serverId) {
+    public SessionVO bindServer(Long id, Long serverId, Long ownerId) {
         ChatSession session = require(id);
         if (serverId != null) {
-            var server = remoteServerService.require(serverId);
+            // 服务器必须属于「这个会话的归属人」。
+            //
+            // 为什么单独校验、而不是信任 Controller 已校验会话归属：
+            // 只校验「这是你的会话」还不够 —— 你完全可以把自己会话的 serverId
+            // 填成别人的服务器 id，从此 ssh_* 工具就会把命令发到那台机器上。
+            // 这是「会话归属」与「服务器归属」两件不同的事，必须都校验。
+            //
+            // ownerId 为 null 表示不校验（内部链路/单测）；正常情况下传入会话归属人。
+            var server = ownerId == null
+                    ? remoteServerService.require(serverId)
+                    : remoteServerService.require(serverId, ownerId);
             if (server.getEnabled() != null && server.getEnabled() == 0) {
                 throw new BizException(400, "该服务器已停用，请先在设置中启用");
             }

@@ -19,6 +19,19 @@ public class AgentMemory {
     @TableId(type = IdType.AUTO)
     private Long id;
 
+    /**
+     * 归属用户 id（sys_user.id）。
+     *
+     * <p><b>null 的语义</b>：历史数据（本分支之前写入的行）没有归属人。
+     * 查询时统一用两种语义区分（见 docs/design/user-isolation/ 第二节）：
+     *
+     * <ul>
+     *   <li>「我的」（写操作前校验归属）：{@code user_id = ?}，匹配不到 null；</li>
+     *   <li>「我能用的」（运行期兜底）：{@code user_id = ? OR user_id IS NULL}。</li>
+     * </ul>
+     */
+    private Long userId;
+
     /** 归属范围（单用户场景固定 default）。 */
     private String scope;
 

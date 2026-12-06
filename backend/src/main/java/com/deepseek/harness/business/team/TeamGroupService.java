@@ -17,6 +17,7 @@ import com.deepseek.harness.business.pojo.entity.TeamMember;
 import com.deepseek.harness.business.pojo.entity.TeamMessage;
 import com.deepseek.harness.business.pojo.entity.TeamTask;
 import com.deepseek.harness.business.pojo.entity.Workspace;
+import com.deepseek.harness.business.service.Ownership;
 import com.deepseek.harness.business.service.SessionService;
 import com.deepseek.harness.business.service.WorkspaceService;
 import com.deepseek.harness.common.BizException;
@@ -74,11 +75,30 @@ public class TeamGroupService {
     private final ObjectMapper objectMapper;
 
     /** 群列表（按更新时间倒序）。 */
-    public List<TeamGroup> listAll() {
-        return groupMapper.selectList(new LambdaQueryWrapper<TeamGroup>().orderByDesc(TeamGroup::getUpdatedAt));
+    /**
+     * 我的群列表。
+     *
+     * <p>{@code userId == null} 表示内部链路（不过滤），例如状态恢复。
+     */
+    public List<TeamGroup> listAll(Long userId) {
+        LambdaQueryWrapper<TeamGroup> wrapper = new LambdaQueryWrapper<>();
+        Ownership.mine(wrapper, TeamGroup::getUserId, userId);
+        return groupMapper.selectList(wrapper.orderByDesc(TeamGroup::getUpdatedAt));
     }
 
-    /** 读取群；不存在时 404。 */
+    /**
+     * 读取一条属于该用户的群；不属于时抛 404（不是 403 —— 那会泄漏存在性）。
+     *
+     * <p>所有面向用户的入口都必须用它。无参版本只给内部链路
+     * （已经确定归属的场景，如群内调度回调）。
+     */
+    public TeamGroup require(Long ownerId, Long groupId) {
+        TeamGroup group = require(groupId);
+        Ownership.assertOwned(group.getUserId(), ownerId, "群不存在");
+        return group;
+    }
+
+    /** 读取群；不存在时 404（<b>不做归属校验</b>，见 {@link #require(Long, Long)}）。 */
     public TeamGroup require(Long groupId) {
         TeamGroup group = groupMapper.selectById(groupId);
         if (group == null) {
@@ -93,6 +113,13 @@ public class TeamGroupService {
         if (group == null) {
             throw new BizException(404, "群不存在");
         }
+        return group;
+    }
+
+    /** 按 uuid 读取属于该用户的群（uuid 会出现在 URL 里，必须校验归属）。 */
+    public TeamGroup requireByUuid(Long ownerId, String uuid) {
+        TeamGroup group = requireByUuid(uuid);
+        Ownership.assertOwned(group.getUserId(), ownerId, "群不存在");
         return group;
     }
 
@@ -168,6 +195,8 @@ public class TeamGroupService {
         LocalDateTime now = LocalDateTime.now();
         TeamGroup group = new TeamGroup();
         group.setUuid(uuid);
+        // 归属由服务端写入：群是聚合根，成员/消息/任务/产物都靠 group_id 归属
+        group.setUserId(ownerId);
         group.setTitle(title == null ? "" : title.trim());
         group.setGoal(goal == null || goal.isBlank() ? null : goal.trim());
         group.setRootPath(root.toString());
@@ -208,7 +237,7 @@ public class TeamGroupService {
             String prompt,
             int sortOrder) {
         Path root = Path.of(group.getRootPath());
-        Workspace workspace = workspaceService.findOrCreateByPath(root.toString());
+        Workspace workspace = workspaceService.findOrCreateByPath(root.toString(), ownerId);
 
         ChatSession session = new ChatSession();
         session.setUuid(UUID.randomUUID().toString());

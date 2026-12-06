@@ -116,8 +116,8 @@ public class ImageRecognitionService {
     private record ImagePayload(String dataUrl, String name, long bytes) {}
 
     /** 是否已启用且具备可用配置（是否把 recognize_image 工具下发给模型）。 */
-    public boolean isUsable() {
-        return visionConfigService.isUsable();
+    public boolean isUsable(Long userId) {
+        return visionConfigService.isUsable(userId);
     }
 
     /**
@@ -125,8 +125,8 @@ public class ImageRecognitionService {
      *
      * <p>apiKey 逐级回退：图片识别配置 → 当前生效对话提供商 → yml / 环境变量。
      */
-    public Endpoint resolveEndpoint() {
-        VisionConfig config = visionConfigService.load();
+    public Endpoint resolveEndpoint(Long userId) {
+        VisionConfig config = visionConfigService.load(userId);
         String baseUrl =
                 StringUtils.hasText(config.getBaseUrl()) ? config.getBaseUrl().trim() : "";
         if (!StringUtils.hasText(baseUrl)) {
@@ -172,7 +172,10 @@ public class ImageRecognitionService {
      * @param ctx    工具上下文（提供工作区根目录，可为 null 表示无工作区）
      */
     public Recognition recognize(List<String> images, String prompt, String kind, ToolContext ctx) {
-        Endpoint endpoint = resolveEndpoint();
+        // ctx 可能为 null（内部链路/单测）：此时 userId 为 null = 不过滤。
+        // 图片识别配置按用户隔离后，这里必须把发起人带下去，否则会读到别人的配置。
+        Long userId = ctx == null ? null : ctx.userId();
+        Endpoint endpoint = resolveEndpoint(userId);
         if (endpoint.apiKey() == null || endpoint.apiKey().isBlank()) {
             throw new BizException(400, "未配置图片识别的 API Key：请在「设置-图片识别」中填写，或在「设置-模型」中为当前生效提供商配置 Key");
         }

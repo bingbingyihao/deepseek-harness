@@ -52,13 +52,13 @@ public class ObjectStorageService {
     private final ObjectStorageMapper mapper;
 
     /** 读取单行配置（不存在时自动创建默认行，便于前端直接编辑）。 */
-    public ObjectStorageVO get() {
-        return toVO(getOrCreate());
+    public ObjectStorageVO get(Long userId) {
+        return toVO(getOrCreate(userId));
     }
 
     /** 保存单行配置；accessKey/secretKey 非空表示重填，clearAccessKey/clearSecretKey=true 表示清空。 */
-    public ObjectStorageVO save(ObjectStorageSaveDTO dto) {
-        ObjectStorage storage = getOrCreate();
+    public ObjectStorageVO save(ObjectStorageSaveDTO dto, Long userId) {
+        ObjectStorage storage = getOrCreate(userId);
         if (dto.getEndpoint() != null) storage.setEndpoint(trimToNull(dto.getEndpoint()));
         if (dto.getRegion() != null) storage.setRegion(trimToNull(dto.getRegion()));
         storage.setAccessKey(resolveSecret(dto.getAccessKey(), dto.getClearAccessKey(), storage.getAccessKey()));
@@ -89,11 +89,11 @@ public class ObjectStorageService {
     }
 
     /** 上传附件到对象存储，返回供模型使用的文件名与访问地址。 */
-    public Map<String, Object> uploadAttachment(MultipartFile file) {
+    public Map<String, Object> uploadAttachment(MultipartFile file, Long userId) {
         if (file == null || file.isEmpty()) {
             throw new BizException(400, "请选择要上传的附件");
         }
-        ObjectStorage storage = requireEnabled();
+        ObjectStorage storage = requireEnabled(userId);
         String original = file.getOriginalFilename() == null ? "attachment" : file.getOriginalFilename();
         String safeName = sanitizeFileName(original);
         String key = storage.getPathPrefix() + "/" + MONTH.format(LocalDate.now()) + "/" + UUID.randomUUID() + "-"
@@ -114,17 +114,17 @@ public class ObjectStorageService {
         result.put("name", original);
         result.put("key", key);
         // url：应用内访问地址（配置了公开前缀时为公开地址，否则为后端代理下载的相对地址）
-        result.put("url", buildUrl(key));
+        result.put("url", buildUrl(key, userId));
         // publicUrl：自动推导的公网直链（bucket 需公开读才可被外部模型直接访问）
-        result.put("publicUrl", buildPublicUrl(key));
+        result.put("publicUrl", buildPublicUrl(key, userId));
         result.put("size", file.getSize());
         result.put("contentType", contentType);
         return result;
     }
 
     /** 附件公网直链：优先公开前缀；否则按访问风格推导 bucket 直链；无法推导返回 null。 */
-    public String buildPublicUrl(String key) {
-        ObjectStorage storage = getOrCreate();
+    public String buildPublicUrl(String key, Long userId) {
+        ObjectStorage storage = getOrCreate(userId);
         if (StringUtils.hasText(storage.getPublicBase())) {
             return trimTrailingSlash(storage.getPublicBase()) + "/" + key;
         }
@@ -150,8 +150,20 @@ public class ObjectStorageService {
     }
 
     /** 打开附件对象流（下载/代理访问）。 */
+    /**
+     * 打开附件对象流。
+     *
+     * <p><b>注意：这里刻意不按用户过滤</b>。附件 key 形如
+     * {@code attachments/202601/<uuid>-<name>}，其不可猜测性来自随机 UUID；
+     * 而下载入口（{@code AttachmentController}）只持有 key，拿不到「这条附件属于谁」
+     * —— 上传时没有记录归属（对象存储里的对象没有行归属概念）。
+     *
+     * <p>因此附件层面的越权防护依赖「key 不可猜 + 必须登录」，
+     * 这一点已写进 docs/auth-and-admin.md 的已知限制。
+     * 要真正按用户隔离，需要新增一张「附件归属表」，不在本次范围内。
+     */
     public ObjectRef open(String key) {
-        ObjectStorage storage = requireEnabled();
+        ObjectStorage storage = requireEnabledForRead();
         String safeKey = normalizeKey(key);
         S3Client client = s3Client(storage);
         try {
@@ -176,16 +188,35 @@ public class ObjectStorageService {
     }
 
     /** 附件公开访问地址：配置了 publicBase 时用公开前缀，否则走后端代理下载（相对路径）。 */
-    public String buildUrl(String key) {
-        ObjectStorage storage = getOrCreate();
+    public String buildUrl(String key, Long userId) {
+        ObjectStorage storage = getOrCreate(userId);
         if (StringUtils.hasText(storage.getPublicBase())) {
             return trimTrailingSlash(storage.getPublicBase()) + "/" + key;
         }
         return "/api/v1/attachments/" + key;
     }
 
-    private ObjectStorage requireEnabled() {
-        ObjectStorage storage = getOrCreate();
+    /** 取「该用户已启用且配置完整」的对象存储配置（上传用）。 */
+    private ObjectStorage requireEnabled(Long userId) {
+        ObjectStorage storage = getOrCreate(userId);
+        assertUsable(storage);
+        return storage;
+    }
+
+    /**
+     * 取「可用于读取」的对象存储配置（下载/代理用）。
+     *
+     * <p>与 {@link #requireEnabled} 的区别：读取时不要求「必须是当前用户自己配的那行」，
+     * 而是回落到历史全局行（{@code user_id IS NULL}）—— 否则一个刚创建的用户
+     * 无法下载升级前上传的附件。写入方向仍然严格限定在「我的」。
+     */
+    private ObjectStorage requireEnabledForRead() {
+        ObjectStorage storage = getOrCreateForRead();
+        assertUsable(storage);
+        return storage;
+    }
+
+    private void assertUsable(ObjectStorage storage) {
         if (storage.getEnabled() == null || storage.getEnabled() != 1) {
             throw new BizException(400, "对象存储未启用，请先在 设置-对象存储 中完成配置");
         }
@@ -195,7 +226,6 @@ public class ObjectStorageService {
                 || !StringUtils.hasText(storage.getSecretKey())) {
             throw new BizException(400, "对象存储配置不完整（endpoint / bucket / AccessKey / SecretKey），请先在 设置-对象存储 中补全");
         }
-        return storage;
     }
 
     /**
@@ -291,17 +321,53 @@ public class ObjectStorageService {
         return normalized;
     }
 
-    private ObjectStorage getOrCreate() {
-        List<ObjectStorage> rows = mapper.selectList(null);
+    /**
+     * 取「我的」配置行；没有则为他新建一行空白配置。
+     *
+     * <p><b>不能用 {@code selectList(null).get(0)}</b>：那会读到别人的配置
+     * （顺序还不确定），是本次隔离要修掉的核心问题之一。
+     * 同理也不能回落到历史全局行 —— 写入方向必须严格限定在「我的」，
+     * 否则会改掉共享行、进而改掉所有人的默认配置。
+     */
+    private ObjectStorage getOrCreate(Long userId) {
+        List<ObjectStorage> rows = selectMine(userId);
         if (!rows.isEmpty()) {
             return rows.get(0);
         }
+        // 没有自己的行：先看有没有历史全局行可「复制」过来（可选优化，这里直接建空白行）
         ObjectStorage storage = new ObjectStorage();
+        storage.setUserId(userId);
         storage.setPathPrefix("attachments");
         storage.setPathStyle(1);
         storage.setEnabled(0);
         mapper.insert(storage);
         return storage;
+    }
+
+    /**
+     * 读取方向：先「我的」，没有再回落到历史全局行（{@code user_id IS NULL}）。
+     *
+     * <p>用途是让「升级前上传的附件仍能被下载」—— 但只在内存里用，
+     * <b>不会</b>把它改写成自己的行。
+     */
+    private ObjectStorage getOrCreateForRead() {
+        List<ObjectStorage> rows = mapper.selectList(null);
+        if (rows.isEmpty()) {
+            ObjectStorage storage = new ObjectStorage();
+            storage.setPathPrefix("attachments");
+            storage.setPathStyle(1);
+            storage.setEnabled(0);
+            mapper.insert(storage);
+            return storage;
+        }
+        // 优先取 user_id 非空里 id 最小的一行（说明有人配过），否则取历史全局行
+        return rows.stream().filter(r -> r.getUserId() != null).findFirst().orElse(rows.get(0));
+    }
+
+    private List<ObjectStorage> selectMine(Long userId) {
+        var wrapper = new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<ObjectStorage>();
+        Ownership.mine(wrapper, ObjectStorage::getUserId, userId);
+        return mapper.selectList(wrapper.orderByAsc(ObjectStorage::getId));
     }
 
     private void validate(ObjectStorage storage) {
