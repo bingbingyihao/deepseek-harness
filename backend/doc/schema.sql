@@ -10,11 +10,14 @@
 -- path 为文件/命令类工具的根目录（绝对路径），为空时工具不可用于文件操作
 CREATE TABLE IF NOT EXISTS workspace (
     id         BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
+    user_id    BIGINT       NULL COMMENT '归属用户（sys_user.id）；NULL=历史数据，普通用户不可见',
     name       VARCHAR(100) NOT NULL COMMENT '工作区名称',
     path       VARCHAR(500) NULL COMMENT '工作区根目录（绝对路径，工具执行范围）',
     created_at DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
-    PRIMARY KEY (id)
-) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='工作区表';
+    PRIMARY KEY (id),
+    -- 归属人维度的主查询：WHERE user_id = ?
+    KEY idx_user (user_id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='工作区表（按用户隔离）';
 
 -- 会话表
 -- title 为空字符串表示未命名：首次对话时由后端自动用用户的第一条消息命名
@@ -115,6 +118,7 @@ CREATE TABLE IF NOT EXISTS model_provider (
 -- args / env / headers 以 JSON 字符串存储
 CREATE TABLE IF NOT EXISTS mcp_server (
     id         BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
+    user_id     BIGINT       NULL COMMENT '归属用户（sys_user.id）；NULL=历史数据，普通用户不可见',
     name       VARCHAR(100) NOT NULL COMMENT '显示名称',
     transport  VARCHAR(16)  NOT NULL DEFAULT 'stdio' COMMENT '传输方式：stdio / http',
     command    VARCHAR(500) NULL COMMENT 'stdio 启动命令（如 npx）',
@@ -124,24 +128,30 @@ CREATE TABLE IF NOT EXISTS mcp_server (
     headers    TEXT         NULL COMMENT 'http 请求头 JSON 对象',
     enabled    TINYINT      NOT NULL DEFAULT 1 COMMENT '是否启用：1 是 / 0 否',
     created_at DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
-    PRIMARY KEY (id)
+    PRIMARY KEY (id),
+    KEY idx_user (user_id)
+    -- 归属人维度的主查询：WHERE user_id = ?
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='MCP Server 配置表';
 
 -- 技能表（设置-Skill：启用后指令随系统提示注入对话）
 CREATE TABLE IF NOT EXISTS skill (
     id          BIGINT        NOT NULL AUTO_INCREMENT COMMENT '主键',
+    user_id      BIGINT        NULL COMMENT '归属用户（sys_user.id）；NULL=历史数据，普通用户不可见',
     name        VARCHAR(100)  NOT NULL COMMENT '技能名称',
     description VARCHAR(1000) NULL COMMENT '简介',
     instruction TEXT          NULL COMMENT '注入给模型的指令文本',
     enabled     TINYINT       NOT NULL DEFAULT 0 COMMENT '是否启用（注入对话）：1 是 / 0 否',
     created_at  DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
-    PRIMARY KEY (id)
+    PRIMARY KEY (id),
+    KEY idx_user (user_id)
+    -- 归属人维度的主查询：WHERE user_id = ?
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='技能表';
 
 -- 图片识别配置表（设置-图片识别：多模态识别模型，单行配置）
 -- 默认对接阿里云百炼（DashScope）OpenAI 兼容接口的 qwen-vl 系列多模态模型
 CREATE TABLE IF NOT EXISTS vision_config (
     id             BIGINT        NOT NULL AUTO_INCREMENT COMMENT '主键',
+    user_id         BIGINT        NULL COMMENT '归属用户（sys_user.id）；NULL=历史数据，普通用户不可见',
     enabled        TINYINT       NOT NULL DEFAULT 0 COMMENT '是否启用图片识别工具：1 是 / 0 否',
     provider_key   VARCHAR(64)   NOT NULL DEFAULT 'qwen' COMMENT '预设 key（qwen/openai/...）或 custom',
     name           VARCHAR(100)  NOT NULL DEFAULT '通义千问 VL' COMMENT '展示名称',
@@ -154,12 +164,15 @@ CREATE TABLE IF NOT EXISTS vision_config (
     allow_remote   TINYINT       NOT NULL DEFAULT 0 COMMENT '是否允许识别公网图片 URL：1 是 / 0 否',
     extra_prompt   VARCHAR(2000) NULL COMMENT '附加识别指令（可选，追加到每次识别提示词后）',
     created_at     DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
-    PRIMARY KEY (id)
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_user (user_id)
+    -- 每个用户一行（user_id 为 NULL 的历史行不受唯一键约束，MySQL 允许多个 NULL）
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='图片识别配置表';
 
 -- 对象存储配置表（设置-对象存储：S3 兼容，用于「上传附件」，单行配置）
 CREATE TABLE IF NOT EXISTS object_storage (
     id          BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
+    user_id      BIGINT       NULL COMMENT '归属用户（sys_user.id）；NULL=历史数据，普通用户不可见',
     endpoint    VARCHAR(500) NULL COMMENT 'S3 兼容 endpoint，如 https://oss-cn-hangzhou.aliyuncs.com',
     region      VARCHAR(100) NULL COMMENT '区域（可空）',
     access_key  VARCHAR(500) NULL COMMENT 'AccessKey',
@@ -169,7 +182,9 @@ CREATE TABLE IF NOT EXISTS object_storage (
     path_prefix VARCHAR(200) NOT NULL DEFAULT 'attachments' COMMENT '对象 key 前缀',
     public_base VARCHAR(500) NULL COMMENT '公开访问前缀（可选）；留空则附件经后端代理下载',
     enabled     TINYINT      NOT NULL DEFAULT 0 COMMENT '是否启用：1 是 / 0 否',
-    PRIMARY KEY (id)
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_user (user_id)
+    -- 每个用户一行（user_id 为 NULL 的历史行不受唯一键约束，MySQL 允许多个 NULL）
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='对象存储配置表';
 -- 全局记忆表（设置-记忆：跨会话的长期用户偏好，由模型经 memory_save 写入 + 人工可修正）
 --
@@ -182,6 +197,7 @@ CREATE TABLE IF NOT EXISTS object_storage (
 -- 隔离去重范围，不参与任何逻辑分支。
 CREATE TABLE IF NOT EXISTS agent_memory (
     id                BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
+    user_id            BIGINT       NULL COMMENT '归属用户（sys_user.id）；NULL=历史数据，普通用户不可见',
     scope             VARCHAR(64)  NOT NULL DEFAULT 'default' COMMENT '归属范围（单用户固定 default）',
     category          VARCHAR(32)  NOT NULL DEFAULT 'habit' COMMENT '分类：preference 偏好 / habit 习惯 / env 环境约定 / tool 工具链',
     content           VARCHAR(500) NOT NULL COMMENT '记忆内容（一句可读的偏好；刻意不用 TEXT，避免退化成第二份聊天记录）',
@@ -194,7 +210,9 @@ CREATE TABLE IF NOT EXISTS agent_memory (
     last_used_at      DATETIME     NULL COMMENT '最近一次注入到上下文的时间',
     PRIMARY KEY (id),
     UNIQUE KEY uk_scope_hash (scope, content_hash),
-    KEY idx_enabled (enabled, hits)
+    KEY idx_enabled (enabled, hits),
+    UNIQUE KEY uk_user_scope_hash (user_id, scope, content_hash)
+    -- 去重键必须带 user_id：否则两人记同一句话会被误合并
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='全局记忆表';
 
 -- 远程服务器配置表（设置-服务器：SSH 远程操作的目标机器）
@@ -203,6 +221,7 @@ CREATE TABLE IF NOT EXISTS agent_memory (
 -- host_key_fp 为首次连接时由用户确认的 host key 指纹；host/port/username 变更后会被清空并要求重新确认。
 CREATE TABLE IF NOT EXISTS remote_server (
     id              BIGINT        NOT NULL AUTO_INCREMENT COMMENT '主键',
+    user_id          BIGINT        NULL COMMENT '归属用户（sys_user.id）；NULL=历史数据，普通用户不可见',
     name            VARCHAR(100)  NOT NULL COMMENT '展示名（如 prod-web）',
     host            VARCHAR(200)  NOT NULL COMMENT '主机地址',
     port            INT           NOT NULL DEFAULT 22 COMMENT 'SSH 端口',
@@ -216,7 +235,9 @@ CREATE TABLE IF NOT EXISTS remote_server (
     created_at      DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     updated_at      DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
     PRIMARY KEY (id),
-    KEY idx_enabled (enabled)
+    KEY idx_enabled (enabled),
+    KEY idx_user (user_id)
+    -- 归属人维度的主查询：WHERE user_id = ?
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='远程服务器配置表';
 
 -- 远程命令审计表：命令执行「前」先插入（exit_code 为空），执行后回填。
@@ -254,9 +275,12 @@ CREATE TABLE IF NOT EXISTS ssh_audit_log (
 -- 注意：放宽的只是「要不要多问用户一句」；命中禁止规则的命令与主机指纹校验不受任何策略影响。
 CREATE TABLE IF NOT EXISTS remote_policy (
     id         BIGINT      NOT NULL AUTO_INCREMENT COMMENT '主键',
+    user_id     BIGINT      NULL COMMENT '归属用户（sys_user.id）；NULL=历史数据，普通用户不可见',
     mode       VARCHAR(32) NOT NULL DEFAULT '逐条确认' COMMENT '策略：逐条确认 / 只读自动 / 统一允许',
     updated_at DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
-    PRIMARY KEY (id)
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_user (user_id)
+    -- 每个用户一行（user_id 为 NULL 的历史行不受唯一键约束，MySQL 允许多个 NULL）
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='远程命令审批策略表';
 -- =============================================================
 -- 团队协作（协作群聊）相关表
@@ -282,6 +306,7 @@ CREATE TABLE IF NOT EXISTS remote_policy (
 -- status：active 进行中 / archived 已封存（只读）。
 CREATE TABLE IF NOT EXISTS team_group (
     id              BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
+    user_id          BIGINT       NULL COMMENT '归属用户（sys_user.id）；NULL=历史数据，普通用户不可见',
     uuid            VARCHAR(36)  NOT NULL COMMENT '群唯一标识（URL 中使用，由后端生成）',
     title           VARCHAR(100) NOT NULL DEFAULT '' COMMENT '群标题（空字符串表示未命名，首条消息自动命名）',
     goal            VARCHAR(2000) NULL COMMENT '目标（建群可填，组长规划时补全）',
@@ -293,7 +318,9 @@ CREATE TABLE IF NOT EXISTS team_group (
     created_at      DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     updated_at      DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '更新时间',
     PRIMARY KEY (id),
-    UNIQUE KEY uk_team_uuid (uuid)
+    UNIQUE KEY uk_team_uuid (uuid),
+    KEY idx_user (user_id)
+    -- 归属人维度的主查询：WHERE user_id = ?
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT ='团队协作群表';
 
 -- 群成员表：一行 = 群里的一个成员（组长或帮手）
@@ -577,3 +604,91 @@ CREATE TABLE IF NOT EXISTS token_usage (
 -- 注意：历史库原有的 idx_active (active, enabled) 在新语义下（每个用户一个 active）
 -- 已不再匹配查询条件，确认 idx_user_active 生效后可择机删除：
 -- ALTER TABLE model_provider DROP INDEX idx_active;
+
+-- ============================================================
+-- 迁移：【用户隔离】给其余 9 张表补 user_id（feat/user-isolation）
+-- ============================================================
+-- 幂等：列/索引已存在时 MySQL 会报 Duplicate column name / Duplicate key name，
+-- 可安全忽略该错误后重复执行其余语句。
+--
+-- 语义：NULL = 历史数据（本分支之前写入的行）。查询时统一用两种语义区分：
+--   · 「我的」（写操作前校验归属）：user_id = ?
+--   · 「我能用的」（运行期兜底）：   user_id = ? OR user_id IS NULL
+-- 详见 docs/design/user-isolation/02-design.md 第二节。
+--
+-- ----------------------------------------------------------------------------
+-- ① 列表型（每人多行）：普通索引即可
+-- ----------------------------------------------------------------------------
+-- ALTER TABLE workspace
+--     ADD COLUMN user_id BIGINT NULL COMMENT '归属用户（sys_user.id）；NULL=历史数据，普通用户不可见',
+--     ADD KEY idx_user (user_id);
+--
+-- ALTER TABLE skill
+--     ADD COLUMN user_id BIGINT NULL COMMENT '归属用户（sys_user.id）；NULL=历史数据，普通用户不可见',
+--     ADD KEY idx_user (user_id);
+--
+-- ALTER TABLE mcp_server
+--     ADD COLUMN user_id BIGINT NULL COMMENT '归属用户（sys_user.id）；NULL=历史数据，普通用户不可见',
+--     ADD KEY idx_user (user_id);
+--
+-- ALTER TABLE remote_server
+--     ADD COLUMN user_id BIGINT NULL COMMENT '归属用户（sys_user.id）；NULL=历史数据，普通用户不可见',
+--     ADD KEY idx_user (user_id);
+--
+-- ALTER TABLE team_group
+--     ADD COLUMN user_id BIGINT NULL COMMENT '归属用户（sys_user.id）；NULL=历史数据，普通用户不可见',
+--     ADD KEY idx_user (user_id);
+--
+-- ----------------------------------------------------------------------------
+-- ② 单行配置型（每人一行）：唯一键
+--    注意：user_id 为 NULL 的历史行不受唯一键约束（MySQL 允许多个 NULL），
+--    所以「历史全局行」与「每人自己的行」可以共存。
+-- ----------------------------------------------------------------------------
+-- ALTER TABLE vision_config
+--     ADD COLUMN user_id BIGINT NULL COMMENT '归属用户（sys_user.id）；NULL=历史数据，普通用户不可见',
+--     ADD UNIQUE KEY uk_user (user_id);
+--
+-- ALTER TABLE object_storage
+--     ADD COLUMN user_id BIGINT NULL COMMENT '归属用户（sys_user.id）；NULL=历史数据，普通用户不可见',
+--     ADD UNIQUE KEY uk_user (user_id);
+--
+-- ALTER TABLE remote_policy
+--     ADD COLUMN user_id BIGINT NULL COMMENT '归属用户（sys_user.id）；NULL=历史数据，普通用户不可见',
+--     ADD UNIQUE KEY uk_user (user_id);
+--
+-- ----------------------------------------------------------------------------
+-- ③ 记忆表：去重键必须带上 user_id
+--    否则两个人记了同一句话会被误合并成一条，表现为「A 的记忆里出现 B 写的内容」。
+-- ----------------------------------------------------------------------------
+-- ALTER TABLE agent_memory
+--     ADD COLUMN user_id BIGINT NULL COMMENT '归属用户（sys_user.id）；NULL=历史数据，普通用户不可见',
+--     ADD UNIQUE KEY uk_user_scope_hash (user_id, scope, content_hash),
+--     DROP INDEX uk_scope_hash;
+--
+-- ----------------------------------------------------------------------------
+-- ④ 历史数据归属（可选；项目未上线时一般不需要）
+--    上述 9 张表的历史行 user_id 为 NULL，普通用户看不到它们。
+--    若要把它们归给某个用户，执行（把 @uid 换成目标 id）：
+-- ----------------------------------------------------------------------------
+-- SELECT id, username FROM sys_user;          -- 先查 id
+-- SET @uid = 1;
+-- UPDATE workspace      SET user_id = @uid WHERE user_id IS NULL;
+-- UPDATE skill          SET user_id = @uid WHERE user_id IS NULL;
+-- UPDATE mcp_server     SET user_id = @uid WHERE user_id IS NULL;
+-- UPDATE remote_server  SET user_id = @uid WHERE user_id IS NULL;
+-- UPDATE team_group     SET user_id = @uid WHERE user_id IS NULL;
+-- UPDATE agent_memory   SET user_id = @uid WHERE user_id IS NULL;
+-- UPDATE vision_config  SET user_id = @uid WHERE user_id IS NULL;
+-- UPDATE object_storage SET user_id = @uid WHERE user_id IS NULL;
+-- UPDATE remote_policy  SET user_id = @uid WHERE user_id IS NULL;
+-- -- 若 vision_config / object_storage / remote_policy 存在多行 NULL，
+-- -- 上述 UPDATE 会撞 uk_user 唯一键，先删掉多余行或只更新 id 最小的一行。
+
+-- ============================================================
+-- 迁移：【用户隔离】文件层面的越权不做防护（刻意，非遗漏）
+-- ============================================================
+-- 本项目支持命令执行与代码执行。只要用户能写代码、能执行代码，他就能读到
+-- 这台机器上任何进程有权限读的文件 —— 无论那文件是否在「他的」workspace 里。
+-- 目录级 ACL 在「能执行任意代码」的前提下不构成边界，做了只会给人
+-- 「已经隔离了」的错觉。因此 harness.file-roots 的默认值保持为空（不限制）。
+-- 详见 docs/design/user-isolation/02-design.md 第 7.1 节。

@@ -104,13 +104,13 @@ public class MemoryService {
      * @param sessionId 来源会话 id（可为 null），供页面跳回核查
      * @return 一句话结果说明（透传给模型，让它知道是新增还是被合并）
      */
-    public String remember(String content, String category, Long sessionId) {
+    public String remember(String content, String category, Long sessionId, Long userId) {
         String normalized = normalize(content);
         validate(normalized);
         String cat = normalizeCategory(category);
         String hash = hash(normalized);
 
-        AgentMemory existing = findByHash(hash);
+        AgentMemory existing = findByHash(hash, userId);
         if (existing != null) {
             mapper.incrementHits(existing.getId());
             log.info("记忆已存在，累加命中次数: id={}, hits={}", existing.getId(), existing.getHits());
@@ -118,6 +118,9 @@ public class MemoryService {
         }
 
         AgentMemory memory = new AgentMemory();
+        // 归属由服务端写入：去重键是 (user_id, scope, content_hash)，
+        // 不带 userId 会让两个人的相同偏好被误合并成一条。
+        memory.setUserId(userId);
         memory.setScope(DEFAULT_SCOPE);
         memory.setCategory(cat);
         memory.setContent(normalized);
@@ -131,7 +134,7 @@ public class MemoryService {
             mapper.insert(memory);
         } catch (DuplicateKeyException e) {
             // 并发写入同一条记忆：唯一键已兜住重复，退化为累加即可
-            AgentMemory concurrently = findByHash(hash);
+            AgentMemory concurrently = findByHash(hash, userId);
             if (concurrently != null) {
                 mapper.incrementHits(concurrently.getId());
                 return "该记忆已存在，已累加出现次数（未重复添加）：" + normalized;
@@ -147,8 +150,8 @@ public class MemoryService {
      *
      * <p>见 {@link #injectionBlock(boolean)}。
      */
-    public String injectionBlock() {
-        return injectionBlock(true);
+    public String injectionBlock(Long userId) {
+        return injectionBlock(true, userId);
     }
 
     /**
@@ -162,8 +165,8 @@ public class MemoryService {
      *
      * @param touch 是否刷新 {@code last_used_at}（真实注入 true；仅统计占用 false）
      */
-    private String injectionBlock(boolean touch) {
-        List<AgentMemory> memories = listInjectable();
+    private String injectionBlock(boolean touch, Long userId) {
+        List<AgentMemory> memories = listInjectable(userId);
         if (memories.isEmpty()) {
             return null;
         }
@@ -189,10 +192,10 @@ public class MemoryService {
         return sb.toString();
     }
     /** 页面手动新增：与模型写入同一条路径（含去重与敏感信息校验）。 */
-    public AgentMemory create(String content, String category) {
-        remember(content, category, null);
+    public AgentMemory create(String content, String category, Long userId) {
+        remember(content, category, null, userId);
         String normalized = normalize(content);
-        AgentMemory saved = findByHash(hash(normalized));
+        AgentMemory saved = findByHash(hash(normalized), userId);
         if (saved == null) {
             throw new BizException(500, "记忆写入后读取失败，请刷新后重试");
         }
@@ -200,13 +203,13 @@ public class MemoryService {
     }
 
     /** 页面编辑：内容/分类/启用状态可分别更新。 */
-    public AgentMemory update(Long id, String content, String category, Boolean enabled) {
-        AgentMemory memory = require(id);
+    public AgentMemory update(Long id, String content, String category, Boolean enabled, Long userId) {
+        AgentMemory memory = require(id, userId);
         if (content != null) {
             String normalized = normalize(content);
             validate(normalized);
             String hash = hash(normalized);
-            AgentMemory other = findByHash(hash);
+            AgentMemory other = findByHash(hash, userId);
             if (other != null && !other.getId().equals(id)) {
                 throw new BizException(400, "已存在内容相同的记忆（#" + other.getId() + "），请直接编辑或删除该条");
             }
@@ -224,16 +227,17 @@ public class MemoryService {
         return memory;
     }
 
-    public void delete(Long id) {
-        require(id);
+    public void delete(Long id, Long userId) {
+        require(id, userId);
         mapper.deleteById(id);
     }
 
     /** 供模型按需检索（{@code memory_search}）：关键词为空时返回全部。 */
-    public List<AgentMemory> search(String keyword) {
+    public List<AgentMemory> search(String keyword, Long userId) {
         String kw = keyword == null ? "" : keyword.trim();
-        LambdaQueryWrapper<AgentMemory> query = new LambdaQueryWrapper<AgentMemory>()
-                .eq(AgentMemory::getScope, DEFAULT_SCOPE)
+        LambdaQueryWrapper<AgentMemory> query = new LambdaQueryWrapper<AgentMemory>();
+        Ownership.mine(query, AgentMemory::getUserId, userId);
+        query.eq(AgentMemory::getScope, DEFAULT_SCOPE)
                 .orderByDesc(AgentMemory::getHits)
                 .orderByDesc(AgentMemory::getUpdatedAt)
                 .last("LIMIT " + MAX_SEARCH_ROWS);
@@ -244,10 +248,13 @@ public class MemoryService {
     }
 
     /** 参与常驻注入的记忆（启用中，按确认次数与更新时间倒序）。 */
-    private List<AgentMemory> listInjectable() {
+    private List<AgentMemory> listInjectable(Long userId) {
         try {
-            return mapper.selectList(new LambdaQueryWrapper<AgentMemory>()
-                    .eq(AgentMemory::getScope, DEFAULT_SCOPE)
+            LambdaQueryWrapper<AgentMemory> query = new LambdaQueryWrapper<>();
+            // 「我的」而非「我的 OR 历史全局」：记忆是个人画像，
+            // 让别人的历史记忆持续影响你的对话毫无道理（与技能不同 —— 技能是显式规则）。
+            Ownership.mine(query, AgentMemory::getUserId, userId);
+            return mapper.selectList(query.eq(AgentMemory::getScope, DEFAULT_SCOPE)
                     .eq(AgentMemory::getEnabled, 1)
                     .orderByDesc(AgentMemory::getHits)
                     .orderByDesc(AgentMemory::getUpdatedAt));
@@ -270,16 +277,19 @@ public class MemoryService {
     // ---- 设置页侧：查看与人工纠正 ----
 
     /** 记忆列表（含停用项，按确认次数与更新时间倒序）。 */
-    public List<AgentMemory> list() {
-        return mapper.selectList(new LambdaQueryWrapper<AgentMemory>()
-                .eq(AgentMemory::getScope, DEFAULT_SCOPE)
+    public List<AgentMemory> list(Long userId) {
+        LambdaQueryWrapper<AgentMemory> query = new LambdaQueryWrapper<>();
+        Ownership.mine(query, AgentMemory::getUserId, userId);
+        return mapper.selectList(query.eq(AgentMemory::getScope, DEFAULT_SCOPE)
                 .orderByDesc(AgentMemory::getHits)
                 .orderByDesc(AgentMemory::getUpdatedAt)
                 .last("LIMIT " + MAX_LIST_ROWS));
     }
     /** 清空全部记忆（页面「清空全部」）。 */
-    public int clear() {
-        return mapper.delete(new LambdaQueryWrapper<AgentMemory>().eq(AgentMemory::getScope, DEFAULT_SCOPE));
+    public int clear(Long userId) {
+        LambdaQueryWrapper<AgentMemory> query = new LambdaQueryWrapper<>();
+        Ownership.mine(query, AgentMemory::getUserId, userId);
+        return mapper.delete(query.eq(AgentMemory::getScope, DEFAULT_SCOPE));
     }
 
     /**
@@ -288,12 +298,17 @@ public class MemoryService {
      * <p>用 {@link #injectionBlock(boolean)} 的只读分支计算占用：统计接口不应改写
      * {@code last_used_at}（那会让「最近使用」变成「最近打开设置页」，语义失真）。
      */
-    public Map<String, Object> stats() {
-        long total = mapper.selectCount(new LambdaQueryWrapper<AgentMemory>().eq(AgentMemory::getScope, DEFAULT_SCOPE));
-        long enabled = mapper.selectCount(new LambdaQueryWrapper<AgentMemory>()
-                .eq(AgentMemory::getScope, DEFAULT_SCOPE)
-                .eq(AgentMemory::getEnabled, 1));
-        String block = injectionBlock(false);
+    public Map<String, Object> stats(Long userId) {
+        LambdaQueryWrapper<AgentMemory> totalQuery = new LambdaQueryWrapper<>();
+        Ownership.mine(totalQuery, AgentMemory::getUserId, userId);
+        long total = mapper.selectCount(totalQuery.eq(AgentMemory::getScope, DEFAULT_SCOPE));
+
+        LambdaQueryWrapper<AgentMemory> enabledQuery = new LambdaQueryWrapper<>();
+        Ownership.mine(enabledQuery, AgentMemory::getUserId, userId);
+        long enabled = mapper.selectCount(
+                enabledQuery.eq(AgentMemory::getScope, DEFAULT_SCOPE).eq(AgentMemory::getEnabled, 1));
+
+        String block = injectionBlock(false, userId);
         return Map.of(
                 "total", total,
                 "enabled", enabled,
@@ -371,14 +386,15 @@ public class MemoryService {
         };
     }
 
-    private AgentMemory findByHash(String hash) {
-        return mapper.selectOne(new LambdaQueryWrapper<AgentMemory>()
-                .eq(AgentMemory::getScope, DEFAULT_SCOPE)
+    private AgentMemory findByHash(String hash, Long userId) {
+        LambdaQueryWrapper<AgentMemory> query = new LambdaQueryWrapper<>();
+        Ownership.mine(query, AgentMemory::getUserId, userId);
+        return mapper.selectOne(query.eq(AgentMemory::getScope, DEFAULT_SCOPE)
                 .eq(AgentMemory::getContentHash, hash)
                 .last("LIMIT 1"));
     }
 
-    private AgentMemory require(Long id) {
+    private AgentMemory require(Long id, Long userId) {
         if (id == null) {
             throw new BizException(400, "缺少记忆 id");
         }
@@ -386,6 +402,7 @@ public class MemoryService {
         if (memory == null) {
             throw new BizException(404, "记忆不存在: " + id);
         }
+        Ownership.assertOwned(memory.getUserId(), userId, "记忆不存在: " + id);
         return memory;
     }
 }

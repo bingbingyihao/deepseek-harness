@@ -26,6 +26,9 @@ import org.junit.jupiter.api.Test;
  */
 class MemoryInjectionTest {
 
+    /** 测试用固定用户 id：隔离逻辑都围绕它断言。 */
+    private static final Long TEST_USER_ID = 7L;
+
     private ChatStreamService service(MemoryService memoryService) {
         return new ChatStreamService(
                 null,
@@ -77,7 +80,7 @@ class MemoryInjectionTest {
         ChatStreamService service = service(memoryServiceReturning(List.of(memory("偏好使用 pnpm", "tool", 3))));
 
         List<Map<String, Object>> messages = initialMessages();
-        service.injectMemories(messages);
+        service.injectMemories(messages, TEST_USER_ID);
 
         assertEquals(4, messages.size());
         Map<String, Object> injected = messages.get(3);
@@ -93,7 +96,7 @@ class MemoryInjectionTest {
         ChatStreamService service = service(memoryServiceReturning(List.of()));
 
         List<Map<String, Object>> messages = initialMessages();
-        service.injectMemories(messages);
+        service.injectMemories(messages, TEST_USER_ID);
 
         // 不加空消息：避免白占上下文预算，也避免给模型一个无意义的空 system 帧
         assertEquals(3, messages.size());
@@ -106,7 +109,7 @@ class MemoryInjectionTest {
         ChatStreamService service = service(new MemoryService(mapper));
 
         List<Map<String, Object>> messages = initialMessages();
-        service.injectMemories(messages);
+        service.injectMemories(messages, TEST_USER_ID);
 
         // 记忆是增强项：读取失败只跳过注入，调用方不应收到异常
         assertEquals(3, messages.size());
@@ -117,7 +120,7 @@ class MemoryInjectionTest {
         ChatStreamService service = service(memoryServiceReturning(List.of(memory("注释用中文", "preference", 2))));
 
         List<Map<String, Object>> messages = initialMessages();
-        service.injectMemories(messages);
+        service.injectMemories(messages, TEST_USER_ID);
 
         String content = String.valueOf(messages.get(3).get("content"));
         assertNotNull(content);

@@ -79,8 +79,9 @@ public class TeamController {
      * 按群分组展示它们。放在这里而不是让前端逐群请求，是为了避免 N+1 请求。
      */
     @GetMapping
-    public ApiResult<ItemsVO<Map<String, Object>>> list() {
-        List<Map<String, Object>> items = groupService.listAll().stream()
+    public ApiResult<ItemsVO<Map<String, Object>>> list(
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        List<Map<String, Object>> items = groupService.listAll(userId).stream()
                 .map(group -> {
                     Map<String, Object> view = groupView(group);
                     view.put("running", coordinator.isRunning(group.getId()));
@@ -118,14 +119,17 @@ public class TeamController {
 
     /** 群详情（含成员、计划、运行状态）。 */
     @GetMapping("/{id}")
-    public ApiResult<Map<String, Object>> detail(@PathVariable Long id) {
-        return ApiResult.ok(detailView(groupService.require(id)));
+    public ApiResult<Map<String, Object>> detail(
+            @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        return ApiResult.ok(detailView(groupService.require(userId, id)));
     }
 
     /** 按 uuid 查群（URL 深链用）。 */
     @GetMapping("/by-uuid/{uuid}")
-    public ApiResult<Map<String, Object>> detailByUuid(@PathVariable String uuid) {
-        return ApiResult.ok(detailView(groupService.requireByUuid(uuid)));
+    public ApiResult<Map<String, Object>> detailByUuid(
+            @PathVariable String uuid,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        return ApiResult.ok(detailView(groupService.requireByUuid(userId, uuid)));
     }
 
     /** 删除群（连带清理消息、任务、产物、隐藏会话与工作目录）。 */
@@ -139,8 +143,11 @@ public class TeamController {
 
     /** 重命名群。 */
     @PatchMapping("/{id}")
-    public ApiResult<Map<String, Object>> rename(@PathVariable Long id, @RequestBody Map<String, String> body) {
-        groupService.require(id);
+    public ApiResult<Map<String, Object>> rename(
+            @PathVariable Long id,
+            @RequestBody Map<String, String> body,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        groupService.require(userId, id);
         String title = body == null ? null : body.get("title");
         return ApiResult.ok(groupView(groupService.rename(id, title == null ? null : title.trim())));
     }
@@ -148,8 +155,10 @@ public class TeamController {
     /** 群消息列表。 */
     @GetMapping("/{id}/messages")
     public ApiResult<ItemsVO<Map<String, Object>>> messages(
-            @PathVariable Long id, @RequestParam(required = false) Integer limit) {
-        groupService.require(id);
+            @PathVariable Long id,
+            @RequestParam(required = false) Integer limit,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        groupService.require(userId, id);
         List<TeamMessage> messages =
                 limit == null || limit <= 0 ? messageService.list(id) : messageService.listRecent(id, limit);
         return ApiResult.ok(
@@ -166,22 +175,25 @@ public class TeamController {
     public ApiResult<PageVO<Map<String, Object>>> messagesPage(
             @PathVariable Long id,
             @RequestParam(required = false) Long before,
-            @RequestParam(required = false, defaultValue = "50") int limit) {
-        groupService.require(id);
+            @RequestParam(required = false, defaultValue = "50") int limit,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        groupService.require(userId, id);
         return ApiResult.ok(messageService.pageByGroup(id, before, limit));
     }
 
     /** 当前计划（前端计划卡刷新用；群详情里也带一份，这里给独立轮询/局部刷新留个口）。 */
     @GetMapping("/{id}/plan")
-    public ApiResult<Map<String, Object>> plan(@PathVariable Long id) {
-        TeamGroup group = groupService.require(id);
+    public ApiResult<Map<String, Object>> plan(
+            @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        TeamGroup group = groupService.require(userId, id);
         return ApiResult.ok(TeamPlanCodec.view(groupService.planOf(group)));
     }
 
     /** 任务列表（前端「正在做的事」面板）。 */
     @GetMapping("/{id}/tasks")
-    public ApiResult<ItemsVO<Map<String, Object>>> tasks(@PathVariable Long id) {
-        groupService.require(id);
+    public ApiResult<ItemsVO<Map<String, Object>>> tasks(
+            @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        groupService.require(userId, id);
         List<TeamTask> tasks =
                 taskMapper.selectList(new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<TeamTask>()
                         .eq(TeamTask::getGroupId, id)
@@ -193,8 +205,9 @@ public class TeamController {
 
     /** 产物列表。 */
     @GetMapping("/{id}/artifacts")
-    public ApiResult<ItemsVO<Map<String, Object>>> artifacts(@PathVariable Long id) {
-        groupService.require(id);
+    public ApiResult<ItemsVO<Map<String, Object>>> artifacts(
+            @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        groupService.require(userId, id);
         return ApiResult.ok(new ItemsVO<>(
                 messageService.artifacts(id).stream().map(this::artifactView).toList()));
     }
@@ -218,10 +231,13 @@ public class TeamController {
      * 但这里仍按「解析后必须仍在群目录内」再校验一次：登记逻辑将来若被改坏，
      * 这一层能把路径穿越挡在文件系统之前。
      */
-    @GetMapping("/{id}/artifacts/{artifactId}/download")
-    public void downloadArtifact(@PathVariable Long id, @PathVariable Long artifactId, HttpServletResponse response)
+    public void downloadArtifact(
+            @PathVariable Long id,
+            @PathVariable Long artifactId,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId,
+            jakarta.servlet.http.HttpServletResponse response)
             throws IOException {
-        TeamGroup group = groupService.require(id);
+        TeamGroup group = groupService.require(userId, id);
         TeamArtifact artifact = messageService.requireArtifact(id, artifactId);
         String root = group.getRootPath();
         if (root == null || root.isBlank()) {
@@ -259,8 +275,11 @@ public class TeamController {
      * 返回体里用 {@code mode} 区分：{@code started} 开启新一轮、{@code supplement} 插入当前轮。
      */
     @PostMapping("/{id}/messages")
-    public ApiResult<Map<String, Object>> send(@PathVariable Long id, @Valid @RequestBody SendTeamMessageDTO dto) {
-        groupService.require(id);
+    public ApiResult<Map<String, Object>> send(
+            @PathVariable Long id,
+            @Valid @RequestBody SendTeamMessageDTO dto,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        groupService.require(userId, id);
         String mode = coordinator.submit(id, dto.getContent(), (name, data) -> eventHub.publish(id, name, data));
         boolean supplement = TeamCoordinator.MODE_SUPPLEMENT.equals(mode);
         Map<String, Object> result = new LinkedHashMap<>();
@@ -280,7 +299,7 @@ public class TeamController {
      * @PathVariable Long id,
      * @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId,
      * HttpServletResponse response) {
-     * groupService.require(id);
+     * groupService.require(userId, id);
      * // 与 MessageController 一致：显式关闭中间层缓冲，否则 nginx 会把流攒着不发
      * response.setHeader("X-Accel-Buffering", "no");
      * response.setHeader("Cache-Control", "no-cache");
@@ -324,8 +343,9 @@ public class TeamController {
     /** 当前是否有调度在跑（前端刷新后用于判断是否要接续显示「进行中」）。 */
     /** 当前是否有调度在跑（前端刷新后用于判断是否要接续显示「进行中」）。 */
     @GetMapping("/{id}/status")
-    public ApiResult<Map<String, Object>> status(@PathVariable Long id) {
-        groupService.require(id);
+    public ApiResult<Map<String, Object>> status(
+            @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        groupService.require(userId, id);
         return ApiResult.ok(Map.of("running", coordinator.isRunning(id)));
     }
 
@@ -360,7 +380,7 @@ public class TeamController {
             eventHub.detachGlobal(emitter);
             log.debug("全局群事件流连接异常: {}", e.getMessage());
         });
-        eventHub.attachGlobal(emitter);
+        eventHub.attachGlobal(emitter, userId);
         try {
             emitter.send(SseEmitter.event().name("hello").data(Map.of("ok", true)));
         } catch (Exception e) {
@@ -371,8 +391,9 @@ public class TeamController {
 
     /** 停止当前调度。 */
     @PostMapping("/{id}/stop")
-    public ApiResult<Map<String, Object>> stop(@PathVariable Long id) {
-        groupService.require(id);
+    public ApiResult<Map<String, Object>> stop(
+            @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        groupService.require(userId, id);
         boolean stopped = coordinator.stop(id);
         return ApiResult.ok(Map.of("stopped", stopped));
     }
@@ -380,16 +401,22 @@ public class TeamController {
     /** 调整成员（模型 / 是否启用）。 */
     @PatchMapping("/{id}/members/{roleKey}")
     public ApiResult<Map<String, Object>> updateMember(
-            @PathVariable Long id, @PathVariable String roleKey, @Valid @RequestBody UpdateTeamMemberDTO dto) {
-        groupService.require(id);
+            @PathVariable Long id,
+            @PathVariable String roleKey,
+            @Valid @RequestBody UpdateTeamMemberDTO dto,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        groupService.require(userId, id);
         TeamMember member = groupService.updateMember(id, roleKey, dto.getModel(), dto.getEnabled());
         return ApiResult.ok(memberView(member));
     }
 
     /** 移除一个帮手（组长点错了人、或用户不想让他参与时）。 */
     @DeleteMapping("/{id}/members/{roleKey}")
-    public ApiResult<Void> removeMember(@PathVariable Long id, @PathVariable String roleKey) {
-        groupService.require(id);
+    public ApiResult<Void> removeMember(
+            @PathVariable Long id,
+            @PathVariable String roleKey,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        groupService.require(userId, id);
         groupService.removeMember(id, roleKey);
         return ApiResult.ok();
     }
@@ -418,8 +445,12 @@ public class TeamController {
      * 用户封存任务后拿这份 zip 就能离线查阅，不必再进系统。
      */
     @GetMapping("/{id}/export")
-    public void export(@PathVariable Long id, HttpServletResponse response) throws IOException {
-        TeamGroup group = groupService.require(id);
+    public void export(
+            @PathVariable Long id,
+            HttpServletResponse response,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId)
+            throws IOException {
+        TeamGroup group = groupService.require(userId, id);
         List<TeamMember> members = groupService.members(id);
         List<TeamMessage> messages = messageService.list(id);
         List<TeamTask> tasks =
@@ -445,8 +476,9 @@ public class TeamController {
      * <p>不再按成员分沙箱：全群一个目录，所以这里只需要群 id。
      */
     @GetMapping("/{id}/files")
-    public ApiResult<Map<String, Object>> files(@PathVariable Long id) {
-        TeamGroup group = groupService.require(id);
+    public ApiResult<Map<String, Object>> files(
+            @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        TeamGroup group = groupService.require(userId, id);
         Map<String, Object> view = new LinkedHashMap<>();
         view.put("rootPath", group.getRootPath());
         view.put("files", listGroupFiles(group));

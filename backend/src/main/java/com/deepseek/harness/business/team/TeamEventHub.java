@@ -1,9 +1,11 @@
 package com.deepseek.harness.business.team;
 
+import com.deepseek.harness.business.dao.TeamGroupMapper;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
@@ -20,7 +22,16 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
  */
 @Slf4j
 @Component
+@RequiredArgsConstructor
 public class TeamEventHub {
+
+    /**
+     * 群归属查询（仅用于全局推送过滤）。
+     *
+     * <p>用 mapper 而不是 TeamGroupService：后者依赖本类（Service 回调 EventHub 广播），
+     * 反向注入会形成循环依赖。
+     */
+    private final TeamGroupMapper teamGroupMapper;
 
     /** 环形日志上限：超过后丢弃最早事件（完整历史由消息列表接口承担）。 */
     private static final int MAX_LOG_EVENTS = 500;
@@ -47,7 +58,17 @@ public class TeamEventHub {
      * <p>不做环形回放：全局事件的价值是「此刻谁在跑」，重连后前端会重拉群列表；
      * 把每个群的过程事件都在全量连接上重放一遍，只会制造噪声。
      */
-    private final List<SseEmitter> globalClients = new ArrayList<>();
+    /**
+     * 全局客户端 → 归属用户 id。
+     *
+     * <p><b>必须记住是谁连的</b>：侧栏的全局事件流会收到「所有群」的进度，
+     * 若不按用户过滤，A 就能看到 B 的群在跑什么、跑到哪一步、甚至群标题与产物名。
+     * 这是「列表过滤了但推送没过滤」的典型陷阱 —— 界面上看不出来，
+     * 但打开浏览器开发者工具就能读到别人的群事件。
+     *
+     * <p>userId 为 null 表示未登录/内部连接（只用于健康探测），这类连接不接收业务事件。
+     */
+    private final Map<SseEmitter, Long> globalClients = new java.util.LinkedHashMap<>();
 
     /**
      * SSE 心跳间隔（秒）。
@@ -92,7 +113,7 @@ public class TeamEventHub {
             for (Channel channel : channels.values()) {
                 beatClients(channel.clients);
             }
-            beatClients(globalClients);
+            beatClients(new ArrayList<>(globalClients.keySet()));
         } catch (Exception e) {
             // 心跳是保活手段：失败不应影响任何业务逻辑，更不该让线程死掉
             log.debug("群事件流心跳发送异常: {}", e.getMessage());
@@ -168,18 +189,41 @@ public class TeamEventHub {
         if (globalClients.isEmpty()) {
             return;
         }
+        // 只推给「这个群属于他」的连接。群归属查不到时按「不推送」处理（fail-closed）：
+        // 宁可少推一条进度，也不要把别人的群标题/产物名泄露出去。
+        Long ownerId = ownerOfGroup(groupId);
         Map<String, Object> envelope = new java.util.LinkedHashMap<>();
         envelope.put("groupId", groupId);
         envelope.put("name", name);
         envelope.put("data", data);
         List<SseEmitter> alive = new ArrayList<>(globalClients.size());
-        for (SseEmitter emitter : globalClients) {
-            if (sendTo(emitter, "team-event", envelope)) {
+        globalClients.forEach((emitter, userId) -> {
+            if (ownerId != null && ownerId.equals(userId)) {
+                if (sendTo(emitter, "team-event", envelope)) {
+                    alive.add(emitter);
+                }
+            } else {
+                // 不是他的群：连接依然保留（其它群的事件还要推给他）
                 alive.add(emitter);
             }
+        });
+        globalClients.keySet().retainAll(alive);
+    }
+
+    /**
+     * 查群归属人（供全局推送过滤）。
+     *
+     * <p>直接查库而不是缓存：群数量少、事件频率也不高，而缓存会带来
+     * 「群转让/删除后权限不生效」的一致性问题。查不到返回 null（按不推送处理）。
+     */
+    private Long ownerOfGroup(Long groupId) {
+        try {
+            var group = teamGroupMapper.selectById(groupId);
+            return group == null ? null : group.getUserId();
+        } catch (Exception e) {
+            log.debug("查询群 {} 归属人失败，本条全局事件不推送: {}", groupId, e.getMessage());
+            return null;
         }
-        globalClients.clear();
-        globalClients.addAll(alive);
     }
 
     /**
@@ -189,9 +233,9 @@ public class TeamEventHub {
      * 全量回放给一个只想看侧栏进度的连接毫无意义。前端连上后自行重拉群列表拿当前状态，
      * 之后靠这里推的增量维持实时。
      */
-    public synchronized void attachGlobal(SseEmitter emitter) {
+    public synchronized void attachGlobal(SseEmitter emitter, Long userId) {
         ensureHeartbeat();
-        globalClients.add(emitter);
+        globalClients.put(emitter, userId);
     }
 
     /** 摘掉一个全局客户端（连接关闭/出错时调用；publish 兜底时也会顺带清理）。 */

@@ -101,97 +101,123 @@ public class SettingsController {
     // ---- MCP Server ----
 
     @GetMapping("/mcp-servers")
-    public ApiResult<List<McpServerVO>> mcpServers() {
-        return ApiResult.ok(mcpServerService.list());
+    public ApiResult<List<McpServerVO>> mcpServers(
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        return ApiResult.ok(mcpServerService.list(userId));
     }
 
     @PostMapping("/mcp-servers")
-    public ApiResult<McpServerVO> createMcpServer(@RequestBody McpServer server) {
-        return ApiResult.ok(mcpServerService.create(server));
+    public ApiResult<McpServerVO> createMcpServer(
+            @RequestBody McpServer server,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        return ApiResult.ok(mcpServerService.create(server, userId));
     }
 
     @PatchMapping("/mcp-servers/{id}")
-    public ApiResult<McpServerVO> updateMcpServer(@PathVariable Long id, @RequestBody McpServer server) {
-        return ApiResult.ok(mcpServerService.update(id, server));
+    public ApiResult<McpServerVO> updateMcpServer(
+            @PathVariable Long id,
+            @RequestBody McpServer server,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        return ApiResult.ok(mcpServerService.update(id, server, userId));
     }
 
     @DeleteMapping("/mcp-servers/{id}")
-    public ApiResult<Void> deleteMcpServer(@PathVariable Long id) {
-        mcpServerService.delete(id);
+    public ApiResult<Void> deleteMcpServer(
+            @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        mcpServerService.delete(id, userId);
         return ApiResult.ok();
     }
 
     // ---- 技能 ----
 
     @GetMapping("/skills")
-    public ApiResult<List<Skill>> skills() {
-        return ApiResult.ok(skillService.list());
+    public ApiResult<List<Skill>> skills(
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        return ApiResult.ok(skillService.list(userId));
     }
 
     @PostMapping("/skills")
-    public ApiResult<Skill> createSkill(@RequestBody Skill skill) {
-        return ApiResult.ok(skillService.create(skill));
+    public ApiResult<Skill> createSkill(
+            @RequestBody Skill skill, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        return ApiResult.ok(skillService.create(skill, userId));
     }
 
     @PatchMapping("/skills/{id}")
-    public ApiResult<Skill> updateSkill(@PathVariable Long id, @RequestBody Skill skill) {
-        return ApiResult.ok(skillService.update(id, skill));
+    public ApiResult<Skill> updateSkill(
+            @PathVariable Long id,
+            @RequestBody Skill skill,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        return ApiResult.ok(skillService.update(id, skill, userId));
     }
 
     @DeleteMapping("/skills/{id}")
-    public ApiResult<Void> deleteSkill(@PathVariable Long id) {
-        skillService.delete(id);
+    public ApiResult<Void> deleteSkill(
+            @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        skillService.delete(id, userId);
         return ApiResult.ok();
     }
     // ---- 全局记忆 ----
 
     /** 记忆列表（含停用项；按确认次数与更新时间倒序）。 */
     @GetMapping("/memories")
-    public ApiResult<List<MemoryVO>> memories() {
-        return ApiResult.ok(memoryService.list().stream().map(MemoryVO::of).toList());
+    public ApiResult<List<MemoryVO>> memories(
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        return ApiResult.ok(
+                memoryService.list(userId).stream().map(MemoryVO::of).toList());
     }
 
     /** 记忆统计：条数与常驻注入占用（页面头部展示）。 */
     @GetMapping("/memories/stats")
-    public ApiResult<Map<String, Object>> memoryStats() {
-        return ApiResult.ok(memoryService.stats());
+    public ApiResult<Map<String, Object>> memoryStats(
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        return ApiResult.ok(memoryService.stats(userId));
     }
 
     /** 手动新增记忆（与模型写入共用同一套去重与敏感信息校验）。 */
     @PostMapping("/memories")
-    public ApiResult<MemoryVO> createMemory(@RequestBody MemorySaveDTO dto) {
-        return ApiResult.ok(MemoryVO.of(memoryService.create(dto.getContent(), dto.getCategory())));
+    public ApiResult<MemoryVO> createMemory(
+            @RequestBody MemorySaveDTO dto,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        return ApiResult.ok(MemoryVO.of(memoryService.create(dto.getContent(), dto.getCategory(), userId)));
     }
 
     /** 编辑记忆（内容/分类/启用状态可单独更新）。 */
     @PatchMapping("/memories/{id}")
-    public ApiResult<MemoryVO> updateMemory(@PathVariable Long id, @RequestBody MemorySaveDTO dto) {
+    public ApiResult<MemoryVO> updateMemory(
+            @PathVariable Long id,
+            @RequestBody MemorySaveDTO dto,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
         return ApiResult.ok(
-                MemoryVO.of(memoryService.update(id, dto.getContent(), dto.getCategory(), dto.getEnabled())));
+                MemoryVO.of(memoryService.update(id, dto.getContent(), dto.getCategory(), dto.getEnabled(), userId)));
     }
 
     @DeleteMapping("/memories/{id}")
-    public ApiResult<Void> deleteMemory(@PathVariable Long id) {
-        memoryService.delete(id);
+    public ApiResult<Void> deleteMemory(
+            @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        memoryService.delete(id, userId);
         return ApiResult.ok();
     }
 
     /** 清空全部记忆（返回删除条数）。 */
     @DeleteMapping("/memories")
-    public ApiResult<Map<String, Object>> clearMemories() {
-        return ApiResult.ok(Map.of("deleted", memoryService.clear()));
+    public ApiResult<Map<String, Object>> clearMemories(
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        return ApiResult.ok(Map.of("deleted", memoryService.clear(userId)));
     }
 
     // ---- 对象存储 ----
 
     @GetMapping("/object-storage")
-    public ApiResult<ObjectStorageVO> objectStorage() {
-        return ApiResult.ok(objectStorageService.get());
+    public ApiResult<ObjectStorageVO> objectStorage(
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        return ApiResult.ok(objectStorageService.get(userId));
     }
 
     @PutMapping("/object-storage")
-    public ApiResult<ObjectStorageVO> saveObjectStorage(@RequestBody ObjectStorageSaveDTO dto) {
-        return ApiResult.ok(objectStorageService.save(dto));
+    public ApiResult<ObjectStorageVO> saveObjectStorage(
+            @RequestBody ObjectStorageSaveDTO dto,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        return ApiResult.ok(objectStorageService.save(dto, userId));
     }
 
     // ---- 图片识别（多模态：默认通义千问 VL） ----
@@ -203,13 +229,16 @@ public class SettingsController {
     }
 
     @GetMapping("/vision")
-    public ApiResult<VisionConfigVO> vision() {
-        return ApiResult.ok(visionConfigService.get());
+    public ApiResult<VisionConfigVO> vision(
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        return ApiResult.ok(visionConfigService.get(userId));
     }
 
     @PutMapping("/vision")
-    public ApiResult<VisionConfigVO> saveVision(@RequestBody VisionSaveDTO dto) {
-        return ApiResult.ok(visionConfigService.save(dto));
+    public ApiResult<VisionConfigVO> saveVision(
+            @RequestBody VisionSaveDTO dto,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        return ApiResult.ok(visionConfigService.save(dto, userId));
     }
 
     /**

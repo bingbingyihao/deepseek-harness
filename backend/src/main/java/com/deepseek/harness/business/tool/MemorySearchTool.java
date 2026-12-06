@@ -52,7 +52,10 @@ public class MemorySearchTool implements Tool {
     @Override
     public ToolResult execute(ToolContext ctx, JsonNode args) {
         String keyword = args == null ? "" : args.path("keyword").asText("");
-        List<AgentMemory> memories = memoryService.search(keyword);
+        // ctx 可能为 null（内部链路/单测）：此时 userId 为 null = 不过滤。
+        // 不能让工具因为缺上下文就抛 NPE —— 记忆检索失败不该打断对话。
+        Long userId = ctx == null ? null : ctx.userId();
+        List<AgentMemory> memories = memoryService.search(keyword, userId);
         if (memories.isEmpty()) {
             return ToolResult.ok(
                     keyword.isBlank()
