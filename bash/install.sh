@@ -27,6 +27,7 @@ yum install -y java-17-openjdk-devel.x86_64
 
 
 # 安装nodejs
+yum -y install nodejs
 npm config set registry https://registry.npmmirror.com
 
 

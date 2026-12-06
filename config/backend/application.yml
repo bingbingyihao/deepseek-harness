@@ -13,8 +13,6 @@ spring:
     redis:
       host: ${REDIS_HOST:127.0.0.1}
       port: ${REDIS_PORT:6379}
-      # 口令：由 config/init_config_sh.sh 设置的 REDIS_PASSWORD 提供（与 redis_init.sh 同源）。
-      # 留空表示「未配置口令」：本机开发通常如此；生产必须设，否则 Redis 等于无鉴权。
       password: ${REDIS_PASSWORD:}
       database: ${REDIS_DATABASE:0}
       # 限流是「顺手做一次判定」，超时必须短：Redis 卡住不该拖慢整个接口。
@@ -23,8 +21,6 @@ spring:
       connect-timeout: 2s
   datasource:
     # 连接信息支持环境变量覆盖：默认值仅用于本机开发，避免口令被硬编码带进生产。
-    # 部署模板里口令一律留占位符 xxx：由 config/init_config_sh.sh 统一替换，
-    # 因此本文件可以放心提交，不会把真实口令带进仓库。
     url: jdbc:mysql://${DB_HOST:localhost}:${DB_PORT:3306}/deepseek_harness
     driver-class-name: com.mysql.cj.jdbc.Driver
     username: ${DB_USERNAME:root}
@@ -105,7 +101,7 @@ harness:
     trust-forwarded-for: ${HARNESS_TRUST_FORWARDED_FOR:false}
     # 限流 key 总数告警阈值：超过时打 WARN，提示排查是否有扫段/异常流量。
     key-count-warn-threshold: ${HARNESS_RATE_LIMIT_KEY_WARN:100000}
-# CORS 白名单说明：
+  # CORS 白名单说明：
   #   - 正常部署下前端与后端同源反代（Nginx 转发时保留含端口的 Host），CORS 不会触发；
   #   - 5173 / 48037 服务「Vite 开发直连」与「桌面端」两种既有场景，保持原样；
   #   - 8080 是 Docker 部署的对外端口：浏览器访问会带 http://<host>:8080 的 Origin，
@@ -152,7 +148,7 @@ harness:
   # 单轮用户消息内允许的最大模型调用轮次（见 ChatStreamService.maxToolRounds）。
   # 作用是兜住「模型陷在工具循环里出不来」的情况；正常任务几十轮即收敛，故默认给足。
   max-tool-rounds: ${HARNESS_MAX_TOOL_ROUNDS:5000}
-# 团队协作：每个群在其下按群 uuid 建一个共享工作目录（全群成员共用，无 per-role 沙箱）。
+  # 团队协作：每个群在其下按群 uuid 建一个共享工作目录（全群成员共用，无 per-role 沙箱）。
   # 留空则用 ${harness.data-dir}/teams；可用环境变量 HARNESS_TEAM_WORK_DIR 覆盖。
   team-work-dir: ${HARNESS_TEAM_WORK_DIR:}
   # 单个成员单次执行的最长等待时间（秒），超时按失败处理（避免群卡在“正在处理”）。
@@ -183,6 +179,35 @@ harness:
     max-file-bytes: 5242880
     max-diff-chars: 400000
     max-commits: 200
+  # ---------------------------- 邮件（初始管理员凭据投递） ----------------------------
+  # 用途只有一个：首次建号时把随机生成的「用户名 + 口令」发到下面配置的收件人。
+  # 不配置 = 不启用邮件；凭据也不会打印到控制台（需按 docs/auth-and-admin.md 从库里重置）。
+  mail:
+    # SMTP 服务器。QQ 邮箱为 smtp.qq.com（SSL 465）。
+    host: ${HARNESS_MAIL_HOST:smtp.qq.com}
+    port: ${HARNESS_MAIL_PORT:465}
+    # 发件邮箱（完整地址）与 SMTP 授权码（注意：不是邮箱登录密码）。
+    # 授权码需在 QQ 邮箱「设置 → 账户 → POP3/SMTP 服务」开启后生成。
+    # 【敏感信息】这两个值与下面的收件人一律留空，必须通过环境变量注入：
+    #   HARNESS_MAIL_USERNAME=你的发件邮箱
+    #   HARNESS_MAIL_PASSWORD=你的 SMTP 授权码
+    #   HARNESS_MAIL_TO=收件邮箱（多个用逗号分隔）
+    # 留空 = 不启用邮件（启动时跳过发信，不影响任何其他功能）。
+    username: ${HARNESS_MAIL_USERNAME:}
+    password: ${HARNESS_MAIL_PASSWORD:}
+    # 465 端口是隐式 SSL，必须 true；若改用 587 走 STARTTLS 则设为 false。
+    ssl-enabled: ${HARNESS_MAIL_SSL:true}
+    # 收件人（可多个，逗号分隔）。留空 = 不发送。
+    to: ${HARNESS_MAIL_TO:}
+    # 发件人显示名；from 留空则用 username。
+    from-name: ${HARNESS_MAIL_FROM_NAME:DeepSeek Harness}
+    from: ${HARNESS_MAIL_FROM:}
+    # 邮件正文里的登录入口（留空则不写），如 https://your-domain.com
+    login-url: ${HARNESS_MAIL_LOGIN_URL:}
+    # 总开关：置 false 可临时停发（配置仍保留）。
+    enabled: ${HARNESS_MAIL_ENABLED:true}
+    # 发送超时（毫秒）：建号在启动流程内，超时按失败处理，不阻塞启动。
+    timeout-ms: ${HARNESS_MAIL_TIMEOUT_MS:10000}
 
 logging:
   level:
