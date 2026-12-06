@@ -99,7 +99,7 @@ watch(
 )
 
 async function onRestore(item) {
-if (!item?.id || busyKey.value) return
+  if (!item?.id || busyKey.value) return
   // 群与会话的 id 各自独立自增，可能撞号，因此 busyKey 带上 kind
   const key = `${item.kind}_${item.id}`
   busyKey.value = key
