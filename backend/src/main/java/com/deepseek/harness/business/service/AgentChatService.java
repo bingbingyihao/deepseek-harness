@@ -43,7 +43,15 @@ public class AgentChatService {
     /** 该会话的元信息（Agent 页进入时需要：标题、工作区路径、是否只读）。 */
     public record ChatSessionView(SessionVO session, boolean readOnly) {}
 
-    /** 当前用户能打开的 Agent 列表（对话页左侧栏）。 */
+    /**
+     * 当前用户能打开的 Agent 列表（对话页左侧栏）。
+     *
+     * <p>管理员额外能看到<b>全部已下架/草稿</b>的 Agent 吗？<b>不</b>：
+     * 这里只回「他能对话的」，管理员要体验别人的 Agent 用
+     * {@link #getAgentForPreview}，两件事分开——
+     * 把全部 Agent 塞进对话页侧栏会让管理员打开页面就面对几十个条目，
+     * 而他的实际诉求通常是「刚刚那个我改过的，看看现在什么样」。
+     */
     public List<Agent> listUsableAgents(Long userId) {
         // 直接返 VO 会丢掉「技能解析」这一步；侧栏只需要 id/名字/头像/简介，
         // 但用 VO 更安全（不会把 systemPrompt 这类不该给使用者看的字段漏出去）。
@@ -55,9 +63,38 @@ public class AgentChatService {
         return agents;
     }
 
+    /**
+     * 取一个 Agent 供<b>管理员预览</b>：放宽「必须是发布态 + 有授权」，但只放宽这两道。
+     *
+     * <p>使用场景：管理员在后台改完技能/权限/提示词，想知道跑起来什么效果。
+     * 没有这条路径的话，他只能等发布之后、以某个被授权账号的身份去看——
+     * 而那时配置已经生效，改错的代价已经付出去了。
+     *
+     * <p><b>为什么仍然要求 agent 存在</b>：预览不是「凭空造一个」，而是「看这一个」。
+     *
+     * <p><b>为什么不做成「谁都能看草稿」</b>：草稿是作者的半成品，
+     * 对其他人（哪怕只是看）也不该可见；只有创建者本人与平台管理员例外。
+     *
+     * @param isAdmin 调用方是否已确认是管理员（身份来自 AuthFilter，可信）
+     * @throws BizException 404 Agent 不存在；403 非管理员却想预览非自己的 Agent
+     */
+    public Agent getAgentForPreview(Long userId, Long agentId, boolean isAdmin) {
+        return accessService.requireUsable(userId, agentId, isAdmin);
+    }
+
     /** 某个 Agent 下我的会话列表。 */
     public List<SessionVO> listSessions(Long userId, Long agentId) {
-        accessService.requireUsable(userId, agentId);
+        return listSessions(userId, agentId, false);
+    }
+
+    /**
+     * 同上，允许管理员预览非发布态的 Agent。
+     *
+     * <p>注意列表内容仍然是 {@code user_id = 当前用户}：管理员的「体验」用的是
+     * 他自己的会话，<b>不会</b>看到被授权用户聊了什么（那是审计的职责，不是这里的）。
+     */
+    public List<SessionVO> listSessions(Long userId, Long agentId, boolean isAdmin) {
+        accessService.requireUsable(userId, agentId, isAdmin);
         return sessionService.listByAgent(userId, agentId);
     }
 
@@ -68,9 +105,21 @@ public class AgentChatService {
      * 共用目录会让两边的产物互相覆盖；而且删除单个会话时的清理边界也没法界定。
      */
     public ChatSessionView createSession(Long userId, Long agentId) {
-        Agent agent = accessService.requireUsable(userId, agentId);
+        return createSession(userId, agentId, false);
+    }
+
+    /**
+     * 同上，允许管理员为非发布态 Agent 开新对话（用于体验）。
+     *
+     * <p>为什么管理员要能开新对话而不是只看历史：草稿/刚改完的 Agent 可能一条记录都没有，
+     * 「看空列表」无法验证任何东西。他必须能从零问一句。
+     */
+    public ChatSessionView createSession(Long userId, Long agentId, boolean isAdmin) {
+        Agent agent = accessService.requireUsable(userId, agentId, isAdmin);
         SessionVO session = sessionService.createForAgent(userId, agentId, null);
-        return new ChatSessionView(session, !agent.isPublished());
+        // 只有「被授权使用者 + 非发布态」才是只读；创建者与管理员可以正常用
+        boolean readOnly = !agent.isPublished() && !isAdmin && !accessService.isOwner(userId, agent);
+        return new ChatSessionView(session, readOnly);
     }
 
     /**
@@ -79,12 +128,23 @@ public class AgentChatService {
      * <p>只读的语义是「能看历史，不能继续生成」：用户自己的对话内容不该被拿掉。
      */
     public ChatSessionView getSession(Long userId, Long agentId, Long sessionId) {
-        Agent agent = accessService.requireUsable(userId, agentId);
+        return getSession(userId, agentId, sessionId, false);
+    }
+
+    /**
+     * 同上，允许管理员预览非发布态 Agent 的会话。
+     *
+     * <p>只读判定与 {@code prepareSend} 保持完全一致的三类身份：
+     * 创建者本人 / 管理员 → 可继续；被授权使用者 → 只有 published 可继续。
+     * 两处若不一致，界面会出现「输入框能打字但发出去被 409」这种自相矛盾的状态。
+     */
+    public ChatSessionView getSession(Long userId, Long agentId, Long sessionId, boolean isAdmin) {
+        Agent agent = accessService.requireUsable(userId, agentId, isAdmin);
         ChatSession session = sessionService.findSession(sessionId);
         // 双重校验：既属于这个 Agent，又属于当前用户（见 AgentAccessService 的说明）
         accessService.requireSession(userId, agentId, session);
-        // 创建者本人在草稿/下架态下仍可继续对话，与 prepareSend 的判定保持一致
-        boolean readOnly = !agent.isPublished() && !accessService.isOwner(userId, agent);
+        boolean privileged = isAdmin || accessService.isOwner(userId, agent);
+        boolean readOnly = !agent.isPublished() && !privileged;
         return new ChatSessionView(sessionService.get(userId, sessionId), readOnly);
     }
 
@@ -98,16 +158,43 @@ public class AgentChatService {
      * @throws BizException 404 会话/Aent 不存在或不归你；409 Agent 已下架（只读）
      */
     public SendContext prepareSend(Long userId, Long agentId, Long sessionId) {
-        Agent agent = accessService.requireUsable(userId, agentId);
+        return prepareSend(userId, agentId, sessionId, false);
+    }
+
+    /**
+     * 同上，但允许调用方声明「当前用户是管理员」。
+     *
+     * <h2>为什么管理员要能对非发布态 Agent 发消息</h2>
+     *
+     * <p>后台的「体验」按钮如果在发消息这一步被 409 拦下，那它就只是个摆设：
+     * 管理员能打开页面、看见空对话，却问不出一句话。而「配好之后跑一遍看看」
+     * 正是他改配置的唯一验证手段——尤其对草稿态 Agent，他<b>必须</b>先试，
+     * 才敢发布给别人。
+     *
+     * <p>这与「下架 = 停止服务」不冲突：下架约束的是<b>使用者</b>，
+     * 而管理员此时的身份是<b>维护者</b>，不是使用者。他看到的对话也仍然只是自己的
+     * （会话按 user_id 隔离），不会读到任何被授权用户的记录。
+     *
+     * <h2>为什么仍然不能读别人的会话</h2>
+     *
+     * <p>{@link AgentAccessService#requireSession} 有两道判据（agent_id + user_id），
+     * 管理员这条豁免<b>只放宽</b>「Agent 状态」，<b>不动</b>会话归属。
+     * 因此他能体验、但看不到别人聊了什么——排查内容问题请用后台的会话管理（那里有审计）。
+     *
+     * @param isAdmin 调用方是否已确认当前用户是管理员（身份来自 AuthFilter，可信）
+     */
+    public SendContext prepareSend(Long userId, Long agentId, Long sessionId, boolean isAdmin) {
+        Agent agent = accessService.requireUsable(userId, agentId, isAdmin);
         ChatSession session = sessionService.findSession(sessionId);
         accessService.requireSession(userId, agentId, session);
         // 只读判定要区分「谁在问」：
         //   - 创建者本人：草稿与下架都能继续对话。若草稿态不能对话，
         //     「用户把自己的会话转成 Agent、先自己用用看」这条路就走不通了
         //     （他必须等 admin 发布，而发布是跨用户授权动作，与他自用无关）。
+        //   - 管理员：同上，且他还要替别人的 Agent 试效果（草稿/下架态）。
         //   - 被授权使用者：只有 published 才能对话；archived 转只读。
-        // 管理员特权不在这里判（本服务不持有登录上下文）。
-        if (!agent.isPublished() && !accessService.isOwner(userId, agent)) {
+        boolean privileged = isAdmin || accessService.isOwner(userId, agent);
+        if (!agent.isPublished() && !privileged) {
             // 下架后已有会话转只读：能看历史，不能继续生成。
             // 用 409 而不是 403：这不是「你没权限」，而是「这个 Agent 现在不提供服务了」，
             // 前端据此提示「该 Agent 已停止服务，你仍可查看历史对话」。

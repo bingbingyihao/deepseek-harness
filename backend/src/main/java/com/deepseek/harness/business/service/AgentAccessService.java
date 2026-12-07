@@ -77,12 +77,40 @@ public class AgentAccessService {
      * @return Agent 实体（调用方通常还要用它的配置）
      */
     public Agent requireUsable(Long userId, Long agentId) {
+        return requireUsable(userId, agentId, false);
+    }
+
+    /**
+     * 同上，但允许调用方声明「当前用户是管理员」。
+     *
+     * <h2>为什么管理员需要这个重载</h2>
+     *
+     * <p>管理员的职责包括「看这个 Agent 跑起来是什么样」：他改了技能、调了权限、
+     * 准备发布给别人，都要先确认效果。若把他按普通被授权用户对待，
+     * 他将<b>无法打开任何不是自己创建的 Agent</b>（走 {@code /agent/{id}} 会 404），
+     * 也就失去了唯一的验证手段——只能靠猜。
+     *
+     * <h2>为什么 isAdmin 由调用方传，而不是本类自己判断</h2>
+     *
+     * <p>本服务不持有登录上下文，拿不到角色。硬要在这里查库判断角色，
+     * 会让「能不能打开一个 Agent」变成一次额外的用户表查询，
+     * 也会把「admin 前缀下的接口天然是 admin」这条既有约定拆散。
+     * 因此由 Controller 传入——它那里的身份来自 {@code AuthFilter}，是可信的。
+     *
+     * <p><b>注意</b>：这条豁免只放宽「状态与授权」两道门（草稿/下架也能打开），
+     * <b>不放宽</b>「能不能对话」——发消息仍走 {@code AgentChatService#prepareSend}，
+     * 那里对非创建者要求 published。管理员想看效果就用自建的 Agent，
+     * 或者等发布后再看；否则「下架」对他就不成立了（下架的含义正是停止服务）。
+     *
+     * @param isAdmin 调用方是否已确认当前用户是管理员
+     */
+    public Agent requireUsable(Long userId, Long agentId, boolean isAdmin) {
         if (userId == null) {
             throw new BizException(401, "未登录或登录已过期，请重新登录");
         }
         Agent agent = agentService.require(agentId);
         // 创建者 / 管理员：可以在草稿与下架状态下打开（用于预览与排障）
-        if (isOwnerOrAdmin(userId, agent)) {
+        if (isAdmin || isOwnerOrAdmin(userId, agent)) {
             return agent;
         }
         if (!agent.isPublished()) {

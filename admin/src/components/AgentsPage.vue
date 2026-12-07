@@ -202,6 +202,24 @@ async function loadPickers() {
   }
 }
 
+/**
+ * 打开 Agent 对话页「体验」当前这条 Agent。
+ *
+ * <p>为什么必须有这个入口：管理员改完技能/权限/提示词之后，
+ * 唯一的验证手段就是把它真的跑起来看看。此前后台只有「编辑 / 发布 / 下架」，
+ * 改完配置只能等发布后借别人的账号去看——那时改错的代价已经付出去了。
+ *
+ * <p>新标签页打开（而不是当前页跳转）：管理员的语境是「我在后台干活，
+ * 顺手验证一下」，验证完还要回来继续配。跳走会丢掉后台的滚动位置与筛选状态。
+ *
+ * <p>后端对应能力：{@code /agent-chat/agents/{id}/options} 走
+ * {@code getAgentForPreview}，管理员可预览<b>任意</b> Agent（含他人创建的草稿与已下架）。
+ */
+function openAgentPreview(row) {
+  if (!row?.id) return
+  window.open(`/agent/${row.id}`, '_blank', 'noopener')
+}
+
 function openCreate() {
   editing.value = null
   form.value = emptyForm()
@@ -465,7 +483,10 @@ async function remove(row) {
               <td>{{ row.userId ? '用户 #' + row.userId : '系统内置' }}</td>
               <td>{{ formatTime(row.updatedAt) }}</td>
               <td>
-                <button class="btn btn-sm" @click="openEdit(row)">编辑</button>
+                <button class="btn btn-sm" @click="openAgentPreview(row)">体验</button>
+                <button class="btn btn-sm" style="margin-left: 6px" @click="openEdit(row)">
+                  编辑
+                </button>
                 <button
                   class="btn btn-sm btn-primary"
                   style="margin-left: 6px"

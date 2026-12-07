@@ -46,6 +46,8 @@ const emit = defineEmits([
   'rename',
   // 打开管理后台（桌面版没有地址栏，必须由界面提供入口）
   'open-admin',
+  // 打开 Agent 对话页（/agent）。与「管理后台」并列：都是「离开当前会话去别处」的入口
+  'open-agent',
   // 打开个人中心
   'open-profile',
   // 退出登录
@@ -881,6 +883,10 @@ defineExpose({ focusSearch })
         <button type="button" class="menu-item" @click="onMenuClose('open-profile')">
           <AppIcon name="user" :size="14" />
           <span>个人中心</span>
+        </button>
+        <button type="button" class="menu-item" @click="onMenuClose('open-agent')">
+          <AppIcon name="sparkles" :size="14" />
+          <span>Agent 对话</span>
         </button>
         <button v-if="isAdmin" type="button" class="menu-item" @click="onMenuClose('open-admin')">
           <AppIcon name="shield" :size="14" />

@@ -2132,6 +2132,23 @@ function openProfile() {
   profileOpen.value = true
 }
 
+/**
+ * 打开 Agent 对话页。
+ *
+ * <p>与管理后台一样走<b>整页跳转</b>（不是弹窗、也不是页内切换）：
+ * Agent 页有自己的侧栏与状态机，塞进当前页面会和这套管理工作区的逻辑打架。
+ *
+ * <p>用 location.href 而不是 window.open 新标签页：用户的动作是「去用这个 Agent」，
+ * 注意力本来就该整个移过去；而管理后台是「顺手去查一下」，那才适合留在原页面的新标签。
+ *
+ * @param {number|null|undefined} agentId 落地到哪个 Agent；为空则落到 Agent 页的默认选择
+ */
+function openAgentPage(agentId) {
+  closeNav()
+  const path = agentId ? `/agent/${agentId}` : '/agent'
+  window.location.href = path
+}
+
 /** 从个人中心返回：回到进入前的会话（有 uuid 就回该会话，否则回首页）。 */
 function closeProfile() {
   profileOpen.value = false
@@ -2465,7 +2482,18 @@ async function onConvertToAgent() {
     // 名称交给服务端推导（入参留空 → 用会话标题 → 「我的 Agent」）。
     // 不在这里让用户填：多一个输入框就多一步，而名称之后随时能改。
     const created = await api.createAgentFromSession(sid, null)
-    showMessage(`已创建 Agent「${created?.name || ''}」，可在 Agent 页使用`)
+    showMessage(`已创建 Agent「${created?.name || ''}」`)
+    // 紧接着问一句「要不要现在去试试」。
+    // 只说「已创建」而不给下一步，用户就得自己找入口——这正是上一版的问题：
+    // 功能做完了，但界面上找不到它。
+    const go = await confirmDialog({
+      title: 'Agent 已创建',
+      message:
+        `「${created?.name || ''}」已保存为草稿，只有你自己能用。\n\n` +
+        '现在就去 Agent 对话页试试效果吗？\n（之后也可以从左侧底部的「Agent 对话」随时进入）',
+      confirmText: '立即体验',
+    })
+    if (go) openAgentPage(created?.id)
   } catch (e) {
     console.warn('createAgentFromSession failed:', e)
     showMessage(`转为 Agent 失败：${e.message}`, 'error')
@@ -3353,6 +3381,7 @@ onBeforeUnmount(() => {
       @close="closeProfile"
       @logout="onLogout"
       @open-admin="onOpenAdmin"
+      @open-agent="openAgentPage()"
     />
   </div>
   <div v-else class="app" :class="{ 'nav-open': navOpen }">
@@ -3371,6 +3400,7 @@ onBeforeUnmount(() => {
       :user="currentUser"
       @select="onSelectSession"
       @open-admin="onOpenAdmin"
+      @open-agent="openAgentPage()"
       @open-profile="openProfile"
       @logout="onLogout"
       @new-session="onNewSession"
