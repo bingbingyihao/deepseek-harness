@@ -67,8 +67,14 @@ class AgentAccessTest {
         }
         agentMapper = mock(AgentMapper.class);
         grantMapper = mock(AgentGrantMapper.class);
-        // AgentService 的第三个依赖（SkillService）在本组用例里用不到，给个 mock 即可
-        agentService = new AgentService(agentMapper, grantMapper, mock(SkillService.class));
+        // 本组用例只覆盖访问控制，SkillService / SessionService / ConfigService 都不参与，
+        // 一律给 mock（构造参数变多时只需改这一行）
+        agentService = new AgentService(
+                agentMapper,
+                grantMapper,
+                mock(SkillService.class),
+                mock(SessionService.class),
+                mock(ConfigService.class));
         access = new AgentAccessService(agentMapper, grantMapper, agentService);
     }
 

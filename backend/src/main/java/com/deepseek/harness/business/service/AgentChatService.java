@@ -83,7 +83,9 @@ public class AgentChatService {
         ChatSession session = sessionService.findSession(sessionId);
         // 双重校验：既属于这个 Agent，又属于当前用户（见 AgentAccessService 的说明）
         accessService.requireSession(userId, agentId, session);
-        return new ChatSessionView(sessionService.get(userId, sessionId), !agent.isPublished());
+        // 创建者本人在草稿/下架态下仍可继续对话，与 prepareSend 的判定保持一致
+        boolean readOnly = !agent.isPublished() && !accessService.isOwner(userId, agent);
+        return new ChatSessionView(sessionService.get(userId, sessionId), readOnly);
     }
 
     /**
@@ -99,7 +101,13 @@ public class AgentChatService {
         Agent agent = accessService.requireUsable(userId, agentId);
         ChatSession session = sessionService.findSession(sessionId);
         accessService.requireSession(userId, agentId, session);
-        if (!agent.isPublished()) {
+        // 只读判定要区分「谁在问」：
+        //   - 创建者本人：草稿与下架都能继续对话。若草稿态不能对话，
+        //     「用户把自己的会话转成 Agent、先自己用用看」这条路就走不通了
+        //     （他必须等 admin 发布，而发布是跨用户授权动作，与他自用无关）。
+        //   - 被授权使用者：只有 published 才能对话；archived 转只读。
+        // 管理员特权不在这里判（本服务不持有登录上下文）。
+        if (!agent.isPublished() && !accessService.isOwner(userId, agent)) {
             // 下架后已有会话转只读：能看历史，不能继续生成。
             // 用 409 而不是 403：这不是「你没权限」，而是「这个 Agent 现在不提供服务了」，
             // 前端据此提示「该 Agent 已停止服务，你仍可查看历史对话」。

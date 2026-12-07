@@ -7,9 +7,11 @@ import com.deepseek.harness.business.dao.AgentMapper;
 import com.deepseek.harness.business.pojo.dto.AgentSaveDTO;
 import com.deepseek.harness.business.pojo.entity.Agent;
 import com.deepseek.harness.business.pojo.entity.AgentGrant;
+import com.deepseek.harness.business.pojo.entity.ChatSession;
 import com.deepseek.harness.business.pojo.entity.Skill;
 import com.deepseek.harness.business.pojo.vo.AgentJson;
 import com.deepseek.harness.business.pojo.vo.AgentVO;
+import com.deepseek.harness.business.pojo.vo.ConfigVO;
 import com.deepseek.harness.common.BizException;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -61,6 +63,17 @@ public class AgentService {
     private final AgentMapper agentMapper;
     private final AgentGrantMapper grantMapper;
     private final SkillService skillService;
+
+    /**
+     * 从会话转出 Agent 时需要读会话本身。
+     *
+     * <p>依赖方向：{@code SessionService} 用到了 {@code AgentWorkspaceService}（建目录），
+     * 但不依赖本类，因此这里注入它不会成环。
+     */
+    private final SessionService sessionService;
+
+    /** 转 Agent 时要读「全局默认权限」与「当前模型」，二者都在配置里。 */
+    private final ConfigService configService;
 
     // ------------------------------------------------------------------
     // 读
@@ -385,5 +398,137 @@ public class AgentService {
             out.add(vo);
         }
         return out;
+    }
+
+    // ------------------------------------------------------------------
+    // 从已有会话「转成 Agent」
+    // ------------------------------------------------------------------
+
+    /**
+     * 把一个已有会话沉淀成我的 Agent（草稿态，只有自己能用）。
+     *
+     * <h2>为什么要有这条路径</h2>
+     *
+     * <p>「Agent」的用户心智是「把我调教好的一个会话固化下来」。
+     * 如果只能从空白表单填起，用户得先回想自己这个会话到底用了什么设定、
+     * 哪档权限——而这些信息本来就在那条会话上。从会话转出，是让这件事只发生在
+     * 「点一下、改个名字」的动作里。
+     *
+     * <h2>抽什么、不抽什么</h2>
+     *
+     * <table border="1">
+     *   <tr><th>字段</th><th>来源</th><th>理由</th></tr>
+     *   <tr><td>name</td><td>用户的入参，缺省用会话标题</td><td>标题通常就是「这个 Agent 干什么」</td></tr>
+     *   <tr><td>defaultModel</td><td>会话当前生效的模型</td><td>同一会话里换模型后效果会变，固化当时的模型更可信</td></tr>
+     *   <tr><td>permission</td><td>会话级覆盖（若无则取全局默认）</td><td>它反映「这个会话实际被允许做到什么」</td></tr>
+     *   <tr><td>systemPrompt</td><td><b>不从会话抽</b></td><td>会话里没有这个字段；用户的历史提问不是提示词</td></tr>
+     *   <tr><td>skillIds</td><td><b>不从会话抽</b></td><td>会话不记录「当时启用了哪些技能」；乱猜会让 Agent 带着不属于它的指令</td></tr>
+     * </table>
+     *
+     * <p>刻意保留为空的两项（提示词、技能）由用户在 Agent 编辑页自己填。
+     * 「猜一个看起来合理的值」比「留空让人明确知道要填」糟糕得多。
+     *
+     * <h2>为什么结果一定是草稿</h2>
+     *
+     * <p>{@code create} 固定写 {@link Agent#STATUS_DRAFT}，而草稿态只有创建者本人能打开
+     * （见 {@code AgentAccessService#requireUsable}）。这正好是「自己先用用看」的状态：
+     * 想给别人用，得让管理员发布——那是跨用户授权，不能由作者自己决定。
+     *
+     * @param userId 当前登录用户（必须非空）
+     * @param sessionId 源会话 id（必须属于该用户、且是<b>管理模式的普通会话</b>）
+     * @param name 新 Agent 名称；为空时用会话标题，标题也为空时用「我的 Agent」
+     * @return 新建的 Agent（草稿态）
+     * @throws BizException 404 会话不存在或不归你；400 会话是 Agent 会话、不是普通会话
+     */
+    public AgentVO createFromSession(Long userId, Long sessionId, String name) {
+        if (userId == null) {
+            throw new BizException(401, "请先登录");
+        }
+        if (sessionId == null) {
+            throw new BizException(400, "缺少会话 id");
+        }
+        ChatSession session = sessionService.findSession(sessionId);
+        // 归属校验：不是自己的会话一律 404（不泄漏存在性），与全项目口径一致
+        if (session == null || !userId.equals(session.getUserId())) {
+            throw new BizException(404, "会话不存在");
+        }
+        if (session.getAgentId() != null) {
+            // 从一个 Agent 会话再转一个 Agent 会形成套娃，且语义上说不通
+            // （那个会话的行为已经被上游 Agent 决定了）
+            throw new BizException(400, "该会话属于某个 Agent，不能再转成新的 Agent");
+        }
+        AgentSaveDTO dto = new AgentSaveDTO();
+        dto.setName(resolveAgentName(name, session.getTitle()));
+        // 权限取「会话实际生效值」：会话级覆盖优先，否则跟随全局
+        dto.setPermission(resolveSessionPermission(session.getPermission()));
+        dto.setDefaultModel(resolveSessionModel(session));
+        AgentVO created = create(userId, dto);
+        // 日志只记 id 与长度，不记名称：名称可能来自会话标题，
+        // 而标题是「用户第一条消息的摘要」（见 SessionService#onMessage）。
+        // 把它写进日志，等于把用户的提问内容落一份到运维可见的地方。
+        log.info(
+                "用户 {} 把会话 {} 转成 Agent {}（名称 {} 字）",
+                userId,
+                sessionId,
+                created.getId(),
+                created.getName() == null ? 0 : created.getName().length());
+        return created;
+    }
+
+    /** 名称兜底链：入参 → 会话标题 → 「我的 Agent」。 */
+    private String resolveAgentName(String name, String sessionTitle) {
+        if (name != null && !name.isBlank()) {
+            return trimToName(name);
+        }
+        if (sessionTitle != null && !sessionTitle.isBlank()) {
+            return trimToName(sessionTitle);
+        }
+        return "我的 Agent";
+    }
+
+    /** 按 {@link #MAX_NAME_LEN} 截断（会话标题可能是很长的一句提问）。 */
+    private String trimToName(String raw) {
+        String name = raw.trim().replaceAll("\\s+", " ");
+        return name.length() > MAX_NAME_LEN ? name.substring(0, MAX_NAME_LEN) : name;
+    }
+
+    /**
+     * 会话的有效权限：会话级覆盖优先，否则取全局配置。
+     *
+     * <p>读不到全局配置时回落「只读」——即便这一项判断失误，
+     * 也只是让 Agent 比预期更保守，不会放大能力。
+     */
+    private String resolveSessionPermission(String sessionPermission) {
+        if (Permissions.isValid(sessionPermission)) {
+            return sessionPermission;
+        }
+        try {
+            String global = configService.get(null).getPermission();
+            return Permissions.isValid(global) ? global : Permissions.READ_ONLY;
+        } catch (Exception e) {
+            log.warn("读取全局权限失败，转 Agent 时按只读处理: {}", e.getMessage());
+            return Permissions.READ_ONLY;
+        }
+    }
+
+    /**
+     * 会话当前生效的模型名。
+     *
+     * <p>读不到就留空（= 跟随使用者当前提供商）。
+     * 留空比塞一个「大概是对的」模型名更安全：模型名写错会导致对话直接报错。
+     */
+    private String resolveSessionModel(ChatSession session) {
+        try {
+            ConfigVO config = configService.get(session.getUserId());
+            if (config == null) {
+                return null;
+            }
+            // 会话没有模型覆盖时，配置里的当前模型就是这个会话实际在用的
+            String model = config.getModel();
+            return model == null || model.isBlank() ? null : model.trim();
+        } catch (Exception e) {
+            log.warn("读取会话 {} 的模型失败，转 Agent 时不固化模型: {}", session.getId(), e.getMessage());
+            return null;
+        }
     }
 }
