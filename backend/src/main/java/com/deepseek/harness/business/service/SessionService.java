@@ -22,6 +22,7 @@ import java.util.UUID;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 /** 会话服务。 */
 @Slf4j
@@ -44,6 +45,15 @@ public class SessionService {
      * 因此也是两个独立的服务（见 {@code AgentWorkspaceService} 类注释）。
      */
     private final AgentWorkspaceService agentWorkspaceService;
+
+    /**
+     * 会话 ↔ Agent 的联动清理。
+     *
+     * <p>用 ObjectProvider 而非直接注入：两者在调用链上互相需要
+     * （删会话要联动删 Agent，删 Agent 要清理它的会话），直接注入会成环。
+     * 延迟获取让 Spring 能在需要时才解析依赖。
+     */
+    private final org.springframework.beans.factory.ObjectProvider<AgentSessionLinkService> agentLinkProvider;
 
     /**
      * 群工作区判定：用于把「项目群角色会话」排除出列表与回收站。
@@ -379,7 +389,15 @@ public class SessionService {
             throw new BizException(400, "缺少 Agent id");
         }
         String uuid = UUID.randomUUID().toString();
-        Path workDir = agentWorkspaceService.createWorkDir(uuid);
+        // 会话沙箱：{root}/_sessions/{uuid}
+        //
+        // 与知识库（{root}/agent-{id}）平级、互不嵌套。为什么这样：
+        //   · 知识库跨会话共享且只读，沙箱只属于本会话且可写；
+        //   · 路径各自只由一个 id 决定，不存在两套规则算出两个位置的可能。
+        //
+        // 建目录时会把该 Agent 的知识库文件**复制进沙箱**（见 createSessionDir），
+        // 这样模型既能读到脚本内容，也能在沙箱里直接执行它。
+        Path workDir = agentWorkspaceService.createSessionDir(uuid, agentId);
         ChatSession session = new ChatSession();
         session.setUuid(uuid);
         session.setUserId(ownerId);
@@ -393,7 +411,7 @@ public class SessionService {
             sessionMapper.insert(session);
         } catch (RuntimeException e) {
             // 落库失败则回滚刚建的目录，避免留下无主目录（与 createTemp 同一处理）
-            agentWorkspaceService.deleteWorkDir(uuid);
+            agentWorkspaceService.deleteSessionDir(uuid);
             throw e;
         }
         log.info("已创建 Agent {} 的会话 {}，工作目录 {}", agentId, session.getId(), workDir);
@@ -788,13 +806,98 @@ public class SessionService {
         try {
             String path = workspacePathOf(session.getWorkspaceId());
             if (path != null && agentWorkspaceService.isAgentPath(path)) {
-                agentWorkspaceService.deleteWorkDir(fileNameOf(path));
+                // 目录结构是 {父目录}/agent-{agentId}/{会话uuid}，因此删除时既要知道
+                // 会话 uuid（目录名），也要知道 agentId（上一层）。会话实体上两个都有，
+                // 不靠解析路径字符串反推——那在路径含特殊字符时容易出错。
+                if (session.getAgentId() != null) {
+                    // 会话沙箱只由 uuid 决定；知识库是 Agent 的东西，删会话时不动它
+                    agentWorkspaceService.deleteSessionDir(session.getUuid());
+                } else {
+                    // 历史数据：没有 agent_id 的老会话目录仍按老布局处理
+                    agentWorkspaceService.deleteSessionDir(session.getUuid());
+                }
             }
         } catch (Exception e) {
             // 目录清理是附加动作：失败只记日志，不影响删除本身的结果
             log.warn("清理会话 {} 的 Agent 工作目录失败: {}", id, e.getMessage());
         }
         log.info("Agent 会话 {} 已删除（并入回收站），工作目录已清理", id);
+    }
+
+    /**
+     * 删除会话（软删除，进回收站）。
+     *
+     * <p><b>刻意不联动删除 Agent</b>：软删除是可以恢复的（见 {@link #restore}），
+     * 而 Agent 一旦删掉就恢复不了。若在这一步就删 Agent，用户从回收站恢复会话后
+     * 会得到一个「知识库没了、关联也没了」的残缺状态——那比不删更糟。
+     *
+     * <p>真正的联动在 {@link #purgeCascade}（彻底删除，不可恢复）里做。
+     *
+     * @param ownerId 归属人（null 表示不校验归属，仅内部使用）
+     * @param id 会话 id
+     * @return 恒为空列表（保留返回值是为了让调用方签名统一）
+     */
+    public java.util.List<String> deleteSessionCascade(Long ownerId, Long id) {
+        deleteWithWorkspaceCleanup(ownerId, id);
+        return java.util.List.of();
+    }
+
+    /**
+     * 删除某个 Agent 名下的全部会话（软删除 + 目录清理）。
+     *
+     * <p>由 {@link AgentSessionLinkService} 在 Agent 被连带删除时调用：
+     * Agent 没了，它的会话也就无处安放，留着只会在回收站里变成看不懂的条目。
+     */
+    @Transactional
+    public int deleteAllSessionsOfAgent(Long agentId) {
+        if (agentId == null) {
+            return 0;
+        }
+        java.util.List<ChatSession> list = sessionMapper.selectList(
+                new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<ChatSession>()
+                        .eq(ChatSession::getAgentId, agentId)
+                        .isNull(ChatSession::getDeletedAt));
+        int n = 0;
+        for (ChatSession s : list) {
+            try {
+                deleteWithWorkspaceCleanup(null, s.getId());
+                n++;
+            } catch (Exception e) {
+                log.warn("删除 Agent {} 的会话 {} 失败: {}", agentId, s.getId(), e.getMessage());
+            }
+        }
+        if (n > 0) {
+            log.info("已删除 Agent {} 名下的 {} 个会话", agentId, n);
+        }
+        return n;
+    }
+
+    /**
+     * 这个会话转出了哪些 Agent（名称列表）。
+     *
+     * <p>供「删除前提示」使用：让用户在点删除之前就知道会连带删掉哪些 Agent，
+     * 而不是删完才发现列表少东西。
+     */
+    public java.util.List<String> agentsFromSession(Long sessionId) {
+        AgentSessionLinkService link = agentLinkProvider.getIfAvailable();
+        if (link == null || sessionId == null) {
+            return java.util.List.of();
+        }
+        try {
+            return link.impactOfDeletingSession(sessionId);
+        } catch (Exception e) {
+            log.warn("查询会话 {} 转出的 Agent 失败: {}", sessionId, e.getMessage());
+            return java.util.List.of();
+        }
+    }
+
+    /** 给 {@link AgentSessionLinkService} 用的包装：吞掉异常，避免联动链路因单条失败中断。 */
+    private void deleteAllSessionsOfAgentQuietly(Long agentId) {
+        try {
+            deleteAllSessionsOfAgent(agentId);
+        } catch (Exception e) {
+            log.warn("清理 Agent {} 的会话失败: {}", agentId, e.getMessage());
+        }
     }
 
     /**
@@ -921,6 +1024,73 @@ public class SessionService {
     }
 
     /**
+     * 彻底删除会话，并**联动清理由它转出的 Agent**。
+     *
+     * <h2>为什么联动放在这里，而不是软删除</h2>
+     *
+     * <p>软删除是可恢复的，而 Agent 删掉就回不来。若在软删除阶段就删 Agent，
+     * 用户从回收站恢复会话后会得到一个「知识库没了、关联也没了」的残缺状态——
+     * 那比不删更糟。只有在<b>彻底删除</b>（不可恢复）时，才谈得上「一并删掉」。
+     *
+     * <h2>顺序</h2>
+     *
+     * <p>先物理删除会话，再联动删 Agent：会话删除失败会抛异常，此时 Agent 不会被误删；
+     * 而 Agent 删除失败只记日志（会话已经删了，无法回退）。
+     *
+     * @param id 会话 id（必须是已软删除的，由调用方保证或由内部校验）
+     * @return 被连带删除的 Agent 名称（供前端提示）
+     */
+    @Transactional
+    public java.util.List<String> purgeCascade(Long id) {
+        ChatSession before = sessionMapper.selectById(id);
+        if (before == null) {
+            // 已被彻底删除：幂等返回，不报错（前端重复点击很常见）
+            return java.util.List.of();
+        }
+        Long sessionId = before.getId();
+        // Agent 会话本身不可能是「别的 Agent 的来源」
+        boolean couldBeSource = before.getAgentId() == null;
+
+        purge(id);
+
+        if (!couldBeSource) {
+            return java.util.List.of();
+        }
+        AgentSessionLinkService link = agentLinkProvider.getIfAvailable();
+        if (link == null) {
+            return java.util.List.of();
+        }
+        try {
+            return link.cascadeOnSessionDeleted(sessionId, this::deleteAllSessionsOfAgentQuietly);
+        } catch (Exception e) {
+            log.warn("彻底删除会话 {} 时联动清理 Agent 失败: {}", sessionId, e.getMessage());
+            return java.util.List.of();
+        }
+    }
+
+    /**
+     * 批量查「这些会话各自转出了哪些 Agent」。
+     *
+     * <p>回收站要一次性展示多条会话的「彻底删除会连带删 Agent」标记，
+     * 逐条查询会 N+1；这里一次查完。
+     *
+     * @return 会话 id → Agent 名称列表（没有转出的不出现在 map 里）
+     */
+    public java.util.Map<Long, java.util.List<String>> agentsBySessionIds(java.util.List<Long> sessionIds) {
+        java.util.Map<Long, java.util.List<String>> out = new java.util.HashMap<>();
+        AgentSessionLinkService link = agentLinkProvider.getIfAvailable();
+        if (link == null || sessionIds == null || sessionIds.isEmpty()) {
+            return out;
+        }
+        try {
+            out.putAll(link.agentsBySessionIds(sessionIds));
+        } catch (Exception e) {
+            log.warn("批量查询会话转出的 Agent 失败: {}", e.getMessage());
+        }
+        return out;
+    }
+
+    /**
      * 彻底删除（不可恢复）：物理删除会话与全部消息，并按既有规则清理孤立工作区与临时目录。
      *
      * <p>危险操作必须由用户明确表达，而不是藏在一个普通删除按钮后面，
@@ -980,12 +1150,54 @@ public class SessionService {
     }
 
     /** 取工作区路径（工作区不存在时返回 null）。 */
-    private String workspacePathOf(Long workspaceId) {
+    /**
+     * 取工作区路径。
+     *
+     * <p>包外可见：Agent 转出时需要用它拿到会话目录，以便把其中的产物
+     * 复制进 Agent 的知识库（见 {@code AgentChatService#createFromSessionEnriched}）。
+     */
+    public String workspacePathOf(Long workspaceId) {
         if (workspaceId == null) {
             return null;
         }
         Workspace workspace = workspaceMapper.selectById(workspaceId);
         return workspace == null ? null : workspace.getPath();
+    }
+
+    /**
+     * 取某个用户「最近活跃会话」的工作区路径。
+     *
+     * <p>用途：把 Agent 发布出去时，把作者在那个会话里做出的成果
+     * （规范、模板、脚本）同步进 Agent 的知识库——那是这个 Agent 的来源。
+     *
+     * <p>为什么只取最近一条：Agent 通常从一个具体会话沉淀而来。
+     * 把作者所有会话的产物都搬过来会混入无关内容，反而让 Agent 的行为难以预期。
+     *
+     * <p>只考虑普通会话（{@code agent_id IS NULL}）：Agent 会话的目录是沙箱，
+     * 不该被拿来当另一个 Agent 的知识来源。
+     *
+     * @return 工作区绝对路径；用户没有会话或会话未绑工作区时返回 null
+     */
+    public String latestWorkspacePathOfUser(Long userId) {
+        if (userId == null) {
+            return null;
+        }
+        try {
+            ChatSession latest = sessionMapper.selectOne(
+                    new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<ChatSession>()
+                            .eq(ChatSession::getUserId, userId)
+                            .isNull(ChatSession::getAgentId)
+                            .isNull(ChatSession::getDeletedAt)
+                            .orderByDesc(ChatSession::getUpdatedAt)
+                            .last("LIMIT 1"));
+            if (latest == null || latest.getWorkspaceId() == null) {
+                return null;
+            }
+            return workspacePathOf(latest.getWorkspaceId());
+        } catch (Exception e) {
+            log.warn("读取用户 {} 最近会话的工作区失败: {}", userId, e.getMessage());
+            return null;
+        }
     }
 
     /** 取路径的最后一段（临时目录名即会话 uuid）。 */

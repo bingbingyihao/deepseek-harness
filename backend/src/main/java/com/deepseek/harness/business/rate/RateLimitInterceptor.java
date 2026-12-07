@@ -125,16 +125,22 @@ public class RateLimitInterceptor implements HandlerInterceptor {
     /**
      * 请求收尾兜底：把本次请求占用的名额还回去。
      *
-     * <p>为什么必须有这一步：名额是在 {@code preHandle} 占的，而「把名额交给 emitter 的关闭回调」
-     * 是 Controller 才做的事。中间任何一步抛异常（404/403/409/429）都不会产生 emitter，
-     * 于是关闭回调永远不会注册、名额永远不会归还。这类泄漏不会自愈，
-     * 用户看到的正是「会话都删了、任务早结束了，还是提示最多 3 个并发」。
+     * <p>为什么必须有这一步：名额是在 {@code preHandle} 占的，而释放的正常路径是
+     * 「Controller 把它注册到 {@code SseEmitter} 的关闭回调上」。中间任何一步抛异常
+     * （404/403/409/429）都不会产生 emitter，关闭回调自然也不会注册。
      *
-     * <p>对真正进入 SSE 的长连接，{@code afterCompletion} 在异步开启时就已触发
-     * （此时任务仍在跑），所以<b>不能</b>在这里无条件释放——否则长连接还没结束、
-     * 名额就已经还回去了，等于把限额放宽成「同时能开无限个」。
-     * 判断依据是 Controller 是否调过 {@link #markHandedOver}：调过就说明名额已交给
-     * emitter 的关闭回调，这里跳过；没调过（异常路径）则说明没人会释放，这里兜底。
+     * <h2>这里修过一个「连接数只涨不落」的泄漏</h2>
+     *
+     * <p>原本的判定是「Controller 调过 {@code markHandedOver} 就跳过」，
+     * 但那个标记太早、太绝对：Controller 在拿到 emitter <b>之后</b>才注册回调，
+     * 而 {@code SseEmitter} 的回调依赖 Spring 的异步上下文——若 emitter 在绑定前就被
+     * {@code complete()}（旧版 resume 在无进行中任务时正是如此），回调永不触发。
+     * 标记已打上 → 这里跳过 → <b>没有任何地方会释放名额</b>。
+     *
+     * <p>现在要求两道手续：{@code markHandedOver}（预登记）+
+     * {@link #confirmHandedOver}（确认回调已真正挂上）。只预登记未确认的，
+     * 仍然由这里兜底释放——宁可多还一次（租约幂等，多还是无操作），
+     * 也不能少还（少还会让用户永久限流）。
      */
     @Override
     public void afterCompletion(
@@ -144,10 +150,12 @@ public class RateLimitInterceptor implements HandlerInterceptor {
             return;
         }
         if (isHandedOver(request)) {
-            // 已交给 emitter 的关闭回调：由它在那条连接真正结束时释放。
-            // 这里绝不能减，否则长连接还在跑就把名额还了。
+            // 已「确认」交接：释放责任在 emitter 的回调上，这里不能减，
+            // 否则长连接还在跑就把名额还了（等于把限额放宽成无限）。
             return;
         }
+        // 未确认交接（含：根本没走到 Controller、或走到但没确认）：
+        // 没有任何回调会负责，必须在这里还。
         lease.releaseOnce();
     }
 
@@ -166,16 +174,63 @@ public class RateLimitInterceptor implements HandlerInterceptor {
     /** 请求属性：名额已被 Controller 接管（交由 emitter 关闭回调释放）。 */
     private static final String SLOT_HANDED_OVER = "rateLimit.slotHandedOver";
 
+    /** 请求属性：交接「预登记」（已打算交给回调，但尚未确认）。 */
+    private static final String SLOT_HANDOVER_PENDING = "rateLimit.slotHandoverPending";
+
     /**
      * 标记「本次请求占用的名额已交给 emitter 的关闭回调」。
      *
-     * <p>Controller 在成功拿到 emitter 并注册完回调之后必须调用一次；
-     * 不调用会让 {@code afterCompletion} 提前归还名额（限额被放宽），
-     * 调用两次无副作用。
+     * <h2>这个标记为什么必须可以被撤销</h2>
+     *
+     * <p>它原本是一锤定音的：一旦打上，{@code afterCompletion} 就<b>永不</b>释放名额，
+     * 因为它相信 emitter 的回调会负责。但 emitter 的回调**并不保证会触发**——
+     * 这正是那个「SSE 连接数只涨不落」的根因：
+     *
+     * <ul>
+     *   <li>{@code SseEmitter} 的 {@code onCompletion} 依赖 Spring 的异步上下文。
+     *       若在绑定之前就 {@code complete()}（旧版 resume 在「无进行中任务」时就是这么做的），
+     *       回调永远不会被调用；</li>
+     *   <li>响应可能压根不进入异步阶段（例如空流立即写完）。</li>
+     * </ul>
+     *
+     * <p>于是「标记为已交接」+「回调不触发」= 名额永久泄漏，只能等 Redis 的
+     * 1800 秒 TTL 兜底。用户在这半小时里切换十几次无任务的会话，就会撞上
+     * 「同时打开的事件流过多」（上限 20）。
+     *
+     * <h2>现在的做法：交接即「预登记」，收尾时可核销</h2>
+     *
+     * <p>Controller 在拿到 emitter 后调本方法做预登记（此时释放的<b>责任</b>转移给回调），
+     * 但 {@code afterCompletion} 不再盲信这个标记，而是要求调用方在
+     * 「<b>确实</b>注册完回调之后」再调 {@link #confirmHandedOver}。
+     * 只预登记、未确认的，一律由 {@code afterCompletion} 兜底释放。
+     *
+     * <p>这样即使某条路径忘了确认、或者确认了但回调因故不触发，
+     * 名额也有且仅有一个地方会还。
      */
     public static void markHandedOver(HttpServletRequest request) {
         if (request != null) {
+            // 只做「预登记」：说明调用方打算把释放责任交给回调，但还没确认交接成功
+            request.setAttribute(SLOT_HANDOVER_PENDING, Boolean.TRUE);
+        }
+    }
+
+    /**
+     * 确认交接成功：释放责任确实已经落到 emitter 的回调上。
+     *
+     * <p><b>必须真的注册完 onCompletion/onTimeout/onError 之后才调用。</b>
+     * 只调这一步而不注册回调，等于主动放弃兜底——名额会泄漏。
+     */
+    public static void confirmHandedOver(HttpServletRequest request) {
+        if (request != null && Boolean.TRUE.equals(request.getAttribute(SLOT_HANDOVER_PENDING))) {
             request.setAttribute(SLOT_HANDED_OVER, Boolean.TRUE);
+        }
+    }
+
+    /** 撤销交接：让 {@code afterCompletion} 重新负责释放（回调没挂上时调用）。 */
+    public static void revokeHandover(HttpServletRequest request) {
+        if (request != null) {
+            request.removeAttribute(SLOT_HANDOVER_PENDING);
+            request.removeAttribute(SLOT_HANDED_OVER);
         }
     }
 

@@ -399,6 +399,9 @@ public class TeamController {
         // 就把名额还回去（长连接还在跑，等于放宽了限额）。
         com.deepseek.harness.business.rate.RateLimitInterceptor.markHandedOver(request);
         releaseSseSlotWhenDone(emitter, request);
+        // 确认交接：回调已经挂上，释放责任正式转移给它们。
+        // 若某条路径没走到这一步，afterCompletion 会兜底释放（见 RateLimitInterceptor）。
+        com.deepseek.harness.business.rate.RateLimitInterceptor.confirmHandedOver(request);
         emitter.onError(e -> {
             eventHub.detach(id, emitter);
             log.debug("群 {} 的事件流连接异常: {}", id, e.getMessage());
@@ -477,6 +480,9 @@ public class TeamController {
         // 就提前归还名额（长连接还在跑，等于放宽了限额）。
         com.deepseek.harness.business.rate.RateLimitInterceptor.markHandedOver(request);
         releaseSseSlotWhenDone(emitter, request);
+        // 确认交接：回调已经挂上，释放责任正式转移给它们。
+        // 若某条路径没走到这一步，afterCompletion 会兜底释放（见 RateLimitInterceptor）。
+        com.deepseek.harness.business.rate.RateLimitInterceptor.confirmHandedOver(request);
         emitter.onCompletion(() -> {
             eventHub.detachGlobal(emitter);
             log.debug("全局群事件流连接关闭");

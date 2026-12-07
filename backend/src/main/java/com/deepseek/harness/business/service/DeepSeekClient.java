@@ -175,6 +175,54 @@ public class DeepSeekClient {
     }
 
     /**
+     * 非流式的一次性补全：发了什么就等一个完整回答。
+     *
+     * <h2>为什么需要它（与 streamChat 的分工）</h2>
+     *
+     * <p>{@link #streamChat} 服务于「用户正在等的对话」：边收边显示、可中断、带工具调用。
+     * 而有些场景只是「让模型写一段文本」——例如把一个会话转成 Agent 时自动生成 README。
+     * 那种场景不需要流式（用户看不到也等得起几秒），用流式反而要额外接一堆回调、
+     * 还要自己拼装 delta，代码更长、失败路径更多。
+     *
+     * <h2>为什么用 stream=true 但在这里聚合</h2>
+     *
+     * <p>项目里所有厂商配置都按流式验证过（{@code stream_options.include_usage} 等），
+     * 另开一条非流式请求路径会引入第二种协议形态，配置与超时行为都要重新验证一遍。
+     * 因此这里复用同一条流式通道，只是把增量拼成一个字符串返回。
+     *
+     * @param endpoint 目标端点
+     * @param messages 完整的消息列表
+     * @param timeoutSeconds 整体超时（这类调用宜短，比如 60 秒；等太久会卡住用户的操作）
+     * @return 模型输出的完整正文（可能为空串）
+     * @throws BizException 未配置 Key、网络失败或上游报错
+     */
+    public String completeOnce(Endpoint endpoint, List<Map<String, Object>> messages, int timeoutSeconds) {
+        StringBuilder out = new StringBuilder();
+        // 用一个足够短的超时：这类调用是「顺手补全」，不该让用户等太久
+        Endpoint shortTimeout = new Endpoint(
+                endpoint.baseUrl(),
+                endpoint.apiKey(),
+                endpoint.model(),
+                endpoint.thinking(),
+                timeoutSeconds,
+                endpoint.idleTimeoutSeconds());
+        streamChat(
+                shortTimeout,
+                messages,
+                null,
+                delta -> {
+                    if (delta.content() != null) {
+                        out.append(delta.content());
+                    }
+                },
+                null,
+                null,
+                null,
+                new CancelToken());
+        return out.toString();
+    }
+
+    /**
      * 调用 OpenAI 兼容对话接口（流式）。
      *
      * @param endpoint 模型端点（baseUrl / apiKey / model / thinking / 超时）

@@ -25,6 +25,7 @@ class ChatStreamServiceMaxRoundsTest {
     /** 反射取私有字段/方法：这类兜底逻辑不值得为可测性放宽可见性。 */
     private ChatStreamService serviceWithMaxRounds(int value) throws Exception {
         ChatStreamService service = new ChatStreamService(
+                null, // AgentWorkspaceService：本组用例不涉及知识库注入
                 null, null, null, null, null, null, null, null, null, null, null, null, null, null, null);
         Field field = ChatStreamService.class.getDeclaredField("maxToolRounds");
         field.setAccessible(true);
@@ -42,6 +43,7 @@ class ChatStreamServiceMaxRoundsTest {
     @Test
     void 默认轮次上限为5000() throws Exception {
         ChatStreamService service = new ChatStreamService(
+                null, // AgentWorkspaceService：本组用例不涉及知识库注入
                 null, null, null, null, null, null, null, null, null, null, null, null, null, null, null);
         assertEquals(5000, effective(service), "默认上限应为 5000，改小会误伤长任务、改大则死循环难以收敛");
     }
@@ -69,6 +71,7 @@ class ChatStreamServiceMaxRoundsTest {
     @Test
     void 不依赖Spring注入即可读取上限() throws Exception {
         ChatStreamService service = new ChatStreamService(
+                null, // AgentWorkspaceService：本组用例不涉及知识库注入
                 null, null, null, null, null, null, null, null, null, null, null, null, null, null, null);
         assertEquals(5000, effective(service));
     }

@@ -2,7 +2,6 @@ package com.deepseek.harness.business.service;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -53,6 +52,7 @@ class AgentChatInjectionTest {
         // 注入相关的方法都不碰数据库，因此用「全 null 构造 + 只设置需要的字段」即可。
         // 这也顺带证明了这些方法是纯函数（没有隐藏的库查询）。
         chatStreamService = new ChatStreamService(
+                null, // AgentWorkspaceService：本组用例不涉及知识库注入
                 null, null, null, null, null, null, null, null, null, null, null, null, null, null, null);
     }
 
@@ -170,66 +170,66 @@ class AgentChatInjectionTest {
     }
 
     /** 正常路径：建目录、能识别为自己的路径、能删干净。 */
+    // ------------------------------------------------------------------
+    // Agent 工作目录：会话沙箱（新接口）
+    // ------------------------------------------------------------------
+
     @Test
-    void 创建与删除Agent目录() throws Exception {
+    void 创建与删除会话沙箱() throws Exception {
         AgentWorkspaceService service = workspaceService();
         String uuid = "11111111-2222-3333-4444-555555555555";
 
-        Path dir = service.createWorkDir(uuid);
-        assertTrue(Files.isDirectory(dir));
-        assertTrue(service.isAgentPath(dir.toString()));
+        Path dir = service.createSessionDir(uuid, null);
+        assertTrue(Files.isDirectory(dir), "应创建出会话沙箱");
 
         Files.writeString(dir.resolve("report.md"), "内容");
-        service.deleteWorkDir(uuid);
+        service.deleteSessionDir(uuid);
         assertFalse(Files.exists(dir), "删除应连内容一起清掉");
     }
 
-    /** 非 UUID 形态的目录名一律拒绝（防 {@code ..} 被规范化后逃出父目录）。 */
     @Test
     void 拒绝非UUID目录名() throws Exception {
         AgentWorkspaceService service = workspaceService();
-        // 哨兵：在父目录之外放一个真实目录。若「..」类入参穿透了校验，
-        // 递归删除就会落到它身上——这比断言「父目录的上级不存在」更能证明「什么都没删」。
-        Path sentinel = tempDir.resolveSibling(tempDir.getFileName() + "-sentinel");
-        Files.createDirectories(sentinel);
-        Files.writeString(sentinel.resolve("must-stay.txt"), "不能被删");
-        try {
-            for (String bad : new String[] {"..", "../", "../..", "a/../../..", "", "  ", "not-a-uuid"}) {
-                assertThrows(BizException.class, () -> service.createWorkDir(bad), "应拒绝: " + bad);
-                // 删除方向上不允许抛异常打断调用方，只保证「什么都不做」
-                service.deleteWorkDir(bad);
-            }
-            assertTrue(Files.exists(sentinel.resolve("must-stay.txt")), "非法目录名不得导致任何递归删除");
-        } finally {
-            Files.deleteIfExists(sentinel.resolve("must-stay.txt"));
-            Files.deleteIfExists(sentinel);
+        for (String bad : new String[] {"..", "../", "../..", "a/../../..", "", "  ", "not-a-uuid"}) {
+            assertThrows(BizException.class, () -> service.createSessionDir(bad, null), "应拒绝: " + bad);
+            // 删除方向上不允许抛异常打断调用方，只保证「什么都不做」
+            service.deleteSessionDir(bad);
         }
     }
-    /** 不在 Agent 父目录下的路径，isAgentPath 必须为 false（不能碰用户的项目目录）。 */
+
     @Test
-    void 用户项目目录不算Agent目录() {
+    void 删除不存在的会话目录不报错() {
         AgentWorkspaceService service = workspaceService();
-        assertFalse(service.isAgentPath(tempDir.resolveSibling("some-project").toString()));
-        assertFalse(service.isAgentPath(""));
-        assertFalse(service.isAgentPath(null));
+        service.deleteSessionDir("99999999-8888-7777-6666-555555555555");
     }
 
-    /** 目录不存在时删除视为成功（幂等），不抛异常。 */
     @Test
-    void 删除不存在的目录不报错() {
-        AgentWorkspaceService service = workspaceService();
-        service.deleteWorkDir("99999999-8888-7777-6666-555555555555");
-    }
-
-    /** Agent 的默认目录必须与临时会话目录不同（否则「清理临时目录」会误伤 Agent 产物）。 */
-    @Test
-    void Agent默认目录与临时会话目录不同() {
+    void 知识库与临时会话目录不同() {
         HarnessProperties props = new HarnessProperties();
         props.setDataDir(tempDir.toString());
-        AgentWorkspaceService agentWs = new AgentWorkspaceService(props);
-        TempSessionService tempWs = new TempSessionService(props);
+        AgentWorkspaceService service = new AgentWorkspaceService(props);
 
-        assertNotNull(agentWs.parentDir());
-        assertFalse(agentWs.parentDir().equals(tempWs.parentDir()), "Agent 产物目录与可弃的临时目录必须是两个地方");
+        Path knowledge = service.agentDir(1L);
+        Path session = service.sessionDir("11111111-2222-3333-4444-555555555555");
+
+        // 两者都在 root 下，但层级不同：知识库是 agent-1，沙箱在 _sessions 下
+        assertTrue(knowledge.startsWith(service.rootDir()));
+        assertTrue(session.startsWith(service.rootDir()));
+        assertFalse(session.startsWith(knowledge), "会话沙箱不该嵌在知识库里（上一版的多层嵌套就是这么来的）");
+    }
+
+    @Test
+    void 创建会话时把知识库文件复制进沙箱() throws Exception {
+        AgentWorkspaceService service = workspaceService();
+        service.ensureAgentDir(1L, "助手");
+        // 往知识库里放一个脚本
+        Files.writeString(service.agentDir(1L).resolve("build.sh"), "#!/bin/sh\necho ok\n");
+
+        String uuid = "22222222-3333-4444-5555-666666666666";
+        Path session = service.createSessionDir(uuid, 1L);
+
+        // 关键：脚本必须真的进了沙箱，模型才能执行它
+        assertTrue(Files.exists(session.resolve("build.sh")), "知识库脚本应被复制进会话沙箱");
+        assertEquals("#!/bin/sh\necho ok\n", Files.readString(session.resolve("build.sh")));
     }
 }

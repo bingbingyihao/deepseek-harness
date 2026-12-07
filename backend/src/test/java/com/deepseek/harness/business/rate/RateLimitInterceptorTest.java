@@ -234,6 +234,9 @@ class RateLimitInterceptorTest {
 
         // Controller 成功接管：注册了 emitter 关闭回调
         RateLimitInterceptor.markHandedOver(req);
+        // 新协议要求「预登记 + 确认」两步：只预登记会被 afterCompletion 兜底释放
+        // （那正是「连接数只涨不落」泄漏的修法，见 RateLimitSlotHandoverTest）
+        RateLimitInterceptor.confirmHandedOver(req);
         interceptor.afterCompletion(req, new MockHttpServletResponse(), new Object(), null);
         assertEquals(1, limiter.slotCount(RateLimitRules.CHAT_CONCURRENT, "1"), "长连接未结束前不能归还名额");
     }

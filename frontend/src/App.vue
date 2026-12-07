@@ -38,6 +38,7 @@ import {
   isEmptyRow,
 } from './utils/streamRows.js'
 import { confirmDialog } from './utils/modal.js'
+import { setLongTask, clearLongTask } from './utils/longTask.js'
 import { useIsMobile } from './utils/device.js'
 import {
   findAndHighlight,
@@ -2132,6 +2133,28 @@ function openProfile() {
   profileOpen.value = true
 }
 
+/**
+ * 打开 Agent 对话页。
+ *
+ * <p>与管理后台一样走<b>整页跳转</b>（不是弹窗、也不是页内切换）：
+ * Agent 页有自己的侧栏与状态机，塞进当前页面会和这套管理工作区的逻辑打架。
+ *
+ * <p><b>用新标签页打开（window.open），不要把当前页面刷掉</b>：
+ * 用户在会话页的上下文是他的对话与工作区，正看着的东西不该因为「去试试 Agent」而消失。
+ * 之前用 location.href 直接跳走，回来还要重新找回那个会话——这是本次修的问题。
+ *
+ * <p>noopener：新页面拿不到本页的 window 引用，避免它反向操作当前页面
+ * （与「打开管理后台」采用同一策略）。
+ *
+ * @param {number|null|undefined} agentId 落地到哪个 Agent；为空则落到 Agent 页的默认选择
+ */
+function openAgentPage(agentId) {
+  closeNav()
+  const path = agentId ? `/agent/${agentId}` : '/agent'
+  const url = new URL(path, window.location.origin).href
+  window.open(url, '_blank', 'noopener')
+}
+
 /** 从个人中心返回：回到进入前的会话（有 uuid 就回该会话，否则回首页）。 */
 function closeProfile() {
   profileOpen.value = false
@@ -2355,6 +2378,13 @@ async function runPromote(id, path) {
 async function onDeleteSession(id) {
   closeNav()
   const session = sessions.value.find((s) => s.id === id)
+
+  // 这里只是「删除到回收站」，是可恢复的，因此**不**提示会连带删除 Agent。
+  //
+  // 为什么：Agent 删掉就回不来，而会话能从回收站恢复。若在这一步就删 Agent，
+  // 用户恢复会话后会得到一个「知识库没了、关联也没了」的残缺状态。
+  // 真正不可恢复的是「彻底删除」，那里的确认框才说明会一并删掉哪些 Agent
+  // （见 DeletedSessionsDialog 的 onPurge）。
   try {
     await api.deleteSession(id)
   } catch (e) {
@@ -2431,6 +2461,96 @@ async function onClearMessages() {
   messageList.value = []
   showMessage('已清空会话记录')
   refreshContextNow()
+}
+
+/**
+ * 把这个会话转成一个可复用的 Agent（草稿态，只有自己能用）。
+ *
+ * <p><b>为什么从这里发起</b>：用户的真实路径是「聊着聊着发现这套设定挺好用，
+ * 想固化下来反复用」。让他去另一个页面从空白表单重新填一遍，等于要求他回忆
+ * 自己刚才用了什么权限、哪个模型——而这些信息本来就在这条会话上。
+ * 因此入口放在会话页顶栏，点一下、改个名字就完成。
+ *
+ * <p><b>转出来的为什么是草稿</b>：草稿只有创建者本人能打开（见后端
+ * AgentAccessService#requireUsable 的 owner 例外），正好是「先自己用用看」。
+ * 想给别人用必须由管理员在后台发布——发布是跨用户授权，不能让作者自己决定，
+ * 否则任何人都能造一个「全部允许 + 全套技能」的 Agent 授权给自己。
+ *
+ * <p>转完不跳走：用户的会话还在原处、上下文没变，跳走反而打断他。
+ */
+async function onConvertToAgent() {
+  const sid = sessionId.value
+  if (!sid) return
+  const suggested = String(headerTitle.value || '').trim()
+  const ok = await confirmDialog({
+    title: '转为 Agent',
+    message:
+      '把这个会话固化成一个 Agent，之后可以在 Agent 页反复使用同一套设定。\n\n' +
+      '转出的 Agent 是草稿态，只有你自己能用；要让别人用，需要管理员在后台发布给它。\n\n' +
+      `会话标题：${suggested || '（暂无）'}`,
+    confirmText: '转为 Agent',
+  })
+  if (!ok) return
+
+  // 转出要跑几步：复制会话产物 → 让模型生成 README → 让模型挑工具。
+  // 模型那两步可能各要十几秒，没有进度提示用户会以为点了没反应。
+  //
+  // ⚠️ 遮罩的关闭时机是这里最容易错的地方：它必须只覆盖「请求期间」。
+  // 之前把 clearLongTask 放在包住整个流程的 finally 里，于是出现了
+  // 「loading 一直不消失」——原因是后续那个 confirmDialog（z-index 2000）
+  // 被长任务遮罩（z-index 2200）盖住了，用户看不见也点不到，
+  // await 永远不返回，finally 也就永远不执行，遮罩一直挂着。
+  // 现在请求一结束就先关遮罩，再弹后续对话。
+  setLongTask('正在创建 Agent…', '正在读取会话内容并生成说明文档，可能需要十几秒')
+  let created = null
+  try {
+    // 异步任务：立刻拿到 taskId，然后轮询进度。
+    //
+    // 为什么不再等一个长请求：转出要跑两次模型调用（生成 README + 挑工具），
+    // 最坏接近两分钟，会被 Nginx 的 60 秒读超时掐断——而服务端其实还在跑，
+    // 用户重试就会造出第二个 Agent。现在每个请求都是毫秒级，怎么配超时都不会误伤。
+    const submitted = await api.createAgentFromSession(sid, null)
+    const taskId = submitted?.taskId
+    if (!taskId) throw new Error('服务端未返回任务 id')
+
+    const deadline = Date.now() + 5 * 60 * 1000 // 5 分钟总上限，防前端无限轮询
+    while (Date.now() < deadline) {
+      const task = await api.agentCreateTask(taskId)
+      // 把服务端上报的步骤显示出来：用户能看到「正在生成说明文档」这类具体进展
+      if (task?.step) {
+        setLongTask('正在创建 Agent…', task.step + (task.percent ? `（${task.percent}%）` : ''))
+      }
+      if (task?.status === 'DONE') {
+        created = { id: task.agentId, name: task.agentName }
+        break
+      }
+      if (task?.status === 'FAILED') {
+        throw new Error(task.error || '创建失败')
+      }
+      // 1 秒一次：任务本身要几十秒，再密只是浪费请求
+      await new Promise((r) => setTimeout(r, 1000))
+    }
+    if (!created) throw new Error('创建超时，请稍后到 Agent 列表查看')
+  } catch (e) {
+    console.warn('createAgentFromSession failed:', e)
+    showMessage(`转为 Agent 失败：${e.message}`, 'error')
+    return
+  } finally {
+    // 无论成功失败，任务一结束就收掉遮罩：后面的提示/确认框要让用户看见。
+    clearLongTask()
+  }
+
+  showMessage(`已创建 Agent「${created?.name || ''}」`)
+  // 紧接着问一句「要不要现在去试试」。
+  // 只说「已创建」而不给下一步，用户就得自己找入口。
+  const go = await confirmDialog({
+    title: 'Agent 已创建',
+    message:
+      `「${created?.name || ''}」已保存为草稿，只有你自己能用。\n\n` +
+      '现在就去 Agent 对话页试试效果吗？\n（之后也可以从左侧底部的「Agent 对话」随时进入）',
+    confirmText: '立即体验',
+  })
+  if (go) openAgentPage(created?.id)
 }
 
 /**
@@ -3314,6 +3434,7 @@ onBeforeUnmount(() => {
       @close="closeProfile"
       @logout="onLogout"
       @open-admin="onOpenAdmin"
+      @open-agent="openAgentPage()"
     />
   </div>
   <div v-else class="app" :class="{ 'nav-open': navOpen }">
@@ -3332,6 +3453,7 @@ onBeforeUnmount(() => {
       :user="currentUser"
       @select="onSelectSession"
       @open-admin="onOpenAdmin"
+      @open-agent="openAgentPage()"
       @open-profile="openProfile"
       @logout="onLogout"
       @new-session="onNewSession"
@@ -3374,6 +3496,7 @@ onBeforeUnmount(() => {
         @export-workspace="onOpenExport"
         @export-session="onExportSession"
         @clear-messages="onClearMessages"
+        @convert-to-agent="onConvertToAgent"
         @permission-changed="refreshSessions"
         @server-changed="onServerChanged"
         @rename="(title) => sessionId && onRenameSession(sessionId, title)"

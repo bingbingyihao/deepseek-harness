@@ -188,6 +188,27 @@ public class MessageController {
         // 就把名额还回去（长连接还在跑，等于放宽了限额）。
         RateLimitInterceptor.markHandedOver(request);
         releaseSseSlotWhenDone(emitter, request);
+        // 确认交接：回调已经挂上，释放责任正式转移给它们。
+        // 若某条路径没走到这一步，afterCompletion 会兜底释放（见 RateLimitInterceptor）。
+        com.deepseek.harness.business.rate.RateLimitInterceptor.confirmHandedOver(request);
+        // 顺序很重要：**先注册释放回调，再收尾**。
+        //
+        // resume 在「没有进行中任务」时不自己 complete，而是打一个待收尾标记
+        // （原因见 ChatStreamService#resume 的注释：先 complete 会让随后注册的
+        // onCompletion 永不触发，名额裸泄漏）。这里挂完回调之后才真正结束它，
+        // 这样释放一定能执行。
+        // 若这条流没有进行中任务，它会被立即收尾。
+        //
+        // 此时必须**撤销交接**：SseEmitter 的 onCompletion 依赖 Spring 的异步上下文，
+        // 对「立即 complete」的流不保证触发（见 SseEmitterCallbackProbe 的实测结论）。
+        // 不撤销的话「已确认交接」就是空头支票，名额只能等 Redis 的 30 分钟 TTL 恢复
+        // ——那正是「连接数只涨不落」的机制。
+        //
+        // 撤销之后由拦截器的 afterCompletion 兜底释放（它一定会执行）。
+        // 对真正存活的长连接不撤销：那条路径上回调能挂上，且不能提前归还名额。
+        if (chatStreamService.completeIfIdle(emitter)) {
+            RateLimitInterceptor.revokeHandover(request);
+        }
         return emitter;
     }
 
@@ -283,6 +304,9 @@ public class MessageController {
         // 否则拦截器会在异步刚开启时就提前归还名额（任务仍在跑，等于放宽了限额）。
         RateLimitInterceptor.markHandedOver(request);
         releaseChatSlotWhenDone(emitter, request);
+        // 确认交接：回调已经挂上，释放责任正式转移给它们。
+        // 若某条路径没走到这一步，afterCompletion 会兜底释放（见 RateLimitInterceptor）。
+        com.deepseek.harness.business.rate.RateLimitInterceptor.confirmHandedOver(request);
         return emitter;
     }
 

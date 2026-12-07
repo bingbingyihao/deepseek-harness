@@ -145,6 +145,35 @@ export const adminApi = {
     }),
   deleteUser: (id) => request(`/admin/users/${id}`, { method: 'DELETE' }),
 
+  // ---------- Agent 管理 ----------
+  //
+  // 这一组接口在 /admin/agents 下（见后端 AdminAgentController）：
+  // 创建/编辑属主自己的 Agent 走 /my-agents，而**发布（跨用户授权）只能是管理动作**，
+  // 因此后台是「审核 + 授权」的工作台，不是唯一的创建入口。
+  listAgents: (scope) => request(`/admin/agents?scope=${encodeURIComponent(scope || 'all')}`),
+  agentDetail: (id) => request(`/admin/agents/${id}`),
+  createAgent: (payload) =>
+    request('/admin/agents', { method: 'POST', body: JSON.stringify(payload) }),
+  updateAgent: (id, payload) =>
+    request(`/admin/agents/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  publishAgent: (id, payload) =>
+    request(`/admin/agents/${id}/publish`, { method: 'POST', body: JSON.stringify(payload) }),
+  archiveAgent: (id) => request(`/admin/agents/${id}/archive`, { method: 'POST' }),
+  unpublishAgent: (id) => request(`/admin/agents/${id}/unpublish`, { method: 'POST' }),
+  revokeAgentGrant: (id, userId) =>
+    request(`/admin/agents/${id}/grants/${userId}`, { method: 'DELETE' }),
+  deleteAgent: (id) => request(`/admin/agents/${id}`, { method: 'DELETE' }),
+  grantableUsers: () => request('/admin/agents/grantable-users'),
+
+  // 技能 / 工具清单：这两个接口在用户侧前缀（/api/v1/my-agents/**）下。
+  // 走同一套 request() 而不是在组件里手写 fetch，好处有三个：
+  //   1) 复用 401 的统一处理（令牌失效会触发回登录页，而不是静默返回空列表）；
+  //   2) 复用友好的错误文案；
+  //   3) 清单只有一份实现，管理端与用户端不会出现「这边有那个工具、那边没有」。
+  // 管理员自己也是用户，/my-agents 的语义对他完全成立（返回「他创建的 + 平台内置」）。
+  agentSkills: () => request('/my-agents/skills'),
+  agentTools: () => request('/my-agents/tools'),
+
   // ---------- 会话管理 ----------
   listSessions: (includeDeleted) =>
     request(`/admin/sessions?includeDeleted=${includeDeleted ? 'true' : 'false'}`),

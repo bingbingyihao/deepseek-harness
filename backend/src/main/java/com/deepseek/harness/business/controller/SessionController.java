@@ -230,13 +230,41 @@ public class SessionController {
     }
 
     /**
+     * 回收站列表用：批量查这些会话各自转出了哪些 Agent。
+     *
+     * <p>让用户在回收站里就看见「彻底删除会连它一起删」，而不是点了才知道。
+     * 一次性批量查（前端把 id 拼成逗号串）避免 N+1。
+     *
+     * <p>路由放在 {@code /{id}} 系列之前：Spring 的路径匹配里，
+     * 字面量段 {@code deleted} 与变量段 {@code {id}} 会按具体度优先，
+     * 但把它写在前面对读代码的人更清楚，也避免将来加正则约束时踩坑。
+     */
+    @GetMapping("/deleted/linked-agents")
+    public ApiResult<java.util.Map<String, Object>> deletedLinkedAgents(
+            @RequestParam(name = "ids", required = false) String ids) {
+        java.util.List<Long> sessionIds = new java.util.ArrayList<>();
+        if (ids != null && !ids.isBlank()) {
+            for (String part : ids.split(",")) {
+                try {
+                    sessionIds.add(Long.parseLong(part.trim()));
+                } catch (NumberFormatException ignored) {
+                    // 脏值跳过：这是展示用的增强信息，不该因为一个坏 id 让整个列表报错
+                }
+            }
+        }
+        java.util.Map<String, Object> out = new java.util.LinkedHashMap<>();
+        out.put("map", sessionService.agentsBySessionIds(sessionIds));
+        return ApiResult.ok(out);
+    }
+
+    /**
      * 彻底删除（不可恢复）：只对已软删除的会话生效。
      *
      * <p>用独立的 {@code /purge} 而不是给 DELETE 加参数：这是两件危险程度完全不同的事，
      * 让它们在 URL 上就分开，读代码和读访问日志时都不会混淆。
      */
     @DeleteMapping("/{id}/purge")
-    public ApiResult<Void> purge(
+    public ApiResult<java.util.Map<String, Object>> purge(
             @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
         // 同上：purge 的对象是已软删除的会话，归属校验走 getIncludingDeleted。
         // Agent 会话同样不归本控制器管理（理由见 restore）。
@@ -244,8 +272,13 @@ public class SessionController {
         if (view.getAgentId() != null) {
             throw new BizException(404, "会话不存在");
         }
-        sessionService.purge(id);
-        return ApiResult.ok();
+        // 彻底删除是**不可恢复**的，这里才联动删除「由这个会话转出的 Agent」。
+        // 软删除（DELETE /sessions/{id}）刻意不联动：软删除可恢复，
+        // 而 Agent 删了回不来，那会让「恢复会话」得到一个残缺状态。
+        java.util.List<String> removedAgents = sessionService.purgeCascade(id);
+        java.util.Map<String, Object> out = new java.util.LinkedHashMap<>();
+        out.put("removedAgents", removedAgents);
+        return ApiResult.ok(out);
     }
 
     /**
@@ -303,12 +336,46 @@ public class SessionController {
         return URLEncoder.encode(name, StandardCharsets.UTF_8).replace("+", "%20");
     }
 
-    /** 删除会话及其全部消息（只能删自己的）。 */
+    /**
+     * 删除会话及其全部消息（只能删自己的）。
+     *
+     * <p><b>会联动删除由它转出的 Agent</b>：Agent 的知识库与 README 都源自这个会话，
+     * 两者语义上是绑定的。返回值里带上被连带删除的 Agent 名称，
+     * 前端据此提示「已一并删除 Agent「xxx」」——否则用户会发现列表里少了个东西却不知道为什么。
+     *
+     * <p>删除影响面由 {@code GET /{id}/delete-impact} 先行查询，两处共用同一个判定，
+     * 不会出现「提示说会删 2 个，实际删了 3 个」。
+     */
     @DeleteMapping("/{id}")
-    public ApiResult<Void> delete(
+    public ApiResult<java.util.Map<String, Object>> delete(
             @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
         requireManageableSession(userId, id);
-        sessionService.delete(id);
-        return ApiResult.ok();
+        java.util.List<String> removedAgents = sessionService.deleteSessionCascade(userId, id);
+        java.util.Map<String, Object> out = new java.util.LinkedHashMap<>();
+        out.put("removedAgents", removedAgents);
+        return ApiResult.ok(out);
+    }
+
+    /**
+     * 删除前的影响面：这个会话转出了哪些 Agent（会跟着一起删）。
+     *
+     * <p>单独一个接口而不是塞进会话详情：详情接口在列表里被高频调用，
+     * 每次都去查一次 agent 表没必要；而「要不要删」这个判断只在点删除时发生一次。
+     */
+    @GetMapping("/{id}/delete-impact")
+    public ApiResult<java.util.Map<String, Object>> deleteImpact(
+            @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        // 注意：这里**不能**用 requireManageableSession。
+        // 它的底层是 sessionService.require(userId, id)，而 require 会过滤掉已软删除的会话；
+        // 但本接口的调用场景恰恰是「回收站里的会话」——那些必然是软删除的，
+        // 用 require 会一律 404（本次修的报错）。
+        // 改为 getIncludingDeleted：包含已删除，归属仍校验，Agent 会话仍拒绝。
+        SessionVO view = sessionService.getIncludingDeleted(userId, id);
+        if (view.getAgentId() != null) {
+            throw new BizException(404, "会话不存在");
+        }
+        java.util.Map<String, Object> out = new java.util.LinkedHashMap<>();
+        out.put("agents", sessionService.agentsFromSession(id));
+        return ApiResult.ok(out);
     }
 }

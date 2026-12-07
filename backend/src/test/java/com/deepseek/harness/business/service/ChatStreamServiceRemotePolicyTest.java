@@ -28,6 +28,7 @@ class ChatStreamServiceRemotePolicyTest {
         // 远程工具名需要能解析成 RemoteTool（据此判级），故注册一个真实实现
         ToolRegistry registry = new ToolRegistry(List.of(new SshExecTool(null, null)));
         return new ChatStreamService(
+                null, // AgentWorkspaceService：本组用例不涉及知识库注入
                 null,
                 null,
                 null,

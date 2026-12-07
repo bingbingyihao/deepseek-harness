@@ -93,12 +93,11 @@ public class AgentChatController {
     public ApiResult<Map<String, Object>> options(
             @PathVariable Long agentId,
             @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
-        // 借 listSessions 的入口做一次 requireUsable（它开头就是校验），避免在这里另写一份
-        agentChatService.listSessions(userId, agentId);
-        Agent agent = agentChatService.listUsableAgents(userId).stream()
-                .filter(a -> agentId.equals(a.getId()))
-                .findFirst()
-                .orElse(null);
+        // 管理员可以预览任意 Agent（含草稿与下架）：他在后台改完配置，
+        // 需要先确认跑起来什么效果，而不是等发布之后才发现改错了。
+        // 非管理员走同一条路径时 isAdmin=false，行为与之前完全一致。
+        boolean isAdmin = isAdmin(userId);
+        Agent agent = agentChatService.getAgentForPreview(userId, agentId, isAdmin);
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("agent", agentCard(agent == null ? minimalAgent(agentId) : agent));
         if (agent != null) {
@@ -122,7 +121,7 @@ public class AgentChatController {
     public ApiResult<ItemsVO<AgentChatService.ChatSessionView>> sessions(
             @PathVariable Long agentId,
             @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
-        List<SessionVO> rows = agentChatService.listSessions(userId, agentId);
+        List<SessionVO> rows = agentChatService.listSessions(userId, agentId, isAdmin(userId));
         // 列表不逐个判「是否只读」：那个状态由 Agent 统一决定，前端拿 options 里的状态即可。
         // 这里固定 readOnly=false 只是为了复用同一个视图类型，实际取值以 options 为准。
         List<AgentChatService.ChatSessionView> items = rows.stream()
@@ -136,7 +135,7 @@ public class AgentChatController {
     public ApiResult<AgentChatService.ChatSessionView> createSession(
             @PathVariable Long agentId,
             @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
-        return ApiResult.ok(agentChatService.createSession(userId, agentId));
+        return ApiResult.ok(agentChatService.createSession(userId, agentId, isAdmin(userId)));
     }
 
     /** 会话详情（含历史消息）。 */
@@ -145,7 +144,8 @@ public class AgentChatController {
             @PathVariable Long agentId,
             @PathVariable Long sessionId,
             @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
-        AgentChatService.ChatSessionView view = agentChatService.getSession(userId, agentId, sessionId);
+        AgentChatService.ChatSessionView view =
+                agentChatService.getSession(userId, agentId, sessionId, isAdmin(userId));
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("session", view.session());
         out.put("readOnly", view.readOnly());
@@ -173,7 +173,9 @@ public class AgentChatController {
             HttpServletRequest request,
             HttpServletResponse response) {
         // 一次性完成全部校验：授权 + 会话归属 + Agent 是否仍可对话 + 技能解析
-        AgentChatService.SendContext ctx = agentChatService.prepareSend(userId, agentId, sessionId);
+        // 传 isAdmin：管理员在后台「体验」时可能面对草稿/已下架的 Agent，
+        // 若按被授权使用者处理会被 409 拦下，「体验」就只剩一个空页面。
+        AgentChatService.SendContext ctx = agentChatService.prepareSend(userId, agentId, sessionId, isAdmin(userId));
         response.setHeader("X-Accel-Buffering", "no");
         response.setHeader("Cache-Control", "no-cache");
         String content = dto == null || dto.content() == null ? "" : dto.content();
@@ -185,6 +187,9 @@ public class AgentChatController {
         // 与 MessageController#send 保持完全一致的写法。
         com.deepseek.harness.business.rate.RateLimitInterceptor.markHandedOver(request);
         releaseChatSlotWhenDone(emitter, request);
+        // 确认交接：回调已经挂上，释放责任正式转移给它们。
+        // 若某条路径没走到这一步，afterCompletion 会兜底释放（见 RateLimitInterceptor）。
+        com.deepseek.harness.business.rate.RateLimitInterceptor.confirmHandedOver(request);
         return emitter;
     }
 
@@ -195,7 +200,7 @@ public class AgentChatController {
             @PathVariable Long sessionId,
             @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
         // 与发消息同样的三重校验：能停别人的生成任务同样是一种越权
-        agentChatService.getSession(userId, agentId, sessionId);
+        agentChatService.getSession(userId, agentId, sessionId, isAdmin(userId));
         chatStreamService.cancel(sessionId);
         return ApiResult.ok(Map.of("stopped", true));
     }
@@ -221,7 +226,7 @@ public class AgentChatController {
             @PathVariable Long agentId,
             @PathVariable Long sessionId,
             @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
-        agentChatService.getSession(userId, agentId, sessionId);
+        agentChatService.getSession(userId, agentId, sessionId, isAdmin(userId));
         sessionService.clearMessages(sessionId);
         return ApiResult.ok();
     }
@@ -249,6 +254,28 @@ public class AgentChatController {
         agent.setId(agentId);
         agent.setName("Agent");
         return agent;
+    }
+
+    /**
+     * 当前用户是否管理员。
+     *
+     * <p>为什么不从 {@code AuthFilter} 的请求属性里取：那里只下发了 userId 与 sessionId，
+     * 没有角色。加一个属性能省这次查询，但会改动全局过滤器——为了一处预览功能
+     * 去动所有请求的认证路径，风险与收益不成比例。
+     *
+     * <p>查询失败一律按<b>非管理员</b>处理（fail-closed）：
+     * 读不到身份时给管理员特权是最危险的默认值。
+     */
+    private boolean isAdmin(Long userId) {
+        if (userId == null) {
+            return false;
+        }
+        try {
+            var user = userService.findById(userId);
+            return user != null && user.isAdmin();
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     /** 取发起人登录名（统计快照用）；查不到时返回 null，绝不影响对话本身。 */

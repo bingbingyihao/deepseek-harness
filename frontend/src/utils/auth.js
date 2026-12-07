@@ -11,10 +11,30 @@
 const TOKEN_KEY = 'dsh.auth.token'
 const USER_KEY = 'dsh.auth.user'
 
+/**
+ * 管理后台的令牌 key。
+ *
+ * <p>两端刻意用不同的 key：同一浏览器里可以同时登录用户端与后台，
+ * 互不顶掉对方的登录态。
+ *
+ * <p>但<b>Agent 对话页（/agent）是两端共用的入口</b>：管理员在后台点「体验」
+ * 打开它时，浏览器里只有 admin 令牌，没有用户端令牌。若这里只认 TOKEN_KEY，
+ * 管理员会被弹回登录页——而他要做的就是「验证一下刚配好的 Agent」，
+ * 这个动作在后台发起，让他再登一次用户端是荒谬的。
+ *
+ * <p>因此读取顺序是：先用户端令牌，没有再退到 admin 令牌。
+ * <b>只在读取时回退，不在写入时合并</b>：两套令牌的登录/登出语义必须保持独立，
+ * 否则一边登出会意外踢掉另一边。
+ */
+const ADMIN_TOKEN_KEY = 'dsh.admin.token'
+
 /** 读取令牌；无则返回空串。 */
 export function getToken() {
   try {
-    return localStorage.getItem(TOKEN_KEY) || ''
+    const own = localStorage.getItem(TOKEN_KEY)
+    if (own) return own
+    // 回退到 admin 令牌：仅供 /agent 这类两端共用页面使用
+    return localStorage.getItem(ADMIN_TOKEN_KEY) || ''
   } catch {
     // 隐私模式/禁用存储时 localStorage 会抛异常：退化成「未登录」而不是白屏
     return ''

@@ -152,17 +152,40 @@ export const api = {
   // 为已存在但尚未绑定工作区的会话绑定文件夹
   bindSessionWorkspace: (id, path) =>
     request(`/sessions/${id}/workspace`, { method: 'POST', body: JSON.stringify({ path }) }),
+  // 把这个会话转成我的 Agent（草稿态，只有自己能用）。
+  // 名称留空时由服务端按「会话标题 → 我的 Agent」推导，不强制用户先想名字。
+  // 要给别人用必须由管理员在后台发布：那是跨用户授权，不是作者能自己决定的事。
+  // 转出 Agent：异步任务。立刻返回 { taskId }，用 agentCreateTask 轮询进度。
+  //
+  // 为什么改成异步：转出要跑两次模型调用，最坏接近两分钟；同步请求会被
+  // Nginx 的 proxy_read_timeout（默认 60s）掐断，而服务端其实还在跑，
+  // 用户重试就会造出第二个 Agent。
+  createAgentFromSession: (sessionId, name) =>
+    request(`/my-agents/from-session/${sessionId}`, {
+      method: 'POST',
+      body: JSON.stringify({ name: name || null }),
+    }),
+  /** 查询转出任务的进度（status: PENDING/RUNNING/DONE/FAILED）。 */
+  agentCreateTask: (taskId) => request(`/my-agents/tasks/${taskId}`),
   // 临时会话转正：把临时目录产物复制到指定项目文件夹并改绑（原临时目录保持不动）
   promoteSession: (id, path) =>
     request(`/sessions/${id}/promote`, { method: 'POST', body: JSON.stringify({ path }) }),
   // 删除会话：软删除，移入「最近删除」（可恢复，消息不会被立刻销毁）
+  // 删除会话：会**联动删除由它转出的 Agent**（返回体里带 removedAgents 名称列表）。
   deleteSession: (id) => request(`/sessions/${id}`, { method: 'DELETE' }),
+  // 删除前的影响面：这个会话转出了哪些 Agent（用于确认框提示）
+  sessionDeleteImpact: (id) => request(`/sessions/${id}/delete-impact`),
   // 「最近删除」列表：只含已软删除的会话
   getDeletedSessions: () => request('/sessions/deleted'),
   // 从最近删除恢复会话
   restoreSession: (id) => request(`/sessions/${id}/restore`, { method: 'POST' }),
   // 彻底删除（不可恢复）：只对已软删除的会话生效
+  // 彻底删除：会**联动删除由该会话转出的 Agent**（返回体带 removedAgents）。
+  // 软删除（deleteSession）刻意不联动：软删可恢复，而 Agent 删了回不来。
   purgeSession: (id) => request(`/sessions/${id}/purge`, { method: 'DELETE' }),
+  // 回收站列表用：批量查这些会话各自转出了哪些 Agent（会话 id → 名称列表）
+  deletedSessionsLinkedAgents: (ids) =>
+    request(`/sessions/deleted/linked-agents?ids=${ids.join(',')}`),
   // 导出该会话的对话记录为 markdown：浏览器直链下载（走 GET，不经 fetch 包装）。
   // 必须带下载令牌——直链是浏览器顶层导航，加不上 X-Auth-Token 请求头。
   exportSessionUrl: (id, downloadToken = '') =>

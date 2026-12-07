@@ -189,6 +189,16 @@ public class ChatStreamService {
     private static final int ARGUMENTS_PERSIST_BYTES = 16_000;
 
     private final SessionService sessionService;
+    /**
+     * 读取 Agent 主目录（知识库）以注入提示词。
+     *
+     * <p>为什么注入文本而不是让工具去读：同一 Agent 可能发布给多个使用者，
+     * 若工具根目录设为共享主目录，A 的会话就能读到 B 会话产出的文件。
+     * 注入只带「文件清单 + README 正文」，既让模型知道这个 Agent 是什么，
+     * 又不破坏会话之间的隔离。
+     */
+    private final AgentWorkspaceService agentWorkspaceService;
+
     private final MessageService messageService;
     private final WorkspaceService workspaceService;
     private final ConfigService configService;
@@ -1181,16 +1191,61 @@ public class ChatStreamService {
      *        切走再切回时为 true：此时从「已落库水位」续播，避免与库内过程行在界面上叠成两份。
      */
     public SseEmitter resume(Long sessionId, long cursorRunId, long afterSeq, boolean hasPersistedContent) {
+        // 无进行中任务时，这里**不立即 complete**。
+        //
+        // 为什么（这是一个真实泄漏过的地方）：SSE 连接名额的释放是由 Controller
+        // 把租约注册到 emitter 的 onCompletion/onTimeout/onError 回调上的。
+        // 若在这里就先 complete()，等 Controller 随后注册回调时，emitter 已经完成，
+        // 那些回调**永远不会触发** —— 而 Controller 又已经调过 markHandedOver，
+        // 拦截器的 afterCompletion 兜底也会跳过。两重保险同时失效，名额裸泄漏。
+        //
+        // 现象：每切换一次「没有在跑任务」的会话就漏 1 个名额，上限 20，
+        // 于是切十几次之后就开始报「同时打开的事件流过多」，但用户明明没开几个页面。
+        //
+        // 修法：立刻结束的语义交给调用方——Controller 先注册释放回调，再调
+        // {@link #completeIfIdle} 收尾。这样无论哪条路径，释放回调都已就位。
         SseEmitter emitter = createSseEmitter(sessionId);
         Run run = activeRuns.get(sessionId);
         if (run == null) {
-            Run.completeQuiet(emitter);
+            // 打标记而不 complete：等 Controller 挂完回调再收尾
+            requestIdleClose(emitter);
             return emitter;
         }
         run.attach(emitter, cursorRunId, Math.max(afterSeq, 0L), hasPersistedContent);
         // 续播方接入：确保心跳在运行（此前可能因客户端全部断开而被停掉）
         run.startHeartbeat();
         return emitter;
+    }
+
+    /**
+     * 「无进行中任务，需要在调用方挂完释放回调后立即结束」的标记键。
+     *
+     * <p>用 emitter 自身作为 map 的键（同一对象），而不是往 emitter 上塞属性——
+     * SseEmitter 没有通用的属性容器，而 WeakHashMap 能在 emitter 被回收后自动清理。
+     */
+    private final java.util.Map<SseEmitter, Boolean> idleClosePending =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
+    /** 标记「这个 emitter 一挂完回调就该收尾」。 */
+    private void requestIdleClose(SseEmitter emitter) {
+        idleClosePending.put(emitter, Boolean.TRUE);
+    }
+
+    /**
+     * 如果该 emitter 被标记为「无任务」，就立即结束它。
+     *
+     * <p><b>必须在 Controller 注册完释放回调之后调用</b>：
+     * 早于注册会让 onCompletion 永不触发（见 {@link #resume} 的说明）。
+     */
+    public boolean completeIfIdle(SseEmitter emitter) {
+        if (emitter == null) {
+            return false;
+        }
+        if (idleClosePending.remove(emitter) != null) {
+            Run.completeQuiet(emitter);
+            return true;
+        }
+        return false;
     }
 
     /**
@@ -1532,6 +1587,10 @@ public class ChatStreamService {
         //   · 普通模式：沿用老逻辑（我的 + 历史全局），一行不动。
         if (run.agent != null) {
             injectAgentSkills(messages, run.agentSkills);
+            // Agent 的知识库（主目录下的说明/模板/脚本清单）：
+            // 排在角色提示与技能之后——它回答的是「你手头有什么材料」，
+            // 属于背景资源，与「你是谁」「遵守什么细则」相比优先级更低。
+            injectAgentKnowledge(messages, run.agent);
         } else {
             injectEnabledSkills(messages, run.userId);
         }
@@ -1638,6 +1697,71 @@ public class ChatStreamService {
         }
         // 与 injectEnabledSkills 同一插入点：紧随默认系统提示之后
         messages.addAll(1, injected);
+    }
+
+    /**
+     * 注入 Agent 的**开场说明**：它是谁、手头有哪些资料、该怎么干活。
+     *
+     * <h2>为什么需要这一段</h2>
+     *
+     * <p>没有它时，模型只看到 {@code systemPrompt} 里那几句角色描述，
+     * 不知道自己的沙箱里躺着哪些脚本、规范、模板——于是「配了个 Agent」与
+     * 「换了个提示词的普通对话」没有区别，最典型的症状就是：
+     * 用户明明放了 {@code build.sh}，Agent 却不会去用它，而是从头瞎猜。
+     *
+     * <h2>三段式结构</h2>
+     *
+     * <ol>
+     *   <li><b>你是谁</b>：Agent 名称 + 简介（有的话）；</li>
+     *   <li><b>你的工作目录</b>：说明会话沙箱是当前工作区、知识文件已复制进来、
+     *       可以先 {@code list_files} 看清有什么再动手；</li>
+     *   <li><b>知识库正文</b>：文件清单 + 每个文本文件的内容（由 describeAgentDir 产出）。</li>
+     * </ol>
+     *
+     * <p>第 2 段是关键：上一版只把知识库以「文本」形式给模型，却没告诉它
+     * <b>这些文件在它的工作目录里、可以直接执行</b>。模型于是只把内容当背景知识读，
+     * 不会想到去跑那个脚本。明确点出来之后，它才会先看目录、再复用现成脚本。
+     *
+     * <p>容错：读不到知识库就只注入前两段（角色与工作目录说明）；
+     * 连角色都没有时什么都不注入。绝不让一次目录读取失败打断整轮对话。
+     *
+     * <p>包内可见以便单测直接断言注入内容（提示词链路最容易「静默失效」）。
+     */
+    void injectAgentKnowledge(List<Map<String, Object>> messages, Agent agent) {
+        if (agent == null || agent.getId() == null) {
+            return;
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("## 你是谁\n\n");
+        sb.append("你是「")
+                .append(
+                        agent.getName() == null || agent.getName().isBlank()
+                                ? "Agent " + agent.getId()
+                                : agent.getName())
+                .append("」");
+        if (agent.getDescription() != null && !agent.getDescription().isBlank()) {
+            sb.append("：").append(agent.getDescription().trim());
+        }
+        sb.append("。\n\n");
+
+        sb.append("## 你的工作目录\n\n");
+        sb.append("当前会话有独立的工作目录，你的文件与命令工具都作用在这里面。\n");
+        sb.append("该目录里**已经放好了这个 Agent 的知识文件**（脚本、规范、模板等），" + "它们是为你准备的现成材料。\n\n");
+        sb.append("动手前先用 `list_files` 看一眼有哪些文件；\n");
+        sb.append("如果有现成的脚本或模板，**优先直接使用**（用 `run_command` 执行、" + "或按模板产出），不要重新发明一遍。\n");
+        sb.append("需要长期复用的东西写进工作目录下的文件，不要只留在对话里。\n");
+
+        String knowledge = null;
+        try {
+            knowledge = agentWorkspaceService.describeAgentDir(agent.getId());
+        } catch (Exception ex) {
+            log.warn("读取 Agent {} 的知识库失败，本次只注入角色说明: {}", agent.getId(), ex.getMessage());
+        }
+        if (knowledge != null && !knowledge.isBlank()) {
+            sb.append('\n').append(knowledge.trim()).append('\n');
+        }
+
+        messages.add(Map.of("role", "system", "content", sb.toString().trim()));
     }
 
     private void handleInner(Run run) {

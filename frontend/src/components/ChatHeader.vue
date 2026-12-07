@@ -47,6 +47,9 @@ const emit = defineEmits([
   'open-nav',
   'update:sheet',
   'server-changed',
+  // 把这个会话转成可复用的 Agent（草稿态，只有自己能用；
+  // 要给别人用需要管理员在后台发布——那是跨用户授权，属管理动作）
+  'convert-to-agent',
 ])
 
 // 下拉菜单可选项的 key 顺序（每个 pill 拥有独立下拉框）
@@ -487,6 +490,17 @@ function emitAction(name, payload) {
         <!-- 清空会话记录：破坏性且不可恢复。加 danger 类让它在悬停时显红，
              与右边的「最近删除」（可恢复）在视觉上彻底区分开——
              两个按钮挨在一起，若都只是灰图标，误点一次就丢光对话。 -->
+        <!-- 转为 Agent：把这个会话沉淀成可复用的配置。
+             放在「清空」左边而不是塞进设置菜单里——它是一个正向的产出入口，
+             而清空是销毁；两者的后果完全相反，不该挨着同一个心智。 -->
+        <button
+          v-if="sessionId"
+          class="icon-btn"
+          title="把这个会话转为 Agent（可在左侧菜单里反复使用）"
+          @click="emit('convert-to-agent')"
+        >
+          <AppIcon name="sparkles" />
+        </button>
         <button
           v-if="sessionId"
           class="icon-btn danger"

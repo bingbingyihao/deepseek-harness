@@ -31,6 +31,7 @@ class MemoryInjectionTest {
 
     private ChatStreamService service(MemoryService memoryService) {
         return new ChatStreamService(
+                null, // AgentWorkspaceService：本组用例不涉及知识库注入
                 null,
                 null,
                 null,
