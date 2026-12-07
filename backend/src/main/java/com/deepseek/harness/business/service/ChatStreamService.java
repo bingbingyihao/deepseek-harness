@@ -1655,15 +1655,30 @@ public class ChatStreamService {
     }
 
     /**
-     * 注入 Agent 的知识库描述（主目录里的文件清单 + README 正文）。
+     * 注入 Agent 的**开场说明**：它是谁、手头有哪些资料、该怎么干活。
      *
-     * <p>为什么需要它：没有这段内容时，模型只知道 {@code systemPrompt} 里那几句话，
-     * 不知道这个 Agent 手头有哪些资料、脚本、模板——于是「配了个 Agent」
-     * 与「换了个提示词的普通对话」没有区别。注入知识库之后，Agent 才真正有
-     * 自己的长期设定与工具手册。
+     * <h2>为什么需要这一段</h2>
      *
-     * <p>容错：读不到就跳过注入（{@code describeAgentDir} 返回空串），
-     * 绝不让一次目录读取失败把整轮对话打断——与技能注入的容错方向一致。
+     * <p>没有它时，模型只看到 {@code systemPrompt} 里那几句角色描述，
+     * 不知道自己的沙箱里躺着哪些脚本、规范、模板——于是「配了个 Agent」与
+     * 「换了个提示词的普通对话」没有区别，最典型的症状就是：
+     * 用户明明放了 {@code build.sh}，Agent 却不会去用它，而是从头瞎猜。
+     *
+     * <h2>三段式结构</h2>
+     *
+     * <ol>
+     *   <li><b>你是谁</b>：Agent 名称 + 简介（有的话）；</li>
+     *   <li><b>你的工作目录</b>：说明会话沙箱是当前工作区、知识文件已复制进来、
+     *       可以先 {@code list_files} 看清有什么再动手；</li>
+     *   <li><b>知识库正文</b>：文件清单 + 每个文本文件的内容（由 describeAgentDir 产出）。</li>
+     * </ol>
+     *
+     * <p>第 2 段是关键：上一版只把知识库以「文本」形式给模型，却没告诉它
+     * <b>这些文件在它的工作目录里、可以直接执行</b>。模型于是只把内容当背景知识读，
+     * 不会想到去跑那个脚本。明确点出来之后，它才会先看目录、再复用现成脚本。
+     *
+     * <p>容错：读不到知识库就只注入前两段（角色与工作目录说明）；
+     * 连角色都没有时什么都不注入。绝不让一次目录读取失败打断整轮对话。
      *
      * <p>包内可见以便单测直接断言注入内容（提示词链路最容易「静默失效」）。
      */
@@ -1671,20 +1686,37 @@ public class ChatStreamService {
         if (agent == null || agent.getId() == null) {
             return;
         }
-        String block;
+        StringBuilder sb = new StringBuilder();
+        sb.append("## 你是谁\n\n");
+        sb.append("你是「")
+                .append(
+                        agent.getName() == null || agent.getName().isBlank()
+                                ? "Agent " + agent.getId()
+                                : agent.getName())
+                .append("」");
+        if (agent.getDescription() != null && !agent.getDescription().isBlank()) {
+            sb.append("：").append(agent.getDescription().trim());
+        }
+        sb.append("。\n\n");
+
+        sb.append("## 你的工作目录\n\n");
+        sb.append("当前会话有独立的工作目录，你的文件与命令工具都作用在这里面。\n");
+        sb.append("该目录里**已经放好了这个 Agent 的知识文件**（脚本、规范、模板等），" + "它们是为你准备的现成材料。\n\n");
+        sb.append("动手前先用 `list_files` 看一眼有哪些文件；\n");
+        sb.append("如果有现成的脚本或模板，**优先直接使用**（用 `run_command` 执行、" + "或按模板产出），不要重新发明一遍。\n");
+        sb.append("需要长期复用的东西写进工作目录下的文件，不要只留在对话里。\n");
+
+        String knowledge = null;
         try {
-            // 主目录位置不固定（从会话转出的 Agent 放在来源会话工作区下），
-            // 以落库的 workspaceDir 为准；为空才退回全局约定。
-            java.nio.file.Path agentDir = agentWorkspaceService.resolveAgentDir(agent.getId(), agent.getWorkspaceDir());
-            block = agentWorkspaceService.describeAgentDir(agentDir, agent.getId());
-        } catch (Exception e) {
-            log.warn("读取 Agent {} 的知识库失败，本次不注入: {}", agent.getId(), e.getMessage());
-            return;
+            knowledge = agentWorkspaceService.describeAgentDir(agent.getId());
+        } catch (Exception ex) {
+            log.warn("读取 Agent {} 的知识库失败，本次只注入角色说明: {}", agent.getId(), ex.getMessage());
         }
-        if (block == null || block.isBlank()) {
-            return;
+        if (knowledge != null && !knowledge.isBlank()) {
+            sb.append('\n').append(knowledge.trim()).append('\n');
         }
-        messages.add(Map.of("role", "system", "content", block.trim()));
+
+        messages.add(Map.of("role", "system", "content", sb.toString().trim()));
     }
 
     private void handleInner(Run run) {

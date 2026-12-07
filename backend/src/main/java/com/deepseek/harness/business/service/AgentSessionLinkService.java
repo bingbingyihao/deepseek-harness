@@ -140,9 +140,8 @@ public class AgentSessionLinkService {
                 agentMapper.deleteById(agent.getId());
                 // 主目录（知识库）随之清理：Agent 都没了，留着只会变成无主目录
                 try {
-                    // 按落库路径删除：主目录可能在来源会话工作区下，不能用 id 推导
-                    agentWorkspaceService.deleteAgentDir(
-                            agentWorkspaceService.resolveAgentDir(agent.getId(), agent.getWorkspaceDir()));
+                    // 知识库位置只由 agentId 决定
+                    agentWorkspaceService.deleteAgentDir(agent.getId());
                 } catch (Exception e) {
                     log.warn("清理 Agent {} 主目录失败: {}", agent.getId(), e.getMessage());
                 }

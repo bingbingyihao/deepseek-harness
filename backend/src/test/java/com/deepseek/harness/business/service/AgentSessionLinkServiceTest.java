@@ -56,12 +56,6 @@ class AgentSessionLinkServiceTest {
         }
         agentMapper = mock(AgentMapper.class);
         workspaceService = mock(AgentWorkspaceService.class);
-        // 删除主目录时实现会先 resolveAgentDir 拿到落库路径再删。
-        // mock 默认返回 null，会让 deleteAgentDir(null) 直接被 null 保护吞掉，
-        // 于是断言看不到调用——这里给出一个真实的目录值。
-        when(workspaceService.resolveAgentDir(
-                        org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.anyString()))
-                .thenAnswer(inv -> java.nio.file.Path.of("agent-" + inv.getArgument(0)));
         service = new AgentSessionLinkService(agentMapper, workspaceService);
     }
 
@@ -130,7 +124,7 @@ class AgentSessionLinkServiceTest {
 
         assertEquals(List.of("助手"), removed);
         verify(agentMapper).deleteById(AGENT_ID);
-        verify(workspaceService).deleteAgentDir(org.mockito.ArgumentMatchers.<java.nio.file.Path>any());
+        verify(workspaceService).deleteAgentDir(org.mockito.ArgumentMatchers.anyLong());
         // 顺序要求：先清 Agent 名下会话，再删 Agent（这里用回调记录被调顺序）
         assertEquals(List.of(AGENT_ID), deletedSessionsOf);
     }
@@ -143,7 +137,7 @@ class AgentSessionLinkServiceTest {
 
         assertTrue(removed.isEmpty());
         verify(agentMapper, never()).deleteById(anyLong());
-        verify(workspaceService, never()).deleteAgentDir(org.mockito.ArgumentMatchers.<java.nio.file.Path>any());
+        verify(workspaceService, never()).deleteAgentDir(org.mockito.ArgumentMatchers.anyLong());
     }
 
     @Test

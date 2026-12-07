@@ -389,13 +389,15 @@ public class SessionService {
             throw new BizException(400, "缺少 Agent id");
         }
         String uuid = UUID.randomUUID().toString();
-        // 目录结构：{父目录}/agent-{agentId}/{会话uuid}/
-        // 会话落在 Agent 主目录之下，「这个会话属于哪个 Agent」在文件系统上一眼可见；
-        // 主目录本身装该 Agent 的知识库（README/模板/脚本），内容会注入提示词。
-        // 会话目录落在 Agent 主目录下。主目录位置不固定（可能在该 Agent 的来源会话工作区里），
-        // 因此先按 agent 记录解析出真实路径。
-        Path agentRoot = resolveAgentRoot(agentId);
-        Path workDir = agentWorkspaceService.createSessionWorkDir(agentRoot, agentId, uuid);
+        // 会话沙箱：{root}/_sessions/{uuid}
+        //
+        // 与知识库（{root}/agent-{id}）平级、互不嵌套。为什么这样：
+        //   · 知识库跨会话共享且只读，沙箱只属于本会话且可写；
+        //   · 路径各自只由一个 id 决定，不存在两套规则算出两个位置的可能。
+        //
+        // 建目录时会把该 Agent 的知识库文件**复制进沙箱**（见 createSessionDir），
+        // 这样模型既能读到脚本内容，也能在沙箱里直接执行它。
+        Path workDir = agentWorkspaceService.createSessionDir(uuid, agentId);
         ChatSession session = new ChatSession();
         session.setUuid(uuid);
         session.setUserId(ownerId);
@@ -409,7 +411,7 @@ public class SessionService {
             sessionMapper.insert(session);
         } catch (RuntimeException e) {
             // 落库失败则回滚刚建的目录，避免留下无主目录（与 createTemp 同一处理）
-            agentWorkspaceService.deleteSessionWorkDir(resolveAgentRoot(agentId), uuid);
+            agentWorkspaceService.deleteSessionDir(uuid);
             throw e;
         }
         log.info("已创建 Agent {} 的会话 {}，工作目录 {}", agentId, session.getId(), workDir);
@@ -808,11 +810,11 @@ public class SessionService {
                 // 会话 uuid（目录名），也要知道 agentId（上一层）。会话实体上两个都有，
                 // 不靠解析路径字符串反推——那在路径含特殊字符时容易出错。
                 if (session.getAgentId() != null) {
-                    agentWorkspaceService.deleteSessionWorkDir(
-                            resolveAgentRoot(session.getAgentId()), session.getUuid());
+                    // 会话沙箱只由 uuid 决定；知识库是 Agent 的东西，删会话时不动它
+                    agentWorkspaceService.deleteSessionDir(session.getUuid());
                 } else {
                     // 历史数据：没有 agent_id 的老会话目录仍按老布局处理
-                    agentWorkspaceService.deleteWorkDir(fileNameOf(path));
+                    agentWorkspaceService.deleteSessionDir(session.getUuid());
                 }
             }
         } catch (Exception e) {
@@ -887,31 +889,6 @@ public class SessionService {
             log.warn("查询会话 {} 转出的 Agent 失败: {}", sessionId, e.getMessage());
             return java.util.List.of();
         }
-    }
-
-    /**
-     * 解析某个 Agent 的主目录（知识库）真实路径。
-     *
-     * <p>为什么不能直接按 id 推导：从会话转出的 Agent，主目录放在
-     * <b>来源会话工作区</b>下的 {@code agent_workspaces/agent-{id}}，
-     * 路径已落库到 {@code agent.workspace_dir}。按 id 推导会指到全局目录，那是错的。
-     *
-     * <p>查不到 Agent 记录时退回全局约定（例如历史数据），保证不会因此报错。
-     */
-    private Path resolveAgentRoot(Long agentId) {
-        if (agentId == null) {
-            throw new BizException(400, "缺少 Agent id，无法定位工作目录");
-        }
-        String stored = null;
-        try {
-            AgentSessionLinkService link = agentLinkProvider.getIfAvailable();
-            if (link != null) {
-                stored = link.workspaceDirOf(agentId);
-            }
-        } catch (Exception e) {
-            log.warn("读取 Agent {} 的主目录失败，退回全局约定: {}", agentId, e.getMessage());
-        }
-        return agentWorkspaceService.resolveAgentDir(agentId, stored);
     }
 
     /** 给 {@link AgentSessionLinkService} 用的包装：吞掉异常，避免联动链路因单条失败中断。 */

@@ -179,24 +179,15 @@ public class AgentService {
         applySave(agent, dto, userId);
         validate(agent);
         agentMapper.insert(agent);
-        // 建主目录。父目录优先级：
-        //   1) 调用方显式指定的 parentDir（从会话转出时传「会话工作区/agent_workspaces」）；
-        //   2) 否则用全局约定目录（手工新建）。
+        // 建知识库并写一份 README。
         //
-        // 只有这一处建目录，因此不会出现「README 在一个目录、会话沙箱在另一个」的重复
-        // ——那正是上一版的 bug：Agent 拿不到知识库里的脚本。
+        // 只有这一处建目录，且路径只由 agentId 决定（{root}/agent-{id}）——
+        // 不再有「按会话工作区算另一个位置」的分支，因此不可能出现两份目录。
+        // 上一版正是因为存在两套路径规则，同一份知识库在磁盘上真的出现了两处。
         try {
-            Path dir = (parentDir != null)
-                    ? agentWorkspaceService.agentDirIn(parentDir, agent.getId())
-                    : agentWorkspaceService.agentDir(agent.getId());
-            agentWorkspaceService.ensureAgentDir(dir, agent.getId(), agent.getName());
-            agent.setWorkspaceDir(dir.toString());
-            Agent patch = new Agent();
-            patch.setId(agent.getId());
-            patch.setWorkspaceDir(dir.toString());
-            agentMapper.updateById(patch);
+            agentWorkspaceService.ensureAgentDir(agent.getId(), agent.getName());
         } catch (Exception e) {
-            log.warn("初始化 Agent {} 的主目录失败，不影响创建: {}", agent.getId(), e.getMessage());
+            log.warn("初始化 Agent {} 的知识库失败，不影响创建: {}", agent.getId(), e.getMessage());
         }
         log.info("用户 {} 新建 Agent {}「{}」", userId, agent.getId(), agent.getName());
         return AgentVO.of(agent);
@@ -498,38 +489,9 @@ public class AgentService {
         // 权限取「会话实际生效值」：会话级覆盖优先，否则跟随全局
         dto.setPermission(resolveSessionPermission(session.getPermission()));
         dto.setDefaultModel(resolveSessionModel(session));
-        // 先算出「主目录的父目录」：来源会话工作区下的 agent_workspaces。
-        // 会话没有工作区时传 null → 落全局约定目录。
-        String sessionWs = null;
-        try {
-            if (session.getWorkspaceId() != null) {
-                sessionWs = sessionService.workspacePathOf(session.getWorkspaceId());
-            }
-        } catch (Exception ignored) {
-            /* 取不到工作区就退回全局约定目录 */
-        }
-        Path agentParent = null;
-        if (sessionWs != null && !sessionWs.isBlank()) {
-            try {
-                agentParent = Path.of(sessionWs.trim())
-                        .toAbsolutePath()
-                        .normalize()
-                        .resolve(AgentWorkspaceService.WORKSPACE_AGENT_SUBDIR);
-            } catch (Exception ignored) {
-                agentParent = null;
-            }
-        }
-        // 建目录与落库都在 create 里统一完成（只有一处，不会重复建）
-        AgentVO created = create(userId, dto, agentParent);
-        // 记下来源会话：这是「删会话时连带删 Agent」与「删除前提示」的唯一依据。
-        // 没有它，服务端不知道这个 Agent 是从哪个会话转出来的，联动就无从谈起。
-        // 单独一次 update 而不是塞进 create：create 是通用的新建入口（后台表单也走它），
-        // 不该为了一个转出特有的字段去改它的签名。
-        // 只补「来源会话」这一个字段。
-        //
-        // 主目录路径已经由 create() 统一写好（它按 parentDir 建目录并落库），
-        // 这里不要再建一次——那正是上一版的 bug 来源（两个主目录，
-        // README 在全局、会话沙箱在工作区，于是 Agent 拿不到知识库里的脚本）。
+        // 知识库位置由 agentId 决定，创建时自动建好；这里不需要再传父目录。
+        AgentVO created = create(userId, dto);
+        // 补上「来源会话」：删会话要联动删 Agent，靠这个字段找到是谁从它转出来的。
         try {
             if (created.getId() != null) {
                 Agent link = new Agent();

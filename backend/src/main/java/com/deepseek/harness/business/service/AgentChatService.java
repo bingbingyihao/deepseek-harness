@@ -132,7 +132,7 @@ public class AgentChatService {
             if (session != null && session.getWorkspaceId() != null) {
                 String dir = sessionService.workspacePathOf(session.getWorkspaceId());
                 if (dir != null && !dir.isBlank()) {
-                    agentWorkspaceService.copySessionFilesToAgentDir(agentId, dir);
+                    agentWorkspaceService.copyIntoKnowledge(agentId, dir);
                 }
             }
         } catch (Exception e) {

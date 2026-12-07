@@ -74,7 +74,7 @@ public class AgentPublishService {
         try {
             String ownerDir = resolveOwnerWorkspace(agent);
             if (ownerDir != null) {
-                int copied = agentWorkspaceService.copySessionFilesToAgentDir(agent.getId(), ownerDir);
+                int copied = agentWorkspaceService.copyIntoKnowledge(agent.getId(), ownerDir);
                 if (copied > 0) {
                     log.info("发布 Agent {} 时同步了 {} 个文件到知识库", agent.getId(), copied);
                 }
