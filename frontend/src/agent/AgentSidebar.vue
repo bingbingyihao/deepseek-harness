@@ -398,7 +398,7 @@ defineExpose({ focusSearch })
               <span class="nav-item-rename" title="重命名对话" @click.stop="startRename(s)">
                 <AppIcon name="pencil" :size="13" />
               </span>
-              <span class="nav-item-delete" title="删除对话" @click.stop="emit('delete', s)">
+              <span class="nav-item-delete" title="删除对话" @click.stop="emit('delete', s.id)">
                 <AppIcon name="trash" :size="13" />
               </span>
             </button>

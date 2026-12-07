@@ -157,8 +157,17 @@ public class AgentService {
     // 写
     // ------------------------------------------------------------------
 
-    /** 新建 Agent（草稿态；发布走 {@code AgentPublishService}）。 */
+    /** 无父目录约束的新建：主目录落全局约定目录（手工新建路径）。 */
     public AgentVO create(Long userId, AgentSaveDTO dto) {
+        return create(userId, dto, null);
+    }
+
+    /**
+     * 新建 Agent，并把主目录建在指定父目录下。
+     *
+     * @param parentDir 主目录的父目录；null 表示落全局约定目录
+     */
+    public AgentVO create(Long userId, AgentSaveDTO dto, Path parentDir) {
         if (userId == null) {
             // 没有登录身份就不能建：否则会写出一条「谁都改不了」的无主 Agent
             throw new BizException(401, "请先登录");
@@ -170,11 +179,22 @@ public class AgentService {
         applySave(agent, dto, userId);
         validate(agent);
         agentMapper.insert(agent);
-        // 初始化主目录（含一份 README 说明），让它从第一天起就有「知识库」可放东西。
-        // 失败不影响创建本身：ensureAgentDir 内部已容错，这里再兜一层是为了
-        // 「目录问题绝不能导致 Agent 建不出来」——那是用户完全无法理解的结果。
+        // 建主目录。父目录优先级：
+        //   1) 调用方显式指定的 parentDir（从会话转出时传「会话工作区/agent_workspaces」）；
+        //   2) 否则用全局约定目录（手工新建）。
+        //
+        // 只有这一处建目录，因此不会出现「README 在一个目录、会话沙箱在另一个」的重复
+        // ——那正是上一版的 bug：Agent 拿不到知识库里的脚本。
         try {
-            agentWorkspaceService.ensureAgentDir(agent.getId(), agent.getName());
+            Path dir = (parentDir != null)
+                    ? agentWorkspaceService.agentDirIn(parentDir, agent.getId())
+                    : agentWorkspaceService.agentDir(agent.getId());
+            agentWorkspaceService.ensureAgentDir(dir, agent.getId(), agent.getName());
+            agent.setWorkspaceDir(dir.toString());
+            Agent patch = new Agent();
+            patch.setId(agent.getId());
+            patch.setWorkspaceDir(dir.toString());
+            agentMapper.updateById(patch);
         } catch (Exception e) {
             log.warn("初始化 Agent {} 的主目录失败，不影响创建: {}", agent.getId(), e.getMessage());
         }
@@ -478,39 +498,47 @@ public class AgentService {
         // 权限取「会话实际生效值」：会话级覆盖优先，否则跟随全局
         dto.setPermission(resolveSessionPermission(session.getPermission()));
         dto.setDefaultModel(resolveSessionModel(session));
-        AgentVO created = create(userId, dto);
+        // 先算出「主目录的父目录」：来源会话工作区下的 agent_workspaces。
+        // 会话没有工作区时传 null → 落全局约定目录。
+        String sessionWs = null;
+        try {
+            if (session.getWorkspaceId() != null) {
+                sessionWs = sessionService.workspacePathOf(session.getWorkspaceId());
+            }
+        } catch (Exception ignored) {
+            /* 取不到工作区就退回全局约定目录 */
+        }
+        Path agentParent = null;
+        if (sessionWs != null && !sessionWs.isBlank()) {
+            try {
+                agentParent = Path.of(sessionWs.trim())
+                        .toAbsolutePath()
+                        .normalize()
+                        .resolve(AgentWorkspaceService.WORKSPACE_AGENT_SUBDIR);
+            } catch (Exception ignored) {
+                agentParent = null;
+            }
+        }
+        // 建目录与落库都在 create 里统一完成（只有一处，不会重复建）
+        AgentVO created = create(userId, dto, agentParent);
         // 记下来源会话：这是「删会话时连带删 Agent」与「删除前提示」的唯一依据。
         // 没有它，服务端不知道这个 Agent 是从哪个会话转出来的，联动就无从谈起。
         // 单独一次 update 而不是塞进 create：create 是通用的新建入口（后台表单也走它），
         // 不该为了一个转出特有的字段去改它的签名。
+        // 只补「来源会话」这一个字段。
+        //
+        // 主目录路径已经由 create() 统一写好（它按 parentDir 建目录并落库），
+        // 这里不要再建一次——那正是上一版的 bug 来源（两个主目录，
+        // README 在全局、会话沙箱在工作区，于是 Agent 拿不到知识库里的脚本）。
         try {
             if (created.getId() != null) {
                 Agent link = new Agent();
                 link.setId(created.getId());
                 link.setSourceSessionId(sessionId);
-                // 把主目录放到**来源会话的工作区**下：{工作区}/agent_workspaces/agent-{id}
-                //
-                // 为什么：这样「会话里做出的产物 → Agent 知识库」就在同一棵树里，
-                // 复制是本地的、语义直观（用户在自己的项目目录下就能看到 Agent 的文件夹）。
-                // 路径必须落库：源会话将来可能被彻底删除，那时已无法反查它指向哪个工作区，
-                // 靠推导会让 Agent 的知识库凭空「找不到」。
-                String sessionWs = null;
-                try {
-                    if (session.getWorkspaceId() != null) {
-                        sessionWs = sessionService.workspacePathOf(session.getWorkspaceId());
-                    }
-                } catch (Exception ignored) {
-                    /* 取不到工作区就退回全局约定目录 */
-                }
-                Path dir = agentWorkspaceService.agentDirUnderSession(sessionWs, created.getId());
-                agentWorkspaceService.ensureAgentDir(dir, created.getId(), created.getName());
-                link.setWorkspaceDir(dir.toString());
                 agentMapper.updateById(link);
                 created.setSourceSessionId(sessionId);
-                created.setWorkspaceDir(dir.toString());
             }
         } catch (Exception e) {
-            // 记录失败不影响 Agent 本身可用，但要让人能查出来（否则联动会静默失效）
             log.warn("记录 Agent {} 的来源会话 {} 失败: {}", created.getId(), sessionId, e.getMessage());
         }
         // 日志只记 id 与长度，不记名称：名称可能来自会话标题，

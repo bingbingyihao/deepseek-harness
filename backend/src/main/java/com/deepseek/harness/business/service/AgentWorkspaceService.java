@@ -19,14 +19,38 @@ import org.springframework.util.StringUtils;
  *
  * <pre>
  * <pre>
- *   {父目录}/                              ← harness.agent-session-dir
- *     ├── agent-{agentId}/                 ← Agent 主目录：这个 Agent 的「知识库」
- *     │     ├── README.md                   ← 自动生成，说明这个 Agent 是干什么的
- *     │     ├── （作者放进来的知识文件 / 脚本 / 模板 …）
- *     │     ├── {会话uuid-1}/               ← 一个会话一个子目录，工具可写
- *     │     └── {会话uuid-2}/
- *     └── agent-{agentId2}/
+ * <pre>
+ *   {会话工作区}/                       ← 用户自己的项目目录（或临时目录）
+ *     ├── agent_workspaces/             ← 本应用在这里放所有 Agent 的目录
+ *     │     ├── agent-{id}/             ← 某个 Agent 的主目录 = 它的「知识库」
+ *     │     │     ├── README.md          ← 自动生成
+ *     │     │     ├── 规范.md / 脚本 …   ← 作者放的知识文件
+ *     │     │     ├── {会话uuid-1}/      ← 该 Agent 的会话沙箱
+ *     │     │     └── {会话uuid-2}/
+ *     │     └── agent-{id2}/
+ *     └── （用户自己的项目文件）
+ *
+ *   手工新建的 Agent（没有来源会话）没有工作区，落到全局：
+ *   {dataDir}/agent_workspaces/agent-{id}/
  * </pre>
+ *
+ * <h2>为什么 Agent 目录放在来源会话的工作区里</h2>
+ *
+ * <p>用户的真实路径是「在一个项目会话里做出东西 → 转成 Agent」，因此那个会话的工作区
+ * 就是这个 Agent 的「来处」。把主目录放在 {@code {工作区}/agent_workspaces/agent-{id}}：
+ *
+ * <ul>
+ *   <li>「会话产物 → 知识库」在同一个树里，复制是本地的、零跨盘风险；</li>
+ *   <li>用户在自己的项目目录下就能看到 Agent 的文件夹，直观；</li>
+ *   <li>只有<b>一层</b> wrapper（{@code agent_workspaces}）+ <b>一层</b> agent 目录，
+ *       不再套「工作区/agent_workspaces/agent-N/workspace/…」这种多层结构。</li>
+ * </ul>
+ *
+ * <h2>为什么主目录路径要落库</h2>
+ *
+ * <p>主目录位置依赖「源会话的工作区」，而工作区会变（源会话可能被彻底删除）。
+ * 把最终路径写进 {@code agent.workspace_dir}，之后一律以它为准——
+ * 否则会出现「Agent 还在，但知识库凭空找不到了」。
  *
  * <h2>为什么要按 Agent 分主目录</h2>
  *
@@ -771,7 +795,15 @@ public class AgentWorkspaceService {
     private boolean hasSkippedSegment(Path root, Path file) {
         Path rel = root.relativize(file);
         for (Path seg : rel) {
-            if (COPY_SKIP_DIRS.contains(seg.toString())) {
+            String name = seg.toString();
+            if (COPY_SKIP_DIRS.contains(name)) {
+                return true;
+            }
+            // Agent 目录自身：绝不能把自己的家搬进自己。
+            // 主目录就在 会话工作区/agent_workspaces/agent-{id}，而复制时源正是那个工作区；
+            // 不跳过会形成 agent_workspaces/agent_workspaces/agent-N 的自我嵌套
+            // ——用户看到的就是「多包了好几层」。
+            if (WORKSPACE_AGENT_SUBDIR.equals(name)) {
                 return true;
             }
         }

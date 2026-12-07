@@ -365,7 +365,15 @@ public class SessionController {
     @GetMapping("/{id}/delete-impact")
     public ApiResult<java.util.Map<String, Object>> deleteImpact(
             @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
-        requireManageableSession(userId, id);
+        // 注意：这里**不能**用 requireManageableSession。
+        // 它的底层是 sessionService.require(userId, id)，而 require 会过滤掉已软删除的会话；
+        // 但本接口的调用场景恰恰是「回收站里的会话」——那些必然是软删除的，
+        // 用 require 会一律 404（本次修的报错）。
+        // 改为 getIncludingDeleted：包含已删除，归属仍校验，Agent 会话仍拒绝。
+        SessionVO view = sessionService.getIncludingDeleted(userId, id);
+        if (view.getAgentId() != null) {
+            throw new BizException(404, "会话不存在");
+        }
         java.util.Map<String, Object> out = new java.util.LinkedHashMap<>();
         out.put("agents", sessionService.agentsFromSession(id));
         return ApiResult.ok(out);
