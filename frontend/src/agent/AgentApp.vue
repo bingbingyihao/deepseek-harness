@@ -413,7 +413,8 @@ function jumpToHit(hit) {
 watch(searchOpen, (open) => {
   if (!open) searchText.value = ''
 })
-</script><template>
+</script>
+<template>
   <div v-if="authChecking" class="agent-boot">加载中…</div>
 
   <LoginPage v-else-if="needLogin" @success="onLoginSuccess" />
@@ -479,7 +480,12 @@ watch(searchOpen, (open) => {
         <input v-model="searchText" type="search" placeholder="在本对话中搜索…" autofocus />
         <div v-if="searchText.trim()" class="agent-search-hits">
           <p v-if="!searchHits.length" class="agent-search-empty">没有匹配内容</p>
-          <button v-for="hit in searchHits" :key="hit.id" class="agent-search-hit" @click="jumpToHit(hit)">
+          <button
+            v-for="hit in searchHits"
+            :key="hit.id"
+            class="agent-search-hit"
+            @click="jumpToHit(hit)"
+          >
             <span class="agent-search-role">{{ hit.role === 'user' ? '我' : 'AI' }}</span>
             <span class="agent-search-text">{{ hit.snippet }}</span>
           </button>
