@@ -22,6 +22,7 @@ import java.util.UUID;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 /** 会话服务。 */
 @Slf4j
@@ -44,6 +45,15 @@ public class SessionService {
      * 因此也是两个独立的服务（见 {@code AgentWorkspaceService} 类注释）。
      */
     private final AgentWorkspaceService agentWorkspaceService;
+
+    /**
+     * 会话 ↔ Agent 的联动清理。
+     *
+     * <p>用 ObjectProvider 而非直接注入：两者在调用链上互相需要
+     * （删会话要联动删 Agent，删 Agent 要清理它的会话），直接注入会成环。
+     * 延迟获取让 Spring 能在需要时才解析依赖。
+     */
+    private final org.springframework.beans.factory.ObjectProvider<AgentSessionLinkService> agentLinkProvider;
 
     /**
      * 群工作区判定：用于把「项目群角色会话」排除出列表与回收站。
@@ -806,6 +816,115 @@ public class SessionService {
             log.warn("清理会话 {} 的 Agent 工作目录失败: {}", id, e.getMessage());
         }
         log.info("Agent 会话 {} 已删除（并入回收站），工作目录已清理", id);
+    }
+
+    /**
+     * 删除一个**普通会话**，并联动清理「由它转出的 Agent」。
+     *
+     * <h2>为什么要联动</h2>
+     *
+     * <p>Agent 的知识库来自源会话的产物、README 也照着那段对话生成，两者语义上绑定。
+     * 用户删掉源会话的意图通常是「这段东西我不要了」，若 Agent 还留着并继续被授权用户使用，
+     * 那是他没预期到的结果。反过来，只在界面提示「还会删 Agent」而服务端不做，
+     * 提示就是假的——换台机器或直接调接口就绕过了。
+     *
+     * <h2>删除顺序与失败处理</h2>
+     *
+     * <ol>
+     *   <li>先软删除本会话（用户的心智是「删掉了」，这一步必须成功）；</li>
+     *   <li>再清它的工作目录（尽力而为）；</li>
+     *   <li>最后联动删除由它转出的 Agent（尽力而为，失败只记日志）。</li>
+     * </ol>
+     *
+     * <p>为什么联动放在最后而不是放在事务里一起回滚：会话删除与 Agent 删除跨越
+     * 文件系统与多张表，强行绑成一个大事务会让「一个目录删不掉 → 整个删除失败」，
+     * 而用户看到的是「我点了删除但会话还在」。分步、每步尽力，结果更可预期。
+     *
+     * @param ownerId 归属人（null 表示不校验归属，仅内部使用）
+     * @param id 会话 id
+     * @return 被连带删除的 Agent 名称列表（供前端提示「已一并删除」）
+     */
+    @Transactional
+    public java.util.List<String> deleteSessionCascade(Long ownerId, Long id) {
+        ChatSession session = ownerId == null ? require(id) : require(ownerId, id);
+        Long sessionId = session.getId();
+        boolean isAgentSession = session.getAgentId() != null;
+
+        // 1) 软删除本会话（复用既有逻辑：含目录清理与运行中断）
+        deleteWithWorkspaceCleanup(ownerId, id);
+
+        // 2) 普通会话才有「由它转出的 Agent」；Agent 会话本身不可能是别人的来源
+        if (isAgentSession) {
+            return java.util.List.of();
+        }
+        AgentSessionLinkService link = agentLinkProvider.getIfAvailable();
+        if (link == null) {
+            return java.util.List.of();
+        }
+        try {
+            return link.cascadeOnSessionDeleted(sessionId, this::deleteAllSessionsOfAgentQuietly);
+        } catch (Exception e) {
+            log.warn("删除会话 {} 时联动清理 Agent 失败: {}", sessionId, e.getMessage());
+            return java.util.List.of();
+        }
+    }
+
+    /**
+     * 删除某个 Agent 名下的全部会话（软删除 + 目录清理）。
+     *
+     * <p>由 {@link AgentSessionLinkService} 在 Agent 被连带删除时调用：
+     * Agent 没了，它的会话也就无处安放，留着只会在回收站里变成看不懂的条目。
+     */
+    @Transactional
+    public int deleteAllSessionsOfAgent(Long agentId) {
+        if (agentId == null) {
+            return 0;
+        }
+        java.util.List<ChatSession> list = sessionMapper.selectList(
+                new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<ChatSession>()
+                        .eq(ChatSession::getAgentId, agentId)
+                        .isNull(ChatSession::getDeletedAt));
+        int n = 0;
+        for (ChatSession s : list) {
+            try {
+                deleteWithWorkspaceCleanup(null, s.getId());
+                n++;
+            } catch (Exception e) {
+                log.warn("删除 Agent {} 的会话 {} 失败: {}", agentId, s.getId(), e.getMessage());
+            }
+        }
+        if (n > 0) {
+            log.info("已删除 Agent {} 名下的 {} 个会话", agentId, n);
+        }
+        return n;
+    }
+
+    /**
+     * 这个会话转出了哪些 Agent（名称列表）。
+     *
+     * <p>供「删除前提示」使用：让用户在点删除之前就知道会连带删掉哪些 Agent，
+     * 而不是删完才发现列表少东西。
+     */
+    public java.util.List<String> agentsFromSession(Long sessionId) {
+        AgentSessionLinkService link = agentLinkProvider.getIfAvailable();
+        if (link == null || sessionId == null) {
+            return java.util.List.of();
+        }
+        try {
+            return link.impactOfDeletingSession(sessionId);
+        } catch (Exception e) {
+            log.warn("查询会话 {} 转出的 Agent 失败: {}", sessionId, e.getMessage());
+            return java.util.List.of();
+        }
+    }
+
+    /** 给 {@link AgentSessionLinkService} 用的包装：吞掉异常，避免联动链路因单条失败中断。 */
+    private void deleteAllSessionsOfAgentQuietly(Long agentId) {
+        try {
+            deleteAllSessionsOfAgent(agentId);
+        } catch (Exception e) {
+            log.warn("清理 Agent {} 的会话失败: {}", agentId, e.getMessage());
+        }
     }
 
     /**

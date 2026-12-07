@@ -61,6 +61,14 @@ public class AgentVO {
     /** draft / published / archived。 */
     private String status;
 
+    /**
+     * 来源会话 id（从某个会话转出时记录；手工新建为 null）。
+     *
+     * <p>下发给前端是为了让界面能说清「这个 Agent 是从哪来的」，
+     * 以及在删除那个会话时提示「会连带删除这个 Agent」。
+     */
+    private Long sourceSessionId;
+
     /** 创建人 id；null = 系统内置。 */
     private Long userId;
 
@@ -100,6 +108,7 @@ public class AgentVO {
                 agent.getAllowedTools() != null && !agent.getAllowedTools().isBlank());
         vo.setDefaultModel(agent.getDefaultModel());
         vo.setStatus(agent.getStatus());
+        vo.setSourceSessionId(agent.getSourceSessionId());
         vo.setUserId(agent.getUserId());
         vo.setCreatedAt(agent.getCreatedAt());
         vo.setUpdatedAt(agent.getUpdatedAt());

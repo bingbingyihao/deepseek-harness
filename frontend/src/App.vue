@@ -38,6 +38,7 @@ import {
   isEmptyRow,
 } from './utils/streamRows.js'
 import { confirmDialog } from './utils/modal.js'
+import { setLongTask, clearLongTask } from './utils/longTask.js'
 import { useIsMobile } from './utils/device.js'
 import {
   findAndHighlight,
@@ -2138,15 +2139,20 @@ function openProfile() {
  * <p>与管理后台一样走<b>整页跳转</b>（不是弹窗、也不是页内切换）：
  * Agent 页有自己的侧栏与状态机，塞进当前页面会和这套管理工作区的逻辑打架。
  *
- * <p>用 location.href 而不是 window.open 新标签页：用户的动作是「去用这个 Agent」，
- * 注意力本来就该整个移过去；而管理后台是「顺手去查一下」，那才适合留在原页面的新标签。
+ * <p><b>用新标签页打开（window.open），不要把当前页面刷掉</b>：
+ * 用户在会话页的上下文是他的对话与工作区，正看着的东西不该因为「去试试 Agent」而消失。
+ * 之前用 location.href 直接跳走，回来还要重新找回那个会话——这是本次修的问题。
+ *
+ * <p>noopener：新页面拿不到本页的 window 引用，避免它反向操作当前页面
+ * （与「打开管理后台」采用同一策略）。
  *
  * @param {number|null|undefined} agentId 落地到哪个 Agent；为空则落到 Agent 页的默认选择
  */
 function openAgentPage(agentId) {
   closeNav()
   const path = agentId ? `/agent/${agentId}` : '/agent'
-  window.location.href = path
+  const url = new URL(path, window.location.origin).href
+  window.open(url, '_blank', 'noopener')
 }
 
 /** 从个人中心返回：回到进入前的会话（有 uuid 就回该会话，否则回首页）。 */
@@ -2372,15 +2378,51 @@ async function runPromote(id, path) {
 async function onDeleteSession(id) {
   closeNav()
   const session = sessions.value.find((s) => s.id === id)
+
+  // 先查「这个会话转出了哪些 Agent」：删除会连带删掉它们，必须在确认框里说清楚。
+  //
+  // 为什么由服务端查而不是看本地状态：本地只有当前列表，可能不含别人转出后又授权的 Agent；
+  // 且判定逻辑与删除时的联动必须是同一份，否则会出现「提示说删 1 个，实际删了 2 个」。
+  let linkedAgents = []
   try {
-    await api.deleteSession(id)
+    const impact = await api.sessionDeleteImpact(id)
+    linkedAgents = impact?.agents || []
+  } catch (e) {
+    // 查不到影响面不该阻止删除：退化成「不提示」，但删除本身仍会联动
+    console.warn('sessionDeleteImpact failed:', e)
+  }
+
+  if (linkedAgents.length) {
+    const names = linkedAgents.map((n) => `「${n}」`).join('、')
+    const ok = await confirmDialog({
+      title: '删除会话会一并删除 Agent',
+      message:
+        `这个会话已经转成了 Agent：${names}。\n\n` +
+        '删除会话将同时删除该 Agent、它名下的所有对话，以及它的知识库目录。\n' +
+        '此操作会一并失去对这些内容的访问，仅「最近删除」里的会话本身可恢复。\n\n' +
+        '确定删除吗？',
+      confirmText: '一并删除',
+      danger: true,
+    })
+    if (!ok) return
+  }
+
+  try {
+    const res = await api.deleteSession(id)
+    const removed = res?.removedAgents || []
+    if (removed.length) {
+      showMessage(
+        `已删除会话「${session?.title || '新会话'}」，并一并删除了 Agent ${removed.map((n) => `「${n}」`).join('、')}`
+      )
+    } else {
+      // 说明「可恢复」：用户以为删了就没了，就不会想到去最近删除里找
+      showMessage(`已删除会话「${session?.title || '新会话'}」，可在「最近删除」里恢复`)
+    }
   } catch (e) {
     console.warn('deleteSession failed:', e)
     showMessage(`删除失败：${e.message}`, 'error')
     return
   }
-  // 说明「可恢复」：用户以为删了就没了，就不会想到去最近删除里找
-  showMessage(`已删除会话「${session?.title || '新会话'}」，可在「最近删除」里恢复`)
   composerEl.value?.discardDraft(id)
   if (id === sessionId.value) resetToEmpty()
   await refreshSessions()
@@ -2478,6 +2520,10 @@ async function onConvertToAgent() {
     confirmText: '转为 Agent',
   })
   if (!ok) return
+  // 转出要跑几步：复制会话产物 → 让模型生成 README → 让模型挑工具。
+  // 模型那两步可能各要十几秒，没有进度提示用户会以为点了没反应（本次修的问题）。
+  // 用一个带说明的 loading 遮罩，而不是轻提示：它会自动消失，撑不住几十秒的等待。
+  setLongTask('正在创建 Agent…', '正在读取会话内容并生成说明文档，可能需要十几秒')
   try {
     // 名称交给服务端推导（入参留空 → 用会话标题 → 「我的 Agent」）。
     // 不在这里让用户填：多一个输入框就多一步，而名称之后随时能改。
@@ -2497,6 +2543,9 @@ async function onConvertToAgent() {
   } catch (e) {
     console.warn('createAgentFromSession failed:', e)
     showMessage(`转为 Agent 失败：${e.message}`, 'error')
+    return
+  } finally {
+    clearLongTask()
   }
 }
 

@@ -82,6 +82,7 @@ class SessionServiceDeletedListCostTest {
                 remoteServerService,
                 tempSessionService,
                 mock(AgentWorkspaceService.class),
+                emptyProvider(),
                 mock(com.deepseek.harness.business.team.TeamWorkspaceService.class),
                 chatStreamProvider);
     }
@@ -191,5 +192,30 @@ class SessionServiceDeletedListCostTest {
         ArgumentCaptor<java.util.Collection<Long>> captor = ArgumentCaptor.forClass(java.util.Collection.class);
         verify(remoteServerService).namesOf(captor.capture());
         assertEquals(List.of(21L), List.copyOf(captor.getValue()), "只应把真的有 serverId 的 id 传下去");
+    }
+
+    /**
+     * 空的 ObjectProvider：{@code getIfAvailable()} 返回 null。
+     *
+     * <p>这些用例不涉及「删会话联动删 Agent」，而业务代码在 provider 为空时
+     * 本就会跳过联动——正好顺带覆盖「未装配也不炸」这条路径。
+     */
+    private static <T> org.springframework.beans.factory.ObjectProvider<T> emptyProvider() {
+        return new org.springframework.beans.factory.ObjectProvider<>() {
+            @Override
+            public T getObject() {
+                throw new IllegalStateException("测试中不可用");
+            }
+
+            @Override
+            public T getIfAvailable() {
+                return null;
+            }
+
+            @Override
+            public T getIfUnique() {
+                return null;
+            }
+        };
     }
 }

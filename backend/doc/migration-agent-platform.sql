@@ -70,3 +70,36 @@ DELIMITER ;
 
 CALL `harness_add_agent_id`();
 DROP PROCEDURE IF EXISTS `harness_add_agent_id`;
+
+-- ============================================================
+-- 追加：Agent 与来源会话的关联（删会话时联动清理 Agent）
+-- ------------------------------------------------------------
+-- 为什么需要：从会话转出的 Agent，其知识库与 README 都源自那个会话。
+-- 不留关联会导致两个问题：
+--   1) 删掉源会话后，Agent 仍在列表里、内容还是旧的，用户找不到来源；
+--   2) 删会话时无法提示「会连带删除这个 Agent」——服务端不知道有这个 Agent。
+--
+-- 幂等写法：老库可能已经执行过，重复执行应当跳过而非报错。
+-- ============================================================
+
+SET @col_exists := (
+  SELECT COUNT(*) FROM information_schema.COLUMNS
+  WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'agent' AND COLUMN_NAME = 'source_session_id'
+);
+SET @ddl := IF(@col_exists = 0,
+  'ALTER TABLE `agent` ADD COLUMN `source_session_id` bigint NULL DEFAULT NULL COMMENT ''来源会话 id（从会话转出时记录；手工新建为 NULL）。删会话会连带删该 Agent''',
+  'SELECT 1');
+PREPARE stmt FROM @ddl;
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
+
+SET @idx_exists := (
+  SELECT COUNT(*) FROM information_schema.STATISTICS
+  WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'agent' AND INDEX_NAME = 'idx_source_session'
+);
+SET @ddl2 := IF(@idx_exists = 0,
+  'ALTER TABLE `agent` ADD INDEX `idx_source_session`(`source_session_id`)',
+  'SELECT 1');
+PREPARE stmt2 FROM @ddl2;
+EXECUTE stmt2;
+DEALLOCATE PREPARE stmt2;

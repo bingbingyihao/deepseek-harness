@@ -366,6 +366,36 @@ public class AgentWorkspaceService {
         }
     }
 
+    /**
+     * 删除整个 Agent 主目录（含知识库与所有会话子目录）。
+     *
+     * <p>只在 Agent 记录本身被删除时调用：那时知识库已经没有归属，
+     * 留着只会变成一堆看不懂的无主目录。日常删除单个<b>会话</b>不碰这里
+     * （见 {@link #deleteSessionWorkDir}），作者的知识库要保留。
+     *
+     * <p>安全：目录名由 {@link #agentDir} 按 {@code agent-{id}} 生成，
+     * 不接受任何外部输入；这里再校验一次它确实位于父目录之下。
+     */
+    public void deleteAgentDir(Long agentId) {
+        if (agentId == null) {
+            return;
+        }
+        Path parent = parentDir();
+        Path target;
+        try {
+            target = agentDir(agentId);
+        } catch (Exception e) {
+            log.warn("计算 Agent {} 主目录失败，跳过清理: {}", agentId, e.getMessage());
+            return;
+        }
+        if (!target.startsWith(parent) || target.equals(parent)) {
+            log.warn("拒绝删除越界的 Agent 主目录: {}", target);
+            return;
+        }
+        deleteRecursively(target);
+        log.info("已清理 Agent {} 的主目录（含知识库）: {}", agentId, target);
+    }
+
     /** 递归删除一个目录（不存在视为成功）。 */
     private void deleteRecursively(Path target) {
         if (!Files.exists(target)) {
@@ -426,11 +456,6 @@ public class AgentWorkspaceService {
         if (agentId == null || !StringUtils.hasText(sourcePath)) {
             return 0;
         }
-        // 只接受 Agent 目录内的来源：用户自己的项目目录绝不能被顺手复制走
-        if (!isAgentPath(sourcePath)) {
-            log.debug("跳过复制：来源不在 Agent 目录内 ({})", sourcePath);
-            return 0;
-        }
         Path source;
         try {
             source = Path.of(sourcePath.trim()).toAbsolutePath().normalize();
@@ -438,6 +463,21 @@ public class AgentWorkspaceService {
             return 0;
         }
         if (!Files.isDirectory(source)) {
+            return 0;
+        }
+        // 来源**允许**是用户的项目目录：这正是本功能的意义所在——
+        // 用户在一个项目会话里做出了规范/模板/脚本，转成 Agent 时要把这些东西带上。
+        //
+        // 上一版这里要求 isAgentPath(sourcePath)，即只接受 Agent 父目录内的来源；
+        // 而普通会话的工作目录是用户自己选的项目文件夹（如 D:/projects/x），
+        // 永远不满足条件，于是每一次复制都被静默跳过、文件一个都没过去。
+        //
+        // 取而代之的是三条更精确的边界：
+        //   1) 拒绝文件系统根目录与用户主目录本身（那是「整盘拷贝」的误配，不是意图）；
+        //   2) 只读不写源目录（Files.copy 只读来源）；
+        //   3) 目标只是 Agent 主目录，且有体积与数量上限、同名不覆盖。
+        if (isTooBroadSource(source)) {
+            log.warn("拒绝从过于宽泛的目录复制（疑似误配置）: {}", source);
             return 0;
         }
         Path targetDir = agentDir(agentId);
@@ -492,6 +532,53 @@ public class AgentWorkspaceService {
             log.info("已把 {} 个文件从会话目录复制到 Agent {} 的知识库", copied[0], agentId);
         }
         return copied[0];
+    }
+
+    /**
+     * 判断来源是否「过于宽泛」，不该整目录复制进 Agent 知识库。
+     *
+     * <p>要拒的是这几类：
+     * <ul>
+     *   <li><b>文件系统根</b>（{@code /}、{@code C:\}）：明显是配置错误，
+     *       照做会把整盘扫一遍；</li>
+     *   <li><b>用户主目录本身</b>（{@code ~}）：里面有 .ssh / .aws 等凭据目录，
+     *       复制进来等于把密钥写进所有被授权用户都能读到的知识库；</li>
+     *   <li><b>主目录下的一级系统目录</b>（{@code ~/Documents} 这类通常没问题，
+     *       但 {@code ~/.config}、{@code ~/.ssh} 之类要拒）。</li>
+     * </ul>
+     *
+     * <p>注意：这里不是权限校验（调用方已经鉴权过），而是防「一次误操作搬空整盘」。
+     */
+    private boolean isTooBroadSource(Path source) {
+        // 文件系统根
+        if (source.getParent() == null) {
+            return true;
+        }
+        Path home = null;
+        try {
+            String h = System.getProperty("user.home");
+            if (StringUtils.hasText(h)) {
+                home = Path.of(h).toAbsolutePath().normalize();
+            }
+        } catch (Exception e) {
+            /* 取不到家目录就不做这条判断 */
+        }
+        if (home == null) {
+            return false;
+        }
+        // 家目录本身
+        if (source.equals(home)) {
+            return true;
+        }
+        // 家目录下的隐藏目录（.ssh / .aws / .config / .gnupg …）：凭据与系统配置的聚集地
+        if (source.startsWith(home)) {
+            Path rel = home.relativize(source);
+            if (rel.getNameCount() >= 1) {
+                String first = rel.getName(0).toString();
+                return first.startsWith(".");
+            }
+        }
+        return false;
     }
 
     /** 路径中是否含有需要跳过的目录（如 node_modules）。 */

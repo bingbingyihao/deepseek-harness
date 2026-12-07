@@ -478,6 +478,22 @@ public class AgentService {
         dto.setPermission(resolveSessionPermission(session.getPermission()));
         dto.setDefaultModel(resolveSessionModel(session));
         AgentVO created = create(userId, dto);
+        // 记下来源会话：这是「删会话时连带删 Agent」与「删除前提示」的唯一依据。
+        // 没有它，服务端不知道这个 Agent 是从哪个会话转出来的，联动就无从谈起。
+        // 单独一次 update 而不是塞进 create：create 是通用的新建入口（后台表单也走它），
+        // 不该为了一个转出特有的字段去改它的签名。
+        try {
+            if (created.getId() != null) {
+                Agent link = new Agent();
+                link.setId(created.getId());
+                link.setSourceSessionId(sessionId);
+                agentMapper.updateById(link);
+                created.setSourceSessionId(sessionId);
+            }
+        } catch (Exception e) {
+            // 记录失败不影响 Agent 本身可用，但要让人能查出来（否则联动会静默失效）
+            log.warn("记录 Agent {} 的来源会话 {} 失败: {}", created.getId(), sessionId, e.getMessage());
+        }
         // 日志只记 id 与长度，不记名称：名称可能来自会话标题，
         // 而标题是「用户第一条消息的摘要」（见 SessionService#onMessage）。
         // 把它写进日志，等于把用户的提问内容落一份到运维可见的地方。

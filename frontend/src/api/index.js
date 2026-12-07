@@ -164,7 +164,10 @@ export const api = {
   promoteSession: (id, path) =>
     request(`/sessions/${id}/promote`, { method: 'POST', body: JSON.stringify({ path }) }),
   // 删除会话：软删除，移入「最近删除」（可恢复，消息不会被立刻销毁）
+  // 删除会话：会**联动删除由它转出的 Agent**（返回体里带 removedAgents 名称列表）。
   deleteSession: (id) => request(`/sessions/${id}`, { method: 'DELETE' }),
+  // 删除前的影响面：这个会话转出了哪些 Agent（用于确认框提示）
+  sessionDeleteImpact: (id) => request(`/sessions/${id}/delete-impact`),
   // 「最近删除」列表：只含已软删除的会话
   getDeletedSessions: () => request('/sessions/deleted'),
   // 从最近删除恢复会话

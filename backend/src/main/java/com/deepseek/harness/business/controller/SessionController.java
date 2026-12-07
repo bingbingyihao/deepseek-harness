@@ -303,12 +303,38 @@ public class SessionController {
         return URLEncoder.encode(name, StandardCharsets.UTF_8).replace("+", "%20");
     }
 
-    /** 删除会话及其全部消息（只能删自己的）。 */
+    /**
+     * 删除会话及其全部消息（只能删自己的）。
+     *
+     * <p><b>会联动删除由它转出的 Agent</b>：Agent 的知识库与 README 都源自这个会话，
+     * 两者语义上是绑定的。返回值里带上被连带删除的 Agent 名称，
+     * 前端据此提示「已一并删除 Agent「xxx」」——否则用户会发现列表里少了个东西却不知道为什么。
+     *
+     * <p>删除影响面由 {@code GET /{id}/delete-impact} 先行查询，两处共用同一个判定，
+     * 不会出现「提示说会删 2 个，实际删了 3 个」。
+     */
     @DeleteMapping("/{id}")
-    public ApiResult<Void> delete(
+    public ApiResult<java.util.Map<String, Object>> delete(
             @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
         requireManageableSession(userId, id);
-        sessionService.delete(id);
-        return ApiResult.ok();
+        java.util.List<String> removedAgents = sessionService.deleteSessionCascade(userId, id);
+        java.util.Map<String, Object> out = new java.util.LinkedHashMap<>();
+        out.put("removedAgents", removedAgents);
+        return ApiResult.ok(out);
+    }
+
+    /**
+     * 删除前的影响面：这个会话转出了哪些 Agent（会跟着一起删）。
+     *
+     * <p>单独一个接口而不是塞进会话详情：详情接口在列表里被高频调用，
+     * 每次都去查一次 agent 表没必要；而「要不要删」这个判断只在点删除时发生一次。
+     */
+    @GetMapping("/{id}/delete-impact")
+    public ApiResult<java.util.Map<String, Object>> deleteImpact(
+            @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        requireManageableSession(userId, id);
+        java.util.Map<String, Object> out = new java.util.LinkedHashMap<>();
+        out.put("agents", sessionService.agentsFromSession(id));
+        return ApiResult.ok(out);
     }
 }
