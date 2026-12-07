@@ -78,6 +78,10 @@ public class SessionService {
                 .isNull(ChatSession::getDeletedAt)
                 .orderByDesc(ChatSession::getUpdatedAt);
         applyOwner(wrapper, ownerId);
+        // 管理模式只看得到「不属于任何 Agent」的会话：Agent 对话页的会话有自己那一套
+        // 极简界面（见 AgentChatController），混进来会让老侧栏出现一堆点开就是
+        // 「另一个页面」的条目。反过来 Agent 页也用 agent_id = ? 严格过滤（见 listByAgent）。
+        wrapper.isNull(ChatSession::getAgentId);
         if (workspaceId != null) {
             wrapper.eq(ChatSession::getWorkspaceId, workspaceId);
         }
@@ -87,6 +91,43 @@ public class SessionService {
         // 与回收站同一套兜底：群被删除后成员行已不存在，只能靠工作区路径识别残留角色会话
         List<ChatSession> rows = dropDeletedGroupSessions(queried, pathByWorkspace);
         return rows.stream()
+                .map(s -> toVO(s, s.getWorkspaceId() == null ? null : pathByWorkspace.get(s.getWorkspaceId())))
+                .toList();
+    }
+
+    /**
+     * 某个 Agent 下、<b>属于该用户</b>的会话列表（Agent 对话页左侧栏用）。
+     *
+     * <p>三个条件缺一不可，任何一个放宽都是越权：
+     *
+     * <ul>
+     *   <li>{@code agent_id = ?}：只看这个 Agent 的会话；</li>
+     *   <li>{@code user_id = ?}：只看自己的——同一个 Agent 被发布给多个人时，
+     *       彼此看不到对方聊了什么；</li>
+     *   <li>{@code deleted_at IS NULL}：已删除的不进列表（Agent 页不提供回收站，
+     *       清空会话记录走「删除」即可，删除后不可恢复由页面文案说明）。</li>
+     * </ul>
+     *
+     * <p>注意这里<b>不</b>调用 {@link #excludeTeamSessions}：Agent 会话不可能是群角色会话
+     * （角色会话的 agent_id 恒为 null），多做一次反查查询纯属浪费。
+     */
+    public List<SessionVO> listByAgent(Long ownerId, Long agentId) {
+        if (agentId == null) {
+            return List.of();
+        }
+        LambdaQueryWrapper<ChatSession> wrapper = new LambdaQueryWrapper<ChatSession>()
+                .isNull(ChatSession::getDeletedAt)
+                .eq(ChatSession::getAgentId, agentId)
+                .orderByDesc(ChatSession::getUpdatedAt);
+        // 这里刻意不用 applyOwner：它允许 ownerId == null（不过滤），而 Agent 页是
+        // 面向登录用户的界面，没有「不过滤」的场景。null 直接返回空列表（fail-closed）。
+        if (ownerId == null) {
+            return List.of();
+        }
+        wrapper.eq(ChatSession::getUserId, ownerId);
+        List<ChatSession> queried = sessionMapper.selectList(wrapper);
+        Map<Long, String> pathByWorkspace = workspacePathsOf(queried);
+        return queried.stream()
                 .map(s -> toVO(s, s.getWorkspaceId() == null ? null : pathByWorkspace.get(s.getWorkspaceId())))
                 .toList();
     }
@@ -731,6 +772,10 @@ public class SessionService {
                 .isNotNull(ChatSession::getDeletedAt)
                 .orderByDesc(ChatSession::getDeletedAt);
         applyOwner(wrapper, ownerId);
+        // 与管理模式主列表同一口径：Agent 会话不进这个回收站。
+        // 否则用户在 Agent 页删掉的会话会出现在老页面的「最近删除」里，
+        // 恢复后又变成一个老页面打不开（无工作区选择）的怪条目。
+        wrapper.isNull(ChatSession::getAgentId);
         excludeTeamSessions(wrapper);
         List<ChatSession> queried = sessionMapper.selectList(wrapper);
         Map<Long, String> pathByWorkspace = workspacePathsOf(queried);
@@ -969,6 +1014,8 @@ public class SessionService {
         vo.setDeleted(session.getDeletedAt() != null);
         // 归属人：后台列表要显示「这条会话属于谁」。同理由 setter 补，不动构造签名。
         vo.setUserId(session.getUserId());
+        // 所属 Agent：前端据此区分「Agent 对话页的会话」与「管理模式的会话」。
+        vo.setAgentId(session.getAgentId());
         return vo;
     }
 

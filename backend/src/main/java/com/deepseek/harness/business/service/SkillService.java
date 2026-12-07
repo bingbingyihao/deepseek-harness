@@ -43,6 +43,24 @@ public class SkillService {
         return mapper.selectList(wrapper.eq(Skill::getEnabled, 1).orderByAsc(Skill::getId));
     }
 
+    /**
+     * 按 id 批量取技能，<b>不带任何归属过滤</b>。
+     *
+     * <p>这是给 {@code AgentService} 用的：它需要先看到「这些 id 分别属于谁」，
+     * 才能判断哪些能用、哪些要拒绝。若这里先按 user_id 过滤，
+     * 调用方就分不清「技能不存在」与「是别人的技能」——两者的错误文案应当不同。
+     *
+     * <p><b>调用方必须自己做归属校验</b>。当前唯一调用点
+     * （{@code AgentService#assertSkillsUsable} / {@code #resolveSkills}）都做了。
+     * 方法名刻意不叫 {@code listMine} 之类，避免被误当成「已经隔离好了」的查询。
+     */
+    public List<Skill> listByIds(java.util.Collection<Long> ids) {
+        if (ids == null || ids.isEmpty()) {
+            return List.of();
+        }
+        return mapper.selectBatchIds(ids);
+    }
+
     public Skill create(Skill skill, Long userId) {
         validate(skill);
         if (skill.getEnabled() == null) skill.setEnabled(0);

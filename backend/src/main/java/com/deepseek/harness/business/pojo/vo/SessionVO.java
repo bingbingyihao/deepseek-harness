@@ -100,6 +100,17 @@ public class SessionVO {
      */
     private boolean deleted;
 
+    /**
+     * 所属 Agent id；null 表示管理模式的普通会话（老功能）。
+     *
+     * <p>声明在全参构造的末尾（deleted 之后），因此「兼容既有构造」仍然只需要在
+     * 最后补一个 null，既有调用点无需改动。
+     *
+     * <p>前端据此区分「这条会话来自 Agent 对话页」还是「管理模式」——两边的会话列表
+     * 互相看不见（见 {@code SessionService#list} 的过滤条件）。
+     */
+    private Long agentId;
+
     /** 兼容既有构造（无工作区路径、无服务器绑定、非临时会话）。 */
     public SessionVO(
             Long id,
@@ -125,7 +136,9 @@ public class SessionVO {
                 false,
                 0,
                 0,
-                false);
+                false,
+                // agentId：老调用点不涉及 Agent，恒为 null
+                null);
     }
 
     /**
@@ -166,6 +179,8 @@ public class SessionVO {
                 temp,
                 tempFileCount,
                 tempTotalBytes,
-                false);
+                false,
+                // agentId：由 toVO 用 setter 补，这里走兼容构造恒为 null
+                null);
     }
 }
