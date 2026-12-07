@@ -317,115 +317,123 @@ async function remove(row) {
 }
 </script>
 <template>
-  <div class="page">
-    <div class="page-head">
-      <div>
-        <h3>Agent</h3>
-        <div class="sub">
-          用户可以在用户端把自己的会话转成 Agent（草稿态，只有自己能用）；
-          在这里发布，才会授权给别人使用。
+  <div class="agents-page">
+    <div class="panel">
+      <!-- 用 admin 既有的 panel/panel-head/panel-title 结构。
+         上一版这里写的是 page/page-head/h3/sub —— 那套 class 在 admin.css 里
+         根本不存在，所以标题是浏览器默认的 h3 样式、说明文字也没有任何排版，
+         整块看起来像样式没加载。既有页面（UsersPage/SessionsPage）都用 panel，
+         跟着用就不会突兀。 -->
+      <div class="panel-head">
+        <span class="panel-title">Agent 列表</span>
+        <div class="toolbar">
+          <div class="seg">
+            <button
+              class="seg-item"
+              :class="{ 'is-active': scope === 'all' }"
+              @click="switchScope('all')"
+            >
+              全部
+            </button>
+            <button
+              class="seg-item"
+              :class="{ 'is-active': scope === 'mine' }"
+              @click="switchScope('mine')"
+            >
+              我创建的
+            </button>
+          </div>
+          <button class="btn btn-sm btn-primary" @click="openCreate">
+            <AdminIcon name="plus" :size="14" />新建 Agent
+          </button>
         </div>
       </div>
-      <div class="toolbar">
-        <div class="seg">
-          <button
-            class="seg-item"
-            :class="{ 'is-active': scope === 'all' }"
-            @click="switchScope('all')"
-          >
-            全部
-          </button>
-          <button
-            class="seg-item"
-            :class="{ 'is-active': scope === 'mine' }"
-            @click="switchScope('mine')"
-          >
-            我创建的
-          </button>
-        </div>
-        <button class="btn btn-sm btn-primary" @click="openCreate">
-          <AdminIcon name="plus" :size="14" />新建 Agent
-        </button>
-      </div>
-    </div>
 
-    <div v-if="error" class="error-tip" style="margin: 14px 16px 0">{{ error }}</div>
+      <!-- 说明文字从标题区移到面板内的提示条：
+         它是一条「这个页面的使用规则」，不是页面标题的副标题。
+         放在标题下面会把 panel-head 撑高，还和右侧工具栏抢视觉重心。 -->
+      <p class="hint-line">
+        用户可在用户端把自己的会话转成 Agent（草稿态，仅自己可用）；在这里发布才会授权给他人。
+      </p>
 
-    <div v-if="loading" class="loading-tip">加载中…</div>
-    <div v-else-if="!items.length" class="empty-tip">还没有 Agent</div>
+      <div v-if="error" class="error-tip" style="margin: 14px 16px 0">{{ error }}</div>
 
-    <div v-else class="table-wrap">
-      <table class="admin-table">
-        <thead>
-          <tr>
-            <th>Agent</th>
-            <th>状态</th>
-            <th>能力上限</th>
-            <th>技能</th>
-            <th>授权人数</th>
-            <th>创建人</th>
-            <th>更新时间</th>
-            <th>操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="row in items" :key="row.id">
-            <td>
-              <div class="agent-cell">
-                <span class="agent-avatar">{{ row.avatar || '🤖' }}</span>
-                <div class="agent-cell-text">
-                  <span class="strong">{{ row.name }}</span>
-                  <small v-if="row.description">{{ row.description }}</small>
+      <div v-if="loading" class="loading-tip">加载中…</div>
+      <div v-else-if="!items.length" class="empty-tip">还没有 Agent</div>
+
+      <div v-else class="table-wrap">
+        <table class="admin-table">
+          <thead>
+            <tr>
+              <th>Agent</th>
+              <th>状态</th>
+              <th>能力上限</th>
+              <th>技能</th>
+              <th>授权人数</th>
+              <th>创建人</th>
+              <th>更新时间</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="row in items" :key="row.id">
+              <td>
+                <div class="agent-cell">
+                  <span class="agent-avatar">{{ row.avatar || '🤖' }}</span>
+                  <div class="agent-cell-text">
+                    <span class="strong">{{ row.name }}</span>
+                    <small v-if="row.description">{{ row.description }}</small>
+                  </div>
                 </div>
-              </div>
-            </td>
-            <td>
-              <span class="badge" :class="statusMeta(row.status).cls">
-                {{ statusMeta(row.status).label }}
-              </span>
-            </td>
-            <td>{{ row.permission || '—' }}</td>
-            <td>
-              <span v-if="!row.skillIds || !row.skillIds.length" class="badge badge-muted">
-                无
-              </span>
-              <span v-else>{{ row.skillIds.length }} 个</span>
-            </td>
-            <td>{{ row.grantCount ?? 0 }}</td>
-            <td>{{ row.userId ? '用户 #' + row.userId : '系统内置' }}</td>
-            <td>{{ formatTime(row.updatedAt) }}</td>
-            <td>
-              <button class="btn btn-sm" @click="openEdit(row)">编辑</button>
-              <button
-                class="btn btn-sm btn-primary"
-                style="margin-left: 6px"
-                @click="openPublish(row)"
-              >
-                发布授权
-              </button>
-              <button
-                v-if="row.status === 'published'"
-                class="btn btn-sm"
-                style="margin-left: 6px"
-                @click="archive(row)"
-              >
-                下架
-              </button>
-              <button
-                v-else-if="row.status === 'archived'"
-                class="btn btn-sm"
-                style="margin-left: 6px"
-                @click="unpublish(row)"
-              >
-                退回草稿
-              </button>
-              <button class="btn btn-sm btn-danger" style="margin-left: 6px" @click="remove(row)">
-                删除
-              </button>
-            </td>
-          </tr>
-        </tbody>
-      </table>
+              </td>
+              <td>
+                <span class="badge" :class="statusMeta(row.status).cls">
+                  {{ statusMeta(row.status).label }}
+                </span>
+              </td>
+              <td>{{ row.permission || '—' }}</td>
+              <td>
+                <span v-if="!row.skillIds || !row.skillIds.length" class="badge badge-muted">
+                  无
+                </span>
+                <span v-else>{{ row.skillIds.length }} 个</span>
+              </td>
+              <td>{{ row.grantCount ?? 0 }}</td>
+              <td>{{ row.userId ? '用户 #' + row.userId : '系统内置' }}</td>
+              <td>{{ formatTime(row.updatedAt) }}</td>
+              <td>
+                <button class="btn btn-sm" @click="openEdit(row)">编辑</button>
+                <button
+                  class="btn btn-sm btn-primary"
+                  style="margin-left: 6px"
+                  @click="openPublish(row)"
+                >
+                  发布授权
+                </button>
+                <button
+                  v-if="row.status === 'published'"
+                  class="btn btn-sm"
+                  style="margin-left: 6px"
+                  @click="archive(row)"
+                >
+                  下架
+                </button>
+                <button
+                  v-else-if="row.status === 'archived'"
+                  class="btn btn-sm"
+                  style="margin-left: 6px"
+                  @click="unpublish(row)"
+                >
+                  退回草稿
+                </button>
+                <button class="btn btn-sm btn-danger" style="margin-left: 6px" @click="remove(row)">
+                  删除
+                </button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
 
     <!-- 新建 / 编辑 -->
@@ -590,10 +598,31 @@ async function remove(row) {
   </div>
 </template>
 <style scoped>
+/* 根容器：只为让「面板 + 两个弹窗」合法地共处一个模板。
+   不加任何布局属性（margin/padding 由 .panel 与 .modal-mask 自己负责）。 */
+.agents-page {
+  min-width: 0;
+}
+
+/* 说明条：位于 panel 内、表格之上。
+   为什么单独一条而不是塞进 panel-head：
+   1) 它是「使用规则」，不是标题的副标题，两者不该同级；
+   2) panel-head 是 flex + 两端对齐，多一段文字会把工具栏挤到一边，
+      在窄屏上还会折行，看起来更乱。 */
+.hint-line {
+  margin: 0;
+  padding: 9px 16px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--dsw-text-3);
+  background: var(--dsw-bg-surface-2);
+  border-bottom: 1px solid var(--dsw-border);
+}
+
 /* 分段控件（全部 / 我创建的）：与后台其它页的工具栏保持同一视觉语言 */
 .seg {
   display: inline-flex;
-  border: 1px solid var(--border, #2a2e35);
+  border: 1px solid var(--dsw-border-strong);
   border-radius: 8px;
   overflow: hidden;
 }
@@ -601,15 +630,15 @@ async function remove(row) {
 .seg-item {
   background: transparent;
   border: 0;
-  color: var(--text-muted, #9aa4b2);
+  color: var(--dsw-text-3);
   padding: 5px 12px;
   font-size: 12px;
   cursor: pointer;
 }
 
 .seg-item.is-active {
-  background: var(--panel, #1b1e24);
-  color: var(--text, #e6e6e6);
+  background: var(--dsw-bg-surface-2);
+  color: var(--dsw-text-1);
 }
 
 /* Agent 名称列：头像 + 名字 + 简介两行 */
@@ -633,7 +662,7 @@ async function remove(row) {
 }
 
 .agent-cell-text small {
-  color: var(--text-muted, #9aa4b2);
+  color: var(--dsw-text-3);
   font-size: 11px;
   max-width: 260px;
   overflow: hidden;
@@ -668,7 +697,7 @@ async function remove(row) {
   gap: 4px;
   max-height: 180px;
   overflow-y: auto;
-  border: 1px solid var(--border, #2a2e35);
+  border: 1px solid var(--dsw-border-strong);
   border-radius: 8px;
   padding: 8px;
 }
@@ -685,7 +714,7 @@ async function remove(row) {
 
 .skill-item small,
 .user-item small {
-  color: var(--text-muted, #9aa4b2);
+  color: var(--dsw-text-3);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -710,7 +739,7 @@ async function remove(row) {
   gap: 2px;
   max-height: 260px;
   overflow-y: auto;
-  border: 1px solid var(--border, #2a2e35);
+  border: 1px solid var(--dsw-border-strong);
   border-radius: 8px;
   padding: 8px;
 }
