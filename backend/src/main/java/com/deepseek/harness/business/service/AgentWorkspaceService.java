@@ -385,6 +385,155 @@ public class AgentWorkspaceService {
         }
     }
 
+    /** 复制知识库时跳过的目录名（这些都是依赖/产物，注入与阅读价值极低）。 */
+    private static final java.util.Set<String> COPY_SKIP_DIRS =
+            java.util.Set.of(".git", "node_modules", "target", "dist", "build", ".idea", ".vscode", "__pycache__");
+
+    /** 复制知识库时的单文件上限：太大的文件既不注入也不该塞进 Agent 目录。 */
+    private static final long MAX_COPY_FILE_BYTES = 2L * 1024 * 1024;
+
+    /** 复制知识库时的文件总数上限：防止一次把整个项目搬进 Agent 目录。 */
+    private static final int MAX_COPY_FILES = 200;
+
+    /**
+     * 把一个会话的工作目录内容复制进 Agent 主目录（作为知识库的补充材料）。
+     *
+     * <h2>为什么需要它</h2>
+     *
+     * <p>用户常常是「在一个会话里做出了有用的东西，然后把它转成 / 发布成 Agent」。
+     * 那些产物（规范文档、模板、脚本）就躺在会话目录里，而会话目录是沙箱、
+     * 后续新建的会话看不到它。把内容复制进主目录，这个 Agent 才算真的「带上了自己的资料」。
+     *
+     * <h2>为什么是复制而不是移动</h2>
+     *
+     * <p>移动会把原会话的产物搬空，用户回头看那个会话会发现文件没了。
+     * 复制失败可以重来，移动失败会留下半截目录。
+     *
+     * <h2>安全与体积</h2>
+     *
+     * <ul>
+     *   <li>源目录必须在 Agent 父目录之内（{@link #isAgentPath}）：绝不去读用户的项目目录；</li>
+     *   <li>跳过 {@code .git/node_modules/target} 等目录：依赖与产物搬过来只会有噪音；</li>
+     *   <li>单文件 2MB / 总数 200 个上限：防止一次把整个项目搬进 Agent 目录；</li>
+     *   <li>同名文件<b>不覆盖</b>：主目录里可能已有作者自己的版本，那更权威。</li>
+     * </ul>
+     *
+     * @param agentId Agent id
+     * @param sourcePath 会话的工作目录（绝对路径）
+     * @return 实际复制的文件数（0 表示没有可复制的文件或源目录不合法）
+     */
+    public int copySessionFilesToAgentDir(Long agentId, String sourcePath) {
+        if (agentId == null || !StringUtils.hasText(sourcePath)) {
+            return 0;
+        }
+        // 只接受 Agent 目录内的来源：用户自己的项目目录绝不能被顺手复制走
+        if (!isAgentPath(sourcePath)) {
+            log.debug("跳过复制：来源不在 Agent 目录内 ({})", sourcePath);
+            return 0;
+        }
+        Path source;
+        try {
+            source = Path.of(sourcePath.trim()).toAbsolutePath().normalize();
+        } catch (Exception e) {
+            return 0;
+        }
+        if (!Files.isDirectory(source)) {
+            return 0;
+        }
+        Path targetDir = agentDir(agentId);
+        // 源目录就是 Agent 主目录本身（或它的祖先）：没有可复制的意义，还会自我递归
+        if (source.equals(targetDir) || targetDir.startsWith(source)) {
+            return 0;
+        }
+        try {
+            Files.createDirectories(targetDir);
+        } catch (IOException e) {
+            log.warn("创建 Agent {} 主目录失败: {}", agentId, e.getMessage());
+            return 0;
+        }
+
+        int[] copied = {0};
+        try (Stream<Path> walk = Files.walk(source, 4)) {
+            walk.filter(Files::isRegularFile)
+                    .filter(p -> !hasSkippedSegment(source, p))
+                    .sorted()
+                    .forEach(p -> {
+                        if (copied[0] >= MAX_COPY_FILES) {
+                            return;
+                        }
+                        try {
+                            long size = Files.size(p);
+                            if (size <= 0 || size > MAX_COPY_FILE_BYTES) {
+                                return;
+                            }
+                            Path rel = source.relativize(p);
+                            Path dest = targetDir.resolve(rel).normalize();
+                            // 双保险：复制目标不能逃出主目录
+                            if (!dest.startsWith(targetDir)) {
+                                return;
+                            }
+                            // 不覆盖：主目录里已有的可能是作者自己维护的版本
+                            if (Files.exists(dest)) {
+                                return;
+                            }
+                            if (dest.getParent() != null) {
+                                Files.createDirectories(dest.getParent());
+                            }
+                            Files.copy(p, dest);
+                            copied[0]++;
+                        } catch (IOException e) {
+                            log.warn("复制会话文件到 Agent {} 主目录失败 {}: {}", agentId, p, e.getMessage());
+                        }
+                    });
+        } catch (IOException e) {
+            log.warn("遍历会话目录失败 {}: {}", source, e.getMessage());
+        }
+        if (copied[0] > 0) {
+            log.info("已把 {} 个文件从会话目录复制到 Agent {} 的知识库", copied[0], agentId);
+        }
+        return copied[0];
+    }
+
+    /** 路径中是否含有需要跳过的目录（如 node_modules）。 */
+    private boolean hasSkippedSegment(Path root, Path file) {
+        Path rel = root.relativize(file);
+        for (Path seg : rel) {
+            if (COPY_SKIP_DIRS.contains(seg.toString())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 把一段文本写入 Agent 主目录下的某个文件（已存在则覆盖）。
+     *
+     * <p>用于自动生成的 README：它是「我们生成的」，覆盖是合理的
+     * （作者若手改过，下次再生成会被覆盖——这是刻意的，因为该文件由系统维护）。
+     *
+     * @return 是否写入成功
+     */
+    public boolean writeAgentFile(Long agentId, String fileName, String content) {
+        if (agentId == null || !StringUtils.hasText(fileName) || content == null) {
+            return false;
+        }
+        // 文件名不接受路径分隔符：这是「往主目录写一个文件」，不是「任意路径写文件」
+        String name = fileName.trim();
+        if (name.contains("/") || name.contains("\\") || name.contains("..")) {
+            log.warn("拒绝写入非法文件名: {}", fileName);
+            return false;
+        }
+        try {
+            Path dir = agentDir(agentId);
+            Files.createDirectories(dir);
+            Files.writeString(dir.resolve(name), content, java.nio.charset.StandardCharsets.UTF_8);
+            return true;
+        } catch (IOException e) {
+            log.warn("写入 Agent {} 的 {} 失败: {}", agentId, fileName, e.getMessage());
+            return false;
+        }
+    }
+
     /**
      * 为 Agent 会话创建独立工作目录并返回其绝对路径。
      *

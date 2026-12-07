@@ -32,6 +32,9 @@ public class AgentPublishService {
     private final AgentMapper agentMapper;
     private final AgentService agentService;
     private final AgentAccessService accessService;
+    private final AgentWorkspaceService agentWorkspaceService;
+    /** 用于取作者最近的会话目录（发布时同步知识库）。 */
+    private final SessionService sessionService;
 
     /**
      * 发布：把状态置为 published，并按 {@link AgentPublishDTO} 调整授权名单。
@@ -61,11 +64,52 @@ public class AgentPublishService {
             accessService.grant(agent.getId(), userIds, operatorId);
         }
 
+        // 发布前把「作者当前工作区里的成果」补进 Agent 知识库。
+        //
+        // 为什么在发布这个动作上做：用户的心智是「我把这个东西做成 Agent 发布给别人」，
+        // 那些在会话里做出来的规范/模板/脚本应当跟着 Agent 走。若只在转出时复制一次，
+        // 作者后来又聊出新的东西时知识库就停在旧版本了——每次发布都同步一次最直观。
+        //
+        // 尽力而为：复制失败绝不阻止发布（发布本身是权限动作，与文件无关）。
+        try {
+            String ownerDir = resolveOwnerWorkspace(agent);
+            if (ownerDir != null) {
+                int copied = agentWorkspaceService.copySessionFilesToAgentDir(agent.getId(), ownerDir);
+                if (copied > 0) {
+                    log.info("发布 Agent {} 时同步了 {} 个文件到知识库", agent.getId(), copied);
+                }
+            }
+        } catch (Exception e) {
+            log.warn("发布 Agent {} 时同步知识库失败（不影响发布）: {}", agent.getId(), e.getMessage());
+        }
+
         agent.setStatus(Agent.STATUS_PUBLISHED);
         agentMapper.updateById(agent);
         int count = accessService.grantedUserIds(agent.getId()).size();
         log.info("Agent {}「{}」已发布，当前授权 {} 人（操作人 {}）", agent.getId(), agent.getName(), count, operatorId);
         return AgentVO.of(agent);
+    }
+
+    /**
+     * 找「作者最近的会话工作目录」，用于把成果同步进知识库。
+     *
+     * <p>为什么取「最近一条」而不是全部：Agent 通常是从某一个会话沉淀出来的，
+     * 那一条就是它的来源。把作者所有会话的产物都搬进来会混入无关内容，
+     * 反而让 Agent 的行为难以预期。
+     *
+     * <p>找不到（作者还没聊过 / 数据缺失）返回 null，调用方跳过复制。
+     */
+    private String resolveOwnerWorkspace(Agent agent) {
+        if (agent.getUserId() == null) {
+            // 系统内置 Agent（user_id 为 null）没有「作者的会话」，跳过
+            return null;
+        }
+        try {
+            return sessionService.latestWorkspacePathOfUser(agent.getUserId());
+        } catch (Exception e) {
+            log.debug("读取作者最近工作区失败: {}", e.getMessage());
+            return null;
+        }
     }
 
     /**

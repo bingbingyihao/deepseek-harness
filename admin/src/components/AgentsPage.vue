@@ -396,6 +396,11 @@ async function remove(row) {
     showError(e.message || '删除失败')
   }
 }
+
+// 暴露 load 给父级（admin/src/App.vue 的「刷新」按钮）：
+// 它按 pageRefs[activeKey].value.load() 统一调用各页面的刷新，
+// 缺这个导出时按钮点了完全没反应——而 eslint / build 都不会报错。
+defineExpose({ load })
 </script>
 <template>
   <div class="agents-page">
@@ -937,8 +942,7 @@ async function remove(row) {
   padding: 8px;
 }
 
-.skill-item,
-.user-item {
+.skill-item {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -947,8 +951,7 @@ async function remove(row) {
   cursor: pointer;
 }
 
-.skill-item small,
-.user-item small {
+.skill-item small {
   color: var(--dsw-text-3);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1092,23 +1095,68 @@ async function remove(row) {
   flex-shrink: 0;
 }
 
-/* 账号名单：等宽滚动区，避免勾选时整个弹窗高度跳动 */
+/* 账号名单：固定高度的滚动区，避免勾选时整个弹窗高度跳动 */
 .user-pick {
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
   height: 220px;
   overflow-y: auto;
   border: 1px solid var(--dsw-border-strong);
   border-radius: 8px;
-  padding: 6px 8px;
+  padding: 6px;
 }
 
+/* 一行账号：复选框 · 用户名 · 角色标签（靠右）
+   上一版与 .skill-item 共用样式，导致三个元素挤在左侧、标签离名字太近、
+   复选框与文字基线也错开。这里单独定义并把布局意图写清楚。 */
+.user-item {
+  display: flex;
+  align-items: center;
+  /* 复选框与文字之间留固定距离，不要靠 gap 去猜 */
+  gap: 8px;
+  /* 固定行高：勾选时文字不会因为换行而让整行高度跳动 */
+  min-height: 30px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: background 0.13s;
+}
+
+.user-item:hover {
+  background: var(--dsw-bg-hover);
+}
+
+/* 复选框：显式对齐到行的垂直中线。
+   父级 align-items:center 已经把整行拉齐，这里再保证它不被其它规则撑高
+   （.field input 会把 input 拉成 38px 高，本文件前面已针对性重置过）。 */
+.user-item input[type='checkbox'] {
+  align-self: center;
+  margin: 0;
+}
+
+/* 用户名占满剩余空间，过长时省略而不是把角色标签挤走 */
 .user-name {
+  flex: 1;
+  min-width: 0;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;
   color: var(--dsw-text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 角色/备注标签：做成右侧的小胶囊，与名字之间有明确分隔 */
+.user-item small {
   flex-shrink: 0;
+  padding: 0 6px;
+  border-radius: var(--dsw-radius-pill, 999px);
+  background: var(--dsw-bg-surface-2);
+  font-size: 10.5px;
+  line-height: 16px;
+  color: var(--dsw-text-3);
 }
 
 .publish-tip {

@@ -6,6 +6,7 @@ import com.deepseek.harness.business.pojo.entity.Skill;
 import com.deepseek.harness.business.pojo.vo.SessionVO;
 import com.deepseek.harness.common.BizException;
 import java.util.List;
+import java.util.Map;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -39,6 +40,11 @@ public class AgentChatService {
     private final AgentService agentService;
     private final AgentAccessService accessService;
     private final SessionService sessionService;
+    private final AgentWorkspaceService agentWorkspaceService;
+    private final AgentBootstrapService bootstrapService;
+    private final MessageService messageService;
+    private final ProviderService providerService;
+    private final DeepSeekClient deepSeekClient;
 
     /** 该会话的元信息（Agent 页进入时需要：标题、工作区路径、是否只读）。 */
     public record ChatSessionView(SessionVO session, boolean readOnly) {}
@@ -80,6 +86,159 @@ public class AgentChatService {
      */
     public Agent getAgentForPreview(Long userId, Long agentId, boolean isAdmin) {
         return accessService.requireUsable(userId, agentId, isAdmin);
+    }
+
+    /**
+     * 把一个会话转成 Agent，并**自动补全**成能直接用的样子。
+     *
+     * <h2>这一步做什么</h2>
+     *
+     * <ol>
+     *   <li>建出 Agent（名称/模型/权限由 {@code AgentService} 从会话推导）；</li>
+     *   <li>把会话工作目录里的文件复制进 Agent 主目录（当作知识库的补充材料）；</li>
+     *   <li>让模型读一遍对话，生成这个 Agent 的 README；</li>
+     *   <li>让模型挑出它真正需要的工具，写进 {@code allowedTools}。</li>
+     * </ol>
+     *
+     * <h2>为什么这些要自动做</h2>
+     *
+     * <p>不自动做的话，用户转完得到的是个空壳：没有说明、没有工具白名单，
+     * 进对话页问什么都答不好。要让它可用，用户得自己写文档、自己一个个勾工具——
+     * 门槛高到大多数人不会做，Agent 也就「鸡肋」了。
+     *
+     * <h2>失败策略：补全是尽力而为，绝不影响转出</h2>
+     *
+     * <p>模型不可用 / 超时 / 返回格式异常时，Agent 仍然正常创建，只是少了 README
+     * 与工具建议。把辅助步骤做成必经步骤，会让一次网络抖动导致整个转出失败——
+     * 那是用户完全无法理解的结果。
+     *
+     * @param userId 当前用户
+     * @param sessionId 源会话（必须属于自己的普通会话）
+     * @param name 可选名称
+     * @return 新建的 Agent（已尽量补全）
+     */
+    public com.deepseek.harness.business.pojo.vo.AgentVO createFromSessionEnriched(
+            Long userId, Long sessionId, String name) {
+        // 1) 建出主记录（此时主目录也已由 AgentService 初始化）
+        com.deepseek.harness.business.pojo.vo.AgentVO created = agentService.createFromSession(userId, sessionId, name);
+        Long agentId = created.getId();
+        if (agentId == null) {
+            return created;
+        }
+
+        // 2) 复制会话产物到知识库（用户「在会话里做出的东西」跟着 Agent 走）
+        try {
+            ChatSession session = sessionService.findSession(sessionId);
+            if (session != null && session.getWorkspaceId() != null) {
+                String dir = sessionService.workspacePathOf(session.getWorkspaceId());
+                if (dir != null && !dir.isBlank()) {
+                    agentWorkspaceService.copySessionFilesToAgentDir(agentId, dir);
+                }
+            }
+        } catch (Exception e) {
+            log.warn("复制会话文件到 Agent {} 失败（不影响创建）: {}", agentId, e.getMessage());
+        }
+
+        // 3) 让模型补全 README 与工具建议
+        try {
+            enrichWithModel(userId, sessionId, agentId);
+        } catch (Exception e) {
+            log.warn("为 Agent {} 自动生成说明失败（不影响创建）: {}", agentId, e.getMessage());
+        }
+
+        // 重新读一次：enrich 可能更新了 allowedTools
+        Agent fresh = agentService.findById(agentId);
+        return fresh == null ? created : com.deepseek.harness.business.pojo.vo.AgentVO.of(fresh);
+    }
+
+    /**
+     * 用模型生成 README 并挑工具。
+     *
+     * <p>两次独立的模型调用：写文档时模型倾向于把工具全列上，
+     * 而挑工具需要的是「克制」，合并成一次会让它顺手把整张表都写上。
+     */
+    private void enrichWithModel(Long userId, Long sessionId, Long agentId) {
+        Agent agent = agentService.findById(agentId);
+        if (agent == null) {
+            return;
+        }
+        String transcript = transcriptOf(sessionId);
+        if (transcript.isBlank()) {
+            // 没有可读的对话内容（空会话）：不生成，留一份默认 README 即可
+            return;
+        }
+        List<String> toolNames = bootstrapService.availableToolNames();
+        String trimmed = bootstrapService.trimTranscript(transcript);
+
+        // 复用当前用户的模型配置：他转出 Agent 时用的就是这套模型
+        DeepSeekClient.Endpoint endpoint = providerService.resolveEndpoint(userId);
+
+        // --- README ---
+        boolean wrote = false;
+        try {
+            String prompt = bootstrapService.buildReadmePrompt(agent.getName(), trimmed, toolNames);
+            String text = deepSeekClient.completeOnce(endpoint, List.of(Map.of("role", "user", "content", prompt)), 90);
+            if (text != null && !text.isBlank()) {
+                wrote = agentWorkspaceService.writeAgentFile(agentId, "README.md", text.trim() + "\n");
+            }
+        } catch (Exception e) {
+            log.warn("生成 Agent {} 的 README 失败: {}", agentId, e.getMessage());
+        }
+
+        // --- 工具建议 ---
+        List<String> picked = List.of();
+        try {
+            String prompt = bootstrapService.buildToolPickPrompt(agent.getName(), trimmed, toolNames);
+            String raw = deepSeekClient.completeOnce(endpoint, List.of(Map.of("role", "user", "content", prompt)), 60);
+            // 与真实注册表核对：模型编造的工具名直接丢弃（否则会静默失效）
+            picked = bootstrapService.sanitizeToolNames(raw);
+        } catch (Exception e) {
+            log.warn("为 Agent {} 挑选工具失败: {}", agentId, e.getMessage());
+        }
+
+        // 写回 allowedTools（只在挑到东西时才写，避免把已有的配置清空）
+        if (!picked.isEmpty()) {
+            try {
+                Agent patch = agentService.findById(agentId);
+                if (patch != null) {
+                    patch.setAllowedTools(com.deepseek.harness.business.pojo.vo.AgentJson.writeNames(picked));
+                    agentService.updateFromBootstrap(patch);
+                }
+            } catch (Exception e) {
+                log.warn("写回 Agent {} 的工具清单失败: {}", agentId, e.getMessage());
+            }
+        }
+        log.info("已为 Agent {} 自动补全：README={}，工具 {} 个", agentId, wrote, picked.size());
+    }
+
+    /**
+     * 取会话正文（用于喂给模型）。
+     *
+     * <p>只取 user / assistant 的正文，跳过工具调用等结构化消息——
+     * 那些对「这个 Agent 是干什么的」没有帮助，还会占掉大量字符。
+     */
+    private String transcriptOf(Long sessionId) {
+        try {
+            List<com.deepseek.harness.business.pojo.vo.MessageVO> messages = messageService.listBySession(sessionId);
+            StringBuilder sb = new StringBuilder();
+            for (var m : messages) {
+                String role = m.getRole();
+                if (!"user".equals(role) && !"assistant".equals(role)) {
+                    continue;
+                }
+                String content = m.getContent();
+                if (content == null || content.isBlank()) {
+                    continue;
+                }
+                sb.append("user".equals(role) ? "用户：" : "助手：")
+                        .append(content.trim())
+                        .append("\n\n");
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            log.warn("读取会话 {} 的消息失败: {}", sessionId, e.getMessage());
+            return "";
+        }
     }
 
     /** 某个 Agent 下我的会话列表。 */

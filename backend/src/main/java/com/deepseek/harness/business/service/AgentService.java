@@ -490,6 +490,33 @@ public class AgentService {
         return created;
     }
 
+    /**
+     * 由「自动补全」流程写回 Agent 配置（目前只有工具白名单）。
+     *
+     * <p><b>为什么不复用 {@link #update}</b>：那个方法接收 {@code AgentSaveDTO}、
+     * 做归属校验、并按 DTO 的「null = 不改」语义逐字段覆盖。这里是系统内部的
+     * 一次性写回，调用方已经拿着实体、也刚建出这个 Agent（归属无需再校验）。
+     * 硬套 {@code update} 要先把实体转成 DTO，反而多一层出错机会。
+     *
+     * <p>只更新 allowedTools 一列：避免把调用方手里那份可能过时的实体
+     * 整体覆盖回库（比如期间别人改了名称）。
+     *
+     * <p>失败只记日志：这是补全流程的一部分，不该让「工具没写上」导致转出失败。
+     */
+    public void updateFromBootstrap(Agent agent) {
+        if (agent == null || agent.getId() == null) {
+            return;
+        }
+        try {
+            Agent patch = new Agent();
+            patch.setId(agent.getId());
+            patch.setAllowedTools(agent.getAllowedTools());
+            agentMapper.updateById(patch);
+        } catch (Exception e) {
+            log.warn("写回 Agent {} 的自动补全配置失败: {}", agent.getId(), e.getMessage());
+        }
+    }
+
     /** 名称兜底链：入参 → 会话标题 → 「我的 Agent」。 */
     private String resolveAgentName(String name, String sessionTitle) {
         if (name != null && !name.isBlank()) {

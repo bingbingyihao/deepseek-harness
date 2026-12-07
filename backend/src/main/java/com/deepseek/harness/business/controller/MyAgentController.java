@@ -5,6 +5,7 @@ import com.deepseek.harness.business.pojo.entity.Agent;
 import com.deepseek.harness.business.pojo.entity.Skill;
 import com.deepseek.harness.business.pojo.vo.AgentVO;
 import com.deepseek.harness.business.pojo.vo.ItemsVO;
+import com.deepseek.harness.business.service.AgentChatService;
 import com.deepseek.harness.business.service.AgentService;
 import com.deepseek.harness.business.service.SkillService;
 import com.deepseek.harness.business.tool.ToolRegistry;
@@ -62,6 +63,9 @@ import org.springframework.web.bind.annotation.RestController;
 public class MyAgentController {
 
     private final AgentService agentService;
+    /** 转出 Agent 的编排（建记录 + 复制产物 + AI 补全 README/工具）在它里面。 */
+    private final AgentChatService agentChatService;
+
     private final SkillService skillService;
 
     /** 工具清单来自注册表：内置工具是固定的，读它才能给出「有哪些可选」的准确列表。 */
@@ -145,7 +149,10 @@ public class MyAgentController {
             @RequestBody(required = false) FromSessionDTO dto,
             @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
         String name = dto == null ? null : dto.name();
-        return ApiResult.ok(agentService.createFromSession(userId, sessionId, name));
+        // 走 enrich 版本：建出 Agent 之后还会
+        // ① 把会话产物复制进知识库 ② 让模型生成 README ③ 让模型挑工具。
+        // 这三步都是尽力而为，失败不影响 Agent 创建。
+        return ApiResult.ok(agentChatService.createFromSessionEnriched(userId, sessionId, name));
     }
 
     /** 「从会话转 Agent」请求体：只允许指定名称，其余字段一律由服务端推导。 */

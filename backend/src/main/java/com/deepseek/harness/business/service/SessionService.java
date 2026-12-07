@@ -991,12 +991,54 @@ public class SessionService {
     }
 
     /** 取工作区路径（工作区不存在时返回 null）。 */
-    private String workspacePathOf(Long workspaceId) {
+    /**
+     * 取工作区路径。
+     *
+     * <p>包外可见：Agent 转出时需要用它拿到会话目录，以便把其中的产物
+     * 复制进 Agent 的知识库（见 {@code AgentChatService#createFromSessionEnriched}）。
+     */
+    public String workspacePathOf(Long workspaceId) {
         if (workspaceId == null) {
             return null;
         }
         Workspace workspace = workspaceMapper.selectById(workspaceId);
         return workspace == null ? null : workspace.getPath();
+    }
+
+    /**
+     * 取某个用户「最近活跃会话」的工作区路径。
+     *
+     * <p>用途：把 Agent 发布出去时，把作者在那个会话里做出的成果
+     * （规范、模板、脚本）同步进 Agent 的知识库——那是这个 Agent 的来源。
+     *
+     * <p>为什么只取最近一条：Agent 通常从一个具体会话沉淀而来。
+     * 把作者所有会话的产物都搬过来会混入无关内容，反而让 Agent 的行为难以预期。
+     *
+     * <p>只考虑普通会话（{@code agent_id IS NULL}）：Agent 会话的目录是沙箱，
+     * 不该被拿来当另一个 Agent 的知识来源。
+     *
+     * @return 工作区绝对路径；用户没有会话或会话未绑工作区时返回 null
+     */
+    public String latestWorkspacePathOfUser(Long userId) {
+        if (userId == null) {
+            return null;
+        }
+        try {
+            ChatSession latest = sessionMapper.selectOne(
+                    new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<ChatSession>()
+                            .eq(ChatSession::getUserId, userId)
+                            .isNull(ChatSession::getAgentId)
+                            .isNull(ChatSession::getDeletedAt)
+                            .orderByDesc(ChatSession::getUpdatedAt)
+                            .last("LIMIT 1"));
+            if (latest == null || latest.getWorkspaceId() == null) {
+                return null;
+            }
+            return workspacePathOf(latest.getWorkspaceId());
+        } catch (Exception e) {
+            log.warn("读取用户 {} 最近会话的工作区失败: {}", userId, e.getMessage());
+            return null;
+        }
     }
 
     /** 取路径的最后一段（临时目录名即会话 uuid）。 */
