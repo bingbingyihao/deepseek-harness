@@ -74,6 +74,7 @@ class SessionServiceTeamSessionFilterTest {
                 workspaceService,
                 remoteServerService,
                 tempSessionService,
+                mock(AgentWorkspaceService.class),
                 teamWorkspaceService,
                 chatStreamProvider);
     }

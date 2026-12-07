@@ -5,6 +5,7 @@ import com.deepseek.harness.business.config.RemotePolicies;
 import com.deepseek.harness.business.config.WorkModes;
 import com.deepseek.harness.business.dao.MessageColumnLimits;
 import com.deepseek.harness.business.mcp.McpManager;
+import com.deepseek.harness.business.pojo.entity.Agent;
 import com.deepseek.harness.business.pojo.entity.ChatMessage;
 import com.deepseek.harness.business.pojo.entity.ChatSession;
 import com.deepseek.harness.business.pojo.entity.Skill;
@@ -216,6 +217,20 @@ public class ChatStreamService {
      */
     @Autowired(required = false)
     private VersionControlService versionControlService;
+
+    /**
+     * Agent 访问控制（用于把 Agent 的能力上限与使用者权限取更严）。
+     *
+     * <p><b>同样刻意用字段注入</b>，理由与 {@link #versionControlService} 一致：
+     * 保住 {@code @RequiredArgsConstructor} 的构造签名，避免既有单测全部编译失败。
+     *
+     * <p>为 null 时的行为：本类只在「会话属于某个 Agent」时才会用到它，
+     * 而 Agent 会话必然经由 {@code AgentChatService} 创建、那里一定注入了本服务的实现，
+     * 因此 null 只可能出现在「单测直接 new 出来的实例 + 普通会话」这条路——那条路上用不到它。
+     * 为保险起见，{@link #effectivePermission(Long, Long, Agent)} 里做了 null 兜底（按 Agent 上限最严处理）。
+     */
+    @Autowired(required = false)
+    private AgentAccessService agentAccessService;
 
     /**
      * 工作目录路径解析器。<b>字段注入而非构造参数</b>：
@@ -431,19 +446,47 @@ public class ChatStreamService {
 
         /** 发起人登录名快照（与 userId 配套）。 */
         volatile String username;
-
         /**
          * 本次运行强制使用的模型名（可空 = 用解析出来的活跃提供商模型）。
          *
-         * <p>目前只有项目群用：群成员面板上可以「按活儿的轻重给不同成员配不同模型」
-         * （便宜活交给小模型），那个选择存在 {@code team_member.model} 里。
-         * 它必须在这里生效——否则界面上选完、库里也存了，实际跑起来还是全群一个模型，
+         * <p>目前有两个来源：项目群里「按活儿的轻重给不同成员配不同模型」
+         * （{@code team_member.model}），以及 Agent 对话页本次选中的模型。
+         * 它必须在这里生效——否则界面上选完、库里也存了，实际跑起来还是全用默认，
          * 属于「配置看起来生效了但完全没用」的那类问题。
          *
          * <p>只覆盖 model 字段，baseUrl / apiKey 仍取自归属人自己的提供商：
          * 模型名是同一个渠道内的选择，换渠道应该去换提供商而不是在这里填。
          */
         volatile String modelOverride;
+
+        /**
+         * 本轮所属的 Agent（{@code null} = 管理模式的普通会话）。
+         *
+         * <p><b>为什么放在 Run 上而不是每次去查会话</b>：{@link #prepare} 里要用它六次
+         * （技能过滤、权限取 min、工具白名单、提示注入、模型默认值、只读判定），
+         * 每次都 {@code selectById} 就是六次重复查询，且在生成过程中配置被改会前后不一致。
+         * 与 {@link #effectivePermission} 一样，<b>开局固定</b>。
+         *
+         * <p>取值来源：{@code stream()} 里由调用方（AgentChatController）传入；
+         * 普通会话的入口不设它，保持 null 即「无 Agent」语义。
+         */
+        volatile Agent agent;
+
+        /**
+         * 本次运行生效的技能清单（{@code null} = 不启用 Agent 语义，按老逻辑注入用户自己的技能）。
+         *
+         * <p><b>为什么要单独一个字段表示「已经解析过」</b>：Agent 模式下「没有技能」
+         * 是一个合法且常见的状态（{@code allowed_skills} 为空），而 {@code null} 又要表达
+         * 「走老逻辑」。用一个显式字段区分，避免「空列表」被误当成「没设过」而回落到全量技能。
+         */
+        volatile java.util.List<Skill> agentSkills;
+
+        /**
+         * Agent 模式下允许的工具名白名单（{@code null} = 不限制；空集合 = 一个都不给）。
+         *
+         * <p>与 {@link #agentSkills} 同理：{@code null} 与空集合语义不同，必须能区分。
+         */
+        volatile java.util.Set<String> agentToolWhitelist;
 
         private final AtomicBoolean completed = new AtomicBoolean(false);
         private final List<Client> clients = new ArrayList<>();
@@ -988,6 +1031,48 @@ public class ChatStreamService {
      * @param username 发起人登录名快照（用于统计的可读追溯）
      */
     public SseEmitter stream(Long sessionId, String content, Long userId, String username) {
+        return stream(sessionId, content, userId, username, null, null, null);
+    }
+
+    /**
+     * Agent 对话页的流式生成入口。
+     *
+     * <p>与上面那个重载的<b>唯一区别</b>是额外带了三样东西，其余流程（落库、命名、并发占位、
+     * 心跳、SSE 接管）全部复用同一段代码——这也是为什么 Agent 页能直接享受续播、
+     * 上下文压缩、版本快照等既有能力，而不需要另写一套。
+     *
+     * @param agent 已经由 {@code AgentAccessService#requireUsable} 校验过的 Agent
+     * @param agentSkills 已复核归属的技能清单（可为空列表 = 不注入任何技能）
+     * @param modelOverride 本次对话页选中的模型（可为 null = 用 Agent 默认或使用者当前提供商）
+     */
+    public SseEmitter streamForAgent(
+            Long sessionId,
+            String content,
+            Long userId,
+            String username,
+            Agent agent,
+            List<Skill> agentSkills,
+            String modelOverride) {
+        return stream(sessionId, content, userId, username, agent, agentSkills, modelOverride);
+    }
+
+    /**
+     * 流式生成的实际实现（含 Agent 参数）。
+     *
+     * <p>Agent 三个参数<b>同时为 null</b> 时，行为与改造前逐字一致（管理模式完全不受影响）。
+     *
+     * @param agent 为 null 表示普通会话
+     * @param agentSkills 仅当 agent 非 null 时有意义；null 视为「没有技能」
+     * @param modelOverride 强制模型名（Agent 页本次选择 / 群成员配置）
+     */
+    private SseEmitter stream(
+            Long sessionId,
+            String content,
+            Long userId,
+            String username,
+            Agent agent,
+            List<Skill> agentSkills,
+            String modelOverride) {
         sessionService.require(sessionId);
 
         SseEmitter emitter = createSseEmitter(sessionId);
@@ -995,6 +1080,15 @@ public class ChatStreamService {
         // 把发起人挂到 Run 上：handle() 在另一个线程执行，拿不到当前请求上下文，只能靠这里带过去
         run.userId = userId;
         run.username = username;
+        // Agent 上下文同样在开局固定（见 Run#agent 的说明）：
+        //   agentSkills 为 null 时置成空列表——「Agent 模式下没有技能」是合法状态，
+        //   不设它会让 prepare 里的分支误以为没解析过。
+        run.agent = agent;
+        if (agent != null) {
+            run.agentSkills = agentSkills == null ? List.of() : agentSkills;
+            run.agentToolWhitelist = resolveAgentToolWhitelist(agent);
+        }
+        run.modelOverride = modelOverride;
         if (activeRuns.putIfAbsent(sessionId, run) != null) {
             // 上一轮生成尚未结束（例如前端刷新后旧任务仍在后台执行）：拒绝，防止并发生成
             throw new BizException(409, "该会话已有生成任务正在执行，请等待完成后再发送");
@@ -1031,6 +1125,28 @@ public class ChatStreamService {
             throw new BizException(503, "服务正在关闭或繁忙，请稍后重试");
         }
         return emitter;
+    }
+
+    /**
+     * 解析 Agent 的工具白名单。
+     *
+     * <p>返回 {@code null} 表示「不限制」，非 null（含空集合）表示「只允许这些」。
+     * 这个区分是安全相关的——写反了就会把「一个工具都不给」变成「全部都给」。
+     */
+    private Set<String> resolveAgentToolWhitelist(Agent agent) {
+        if (agent == null || !agentServiceRestrictsTools(agent)) {
+            return null;
+        }
+        String raw = agent.getAllowedTools();
+        // 直接在这里解析而不是依赖 AgentService：本类与 AgentService 之间没有依赖关系，
+        // 加一条依赖会让构造/注入关系变复杂，而这里需要的只是「把 JSON 读成集合」这一件事。
+        return new java.util.LinkedHashSet<>(com.deepseek.harness.business.pojo.vo.AgentJson.parseNames(raw));
+    }
+
+    /** Agent 是否对工具做了显式限制（{@code allowed_tools} 非空白）。 */
+    private boolean agentServiceRestrictsTools(Agent agent) {
+        String raw = agent.getAllowedTools();
+        return raw != null && !raw.isBlank();
     }
 
     /**
@@ -1383,13 +1499,22 @@ public class ChatStreamService {
         // runHeadless() 用会话归属人（团队角色会话即建群者）。
         // 只有历史数据 user_id 为 NULL 时才回落到全局配置。
         DeepSeekClient.Endpoint endpoint = providerService.resolveEndpoint(run.userId);
-        // 群成员可以单独指定模型（team_member.model）。这里只替换 model 名，
-        // 渠道（baseUrl/apiKey）仍用归属人的提供商。
-        if (run.modelOverride != null && !run.modelOverride.isBlank()) {
+        // 模型覆盖有两个来源，优先级从高到低：
+        //   1) run.modelOverride —— 调用方显式指定（群成员面板 / Agent 对话页本次选的模型）；
+        //   2) run.agent.defaultModel —— Agent 的默认模型（只有当调用方没指定时才用）。
+        // 两者都只替换 model 名：渠道（baseUrl/apiKey）仍用归属人自己的提供商。
+        String modelToUse = run.modelOverride;
+        if ((modelToUse == null || modelToUse.isBlank()) && run.agent != null) {
+            String agentDefault = run.agent.getDefaultModel();
+            if (agentDefault != null && !agentDefault.isBlank()) {
+                modelToUse = agentDefault;
+            }
+        }
+        if (modelToUse != null && !modelToUse.isBlank()) {
             endpoint = new DeepSeekClient.Endpoint(
                     endpoint.baseUrl(),
                     endpoint.apiKey(),
-                    run.modelOverride.trim(),
+                    modelToUse.trim(),
                     endpoint.thinking(),
                     endpoint.timeoutSeconds(),
                     endpoint.idleTimeoutSeconds());
@@ -1397,8 +1522,19 @@ public class ChatStreamService {
         String resolvedModel = endpoint.model();
         ToolContext toolContext = buildToolContext(run);
         List<Map<String, Object>> messages = messageService.buildLlmMessages(sessionId);
-        // 把启用的技能指令注入为额外 system 消息（只注入「我的」+ 历史全局，见 SkillService）
-        injectEnabledSkills(messages, run.userId);
+        // Agent 模式下先注入「你是什么角色」：位置刻意排在内置能力清单之后、技能之前。
+        // 排在技能之前，是因为「角色」回答的是「你是谁」，而技能是「你还要遵守这些细则」——
+        // 细则更具体，冲突时应当优先。
+        injectAgentPrompt(messages, run.agent);
+        // 技能注入分两条路：
+        //   · Agent 模式：只注入 Agent 配置里点名的那批（且已复核归属），不掺用户自己的技能——
+        //     否则「发布给别人的受限助手」会突然拥有发布者/使用者私人的一堆指令；
+        //   · 普通模式：沿用老逻辑（我的 + 历史全局），一行不动。
+        if (run.agent != null) {
+            injectAgentSkills(messages, run.agentSkills);
+        } else {
+            injectEnabledSkills(messages, run.userId);
+        }
         // 全局记忆（跨会话的用户偏好）注入为独立 system 消息：放在技能之后，
         // 语义上属于「背景画像」而非「用户规则」，两者冲突时以技能/用户当前要求为准
         injectMemories(messages, run.userId);
@@ -1408,15 +1544,15 @@ public class ChatStreamService {
         String workMode = resolveWorkMode(run.userId);
         injectWorkMode(messages, workMode);
         // 本次运行生效的权限在开局即固定：会话级覆盖全局，避免运行中全局被改造成前后不一致
-        run.effectivePermission = effectivePermission(sessionId, run.userId);
+        run.effectivePermission = effectivePermission(sessionId, run.userId, run.agent);
         // 服务器命令审批策略与权限一样在开局固定（同样读全局配置，不受会话覆盖影响）
         run.remotePolicy = resolveRemotePolicy();
         Set<String> capabilities = Permissions.capabilitiesFor(run.effectivePermission);
-        // 工具集 = 权限允许的类别 ∩ 当前模式允许的工具。
-        // 模式只做减法：它能把工具收窄（如极简只留终端与文件读写），
-        // 但绝不能突破权限——权限是安全边界，模式是效率取舍，两者不能互相替代。
+        // 工具集 = 权限允许的类别 ∩ 当前模式允许的工具 ∩ Agent 工具白名单。
+        // 三者串联，每一层都只做减法：没有任何一层能把工具加回来。
         List<Map<String, Object>> toolDefs = new ArrayList<>(toolRegistry.definitions(capabilities).stream()
                 .filter(def -> WorkModes.allowsTool(workMode, functionNameOf(def)))
+                .filter(def -> allowsByAgent(run, functionNameOf(def)))
                 .toList());
         // 图片识别工具（recognize_image）属于只读能力，但只在「设置-图片识别」已启用且配置完整时
         // 才下发给模型；未配置时模型看不到该工具，避免它反复调用一个必然失败的工具
@@ -1425,9 +1561,83 @@ public class ChatStreamService {
         }
         // MCP Server 工具随对话动态接入（权限允许写操作时暴露）
         if (capabilities.contains(ToolRegistry.CAP_WRITE)) {
-            toolDefs.addAll(mcpManager.toolDefinitions(run.userId));
+            // Agent 模式下 MCP 工具也要过白名单：它们名字是 mcp__{serverId}__{tool}，
+            // 属于「外部进程可执行任意命令」的能力，比内置工具更需要受 Agent 边界约束。
+            toolDefs.addAll(mcpManager.toolDefinitions(run.userId).stream()
+                    .filter(def -> allowsByAgent(run, functionNameOf(def)))
+                    .toList());
         }
         return new Prepared(endpoint, resolvedModel, toolContext, messages, toolDefs);
+    }
+
+    /**
+     * Agent 工具白名单判定。
+     *
+     * <p>三种情况：
+     *
+     * <ul>
+     *   <li>不是 Agent 模式（{@code agentToolWhitelist == null}）→ 放行（老逻辑）；</li>
+     *   <li>Agent 没限制工具（白名单为 {@code null}）→ 放行；</li>
+     *   <li>Agent 限制了工具 → 只放行名单里的名字。</li>
+     * </ul>
+     *
+     * <p>注意「限制成空集合」与「不限制」由 {@code null} 与空集合区分（见 {@code Run#agentToolWhitelist}），
+     * 因此这里用 {@code != null} 判断而不是 {@code isEmpty()}——
+     * 写反了就会让「一个工具都不给」变成「全都给」。
+     */
+    private boolean allowsByAgent(Run run, String toolName) {
+        if (run.agent == null) {
+            return true;
+        }
+        Set<String> whitelist = run.agentToolWhitelist;
+        if (whitelist == null) {
+            return true;
+        }
+        return toolName != null && whitelist.contains(toolName);
+    }
+
+    /**
+     * 注入 Agent 的角色提示（作为一条额外 system 消息）。
+     *
+     * <p>空提示不注入空消息（白占上下文预算），与 {@link #injectMemories} 的处理一致。
+     * 包内可见以便单测直接断言注入位置与内容——提示词链路最容易「静默失效」。
+     */
+    void injectAgentPrompt(List<Map<String, Object>> messages, Agent agent) {
+        if (agent == null) {
+            return;
+        }
+        String prompt = agent.getSystemPrompt();
+        if (prompt == null || prompt.isBlank()) {
+            return;
+        }
+        messages.add(1, Map.of("role", "system", "content", prompt.trim()));
+    }
+
+    /**
+     * 注入 Agent 指定的技能（已由 {@code AgentService#resolveSkills} 复核过归属）。
+     *
+     * <p>与 {@link #injectEnabledSkills} 的差别只有「技能从哪来」：
+     * 那边是「用户自己的启用技能」，这边是「Agent 配置里点名的那些」。
+     * 文案保持同一套措辞，让模型在不同模式下看到的是同一种表达方式。
+     */
+    void injectAgentSkills(List<Map<String, Object>> messages, List<Skill> skills) {
+        if (skills == null || skills.isEmpty()) {
+            return;
+        }
+        List<Map<String, Object>> injected = new ArrayList<>(skills.size());
+        for (Skill skill : skills) {
+            StringBuilder text = new StringBuilder();
+            text.append("你已启用技能「").append(skill.getName()).append("」。");
+            if (skill.getDescription() != null && !skill.getDescription().isBlank()) {
+                text.append("简介：").append(skill.getDescription().trim()).append("。");
+            }
+            if (skill.getInstruction() != null && !skill.getInstruction().isBlank()) {
+                text.append("\n技能要求：\n").append(skill.getInstruction().trim());
+            }
+            injected.add(Map.of("role", "system", "content", text.toString()));
+        }
+        // 与 injectEnabledSkills 同一插入点：紧随默认系统提示之后
+        messages.addAll(1, injected);
     }
 
     private void handleInner(Run run) {
@@ -2603,28 +2813,57 @@ public class ChatStreamService {
         return effectivePermission(sessionId, null);
     }
 
-    /**
-     * 解析本次运行生效的权限：会话级覆盖 → <b>该用户自己的</b>全局配置 → 禁止。
-     *
-     * <p>注意「全局配置」的含义已变为「该用户的默认权限」：按用户隔离后，
-     * 每个用户可以在自己的设置里选默认权限，互不影响。
-     * 兜底方向仍然是 fail-closed（禁止），这条安全属性没有因为隔离而放松。
-     */
     private String effectivePermission(Long sessionId, Long userId) {
+        return effectivePermission(sessionId, userId, null);
+    }
+
+    /**
+     * 解析本次运行生效的权限：会话级覆盖 → <b>该用户自己的</b>全局配置 → 禁止，
+     * 若本次运行属于某个 Agent，再与 Agent 的能力上限<b>取更严的那个</b>。
+     *
+     * <p><b>Agent 这一层只能收紧，不能放宽</b>：见 {@code AgentAccessService#effectivePermission}
+     * 的说明。这里额外加一道「不信任会话级覆盖」的判断——若会话上带着一个比 Agent 更宽的
+     * 会话级权限（历史数据 / 直接调接口写入），最终仍然会被 Agent 上限压回去，
+     * 因此 Agent 对话页的会话即使被人手工改成「全部允许」也不会突破 Agent 的边界。
+     *
+     * <p>反过来，Agent 的权限<b>不</b>参与「非 Agent 会话」的计算：管理模式的老功能
+     * 完全不受本方法新增参数的影响（{@code agent == null} 时行为与改动前逐字一致）。
+     */
+    private String effectivePermission(Long sessionId, Long userId, Agent agent) {
         try {
+            String base;
             String sessionPermission = sessionService.permissionOf(sessionId);
             if (sessionPermission != null) {
                 if (Permissions.isValid(sessionPermission)) {
-                    return sessionPermission;
+                    base = sessionPermission;
+                } else {
+                    log.warn("会话 {} 的权限值非法({})，已回退到用户默认配置", sessionId, sessionPermission);
+                    base = userDefaultPermission(userId);
                 }
-                log.warn("会话 {} 的权限值非法({})，已回退到用户默认配置", sessionId, sessionPermission);
+            } else {
+                base = userDefaultPermission(userId);
             }
-            String userDefault = configService.get(userId).getPermission();
-            return Permissions.isValid(userDefault) ? userDefault : Permissions.FORBIDDEN;
+            if (agent == null) {
+                return base;
+            }
+            // Agent 模式下取更严的一方。复用访问控制服务的判定，避免两处各写一套「谁更严」。
+            if (agentAccessService == null) {
+                // 单测直接 new 出来的实例（没有 Spring 注入）：按 Agent 上限处理。
+                // 这是保守方向——绝不会因为缺了这个依赖而放宽权限。
+                String agentPermission = agent.getPermission();
+                return Permissions.isValid(agentPermission) ? agentPermission : Permissions.FORBIDDEN;
+            }
+            return agentAccessService.effectivePermission(agent.getPermission(), base);
         } catch (Exception e) {
             log.warn("解析会话 {} 生效权限失败，按禁止处理: {}", sessionId, e.getMessage());
             return Permissions.FORBIDDEN;
         }
+    }
+
+    /** 该用户自己的默认权限；读不到或非法时按最保守的「禁止」（fail-closed）。 */
+    private String userDefaultPermission(Long userId) {
+        String userDefault = configService.get(userId).getPermission();
+        return Permissions.isValid(userDefault) ? userDefault : Permissions.FORBIDDEN;
     }
 
     /**

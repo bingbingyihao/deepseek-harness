@@ -38,6 +38,14 @@ public class SessionService {
     private final TempSessionService tempSessionService;
 
     /**
+     * Agent 会话的工作目录管理。
+     *
+     * <p>与管理模式使用的 {@link #tempSessionService} 是两个独立的父目录，
+     * 因此也是两个独立的服务（见 {@code AgentWorkspaceService} 类注释）。
+     */
+    private final AgentWorkspaceService agentWorkspaceService;
+
+    /**
      * 群工作区判定：用于把「项目群角色会话」排除出列表与回收站。
      *
      * <p>不能只靠 {@code team_member} 反查：删群时成员行先被删掉，
@@ -344,6 +352,65 @@ public class SessionService {
         return toVO(session);
     }
 
+    /**
+     * 新建 Agent 会话：自动在 Agent 目录下按会话 uuid 建独立子目录，并写入 {@code agent_id}。
+     *
+     * <p>与 {@link #createTemp} 的两处差别：
+     *
+     * <ul>
+     *   <li>目录落在<b>另一个父目录</b>（{@code harness.agent-session-dir}）：
+     *       Agent 产物是用户要留的成果，不该和「可弃的临时会话」混在一起；</li>
+     *   <li>写 {@code agent_id}：这是 Agent 页与老页面互相看不见的物理边界。</li>
+     * </ul>
+     *
+     * <p>调用方（{@code AgentChatService}）<b>必须</b>先通过
+     * {@code AgentAccessService#requireUsable} 校验使用权——本方法只负责建，
+     * 不做授权判断（授权是 Agent 侧的概念，会话服务不该知道）。
+     *
+     * @param ownerId 归属人（= 当前登录用户）
+     * @param agentId 所属 Agent
+     * @param title 标题（可空，首条消息会重新命名）
+     */
+    public SessionVO createForAgent(Long ownerId, Long agentId, String title) {
+        if (ownerId == null) {
+            throw new BizException(401, "未登录或登录已过期，请重新登录");
+        }
+        if (agentId == null) {
+            throw new BizException(400, "缺少 Agent id");
+        }
+        String uuid = UUID.randomUUID().toString();
+        Path workDir = agentWorkspaceService.createWorkDir(uuid);
+        ChatSession session = new ChatSession();
+        session.setUuid(uuid);
+        session.setUserId(ownerId);
+        session.setAgentId(agentId);
+        session.setTitle(title == null ? "" : title.trim());
+        session.setWorkspaceId(resolveWorkspaceId(workDir.toString(), ownerId));
+        LocalDateTime now = LocalDateTime.now();
+        session.setCreatedAt(now);
+        session.setUpdatedAt(now);
+        try {
+            sessionMapper.insert(session);
+        } catch (RuntimeException e) {
+            // 落库失败则回滚刚建的目录，避免留下无主目录（与 createTemp 同一处理）
+            agentWorkspaceService.deleteWorkDir(uuid);
+            throw e;
+        }
+        log.info("已创建 Agent {} 的会话 {}，工作目录 {}", agentId, session.getId(), workDir);
+        return toVO(session);
+    }
+
+    /**
+     * 取会话实体（不做归属校验），供 Agent 侧自己做双重校验用。
+     *
+     * <p>为什么不复用 {@link #require(Long, Long)}：那个方法把「不是我的」直接抛成 404，
+     * 而 Agent 侧要同时判 {@code agent_id} 与 {@code user_id}、并给出统一的 404 文案
+     * （见 {@code AgentAccessService#requireSession}）。先拿实体再判，可以把两条判据
+     * 写在同一处，而不是「先被 require 拦掉一半、再判另一半」。
+     */
+    public ChatSession findSession(Long id) {
+        return id == null ? null : sessionMapper.selectById(id);
+    }
     /** 为新会话绑定工作区文件夹（按路径复用），返回工作区 id。 */
     private Long resolveWorkspaceId(String path, Long ownerId) {
         if (path == null || path.isBlank()) {
@@ -689,6 +756,45 @@ public class SessionService {
         session.setUpdatedAt(LocalDateTime.now());
         sessionMapper.updateById(session);
         log.info("会话 {} 已移入最近删除（可恢复）", id);
+    }
+
+    /**
+     * 删除 Agent 会话：软删除，<b>并一并清理它自己那份工作目录</b>。
+     *
+     * <h2>为什么 Agent 会话要连目录一起清，而普通会话不</h2>
+     *
+     * <p>普通会话的工作目录是<b>用户自己选的项目目录</b>——那里可能有源码、有 git 仓库，
+     * 删会话时去递归删它等于删用户的项目，绝对不行（这也是 {@link #delete(Long)}
+     * 只打软删除标记的原因）。
+     *
+     * <p>而 Agent 会话的目录是<b>本系统为这次对话单独建的</b>（见
+     * {@code AgentWorkspaceService}），里面只有这次对话的产物。留着空目录只会越攒越多，
+     * 而且用户点「清空会话记录」时的预期就是「这些不要了」。
+     *
+     * <p>安全约束：清理前先用 {@code isAgentPath} 确认路径确实在 Agent 父目录下，
+     * 且目录名必须是合法 UUID（见 {@code AgentWorkspaceService#deleteWorkDir}）。
+     * 两条都满足才递归删除，<b>宁可留下一个无用目录，也不能删错别的东西</b>。
+     *
+     * <p>注意软删除标记仍然保留：消息没被销毁，后台还能找回——误删的代价与老功能一致。
+     */
+    public void deleteWithWorkspaceCleanup(Long ownerId, Long id) {
+        ChatSession session = ownerId == null ? require(id) : require(ownerId, id);
+        stopGenerationIfRunning(id);
+        session.setDeletedAt(LocalDateTime.now());
+        session.setUpdatedAt(LocalDateTime.now());
+        sessionMapper.updateById(session);
+        // 软删除之后才清目录：即使清目录失败（权限/占用），会话本身已经不可见，
+        // 用户的心智是「删掉了」，不会因为一个残留目录而看到会话又冒出来。
+        try {
+            String path = workspacePathOf(session.getWorkspaceId());
+            if (path != null && agentWorkspaceService.isAgentPath(path)) {
+                agentWorkspaceService.deleteWorkDir(fileNameOf(path));
+            }
+        } catch (Exception e) {
+            // 目录清理是附加动作：失败只记日志，不影响删除本身的结果
+            log.warn("清理会话 {} 的 Agent 工作目录失败: {}", id, e.getMessage());
+        }
+        log.info("Agent 会话 {} 已删除（并入回收站），工作目录已清理", id);
     }
 
     /**
