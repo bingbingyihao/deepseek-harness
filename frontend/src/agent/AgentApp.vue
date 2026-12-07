@@ -45,6 +45,7 @@ import MessageItem from '../components/MessageItem.vue'
 import AppIcon from '../components/AppIcon.vue'
 import AgentSidebar from './AgentSidebar.vue'
 import { agentChatApi, streamAgentChat } from './api.js'
+import { agentPath, findByUuid, unwrapSessionList } from './shape.js'
 import { fetchMe, isLoggedIn, logout } from '../utils/auth.js'
 import { showMessage } from '../utils/message.js'
 import { confirmDialog } from '../utils/modal.js'
@@ -111,17 +112,56 @@ function jumpToHit(hit) {
   if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' })
 }
 
-/** 从地址栏读 agentId：支持 /agent/12 直达（发布通知可直接给链接）。 */
+// ---------- 地址栏路由 ----------
+//
+// 形态照 App.vue 的 / 与 /session/{uuid}：
+//   /agent/{agentId}                  打开了某个 Agent，还没选会话
+//   /agent/{agentId}/session/{uuid}   正在看某条会话
+//
+// 为什么带 uuid 而不是 sessionId：与会话页同一套语义（uuid 是对外的稳定标识，
+// 数据库自增 id 不该出现在地址里），刷新与分享都落到同一条会话。
+
+/** 从地址栏读 agentId（支持 /agent/12 直达，发布通知可直接给链接）。 */
 function agentIdFromPath() {
   const m = window.location.pathname.match(/^\/agent\/(\d+)/)
   return m ? Number(m[1]) : null
 }
 
-/** 把当前 Agent 写进地址栏，刷新后仍停在同一个 Agent。 */
-function syncPath(agentId) {
-  const target = agentId ? `/agent/${agentId}` : '/agent'
+/** 从地址栏读会话 uuid（/agent/{id}/session/{uuid}）。 */
+function sessionUuidFromPath() {
+  const m = window.location.pathname.match(/^\/agent\/\d+\/session\/([0-9a-fA-F-]{36})$/)
+  return m ? m[1] : null
+}
+
+/**
+ * 同 {@link #syncPath}，但用 replaceState：不新增历史记录。
+ *
+ * <p>用在「地址栏已经指向这条会话」的恢复场景（刷新页面）：此时再 push 一条相同地址，
+ * 用户点浏览器的后退键会停在同一个页面，看起来像「后退坏了」。
+ */
+function syncPathReplace(agentId, sessionUuid) {
+  if (!agentId) return
+  const target = agentPath(agentId, sessionUuid)
   if (window.location.pathname !== target) {
     window.history.replaceState(null, '', target)
+  }
+}
+
+/**
+ * 把当前所在位置写进地址栏。
+ *
+ * <p>用 pushState 而不是 replaceState：切换会话应当产生一条历史记录，
+ * 浏览器的后退键才能回到上一条会话。同路径不重复 push（避免后退键里堆满重复项），
+ * 这与 App.vue 的 pushPath 是同一套约定。
+ *
+ * @param {number|null} agentId
+ * @param {string|null} sessionUuid 会话 uuid；为空表示「该 Agent 下还没选会话」
+ */
+function syncPath(agentId, sessionUuid) {
+  if (!agentId) return
+  const target = agentPath(agentId, sessionUuid)
+  if (window.location.pathname !== target) {
+    window.history.pushState(null, '', target)
   }
 }
 
@@ -129,6 +169,8 @@ function syncPath(agentId) {
 onMounted(async () => {
   syncMobile()
   window.addEventListener('resize', syncMobile)
+  // 后退/前进：地址栏是唯一数据源，按它恢复视图（与 App.vue 的 popstate 处理同一思路）
+  window.addEventListener('popstate', onPopState)
   if (!isLoggedIn()) {
     authChecking.value = false
     needLogin.value = true
@@ -152,11 +194,48 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('resize', syncMobile)
+  window.removeEventListener('popstate', onPopState)
   stopStream()
 })
 
 function syncMobile() {
   isMobile.value = window.innerWidth <= 768
+}
+
+/**
+ * 浏览器后退/前进：以地址栏为准恢复视图。
+ *
+ * <p>为什么必须监听：地址栏已经能表达「在哪个 Agent、哪条会话」，
+ * 若只在点击时写地址而不响应 popstate，用户点后退会出现
+ * 「地址变了但画面没变」——那比不写地址更让人困惑。
+ *
+ * <p>三种目标状态：
+ * <ul>
+ *   <li>换了 Agent → 走完整加载（重新拉 options 与列表）；</li>
+ *   <li>同一 Agent、无会话 → 回到「未选会话」；</li>
+ *   <li>同一 Agent、指定会话 → 打开它（push: false，不再往历史里塞一条）。</li>
+ * </ul>
+ */
+function onPopState() {
+  const agentId = agentIdFromPath()
+  if (!agentId) return
+  if (agentId !== activeAgentId.value) {
+    selectAgent(agentId)
+    return
+  }
+  const wantUuid = sessionUuidFromPath()
+  if (!wantUuid) {
+    stopStream()
+    activeSessionId.value = null
+    messageList.value = []
+    headerTitle.value = ''
+    readOnly.value = false
+    return
+  }
+  const target = findByUuid(sessions.value, wantUuid)
+  if (target && target.id !== activeSessionId.value) {
+    openSession(target.id, { push: false })
+  }
 }
 
 async function onLoginSuccess(data) {
@@ -208,6 +287,14 @@ async function selectAgent(agentId) {
     options.value = opts
     selectedModel.value = opts?.defaultModel || opts?.currentModel || ''
     await loadSessions()
+    // 深链/刷新：地址栏里带了会话 uuid 时直接打开它。
+    // 找不到（会话已删或被收回）就静默停在「未选会话」，不弹错误——
+    // 刷新后看到一条「会话不存在」的报错比直接落到列表更让人困惑。
+    const wantUuid = sessionUuidFromPath()
+    if (wantUuid) {
+      const target = findByUuid(sessions.value, wantUuid)
+      if (target) await openSession(target.id, { push: false })
+    }
   } catch (e) {
     showMessage(e.message || '加载失败', 'error')
   } finally {
@@ -215,11 +302,26 @@ async function selectAgent(agentId) {
   }
 }
 
+/**
+ * 拉当前 Agent 下的会话列表。
+ *
+ * <h2>后端返回的是「包装结构」，必须摊平</h2>
+ *
+ * <p>{@code GET /agent-chat/agents/{id}/sessions} 返回的是
+ * {@code [{ session: {...}, readOnly: bool }, ...]}（见 Backend 的
+ * {@code ChatSessionView}）。侧栏要的是会话本身的 id / title / updatedAt，
+ * 因此这里把 {@code item.session} 取出来。
+ *
+ * <p>上一版直接把 items 当成会话数组塞给侧栏，于是每项的 {@code s.id}
+ * 与 {@code s.title} 全是 undefined —— 表现就是「点击左栏没反应、
+ * 标题列显示占位「新会话」、地址栏也带不上会话 id」。
+ * 这类前后端结构错位不会被 eslint / check:sfc 发现，只能靠跑起来看。
+ */
 async function loadSessions() {
   if (!activeAgentId.value) return
   try {
     const res = await agentChatApi.listSessions(activeAgentId.value)
-    sessions.value = res?.items || []
+    sessions.value = unwrapSessionList(res?.items)
   } catch (e) {
     showMessage(e.message || '加载会话列表失败', 'error')
   }
@@ -278,6 +380,8 @@ async function onNewSession() {
       readOnly.value = !!view?.readOnly
       headerTitle.value = session.title || ''
       input.value = ''
+      // 新会话也要进地址栏：否则刷新会回到「未选会话」，看起来像对话丢了
+      syncPath(activeAgentId.value, session.uuid)
       navOpen.value = false
       focusComposer()
     }
@@ -286,8 +390,16 @@ async function onNewSession() {
   }
 }
 
-async function openSession(sessionId) {
+/**
+ * 打开一条会话：拉历史消息并同步地址栏。
+ *
+ * @param {number} sessionId 会话 id（调接口用）
+ * @param {{push?: boolean}} opts push=false 用于「由地址栏恢复」的场景，
+ *        避免刷新时又往历史里塞一条相同记录（那样点后退会看起来「没反应」）
+ */
+async function openSession(sessionId, opts = {}) {
   if (!activeAgentId.value || !sessionId) return
+  const push = opts.push !== false
   stopStream()
   activeSessionId.value = sessionId
   navOpen.value = false
@@ -298,6 +410,10 @@ async function openSession(sessionId) {
     readOnly.value = !!data.readOnly
     headerTitle.value = data.session?.title || ''
     input.value = ''
+    // 地址栏带上这条会话的 uuid，刷新/后退/分享都能落到同一条
+    const uuid = data.session?.uuid || sessions.value.find((s) => s.id === sessionId)?.uuid
+    if (push) syncPath(activeAgentId.value, uuid)
+    else syncPathReplace(activeAgentId.value, uuid)
     await scrollToBottom()
   } catch (e) {
     showMessage(e.message || '打开对话失败', 'error')
@@ -323,6 +439,8 @@ async function onDeleteSession(sessionId) {
       messageList.value = []
       headerTitle.value = ''
       readOnly.value = false
+      // 地址栏退回「该 Agent 未选会话」，避免停在一个已删除的 uuid 上
+      syncPath(activeAgentId.value, null)
     }
     showMessage('已删除该对话')
   } catch (e) {
