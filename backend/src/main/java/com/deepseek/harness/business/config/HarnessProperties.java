@@ -111,6 +111,23 @@ public class HarnessProperties {
     private String teamWorkDir = "";
 
     /**
+     * Agent 对话页的会话根目录：每个 Agent 会话在其下按会话 uuid 建一个独立子目录。
+     *
+     * <p>留空时取 {@code ${harness.data-dir}/agent_workspaces}（未配置 data-dir 则为
+     * {@code {user.home}/.deepseek-harness/agent_workspaces}）。
+     *
+     * <p>目录结构：{@code {root}/{会话uuid}/}。用会话 uuid 而不是「用户 id + agent id」命名，
+     * 是为了让<b>同一 Agent 的多次对话互不干扰</b>（用户常同时开两个话题），
+     * 也让删除单个会话时的清理判据与 {@code TempSessionService} 完全一致
+     * （只认 UUID 形态的目录名，杜绝递归删错）。
+     *
+     * <p><b>为什么不复用 {@code temp-session-dir}</b>：临时会话的语义是「可弃」，
+     * 删会话即清目录；而 Agent 会话的产物常常是用户要留着的成果，
+     * 混在同一个父目录里会让「清理临时目录」这类运维动作误伤 Agent 产物。
+     */
+    private String agentSessionDir = "";
+
+    /**
      * 单个成员单次执行的最长等待时间（秒），超时按失败处理并告知用户。
      *
      * <p>必须有这个上限：一个成员卡在工具循环里出不来时，整个群会停在「某某正在处理」，

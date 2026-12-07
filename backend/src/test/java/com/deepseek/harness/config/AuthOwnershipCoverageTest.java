@@ -6,6 +6,7 @@ import com.deepseek.harness.business.controller.AdminAgentController;
 import com.deepseek.harness.business.controller.AdminDashboardController;
 import com.deepseek.harness.business.controller.AdminSessionController;
 import com.deepseek.harness.business.controller.AdminUserController;
+import com.deepseek.harness.business.controller.AgentChatController;
 import com.deepseek.harness.business.controller.AttachmentController;
 import com.deepseek.harness.business.controller.AuthController;
 import com.deepseek.harness.business.controller.ConfigController;
@@ -116,6 +117,7 @@ class AuthOwnershipCoverageTest {
     /** 这些包下的类会被扫描（业务控制器都在这里）。 */
     private static final List<Class<?>> CONTROLLERS = List.of(
             AdminAgentController.class,
+            AgentChatController.class,
             AdminDashboardController.class,
             AdminSessionController.class,
             AdminUserController.class,
