@@ -66,7 +66,18 @@ const MODE_HINTS = {
   创造: '鼓励自写脚本扩工作流，可存下来以后复用',
 }
 
-// 移动端「状态」抽屉中各分组的标题（与 menuKeys 一一对应）
+// 移动端「状态」抽屉中各分组的标题（与 menuKeys 一一对应）。
+//
+// 这个常量此前只留了注释、没有定义，而模板里两处都在用它（分组标题与返回栏文案）——
+// 于是抽屉一打开就打印 Vue 警告「menuLabels was accessed during render but is not defined」，
+// 分组标题位置显示空白。这类缺失编译期抓不到（AppIcon 缺图标也是同样的问题），
+// 由 npm run check:sfc 兜住。
+const menuLabels = {
+  model: '模型',
+  preset: '预设',
+  permission: '权限',
+  thinking: '推理等级',
+}
 
 /**
  * 服务器分组在状态抽屉里的特殊 key。
