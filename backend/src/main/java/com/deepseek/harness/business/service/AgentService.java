@@ -22,6 +22,7 @@ import java.util.stream.Collectors;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 /**
  * Agent 定义的增删改查。
@@ -161,7 +162,14 @@ public class AgentService {
         return AgentVO.of(agent);
     }
 
-    /** 删除 Agent（连同授权行；历史会话保留，但会因 Agent 不存在而不可再发消息）。 */
+    /**
+     * 删除 Agent（连同授权行；历史会话保留，但会因 Agent 不存在而不可再发消息）。
+     *
+     * <p>两步写入放在一个事务里：只删掉定义、授权行还在，会留下一批「指向不存在 Agent」
+     * 的授权记录；反过来只删授权、定义还在，则是「发布了但谁都打不开」。
+     * 两者都不会报错，只会让人对着列表反复怀疑自己是不是点错了。
+     */
+    @Transactional
     public void delete(Long userId, boolean isAdmin, Long id) {
         Agent agent = requireForEdit(userId, isAdmin, id);
         agentMapper.deleteById(agent.getId());

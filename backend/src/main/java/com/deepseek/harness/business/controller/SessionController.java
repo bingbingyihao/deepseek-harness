@@ -14,6 +14,7 @@ import com.deepseek.harness.business.service.SessionExportService;
 import com.deepseek.harness.business.service.SessionService;
 import com.deepseek.harness.business.service.WorkspaceService;
 import com.deepseek.harness.common.ApiResult;
+import com.deepseek.harness.common.BizException;
 import com.deepseek.harness.config.AuthFilter;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
@@ -110,8 +111,26 @@ public class SessionController {
             @PathVariable Long id,
             @Valid @RequestBody BindWorkspaceDTO dto,
             @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
-        sessionService.require(userId, id);
+        requireManageableSession(userId, id);
         return ApiResult.ok(sessionService.bindWorkspace(id, dto.getPath()));
+    }
+
+    /**
+     * 管理模式接口的准入校验：<b>会话必须属于当前用户，且不属于任何 Agent</b>。
+     *
+     * <p>与 {@code MessageController#requireManageableSession} 同一理由，这里只是把
+     * 「会话级」的写操作（改绑目录、转正、改名、改权限、删除）也一并挡住。
+     * 其中最要紧的是<b>改权限</b>：Agent 会话的权限上限由 Agent 决定，
+     * 若允许从本控制器把它改成「全部允许」，Agent 的防线就被绕过了
+     * （虽然后端在计算有效权限时仍会与 Agent 上限取 min，但那条兜底不该是唯一的防线）。
+     *
+     * <p>Agent 会话请走 {@code /api/v1/agent-chat/**}。用 404 保持与其余归属校验一致。
+     */
+    private void requireManageableSession(Long userId, Long id) {
+        ChatSession session = sessionService.require(userId, id);
+        if (session.getAgentId() != null) {
+            throw new BizException(404, "会话不存在");
+        }
     }
 
     /**
@@ -126,7 +145,7 @@ public class SessionController {
             @PathVariable Long id,
             @Valid @RequestBody BindWorkspaceDTO dto,
             @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
-        sessionService.require(userId, id);
+        requireManageableSession(userId, id);
         SessionService.PromoteResult result = sessionService.promoteTempSession(id, dto.getPath());
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("session", result.session());
@@ -153,7 +172,7 @@ public class SessionController {
             @PathVariable Long id,
             @Valid @RequestBody RenameSessionDTO dto,
             @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
-        sessionService.require(userId, id);
+        requireManageableSession(userId, id);
         return ApiResult.ok(sessionService.rename(id, dto.getTitle()));
     }
 
@@ -163,7 +182,7 @@ public class SessionController {
             @PathVariable Long id,
             @RequestBody SessionPermissionDTO dto,
             @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
-        sessionService.require(userId, id);
+        requireManageableSession(userId, id);
         return ApiResult.ok(sessionService.setPermission(id, dto.getPermission()));
     }
 
@@ -178,7 +197,7 @@ public class SessionController {
             @PathVariable Long id,
             @RequestBody BindServerDTO dto,
             @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
-        sessionService.require(userId, id);
+        requireManageableSession(userId, id);
         return ApiResult.ok(sessionService.bindServer(id, dto.getServerId(), userId));
     }
 
@@ -201,7 +220,12 @@ public class SessionController {
             @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
         // 恢复的是已软删除的会话，require 会把「已删除」当成不存在，
         // 因此这里用 getIncludingDeleted 做归属校验，再交给 restore 执行。
-        sessionService.getIncludingDeleted(userId, id);
+        // 额外拦一道 Agent 会话：它们在 Agent 页删除后由那个页面管理，
+        // 从管理模式恢复会得到一个「老页面打不开、Agent 页也不认」的僵尸条目。
+        SessionVO view = sessionService.getIncludingDeleted(userId, id);
+        if (view.getAgentId() != null) {
+            throw new BizException(404, "会话不存在");
+        }
         return ApiResult.ok(sessionService.restore(id));
     }
 
@@ -214,8 +238,12 @@ public class SessionController {
     @DeleteMapping("/{id}/purge")
     public ApiResult<Void> purge(
             @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
-        // 同上：purge 的对象是已软删除的会话，归属校验走 getIncludingDeleted
-        sessionService.getIncludingDeleted(userId, id);
+        // 同上：purge 的对象是已软删除的会话，归属校验走 getIncludingDeleted。
+        // Agent 会话同样不归本控制器管理（理由见 restore）。
+        SessionVO view = sessionService.getIncludingDeleted(userId, id);
+        if (view.getAgentId() != null) {
+            throw new BizException(404, "会话不存在");
+        }
         sessionService.purge(id);
         return ApiResult.ok();
     }
@@ -279,7 +307,7 @@ public class SessionController {
     @DeleteMapping("/{id}")
     public ApiResult<Void> delete(
             @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
-        sessionService.require(userId, id);
+        requireManageableSession(userId, id);
         sessionService.delete(id);
         return ApiResult.ok();
     }

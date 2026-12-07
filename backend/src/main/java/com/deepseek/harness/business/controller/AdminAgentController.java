@@ -136,6 +136,23 @@ public class AdminAgentController {
     }
 
     /**
+     * 删除 Agent（连同授权行）。
+     *
+     * <p><b>历史会话不删</b>：那些对话是使用者自己的内容，Agent 被删掉不代表他的记录该消失。
+     * 但它们确实再也打不开了——{@code AgentAccessService#requireUsable} 会因
+     * 「Agent 不存在」返回 404。
+     *
+     * <p>这是刻意的取舍：<b>删配置 ≠ 删用户数据</b>。
+     * 只想「停止提供服务但保留可查看的历史」，应该用 {@link #archive}（下架）而不是删除。
+     */
+    @DeleteMapping("/{id}")
+    public ApiResult<Void> delete(
+            @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        agentService.delete(userId, true, id);
+        return ApiResult.ok();
+    }
+
+    /**
      * 可授权的用户清单（发布页的「选择操作用户」下拉）。
      *
      * <p>只回 id / 登录名 / 显示名，<b>不回口令摘要与备注</b>——发布页不需要那些，

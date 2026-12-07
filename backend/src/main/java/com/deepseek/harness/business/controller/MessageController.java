@@ -4,6 +4,7 @@ import com.deepseek.harness.business.pojo.dto.ExplainCommandDTO;
 import com.deepseek.harness.business.pojo.dto.SendMessageDTO;
 import com.deepseek.harness.business.pojo.dto.SupplementDTO;
 import com.deepseek.harness.business.pojo.dto.ToolDecisionDTO;
+import com.deepseek.harness.business.pojo.entity.ChatSession;
 import com.deepseek.harness.business.pojo.vo.ItemsVO;
 import com.deepseek.harness.business.pojo.vo.MessageVO;
 import com.deepseek.harness.business.pojo.vo.PageVO;
@@ -14,6 +15,7 @@ import com.deepseek.harness.business.service.MessageService;
 import com.deepseek.harness.business.service.SessionService;
 import com.deepseek.harness.business.service.SshAuditService;
 import com.deepseek.harness.common.ApiResult;
+import com.deepseek.harness.common.BizException;
 import com.deepseek.harness.config.AuthFilter;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
@@ -38,12 +40,26 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 /**
  * 消息 REST API（含 SSE 流式对话）。
  *
- * <p><b>本控制器的每个入口都以 {@code sessionService.require(userId, sessionId)} 开头</b>：
- * 消息是会话的内容，隔离住会话却不隔离消息等于什么都没做——任何人拿到会话 id
+ * <p><b>本控制器的每个入口都以归属校验开头</b>：消息是会话的内容，
+ * 隔离住会话却不隔离消息等于什么都没做——任何人拿到会话 id
  * 就能读全部对话、往里发消息、甚至中断别人的生成任务。
  *
  * <p>校验必须在<b>开流之前</b>完成：SSE 一旦返回 200 就再也改不了状态码，
  * 届时才发现的越权只能表现为「流里冒出一个错误事件」，既不好排查也不够明确。
+ *
+ * <h2>两种入口、两把尺子</h2>
+ *
+ * <ul>
+ *   <li><b>只读</b>（列表、分页、状态、审计）：{@code sessionService.require(userId, sessionId)}；
+ *       读 Agent 会话的历史本身无害，且前端两个页面互不干扰（列表已按 agent_id 过滤）；</li>
+ *   <li><b>写入</b>（发消息、续播、停止、补充、审批、清空）：{@link #requireManageableSession}，
+ *       在归属之外<b>额外要求「不属于任何 Agent」</b>。</li>
+ * </ul>
+ *
+ * <p>为什么要分成两把尺子：Agent 会话与普通会话共用一张表，而本控制器不知道 Agent 上下文
+ * （不注入 Agent 提示、不按技能白名单过滤、不与 Agent 权限取 min）。
+ * 允许从本控制器写入 Agent 会话，就等于给了一条绕过 Agent 全部边界的通道。
+ * 详见 {@link #requireManageableSession} 的说明。
  */
 @RestController
 @RequestMapping("/api/v1/sessions/{sessionId}/messages")
@@ -102,9 +118,36 @@ public class MessageController {
     public ApiResult<Void> clear(
             @PathVariable Long sessionId,
             @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
-        sessionService.require(userId, sessionId);
+        requireManageableSession(userId, sessionId);
         sessionService.clearMessages(sessionId);
         return ApiResult.ok();
+    }
+
+    /**
+     * 管理模式接口的准入校验：<b>会话必须属于当前用户，且不属于任何 Agent</b>。
+     *
+     * <h2>为什么要多这一条「不属于任何 Agent」</h2>
+     *
+     * <p>Agent 会话与普通会话共用 {@code chat_session} 表（见 {@code ChatSession#agentId}），
+     * 而本控制器的归属校验只看 {@code user_id}。于是出现一条真实的绕过路径：
+     * 使用者先在自己的 Agent 页建一个会话（他当然是 {@code user_id} 本人），
+     * 然后拿这个 id 直接调<b>本控制器</b>的发消息接口 ——
+     * {@code sessionService.require(userId, id)} 会通过，但这条链路<b>不知道 Agent 上下文</b>：
+     * 不注入 Agent 的系统提示、不按 Agent 的技能白名单过滤、不与 Agent 的权限上限取 min。
+     * 等于用一个普通对话把 Agent 的全部边界绕开。
+     *
+     * <p>这个洞是在端到端实测中发现的（先建 Agent 会话，再用老接口发消息，SSE 真的起来了）。
+     * 它印证了「只在一个入口做校验」是不够的——<b>同一条数据有第二条写入路径时，
+     * 那条路径必须被显式关掉</b>，而不是指望「前端不会那么调」。
+     *
+     * <p>Agent 会话的读写请走 {@code /api/v1/agent-chat/**}（那里会做完整的 Agent 校验）。
+     * 用 404 而不是 403：与管理模式其余归属校验保持同一语义，不额外泄漏「这条是 Agent 会话」。
+     */
+    private void requireManageableSession(Long userId, Long sessionId) {
+        ChatSession session = sessionService.require(userId, sessionId);
+        if (session.getAgentId() != null) {
+            throw new BizException(404, "会话不存在");
+        }
     }
 
     /**
@@ -136,7 +179,7 @@ public class MessageController {
             jakarta.servlet.http.HttpServletRequest request,
             HttpServletResponse response) {
         // 续播会把正在生成的增量实时推给调用方，归属校验必须在开流之前
-        sessionService.require(userId, sessionId);
+        requireManageableSession(userId, sessionId);
         disableProxyBuffering(response);
         long[] parsed = parseCursor(cursor == null || cursor.isBlank() ? lastEventId : cursor);
         SseEmitter emitter = chatStreamService.resume(sessionId, parsed[0], parsed[1], loaded);
@@ -225,7 +268,7 @@ public class MessageController {
             jakarta.servlet.http.HttpServletRequest request,
             HttpServletResponse response) {
         // 归属校验必须在开流之前：这是「向别人会话写数据」，比读更严重
-        sessionService.require(userId, sessionId);
+        requireManageableSession(userId, sessionId);
         disableProxyBuffering(response);
         String content = dto.getContent() == null ? "" : dto.getContent();
         log.info("收到会话 {} 的流式对话请求（前 200 字）: {}", sessionId, abbreviate(content));
@@ -297,7 +340,7 @@ public class MessageController {
             @PathVariable Long sessionId,
             @Valid @RequestBody ExplainCommandDTO dto,
             @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
-        sessionService.require(userId, sessionId);
+        requireManageableSession(userId, sessionId);
         // refresh=true 时跳过进程内 LRU 缓存，用于「重新解释」或换模型后重问
         String explanation =
                 commandExplainService.explain(dto.getCommand(), Boolean.TRUE.equals(dto.getRefresh()), userId);
@@ -317,7 +360,7 @@ public class MessageController {
             @PathVariable Long sessionId,
             @RequestBody SupplementDTO dto,
             @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
-        sessionService.require(userId, sessionId);
+        requireManageableSession(userId, sessionId);
         int applied = chatStreamService.supplement(sessionId, dto.getContent());
         return ApiResult.ok(Map.of("applied", applied, "running", chatStreamService.isRunning(sessionId)));
     }
@@ -336,7 +379,7 @@ public class MessageController {
             @PathVariable Long sessionId,
             @RequestBody ToolDecisionDTO dto,
             @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
-        sessionService.require(userId, sessionId);
+        requireManageableSession(userId, sessionId);
         chatStreamService.attachManualOutput(sessionId, dto.getAskId(), dto.getManualOutput());
         return ApiResult.ok();
     }
@@ -351,7 +394,7 @@ public class MessageController {
     public ApiResult<List<Map<String, Object>>> pendingManual(
             @PathVariable Long sessionId,
             @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
-        sessionService.require(userId, sessionId);
+        requireManageableSession(userId, sessionId);
         return ApiResult.ok(chatStreamService.pendingManual(sessionId));
     }
 
@@ -360,7 +403,7 @@ public class MessageController {
     public ApiResult<List<Map<String, Object>>> sshAudit(
             @PathVariable Long sessionId,
             @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
-        sessionService.require(userId, sessionId);
+        requireManageableSession(userId, sessionId);
         return ApiResult.ok(sshAuditService.listBySession(sessionId).stream()
                 .map(row -> {
                     Map<String, Object> item = new LinkedHashMap<>();
@@ -387,7 +430,7 @@ public class MessageController {
     public ApiResult<String> sshSummary(
             @PathVariable Long sessionId,
             @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
-        sessionService.require(userId, sessionId);
+        requireManageableSession(userId, sessionId);
         return ApiResult.ok(sshAuditService.buildSummary(sessionId));
     }
 
@@ -403,7 +446,7 @@ public class MessageController {
     public ApiResult<Void> stop(
             @PathVariable Long sessionId,
             @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
-        sessionService.require(userId, sessionId);
+        requireManageableSession(userId, sessionId);
         boolean stopped = chatStreamService.cancel(sessionId);
         log.info("会话 {} 的中断请求: {}", sessionId, stopped ? "已执行" : "无进行中的任务");
         return ApiResult.ok();
@@ -420,7 +463,7 @@ public class MessageController {
             @PathVariable Long sessionId,
             @RequestBody ToolDecisionDTO dto,
             @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
-        sessionService.require(userId, sessionId);
+        requireManageableSession(userId, sessionId);
         chatStreamService.decideTool(
                 sessionId,
                 dto.getAskId(),
