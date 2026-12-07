@@ -46,6 +46,13 @@ import AppIcon from '../components/AppIcon.vue'
 import AgentSidebar from './AgentSidebar.vue'
 import { agentChatApi, streamAgentChat } from './api.js'
 import { agentPath, findByUuid, unwrapSessionList } from './shape.js'
+import {
+  appendText,
+  appendThink,
+  appendTool,
+  closeLastRow,
+  ensureOpenRow,
+} from '../utils/streamRows.js'
 import { fetchMe, isLoggedIn, logout } from '../utils/auth.js'
 import { showMessage } from '../utils/message.js'
 import { confirmDialog } from '../utils/modal.js'
@@ -279,8 +286,26 @@ async function selectAgent(agentId) {
   messageList.value = []
   readOnly.value = false
   headerTitle.value = ''
-  syncPath(agentId)
   navOpen.value = false
+
+  // 必须在改地址栏**之前**读目标会话。
+  //
+  // 这个顺序是本次修复的关键：上一版先调 syncPath(agentId) 把地址写成
+  // /agent/{id}（把 session uuid 冲掉了），再回头读 sessionUuidFromPath()，
+  // 于是永远读不到 —— 表现就是「刷新后总是回到新对话页面」。
+  //
+  // 只在「地址栏里的 Agent 就是当前这个」时才认这个 uuid：
+  // 用户从 /agent/12/session/{uuid} 切到别的 Agent（20）时，
+  // 地址里的 uuid 属于 12，带过去只会在 20 的列表里找不到、然后被清掉，
+  // 但中间会出现一瞬间「地址写着 20/session/{12的uuid}」的错误状态。
+  const pathAgentId = agentIdFromPath()
+  const wantUuid = pathAgentId === agentId ? sessionUuidFromPath() : null
+
+  // 地址栏同步：带 uuid 时保持完整路径，否则只写 /agent/{id}。
+  // 用 replace 而非 push：这是「进入某个 Agent」的初始化，不该产生历史记录
+  // （否则刷新一次就多一条，点后退会在这个 Agent 里打转）。
+  syncPathReplace(agentId, wantUuid)
+
   loading.value = true
   try {
     const opts = await agentChatApi.getOptions(agentId)
@@ -288,12 +313,15 @@ async function selectAgent(agentId) {
     selectedModel.value = opts?.defaultModel || opts?.currentModel || ''
     await loadSessions()
     // 深链/刷新：地址栏里带了会话 uuid 时直接打开它。
-    // 找不到（会话已删或被收回）就静默停在「未选会话」，不弹错误——
-    // 刷新后看到一条「会话不存在」的报错比直接落到列表更让人困惑。
-    const wantUuid = sessionUuidFromPath()
+    // 找不到（会话已删或被收回）就静默停在「未选会话」并清掉地址里的 uuid，
+    // 不弹错误——刷新后看到一条「会话不存在」的报错比直接落到列表更让人困惑。
     if (wantUuid) {
       const target = findByUuid(sessions.value, wantUuid)
-      if (target) await openSession(target.id, { push: false })
+      if (target) {
+        await openSession(target.id, { push: false })
+      } else {
+        syncPathReplace(agentId, null)
+      }
     }
   } catch (e) {
     showMessage(e.message || '加载失败', 'error')
@@ -479,6 +507,47 @@ async function onClearMessages() {
   }
 }
 
+// ---------- 流式过程行：包装 streamRows.js（照 App.vue 的四个包装） ----------
+//
+// 为什么保留这层包装而不是在各处直接调模块：rows 需要懒初始化
+// （首条事件到达时才建），把这层样板收在这里，调用点就只剩一行，
+// 也更容易看出「这一行在做什么」。
+
+/**
+ * 行 key 的全局递增序号。
+ *
+ * <p>不能用数组下标：插入「补充说明行」会让下标整体位移，Vue 按 key 复用 DOM 时
+ * 就会把「新第 3 行」接到「旧第 3 行」的节点上，于是思考块的展开状态、
+ * 滚动位置甚至文本都会串位。App.vue 踩过这个坑，这里沿用同一方案。
+ */
+let streamRowSeq = 0
+function nextRowKey() {
+  streamRowSeq += 1
+  return `row-${streamRowSeq}`
+}
+
+function rowsOf(m) {
+  if (!Array.isArray(m.rows)) m.rows = []
+  return m.rows
+}
+
+function beginStreamRound(m) {
+  closeLastRow(rowsOf(m))
+  ensureOpenRow(rowsOf(m), nextRowKey)
+}
+
+function pushThinkLine(m, line) {
+  appendThink(rowsOf(m), nextRowKey, line)
+}
+
+function pushStreamText(m, text) {
+  appendText(rowsOf(m), nextRowKey, text)
+}
+
+function pushStreamTool(m, tool) {
+  appendTool(rowsOf(m), nextRowKey, tool)
+}
+
 // ---------- 发送与流式接收（状态机照 App.vue 的 send 精简） ----------
 
 async function onSend() {
@@ -502,13 +571,23 @@ async function onSend() {
   const time = nowTime()
   messageList.value.push({ id: `u-${Date.now()}`, role: 'user', time, content: text })
 
+  // 助手占位消息用 rows 模式（不是平铺的 content + tools）。
+  //
+  // 为什么必须这样：MessageItem 对「正在生成的消息」走 rows 渲染，
+  // 每一行 = 一次模型调用的产出，行内按「思考 → 正文 → 工具卡」的先后顺序排。
+  // 若只往 content 塞正文、把工具放在平铺的 tools 数组里，MessageItem 会退回
+  // 「正文一大块 + 底下几张工具卡」的静态布局——于是工具调用被排到文字后面，
+  // 而真实顺序是「先调工具、再基于结果说话」。这正是上一版看着别扭的原因。
+  //
+  // rows 的归组规则全在 utils/streamRows.js（App.vue 用的是同一套），
+  // 因此这里的直播观感与主页面完全一致。
   const assistant = reactive({
     id: `a-${Date.now()}`,
     role: 'assistant',
     time,
     content: '',
+    rows: [],
     reasoning: null,
-    tools: null,
     streaming: true,
     stopped: false,
   })
@@ -523,27 +602,28 @@ async function onSend() {
       sessionId,
       text,
       {
-        round_start: () => {},
+        // 新一轮模型调用开始：收束上一行、开新行。
+        // 不这么做的话，工具卡和后面那段正文会挤在同一行里。
+        round_start: () => beginStreamRound(assistant),
         reasoning_start: (d) => {
           assistant.reasoning = { summary: d?.summary || '' }
         },
         reasoning_step: (d) => {
-          if (!assistant.reasoning) assistant.reasoning = { summary: '' }
-          assistant.reasoning.detail = (assistant.reasoning.detail || '') + (d?.detail || '')
+          // 思考行进当前行的 think 数组：直播时就能看到思考与工具/正文穿插
+          if (d?.detail) pushThinkLine(assistant, d.detail)
         },
         reasoning_end: () => {},
         tool: (d) => {
           // 同一工具会先 running 再 done，按 id 合并成一张卡
-          if (!assistant.tools) assistant.tools = []
-          const idx = assistant.tools.findIndex((t) => t.id === d?.id)
-          if (idx >= 0) assistant.tools[idx] = { ...assistant.tools[idx], ...d }
-          else assistant.tools.push({ ...d })
+          pushStreamTool(assistant, d)
         },
         message_delta: (d) => {
-          assistant.content += d?.text || ''
+          pushStreamText(assistant, d?.text || '')
         },
         notice: (d) => {
-          if (d?.message) assistant.content += `\n\n> ${d.message}`
+          // 非致命提示（超时重试、达到轮次上限等）也走正文行，
+          // 保证它出现在「当时那一刻」的位置，而不是被堆到最末尾
+          if (d?.message) pushStreamText(assistant, `\n\n> ${d.message}`)
         },
         done: () => {
           assistant.streaming = false
@@ -555,7 +635,7 @@ async function onSend() {
         error: (d) => {
           assistant.streaming = false
           if (!assistant.stopped) {
-            assistant.content += `\n\n> 出错了：${d?.message || '未知错误'}`
+            pushStreamText(assistant, `\n\n> 出错了：${d?.message || '未知错误'}`)
           }
         },
       },
@@ -571,7 +651,7 @@ async function onSend() {
     assistant.streaming = false
     // 用户主动停止会抛 AbortError，不该显示成错误
     if (e.name !== 'AbortError') {
-      assistant.content += `\n\n> 出错了：${e.message}`
+      pushStreamText(assistant, `\n\n> 出错了：${e.message}`)
       showMessage(e.message || '发送失败', 'error')
     }
   } finally {
