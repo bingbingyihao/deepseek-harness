@@ -165,6 +165,15 @@ export const adminApi = {
   deleteAgent: (id) => request(`/admin/agents/${id}`, { method: 'DELETE' }),
   grantableUsers: () => request('/admin/agents/grantable-users'),
 
+  // 技能 / 工具清单：这两个接口在用户侧前缀（/api/v1/my-agents/**）下。
+  // 走同一套 request() 而不是在组件里手写 fetch，好处有三个：
+  //   1) 复用 401 的统一处理（令牌失效会触发回登录页，而不是静默返回空列表）；
+  //   2) 复用友好的错误文案；
+  //   3) 清单只有一份实现，管理端与用户端不会出现「这边有那个工具、那边没有」。
+  // 管理员自己也是用户，/my-agents 的语义对他完全成立（返回「他创建的 + 平台内置」）。
+  agentSkills: () => request('/my-agents/skills'),
+  agentTools: () => request('/my-agents/tools'),
+
   // ---------- 会话管理 ----------
   listSessions: (includeDeleted) =>
     request(`/admin/sessions?includeDeleted=${includeDeleted ? 'true' : 'false'}`),

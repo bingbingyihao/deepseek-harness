@@ -27,6 +27,7 @@ const form = ref(emptyForm())
 const saving = ref(false)
 const formError = ref('')
 const skills = ref([]) // 可挑选的技能（我的 + 平台内置）
+const toolsList = ref([]) // 可挑选的内置工具（来自 /my-agents/tools）
 
 // ---------- 发布弹窗 ----------
 const publishOpen = ref(false)
@@ -74,21 +75,69 @@ function statusMeta(s) {
 const PERMISSIONS = ['只读', '自动（Ask）', '全部允许', '禁止']
 
 /**
- * 「限制工具」时编辑用的多行文本 ↔ form.toolNames 的双向绑定。
+ * 能力类别的中文名与说明。
  *
- * <p>为什么要中转一层：工具名是 List，而用户输入的自然形态是「一行一个」。
- * 直接在模板里写 `form.toolNames.join('\n')` 会在每次输入时重排数组，
- * 光标位置会跳；单独一个 getter/setter 更稳，也把「空行/空格」的处理收在一处。
+ * <p>为什么要给说明：三个类别名（info/read/write）本身猜不出差别，而它们直接决定
+ * 「这个 Agent 能不能改动文件」。让操作者看清代价，比事后发现「只读 Agent 却勾了写工具
+ * 却毫无作用」要好——后者是权限 min 的正常结果，但界面上看不出原因。
  */
-const toolNamesText = computed({
-  get: () => (form.value.toolNames || []).join('\n'),
-  set: (raw) => {
-    form.value.toolNames = String(raw || '')
-      .split('\n')
-      .map((s) => s.trim())
-      .filter(Boolean)
-  },
+const CAPABILITY_META = {
+  info: { label: '信息', hint: '只读取环境/项目信息，不改动任何东西' },
+  read: { label: '只读', hint: '读取文件内容与目录结构' },
+  write: { label: '写操作', hint: '会修改、创建或删除文件' },
+}
+
+/** 按能力类别把工具分组，便于按「我要给它多少能力」来挑，而不是面对一串平铺名字。 */
+const toolGroups = computed(() => {
+  const groups = new Map()
+  toolsList.value.forEach((t) => {
+    const cap = t.capability || 'other'
+    if (!groups.has(cap)) groups.set(cap, [])
+    groups.get(cap).push(t)
+  })
+  // 固定顺序：信息 → 只读 → 写操作（由轻到重），未知类别排最后
+  const order = ['info', 'read', 'write']
+  return [...groups.entries()]
+    .sort((a, b) => {
+      const ia = order.indexOf(a[0])
+      const ib = order.indexOf(b[0])
+      return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib)
+    })
+    .map(([cap, items]) => ({
+      key: cap,
+      ...(CAPABILITY_META[cap] || { label: cap, hint: '' }),
+      items,
+    }))
 })
+
+/** 勾选/取消一个工具（v-model 对数组 checkbox 也能用，但显式函数更容易加日志与校验）。 */
+function toggleTool(name) {
+  const list = form.value.toolNames || []
+  const idx = list.indexOf(name)
+  if (idx >= 0) list.splice(idx, 1)
+  else list.push(name)
+  form.value.toolNames = list
+}
+
+/** 某能力类别下是否「全选」，用于分组头的全选勾选框。 */
+function groupAllChecked(group) {
+  return (
+    group.items.length > 0 &&
+    group.items.every((t) => (form.value.toolNames || []).includes(t.name))
+  )
+}
+
+/** 全选/取消全选某一类别。 */
+function toggleGroup(group) {
+  const list = form.value.toolNames || []
+  if (groupAllChecked(group)) {
+    form.value.toolNames = list.filter((n) => !group.items.some((t) => t.name === n))
+  } else {
+    const names = new Set(list)
+    group.items.forEach((t) => names.add(t.name))
+    form.value.toolNames = [...names]
+  }
+}
 
 /** 发布弹窗里按关键字过滤用户（账号多时靠这个找人，而不是翻长列表）。 */
 const filteredUsers = computed(() => {
@@ -123,19 +172,33 @@ function switchScope(next) {
   load()
 }
 
-/** 技能清单只需拉一次：它属于当前管理员自己，不随 Agent 变化。 */
-async function loadSkills() {
-  if (skills.value.length) return
-  try {
-    // 管理员自己也是用户，/my-agents/skills 会返回「他创建的 + 平台内置」
-    const res = await fetch('/api/v1/my-agents/skills', {
-      headers: { 'X-Auth-Token': localStorage.getItem('dsh.admin.token') || '' },
-    })
-    const body = await res.json().catch(() => null)
-    skills.value = body?.data?.items || []
-  } catch {
-    // 技能是增强项：拉不到就只让编辑器显示「暂无可选技能」，不阻塞编辑
-    skills.value = []
+/**
+ * 拉一次「可挑选项」：技能与工具。
+ *
+ * <p>两者都属于「平台既有能力」，不随 Agent 变化，因此只在第一次打开编辑器时拉。
+ *
+ * <p>走 adminApi（它内部仍是 /my-agents/**，因为管理员自己也是用户）而不是
+ * 组件里手写 fetch：复用 401 统一处理与友好错误文案，也避免清单逻辑出现两份。
+ *
+ * <p>拉取失败不阻塞编辑：技能与工具都是增强项，拿不到就显示为空，
+ * 让人「先填名称保存」比整页打不开好。
+ */
+async function loadPickers() {
+  if (!skills.value.length) {
+    try {
+      const res = await adminApi.agentSkills()
+      skills.value = res?.items || []
+    } catch {
+      skills.value = []
+    }
+  }
+  if (!toolsList.value.length) {
+    try {
+      const res = await adminApi.agentTools()
+      toolsList.value = res?.items || []
+    } catch {
+      toolsList.value = []
+    }
   }
 }
 
@@ -144,13 +207,13 @@ function openCreate() {
   form.value = emptyForm()
   formError.value = ''
   editorOpen.value = true
-  loadSkills()
+  loadPickers()
 }
 
 async function openEdit(row) {
   formError.value = ''
   editorOpen.value = true
-  loadSkills()
+  loadPickers()
   try {
     const data = await adminApi.agentDetail(row.id)
     const a = data.agent || {}
@@ -513,18 +576,39 @@ async function remove(row) {
               <input v-model="form.toolsRestricted" type="checkbox" />
               <span>限制可用的工具</span>
             </label>
-            <p v-if="!form.toolsRestricted" class="field-label" style="margin: 4px 0 0">
-              不勾选 = 按能力上限全量放行工具
+
+            <p v-if="!form.toolsRestricted" class="field-hint">
+              不勾选 = 按能力上限全量放行。想收窄成指定几个工具时勾上上面这项。
             </p>
+
             <template v-else>
-              <textarea
-                v-model="toolNamesText"
-                rows="3"
-                placeholder="每行一个工具名，如&#10;read_file&#10;write_file"
-              ></textarea>
-              <span class="field-label" style="margin-top: 6px">
-                只允许列出的工具；留空表示一个都不给
-              </span>
+              <p v-if="!toolsList.length" class="field-hint">
+                工具清单加载失败，可先取消勾选再保存。
+              </p>
+              <div v-else class="tool-groups">
+                <div v-for="g in toolGroups" :key="g.key" class="tool-group">
+                  <label class="tool-group-head">
+                    <input type="checkbox" :checked="groupAllChecked(g)" @change="toggleGroup(g)" />
+                    <span class="tool-group-label">{{ g.label }}</span>
+                    <small class="tool-group-hint">{{ g.hint }}</small>
+                  </label>
+                  <div class="tool-items">
+                    <label v-for="t in g.items" :key="t.name" class="tool-item">
+                      <input
+                        type="checkbox"
+                        :checked="(form.toolNames || []).includes(t.name)"
+                        @change="toggleTool(t.name)"
+                      />
+                      <span class="tool-name">{{ t.name }}</span>
+                      <small v-if="t.description">{{ t.description }}</small>
+                    </label>
+                  </div>
+                </div>
+              </div>
+              <p class="field-hint">
+                已选 {{ (form.toolNames || []).length }} 个；
+                <span class="tool-warn">一个都不选 = 该 Agent 一个工具都用不了。</span>
+              </p>
             </template>
           </div>
 
@@ -541,29 +625,54 @@ async function remove(row) {
 
     <!-- 发布授权 -->
     <div v-if="publishOpen" class="modal-mask" @click.self="publishOpen = false">
-      <div class="modal-card">
+      <div class="modal-card publish-card">
         <div class="modal-head">
-          <span>发布授权 · {{ publishTarget?.name }}</span>
+          <span>发布授权</span>
           <button class="btn btn-sm btn-close" @click="publishOpen = false">
             <AdminIcon name="close" :size="14" />
           </button>
         </div>
-        <div class="modal-body">
-          <p class="field-label" style="margin: 0 0 10px">
-            勾选可以使用这个 Agent 的账号。发布后他们会在用户端的 Agent 页看到它。
-          </p>
 
-          <div class="toolbar" style="margin-bottom: 10px">
-            <input
-              v-model="userKeyword"
-              type="text"
-              placeholder="搜索用户名或显示名"
-              class="input-flex"
-            />
-            <label class="check-line">
-              <input v-model="replaceMode" type="checkbox" />
-              <span>覆盖现有名单</span>
-            </label>
+        <div class="modal-body publish-body">
+          <!-- Agent 摘要：让人在勾人之前先确认「我要发布的是这一个」。
+               标题里塞 "· {{ name }}" 会把长名字挤到按钮上，因此单列一行。 -->
+          <div class="publish-target">
+            <span class="publish-avatar">{{ publishTarget?.avatar || '🤖' }}</span>
+            <div class="publish-target-text">
+              <strong>{{ publishTarget?.name }}</strong>
+              <small>
+                发布后，被勾选的账号会在用户端的 Agent 页看到它；使用时的权限上限为 「{{
+                  publishTarget?.permission || '只读'
+                }}」，且不会超过对方自身权限。
+              </small>
+            </div>
+          </div>
+
+          <!-- 模式选择：用两个互斥的按钮而不是一个 checkbox。
+               「覆盖」与「追加」是两种语义完全不同的操作，用一个勾选框表达
+               「勾上=覆盖」很容易在提交前忘了自己勾没勾，而后果是收回别人的权限。 -->
+          <div class="publish-mode">
+            <button
+              class="mode-item"
+              :class="{ 'is-active': replaceMode }"
+              @click="replaceMode = true"
+            >
+              <span class="mode-title">覆盖名单</span>
+              <span class="mode-desc">没勾的人会被收回权限</span>
+            </button>
+            <button
+              class="mode-item"
+              :class="{ 'is-active': !replaceMode }"
+              @click="replaceMode = false"
+            >
+              <span class="mode-title">追加授权</span>
+              <span class="mode-desc">只增加，不收回已有的人</span>
+            </button>
+          </div>
+
+          <div class="publish-search">
+            <input v-model="userKeyword" type="text" placeholder="搜索用户名或显示名" />
+            <span class="publish-count">已选 {{ selectedUserIds.length }} 人</span>
           </div>
 
           <div class="user-pick">
@@ -573,20 +682,22 @@ async function remove(row) {
                 :checked="selectedUserIds.includes(u.id)"
                 @change="toggleUser(u.id)"
               />
-              <span class="strong">{{ u.username }}</span>
+              <span class="user-name">{{ u.username }}</span>
               <small v-if="u.displayName">{{ u.displayName }}</small>
             </label>
-            <p v-if="!filteredUsers.length" class="field-label">没有匹配的账号</p>
+            <p v-if="!filteredUsers.length" class="field-hint">
+              {{ userKeyword.trim() ? '没有匹配的账号' : '暂无可授权的账号' }}
+            </p>
           </div>
 
-          <p class="field-label" style="margin: 10px 0 0">
-            已选 {{ selectedUserIds.length }} 人
-            <template v-if="replaceMode">（覆盖模式下，未勾选的人会被收回权限）</template>
-            <template v-else>（追加模式下，只增加不收回）</template>
+          <p class="field-hint publish-tip">
+            <template v-if="replaceMode"> 覆盖模式：提交后，未勾选的人将失去权限。 </template>
+            <template v-else>追加模式：只新增授权，已有的人保持不变。</template>
           </p>
 
-          <p v-if="publishError" class="error-tip" style="margin: 12px 0 0">{{ publishError }}</p>
+          <p v-if="publishError" class="error-tip" style="margin: 10px 0 0">{{ publishError }}</p>
         </div>
+
         <div class="modal-foot">
           <button class="btn" @click="publishOpen = false">取消</button>
           <button class="btn btn-primary" :disabled="publishing" @click="doPublish">
@@ -689,6 +800,109 @@ async function remove(row) {
   flex: 0 0 72px !important;
 }
 
+/* ---------- checkbox 与文本输入框的冲突 ----------
+   admin.css 里的 .field input 是「宽度撑满 + 高 38px」的文本控件样式，
+   但它按标签名选中了**所有** input，于是 checkbox 也被拉成一条横贯的方块。
+   必须显式把 checkbox 还原成原生尺寸，否则「限制可用的工具」那一行
+   看起来就是一个空的大方框（本次问题的直接原因）。 */
+.field input[type='checkbox'],
+.check-line input[type='checkbox'],
+.tool-group-head input[type='checkbox'],
+.tool-item input[type='checkbox'],
+.modal-body input[type='checkbox'] {
+  width: 14px;
+  height: 14px;
+  min-width: 14px;
+  padding: 0;
+  margin: 0;
+  border-radius: 3px;
+  flex-shrink: 0;
+  appearance: auto;
+  cursor: pointer;
+  accent-color: var(--dsw-accent, #4d6bfe);
+}
+
+/* 表单里的辅助说明：比 field-label 更淡、更小，用于解释「不勾选会怎样」 */
+.field-hint {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--dsw-text-3);
+}
+
+/* 工具选择器：按能力类别分组（信息 / 只读 / 写操作） */
+.tool-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 260px;
+  overflow-y: auto;
+  border: 1px solid var(--dsw-border-strong);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+
+.tool-group-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  padding-bottom: 4px;
+  border-bottom: 1px dashed var(--dsw-border);
+}
+
+.tool-group-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--dsw-text-1);
+}
+
+.tool-group-hint {
+  font-size: 11px;
+  color: var(--dsw-text-3);
+}
+
+.tool-items {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 4px;
+}
+
+.tool-item {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 3px 2px 3px 10px;
+  font-size: 12px;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.tool-item:hover {
+  background: var(--dsw-bg-surface-2);
+  border-radius: 5px;
+}
+
+.tool-name {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  color: var(--dsw-text-1);
+  flex-shrink: 0;
+}
+
+.tool-item small {
+  color: var(--dsw-text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 「一个都不选 = 用不了工具」这种会静默失效的选项，用警示色提醒 */
+.tool-warn {
+  color: var(--dsw-amber);
+}
+
 /* 技能多选：用可滚动的卡片列表，而不是原生 select multiple
    （后者在 Windows 上按住 Ctrl 才能多选，几乎所有人第一次都会选错） */
 .skill-list {
@@ -732,20 +946,151 @@ async function remove(row) {
   cursor: pointer;
 }
 
-/* 发布弹窗的用户勾选列表 */
-.user-pick {
+/* ---------- 发布授权弹窗 ----------
+   这个弹窗的信息比编辑弹窗多（目标摘要 + 模式 + 搜索 + 名单 + 计数），
+   宽度给到 520px 才不至于把用户名挤成一行一个字。 */
+.publish-card {
+  max-width: 520px;
+}
+
+/* 让 body 自己滚动，头部与底部按钮固定：
+   名单可能有几十上百条，底部「确认发布」不该被推到看不见的地方。 */
+.publish-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow-y: auto;
+  min-height: 0;
+}
+
+/* 目标摘要：确认「我要发布的是这一个」 */
+.publish-target {
+  display: flex;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--dsw-bg-surface-2);
+  border: 1px solid var(--dsw-border);
+}
+
+.publish-avatar {
+  font-size: 22px;
+  line-height: 1.2;
+  flex-shrink: 0;
+}
+
+.publish-target-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.publish-target-text strong {
+  font-size: 13px;
+  color: var(--dsw-text-1);
+}
+
+.publish-target-text small {
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--dsw-text-3);
+}
+
+/* 模式选择：两个互斥按钮。不用 checkbox 的原因见模板里的注释 */
+.publish-mode {
+  display: flex;
+  gap: 8px;
+}
+
+.mode-item {
+  flex: 1;
   display: flex;
   flex-direction: column;
   gap: 2px;
-  max-height: 260px;
+  padding: 8px 10px;
+  text-align: left;
+  background: var(--dsw-bg-surface-2);
+  border: 1px solid var(--dsw-border-strong);
+  border-radius: 8px;
+  color: var(--dsw-text-2);
+  cursor: pointer;
+  transition:
+    border-color 0.13s,
+    background 0.13s;
+}
+
+.mode-item:hover {
+  border-color: var(--dsw-border-accent);
+}
+
+.mode-item.is-active {
+  border-color: var(--dsw-border-accent);
+  background: var(--dsw-bg-surface);
+}
+
+.mode-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--dsw-text-1);
+}
+
+.mode-desc {
+  font-size: 11px;
+  color: var(--dsw-text-3);
+}
+
+/* 搜索行：输入框占满，计数贴在右侧而不是另起一行 */
+.publish-search {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.publish-search input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--dsw-border-strong);
+  background: var(--dsw-bg-input);
+  color: var(--dsw-text-1);
+  font-size: 12.5px;
+  outline: none;
+}
+
+.publish-search input:focus {
+  border-color: var(--dsw-border-accent);
+}
+
+.publish-count {
+  font-size: 12px;
+  color: var(--dsw-text-3);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* 账号名单：等宽滚动区，避免勾选时整个弹窗高度跳动 */
+.user-pick {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  height: 220px;
   overflow-y: auto;
   border: 1px solid var(--dsw-border-strong);
   border-radius: 8px;
-  padding: 8px;
+  padding: 6px 8px;
 }
 
-.input-flex {
-  flex: 1;
-  min-width: 0;
+.user-name {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  color: var(--dsw-text-1);
+  flex-shrink: 0;
+}
+
+.publish-tip {
+  padding-top: 2px;
 }
 </style>

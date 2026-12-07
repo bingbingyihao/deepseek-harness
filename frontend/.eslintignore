@@ -1,3 +1,10 @@
 # 构建产物与依赖不参与 lint
 dist/
 node_modules/
+
+# public/admin 是管理后台的构建产物（由 admin 项目 npm run build 同步过来），
+# 不是源码。之前漏了这一条，于是 `eslint .` 会扫到里面的 hash 文件名：
+# 每次重新构建都会换名并删掉旧文件，如果 lint 与构建同时跑（或 lint 期间
+# 有人构建），就会报 ENOENT: no such file or directory, open
+# '.../public/admin/assets/index-xxxx.js' —— 报错和源码毫无关系，很难定位。
+public/admin/

@@ -7,6 +7,7 @@ import com.deepseek.harness.business.pojo.vo.AgentVO;
 import com.deepseek.harness.business.pojo.vo.ItemsVO;
 import com.deepseek.harness.business.service.AgentService;
 import com.deepseek.harness.business.service.SkillService;
+import com.deepseek.harness.business.tool.ToolRegistry;
 import com.deepseek.harness.common.ApiResult;
 import com.deepseek.harness.config.AuthFilter;
 import java.util.LinkedHashMap;
@@ -62,6 +63,9 @@ public class MyAgentController {
 
     private final AgentService agentService;
     private final SkillService skillService;
+
+    /** 工具清单来自注册表：内置工具是固定的，读它才能给出「有哪些可选」的准确列表。 */
+    private final ToolRegistry toolRegistry;
 
     /**
      * 我创建的 Agent 列表（含草稿；已下架的也列出，否则下架后就找不到了）。
@@ -169,6 +173,37 @@ public class MyAgentController {
                     .map(this::skillCard)
                     .toList();
         }
+        return ApiResult.ok(new ItemsVO<>(items));
+    }
+
+    /**
+     * 可挑选的工具清单（编辑 Agent 时的工具选择器）。
+     *
+     * <p>为什么需要这个接口：{@code agent.allowed_tools} 存的是工具名的 JSON 数组，
+     * 但「有哪些工具名可用」只有 {@link ToolRegistry} 知道。让前端手敲名字的话，
+     * 拼错一个字母就是一个<b>静默失效</b>的配置——保存成功、运行期该工具不给模型，
+     * 界面上完全看不出来。因此把清单下发，前端做勾选而不是输入。
+     *
+     * <p>返回按能力类别分组的信息，前端据此给出「只读 / 写操作」的提示：
+     * 一个「只读」权限的 Agent 勾了写类工具也没有意义（权限 min 之后仍会被过滤掉），
+     * 提前让人看清比保存后困惑好。
+     *
+     * <p><b>不下发 parameters</b>：那是给模型看的 JSON Schema，体积不小，
+     * 而选择器只需要「名字 + 说明 + 类别」。
+     */
+    @GetMapping("/tools")
+    public ApiResult<ItemsVO<Map<String, Object>>> tools() {
+        List<Map<String, Object>> items = toolRegistry.names().stream()
+                .sorted()
+                .map(name -> {
+                    var tool = toolRegistry.get(name);
+                    Map<String, Object> card = new LinkedHashMap<>();
+                    card.put("name", name);
+                    card.put("description", tool == null ? null : tool.description());
+                    card.put("capability", tool == null ? null : tool.capability());
+                    return card;
+                })
+                .toList();
         return ApiResult.ok(new ItemsVO<>(items));
     }
 
