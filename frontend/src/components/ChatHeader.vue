@@ -47,6 +47,9 @@ const emit = defineEmits([
   'open-nav',
   'update:sheet',
   'server-changed',
+  // 把这个会话转成可复用的 Agent（草稿态，只有自己能用；
+  // 要给别人用需要管理员在后台发布——那是跨用户授权，属管理动作）
+  'convert-to-agent',
 ])
 
 // 下拉菜单可选项的 key 顺序（每个 pill 拥有独立下拉框）
@@ -66,7 +69,18 @@ const MODE_HINTS = {
   创造: '鼓励自写脚本扩工作流，可存下来以后复用',
 }
 
-// 移动端「状态」抽屉中各分组的标题（与 menuKeys 一一对应）
+// 移动端「状态」抽屉中各分组的标题（与 menuKeys 一一对应）。
+//
+// 这个常量此前只留了注释、没有定义，而模板里两处都在用它（分组标题与返回栏文案）——
+// 于是抽屉一打开就打印 Vue 警告「menuLabels was accessed during render but is not defined」，
+// 分组标题位置显示空白。这类缺失编译期抓不到（AppIcon 缺图标也是同样的问题），
+// 由 npm run check:sfc 兜住。
+const menuLabels = {
+  model: '模型',
+  preset: '预设',
+  permission: '权限',
+  thinking: '推理等级',
+}
 
 /**
  * 服务器分组在状态抽屉里的特殊 key。
@@ -476,6 +490,17 @@ function emitAction(name, payload) {
         <!-- 清空会话记录：破坏性且不可恢复。加 danger 类让它在悬停时显红，
              与右边的「最近删除」（可恢复）在视觉上彻底区分开——
              两个按钮挨在一起，若都只是灰图标，误点一次就丢光对话。 -->
+        <!-- 转为 Agent：把这个会话沉淀成可复用的配置。
+             放在「清空」左边而不是塞进设置菜单里——它是一个正向的产出入口，
+             而清空是销毁；两者的后果完全相反，不该挨着同一个心智。 -->
+        <button
+          v-if="sessionId"
+          class="icon-btn"
+          title="把这个会话转为 Agent（可在左侧菜单里反复使用）"
+          @click="emit('convert-to-agent')"
+        >
+          <AppIcon name="sparkles" />
+        </button>
         <button
           v-if="sessionId"
           class="icon-btn danger"

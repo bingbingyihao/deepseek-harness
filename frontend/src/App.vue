@@ -2434,6 +2434,45 @@ async function onClearMessages() {
 }
 
 /**
+ * 把这个会话转成一个可复用的 Agent（草稿态，只有自己能用）。
+ *
+ * <p><b>为什么从这里发起</b>：用户的真实路径是「聊着聊着发现这套设定挺好用，
+ * 想固化下来反复用」。让他去另一个页面从空白表单重新填一遍，等于要求他回忆
+ * 自己刚才用了什么权限、哪个模型——而这些信息本来就在这条会话上。
+ * 因此入口放在会话页顶栏，点一下、改个名字就完成。
+ *
+ * <p><b>转出来的为什么是草稿</b>：草稿只有创建者本人能打开（见后端
+ * AgentAccessService#requireUsable 的 owner 例外），正好是「先自己用用看」。
+ * 想给别人用必须由管理员在后台发布——发布是跨用户授权，不能让作者自己决定，
+ * 否则任何人都能造一个「全部允许 + 全套技能」的 Agent 授权给自己。
+ *
+ * <p>转完不跳走：用户的会话还在原处、上下文没变，跳走反而打断他。
+ */
+async function onConvertToAgent() {
+  const sid = sessionId.value
+  if (!sid) return
+  const suggested = String(headerTitle.value || '').trim()
+  const ok = await confirmDialog({
+    title: '转为 Agent',
+    message:
+      '把这个会话固化成一个 Agent，之后可以在 Agent 页反复使用同一套设定。\n\n' +
+      '转出的 Agent 是草稿态，只有你自己能用；要让别人用，需要管理员在后台发布给它。\n\n' +
+      `会话标题：${suggested || '（暂无）'}`,
+    confirmText: '转为 Agent',
+  })
+  if (!ok) return
+  try {
+    // 名称交给服务端推导（入参留空 → 用会话标题 → 「我的 Agent」）。
+    // 不在这里让用户填：多一个输入框就多一步，而名称之后随时能改。
+    const created = await api.createAgentFromSession(sid, null)
+    showMessage(`已创建 Agent「${created?.name || ''}」，可在 Agent 页使用`)
+  } catch (e) {
+    console.warn('createAgentFromSession failed:', e)
+    showMessage(`转为 Agent 失败：${e.message}`, 'error')
+  }
+}
+
+/**
  * 手动压缩上下文：不限占用率，用户点「压缩」即把当前上下文里的对话汇总成一条摘要。
  *
  * 后端会把摘要落库为会话的压缩点（role=summary），之后模型只看到摘要 + 新消息，
@@ -3374,6 +3413,7 @@ onBeforeUnmount(() => {
         @export-workspace="onOpenExport"
         @export-session="onExportSession"
         @clear-messages="onClearMessages"
+        @convert-to-agent="onConvertToAgent"
         @permission-changed="refreshSessions"
         @server-changed="onServerChanged"
         @rename="(title) => sessionId && onRenameSession(sessionId, title)"
