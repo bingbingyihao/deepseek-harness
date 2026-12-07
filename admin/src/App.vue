@@ -6,6 +6,7 @@ import ConfirmHost from './components/ConfirmHost.vue'
 import OverviewPage from './components/OverviewPage.vue'
 import UsersPage from './components/UsersPage.vue'
 import SessionsPage from './components/SessionsPage.vue'
+import AgentsPage from './components/AgentsPage.vue'
 import TokenUsagePage from './components/TokenUsagePage.vue'
 import ToastHost from './components/ToastHost.vue'
 import { getToken, clearAuth, fetchMe, logout, setUnauthorizedHandler } from './api/index.js'
@@ -17,6 +18,7 @@ const NAV = [
   { key: 'overview', label: '概览', icon: 'dashboard' },
   { key: 'users', label: '用户管理', icon: 'users' },
   { key: 'sessions', label: '会话管理', icon: 'message' },
+  { key: 'agents', label: 'Agent', icon: 'sparkles' },
   { key: 'tokens', label: 'Token 消耗', icon: 'gauge' },
 ]
 const NAV_KEYS = NAV.map((n) => n.key)
@@ -62,11 +64,13 @@ const activeKey = ref(readKeyFromHash())
 const overviewRef = ref(null)
 const usersRef = ref(null)
 const sessionsRef = ref(null)
+const agentsRef = ref(null)
 const tokensRef = ref(null)
 const pageRefs = {
   overview: overviewRef,
   users: usersRef,
   sessions: sessionsRef,
+  agents: agentsRef,
   tokens: tokensRef,
 }
 
@@ -297,6 +301,7 @@ async function doLogout() {
         <OverviewPage v-show="activeKey === 'overview'" ref="overviewRef" />
         <UsersPage v-show="activeKey === 'users'" ref="usersRef" />
         <SessionsPage v-show="activeKey === 'sessions'" ref="sessionsRef" />
+        <AgentsPage v-show="activeKey === 'agents'" ref="agentsRef" />
         <TokenUsagePage v-show="activeKey === 'tokens'" ref="tokensRef" />
       </div>
     </main>

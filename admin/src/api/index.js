@@ -145,6 +145,26 @@ export const adminApi = {
     }),
   deleteUser: (id) => request(`/admin/users/${id}`, { method: 'DELETE' }),
 
+  // ---------- Agent 管理 ----------
+  //
+  // 这一组接口在 /admin/agents 下（见后端 AdminAgentController）：
+  // 创建/编辑属主自己的 Agent 走 /my-agents，而**发布（跨用户授权）只能是管理动作**，
+  // 因此后台是「审核 + 授权」的工作台，不是唯一的创建入口。
+  listAgents: (scope) => request(`/admin/agents?scope=${encodeURIComponent(scope || 'all')}`),
+  agentDetail: (id) => request(`/admin/agents/${id}`),
+  createAgent: (payload) =>
+    request('/admin/agents', { method: 'POST', body: JSON.stringify(payload) }),
+  updateAgent: (id, payload) =>
+    request(`/admin/agents/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  publishAgent: (id, payload) =>
+    request(`/admin/agents/${id}/publish`, { method: 'POST', body: JSON.stringify(payload) }),
+  archiveAgent: (id) => request(`/admin/agents/${id}/archive`, { method: 'POST' }),
+  unpublishAgent: (id) => request(`/admin/agents/${id}/unpublish`, { method: 'POST' }),
+  revokeAgentGrant: (id, userId) =>
+    request(`/admin/agents/${id}/grants/${userId}`, { method: 'DELETE' }),
+  deleteAgent: (id) => request(`/admin/agents/${id}`, { method: 'DELETE' }),
+  grantableUsers: () => request('/admin/agents/grantable-users'),
+
   // ---------- 会话管理 ----------
   listSessions: (includeDeleted) =>
     request(`/admin/sessions?includeDeleted=${includeDeleted ? 'true' : 'false'}`),
