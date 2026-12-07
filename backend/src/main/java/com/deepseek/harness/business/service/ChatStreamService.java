@@ -189,6 +189,16 @@ public class ChatStreamService {
     private static final int ARGUMENTS_PERSIST_BYTES = 16_000;
 
     private final SessionService sessionService;
+    /**
+     * 读取 Agent 主目录（知识库）以注入提示词。
+     *
+     * <p>为什么注入文本而不是让工具去读：同一 Agent 可能发布给多个使用者，
+     * 若工具根目录设为共享主目录，A 的会话就能读到 B 会话产出的文件。
+     * 注入只带「文件清单 + README 正文」，既让模型知道这个 Agent 是什么，
+     * 又不破坏会话之间的隔离。
+     */
+    private final AgentWorkspaceService agentWorkspaceService;
+
     private final MessageService messageService;
     private final WorkspaceService workspaceService;
     private final ConfigService configService;
@@ -1532,6 +1542,10 @@ public class ChatStreamService {
         //   · 普通模式：沿用老逻辑（我的 + 历史全局），一行不动。
         if (run.agent != null) {
             injectAgentSkills(messages, run.agentSkills);
+            // Agent 的知识库（主目录下的说明/模板/脚本清单）：
+            // 排在角色提示与技能之后——它回答的是「你手头有什么材料」，
+            // 属于背景资源，与「你是谁」「遵守什么细则」相比优先级更低。
+            injectAgentKnowledge(messages, run.agent);
         } else {
             injectEnabledSkills(messages, run.userId);
         }
@@ -1638,6 +1652,36 @@ public class ChatStreamService {
         }
         // 与 injectEnabledSkills 同一插入点：紧随默认系统提示之后
         messages.addAll(1, injected);
+    }
+
+    /**
+     * 注入 Agent 的知识库描述（主目录里的文件清单 + README 正文）。
+     *
+     * <p>为什么需要它：没有这段内容时，模型只知道 {@code systemPrompt} 里那几句话，
+     * 不知道这个 Agent 手头有哪些资料、脚本、模板——于是「配了个 Agent」
+     * 与「换了个提示词的普通对话」没有区别。注入知识库之后，Agent 才真正有
+     * 自己的长期设定与工具手册。
+     *
+     * <p>容错：读不到就跳过注入（{@code describeAgentDir} 返回空串），
+     * 绝不让一次目录读取失败把整轮对话打断——与技能注入的容错方向一致。
+     *
+     * <p>包内可见以便单测直接断言注入内容（提示词链路最容易「静默失效」）。
+     */
+    void injectAgentKnowledge(List<Map<String, Object>> messages, Agent agent) {
+        if (agent == null || agent.getId() == null) {
+            return;
+        }
+        String block;
+        try {
+            block = agentWorkspaceService.describeAgentDir(agent.getId());
+        } catch (Exception e) {
+            log.warn("读取 Agent {} 的知识库失败，本次不注入: {}", agent.getId(), e.getMessage());
+            return;
+        }
+        if (block == null || block.isBlank()) {
+            return;
+        }
+        messages.add(Map.of("role", "system", "content", block.trim()));
     }
 
     private void handleInner(Run run) {

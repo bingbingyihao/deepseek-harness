@@ -53,6 +53,7 @@ class AgentChatInjectionTest {
         // 注入相关的方法都不碰数据库，因此用「全 null 构造 + 只设置需要的字段」即可。
         // 这也顺带证明了这些方法是纯函数（没有隐藏的库查询）。
         chatStreamService = new ChatStreamService(
+                null, // AgentWorkspaceService：本组用例不涉及知识库注入
                 null, null, null, null, null, null, null, null, null, null, null, null, null, null, null);
     }
 

@@ -50,6 +50,7 @@ class ChatStreamServiceToolPermissionTest {
     private ChatStreamService serviceWith(List<Tool> tools) {
         ToolRegistry registry = new ToolRegistry(tools);
         return new ChatStreamService(
+                null, // AgentWorkspaceService：本组用例不涉及知识库注入
                 null,
                 null,
                 null,
@@ -150,6 +151,7 @@ class ChatStreamServiceToolPermissionTest {
         when(mcpManager.isMcpTool(anyString())).thenReturn(true);
         ToolRegistry registry = new ToolRegistry(List.of());
         ChatStreamService service = new ChatStreamService(
+                null, // AgentWorkspaceService：本组用例不涉及知识库注入
                 null,
                 null,
                 null,
@@ -181,6 +183,7 @@ class ChatStreamServiceToolPermissionTest {
         when(mcpManager.callTool(anyString(), any(), any())).thenReturn("mcp 结果");
         ToolRegistry registry = new ToolRegistry(List.of());
         ChatStreamService service = new ChatStreamService(
+                null, // AgentWorkspaceService：本组用例不涉及知识库注入
                 null,
                 null,
                 null,

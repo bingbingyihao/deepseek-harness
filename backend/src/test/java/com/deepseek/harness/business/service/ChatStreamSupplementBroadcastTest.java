@@ -59,7 +59,22 @@ class ChatStreamSupplementBroadcastTest {
         when(messageService.save(any(), anyString(), anyString(), any(), any(), any(), any(), any(), any(), any()))
                 .thenReturn(null);
         ChatStreamService service = new ChatStreamService(
-                null, messageService, null, null, null, null, null, null, null, null, null, null, null, null, null);
+                null, // AgentWorkspaceService：本组用例不涉及知识库注入
+                null,
+                messageService,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null);
         Field field = ChatStreamService.class.getDeclaredField("activeRuns");
         field.setAccessible(true);
         Map<Long, ChatStreamService.Run> activeRuns = (Map<Long, ChatStreamService.Run>) field.get(service);

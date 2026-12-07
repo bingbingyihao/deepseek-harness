@@ -69,8 +69,13 @@ class AgentCreateFromSessionTest {
         grantMapper = mock(AgentGrantMapper.class);
         sessionService = mock(SessionService.class);
         configService = mock(ConfigService.class);
-        agentService =
-                new AgentService(agentMapper, grantMapper, mock(SkillService.class), sessionService, configService);
+        agentService = new AgentService(
+                agentMapper,
+                grantMapper,
+                mock(SkillService.class),
+                mock(AgentWorkspaceService.class),
+                sessionService,
+                configService);
     }
 
     /** 造一条会话（默认属于 ALICE、是普通的管理模式会话）。 */

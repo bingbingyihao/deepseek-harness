@@ -65,6 +65,13 @@ public class AgentService {
     private final SkillService skillService;
 
     /**
+     * 用于在创建 Agent 时初始化它的主目录（知识库）。
+     *
+     * <p>依赖方向：本类 → AgentWorkspaceService，后者只依赖 HarnessProperties，不成环。
+     */
+    private final AgentWorkspaceService agentWorkspaceService;
+
+    /**
      * 从会话转出 Agent 时需要读会话本身。
      *
      * <p>依赖方向：{@code SessionService} 用到了 {@code AgentWorkspaceService}（建目录），
@@ -162,6 +169,14 @@ public class AgentService {
         applySave(agent, dto, userId);
         validate(agent);
         agentMapper.insert(agent);
+        // 初始化主目录（含一份 README 说明），让它从第一天起就有「知识库」可放东西。
+        // 失败不影响创建本身：ensureAgentDir 内部已容错，这里再兜一层是为了
+        // 「目录问题绝不能导致 Agent 建不出来」——那是用户完全无法理解的结果。
+        try {
+            agentWorkspaceService.ensureAgentDir(agent.getId(), agent.getName());
+        } catch (Exception e) {
+            log.warn("初始化 Agent {} 的主目录失败，不影响创建: {}", agent.getId(), e.getMessage());
+        }
         log.info("用户 {} 新建 Agent {}「{}」", userId, agent.getId(), agent.getName());
         return AgentVO.of(agent);
     }

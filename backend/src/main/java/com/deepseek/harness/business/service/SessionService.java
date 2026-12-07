@@ -379,7 +379,10 @@ public class SessionService {
             throw new BizException(400, "缺少 Agent id");
         }
         String uuid = UUID.randomUUID().toString();
-        Path workDir = agentWorkspaceService.createWorkDir(uuid);
+        // 目录结构：{父目录}/agent-{agentId}/{会话uuid}/
+        // 会话落在 Agent 主目录之下，「这个会话属于哪个 Agent」在文件系统上一眼可见；
+        // 主目录本身装该 Agent 的知识库（README/模板/脚本），内容会注入提示词。
+        Path workDir = agentWorkspaceService.createSessionWorkDir(agentId, uuid);
         ChatSession session = new ChatSession();
         session.setUuid(uuid);
         session.setUserId(ownerId);
@@ -393,7 +396,7 @@ public class SessionService {
             sessionMapper.insert(session);
         } catch (RuntimeException e) {
             // 落库失败则回滚刚建的目录，避免留下无主目录（与 createTemp 同一处理）
-            agentWorkspaceService.deleteWorkDir(uuid);
+            agentWorkspaceService.deleteSessionWorkDir(agentId, uuid);
             throw e;
         }
         log.info("已创建 Agent {} 的会话 {}，工作目录 {}", agentId, session.getId(), workDir);
@@ -788,7 +791,15 @@ public class SessionService {
         try {
             String path = workspacePathOf(session.getWorkspaceId());
             if (path != null && agentWorkspaceService.isAgentPath(path)) {
-                agentWorkspaceService.deleteWorkDir(fileNameOf(path));
+                // 目录结构是 {父目录}/agent-{agentId}/{会话uuid}，因此删除时既要知道
+                // 会话 uuid（目录名），也要知道 agentId（上一层）。会话实体上两个都有，
+                // 不靠解析路径字符串反推——那在路径含特殊字符时容易出错。
+                if (session.getAgentId() != null) {
+                    agentWorkspaceService.deleteSessionWorkDir(session.getAgentId(), session.getUuid());
+                } else {
+                    // 历史数据：没有 agent_id 的老会话目录仍按老布局处理
+                    agentWorkspaceService.deleteWorkDir(fileNameOf(path));
+                }
             }
         } catch (Exception e) {
             // 目录清理是附加动作：失败只记日志，不影响删除本身的结果

@@ -5,7 +5,9 @@ import com.deepseek.harness.common.BizException;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.List;
 import java.util.stream.Stream;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -16,11 +18,33 @@ import org.springframework.util.StringUtils;
  * Agent 会话的工作目录管理：一个会话一个目录，名字就是会话 uuid。
  *
  * <pre>
- *   {父目录}/                      ← harness.agent-session-dir
- *     ├── {会话uuid-1}/           ← 一个 Agent 会话一个目录，互不可见
- *     ├── {会话uuid-2}/
- *     └── ...
+ * <pre>
+ *   {父目录}/                              ← harness.agent-session-dir
+ *     ├── agent-{agentId}/                 ← Agent 主目录：这个 Agent 的「知识库」
+ *     │     ├── README.md                   ← 自动生成，说明这个 Agent 是干什么的
+ *     │     ├── （作者放进来的知识文件 / 脚本 / 模板 …）
+ *     │     ├── {会话uuid-1}/               ← 一个会话一个子目录，工具可写
+ *     │     └── {会话uuid-2}/
+ *     └── agent-{agentId2}/
  * </pre>
+ *
+ * <h2>为什么要按 Agent 分主目录</h2>
+ *
+ * <p>上一版把所有会话目录平铺在父目录下，结果每个 Agent 都「没有自己的东西」：
+ * 会话里模型不知道这个 Agent 是干什么的、有什么可用的知识或脚本，
+ * 只能靠 {@code systemPrompt} 里那几句话——这样的 Agent 与「换了个提示词的普通对话」
+ * 没有区别，也就是「效果很鸡肋」的来源。
+ *
+ * <p>现在每个 Agent 有自己的主目录，作者可以往里放说明、知识文件、脚本模板；
+ * 每次开新会话时把这些内容<b>注入提示词</b>（见 {@link #describeAgentDir}），
+ * 模型开场就知道自己的职责与手头有什么。
+ *
+ * <h2>为什么工具根目录仍是「会话子目录」而不是主目录</h2>
+ *
+ * <p>同一个 Agent 可能被发布给多个使用者。若工具根目录是共享的主目录，
+ * A 的会话就能读到 B 会话产出的文件——那是跨用户数据泄漏。
+ * 因此：主目录的内容以<b>文本形式注入</b>（只读、可控、可截断），
+ * 会话目录才是工具的可写沙箱。这样「能知道 Agent 是什么」与「会话之间互不可见」两者兼得。
  *
  * <h2>与 {@code TempSessionService} 的关系</h2>
  *
@@ -51,6 +75,15 @@ public class AgentWorkspaceService {
     /** 数据目录未配置时的兜底根目录（与 TempSessionService / CryptoService 保持一致）。 */
     private static final String DEFAULT_DATA_DIR = ".deepseek-harness";
 
+    /** 知识库清单最多列多少个文件（防止几百个文件把上下文撑爆）。 */
+    private static final int MAX_LISTED = 40;
+
+    /** 知识库正文注入的**总**字符预算（所有文件加起来，超出后逐个截断）。 */
+    private static final int MAX_KNOWLEDGE_CHARS = 6000;
+
+    /** 单个知识文件的体积上限：超过就不读正文（多半是日志/数据文件，没有注入价值）。 */
+    private static final long MAX_SINGLE_FILE_BYTES = 256 * 1024;
+
     /** 会话 uuid 的严格形态（与 TempSessionService 完全相同，两处必须一致）。 */
     private static final java.util.regex.Pattern UUID_LIKE = java.util.regex.Pattern.compile(
             "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
@@ -76,6 +109,280 @@ public class AgentWorkspaceService {
             base = root.resolve(DEFAULT_DIR_NAME);
         }
         return base.toAbsolutePath().normalize();
+    }
+
+    /**
+     * 某个 Agent 的主目录（绝对路径，不保证已存在）。
+     *
+     * <p>目录名固定为 {@code agent-{id}}：带前缀是为了与「会话 uuid 目录」在视觉上能区分开，
+     * 也避免将来 agentId 与某个 uuid 撞名（虽然形态不同，但一眼能认出更省心）。
+     *
+     * @param agentId Agent id（必须为正数）
+     */
+    public Path agentDir(Long agentId) {
+        if (agentId == null || agentId <= 0) {
+            throw new BizException(400, "缺少有效的 Agent id，无法定位主目录");
+        }
+        Path parent = parentDir();
+        Path target = parent.resolve("agent-" + agentId).normalize();
+        // 与 createWorkDir 同一把尺子：不允许落点逃出父目录
+        if (!target.startsWith(parent) || target.equals(parent)) {
+            throw new BizException(400, "Agent 主目录越界，已拒绝");
+        }
+        return target;
+    }
+
+    /**
+     * 确保 Agent 主目录存在，并在**首次创建**时放一份 README 说明。
+     *
+     * <p>为什么自动写 README：绝大多数人不会主动去翻文件系统。给一份默认说明，
+     * 作者就知道「往这里放文件，Agent 每次开场都会读到」，而不是建完一个空目录不知所措。
+     * 已经有同名文件时绝不覆盖——那可能是作者自己写的。
+     *
+     * @return 主目录路径
+     */
+    public Path ensureAgentDir(Long agentId, String agentName) {
+        Path dir = agentDir(agentId);
+        try {
+            Files.createDirectories(dir);
+            Path readme = dir.resolve("README.md");
+            if (!Files.exists(readme)) {
+                String title = agentName == null || agentName.isBlank() ? "Agent " + agentId : agentName.trim();
+                String text = "# " + title + "\n\n"
+                        + "这个目录是本 Agent 的**知识库**。每次开启新会话时，这里的内容会被读取并注入给模型，\n"
+                        + "因此在这里放的文件相当于「这个 Agent 的长期记忆与工具手册」。\n\n"
+                        + "## 放什么\n\n"
+                        + "- 业务背景、术语表、判断标准（让模型知道「这个 Agent 是干什么的」）\n"
+                        + "- 固定的模板、话术、检查清单\n"
+                        + "- 需要反复使用的脚本（模型可以照抄到自己的会话目录里执行）\n\n"
+                        + "## 注意\n\n"
+                        + "- 这里的内容对所有被授权的使用者可见，**不要放口令、密钥等敏感信息**；\n"
+                        + "- 各会话的产出写在各自的会话目录（`{会话uuid}/`）里，不会混到这里；\n"
+                        + "- 单个文件与整目录注入都有体积上限，太大的文件会被截断。\n";
+                Files.writeString(readme, text, java.nio.charset.StandardCharsets.UTF_8);
+                log.info("已为 Agent {} 初始化主目录与 README: {}", agentId, dir);
+            }
+        } catch (IOException e) {
+            // 主目录建不出来不该让会话开不起来：注入环节会退化成「无知识库」，
+            // 对话本身仍然可用（与技能注入失败时的容错方向一致）
+            log.warn("初始化 Agent {} 主目录失败({}): {}", agentId, dir, e.getMessage());
+        }
+        return dir;
+    }
+
+    /**
+     * 生成「Agent 知识库」的文本描述，供注入提示词。
+     *
+     * <p>注入而不是让工具去读，是为了守住跨用户隔离：同一 Agent 可能发布给多个人，
+     * 若工具根目录设为共享主目录，A 就能读到 B 会话的文件。这里只把
+     * <b>主目录</b>的文件清单与说明文本交给模型，会话产出仍在各自的沙箱里。
+     *
+     * <p>体积控制：只列一层深度、最多 {@link #MAX_LISTED} 个条目；
+     * README 截断到 {@link #MAX_README_CHARS}。原因是这段内容每轮对话都会进上下文，
+     * 放任它增长等于持续烧 token，而目录里放几百个文件的情况并不罕见。
+     *
+     * @return 描述文本；主目录不存在或无内容时返回空串（调用方据此跳过注入）
+     */
+    public String describeAgentDir(Long agentId) {
+        if (agentId == null) {
+            return "";
+        }
+        Path dir;
+        try {
+            dir = agentDir(agentId);
+        } catch (Exception e) {
+            return "";
+        }
+        if (!Files.isDirectory(dir)) {
+            return "";
+        }
+        List<String> files = new ArrayList<>();
+        try (Stream<Path> list = Files.list(dir)) {
+            list.filter(p -> !Files.isDirectory(p))
+                    // 会话子目录不列：它们属于各个会话，与本 Agent 的知识无关
+                    .sorted(Comparator.comparing(p -> p.getFileName().toString()))
+                    .limit(MAX_LISTED)
+                    .forEach(p -> {
+                        try {
+                            files.add("- " + p.getFileName() + "（" + Files.size(p) + " 字节）");
+                        } catch (IOException e) {
+                            files.add("- " + p.getFileName());
+                        }
+                    });
+        } catch (IOException e) {
+            log.warn("读取 Agent {} 主目录失败: {}", agentId, e.getMessage());
+        }
+        if (files.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("## 本 Agent 的知识库\n\n");
+        sb.append("工作目录下的 `agent-").append(agentId).append("/` 是这个 Agent 的知识库，其中的文件是它的长期设定与工具手册。可用文件：\n\n");
+        files.forEach(f -> sb.append(f).append('\n'));
+
+        // 逐个注入**文本文件正文**，而不是只列文件名。
+        //
+        // 这一条是「知识库到底有没有用」的分水岭：只给清单的话，作者往目录里放了
+        // 《纪要格式规范.md》，模型只知道「有这么个文件」却看不到内容，
+        // 于是它既不会遵守规范、也不知道该怎么读（会话的工作目录是子目录，
+        // 父目录不在工具沙箱内）——知识库就完全形同虚设。
+        //
+        // 体积上限：总量控制在 MAX_KNOWLEDGE_CHARS 之内，逐个文件按剩余预算截断。
+        // 这段内容每轮对话都会进上下文，放任增长等于持续烧 token。
+        int budget = MAX_KNOWLEDGE_CHARS;
+        for (Path file : collectKnowledgeFiles(dir)) {
+            if (budget <= 0) {
+                sb.append("\n…（知识库内容较多，以上为截断后的部分）\n");
+                break;
+            }
+            String name = file.getFileName().toString();
+            String text = readTextQuietly(file);
+            if (text == null || text.isBlank()) {
+                // 二进制文件或读不出来：跳过正文，文件名已经在清单里列过了
+                continue;
+            }
+            String trimmed = text.trim();
+            if (trimmed.length() > budget) {
+                trimmed = trimmed.substring(0, budget) + "\n…（已截断）";
+            }
+            budget -= trimmed.length();
+            sb.append("\n### ").append(name).append("\n\n").append(trimmed).append('\n');
+        }
+        return sb.toString();
+    }
+
+    /**
+     * 收集主目录下可作为「知识」的文本文档（不递归、不含子目录）。
+     *
+     * <p>只取一层：主目录是作者手工维护的知识库，往里套多层目录会让注入内容的
+     * 来源变得难以预期（哪一层优先？总量怎么算？）。需要组织复杂知识时，
+     * 用一个 Markdown 文件写清楚即可。
+     *
+     * <p>排序 + 上限：顺序稳定才能让「同一份配置每次注入的内容一致」，
+     * 否则模型每轮看到的知识顺序都在变，行为会飘。
+     */
+    private List<Path> collectKnowledgeFiles(Path dir) {
+        try (Stream<Path> list = Files.list(dir)) {
+            return list.filter(Files::isRegularFile)
+                    .sorted(Comparator.comparing(p -> p.getFileName().toString()))
+                    .limit(MAX_LISTED)
+                    .toList();
+        } catch (IOException e) {
+            log.warn("列出 Agent 知识库文件失败 {}: {}", dir, e.getMessage());
+            return List.of();
+        }
+    }
+
+    /**
+     * 读文本文件；二进制或体积超限时返回 null（调用方跳过正文）。
+     *
+     * <p>为什么要判二进制：知识库里可能有人放 PDF / 图片，硬读成字符串会得到
+     * 一堆乱码塞进上下文——既浪费 token 又干扰模型。
+     * 判据用「是否含 NUL 字节」这个简单可靠的启发式。
+     */
+    private String readTextQuietly(Path file) {
+        try {
+            long size = Files.size(file);
+            // 单文件上限比总量上限更严：一个 5MB 的日志文件没有注入价值
+            if (size > MAX_SINGLE_FILE_BYTES) {
+                return null;
+            }
+            byte[] bytes = Files.readAllBytes(file);
+            for (byte b : bytes) {
+                if (b == 0) {
+                    return null; // 含 NUL：按二进制处理
+                }
+            }
+            return new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            log.warn("读取知识文件失败 {}: {}", file, e.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * 为某个 Agent 的会话创建独立工作目录并返回其绝对路径。
+     *
+     * <p>落在 Agent 主目录之下（{@code agent-{id}/{会话uuid}}），
+     * 这样「这个会话属于哪个 Agent」在文件系统上是一眼可见的。
+     *
+     * @param agentId Agent id
+     * @param sessionUuid 后端生成的会话 uuid
+     */
+    public Path createSessionWorkDir(Long agentId, String sessionUuid) {
+        String uuid = requireUuid(sessionUuid);
+        Path agentRoot = agentDir(agentId);
+        Path target = agentRoot.resolve(uuid).normalize();
+        if (!target.startsWith(agentRoot) || target.equals(agentRoot)) {
+            throw new BizException(400, "Agent 会话目录越界，已拒绝创建");
+        }
+        try {
+            Files.createDirectories(target);
+        } catch (IOException e) {
+            throw new BizException(
+                    500, "创建 Agent 会话目录失败(" + target + "): " + e.getMessage() + "；可在配置中指定 harness.agent-session-dir");
+        }
+        log.info("已为 Agent {} 的会话 {} 创建工作目录 {}", agentId, uuid, target);
+        return target;
+    }
+
+    /**
+     * 删除某个 Agent 会话的工作目录（连同其父级 Agent 目录**若已空**）。
+     *
+     * <p>只删会话子目录，再把「空的 Agent 主目录」顺手清掉——
+     * 但主目录里还有知识库文件时绝不动它，那是作者的东西。
+     */
+    public void deleteSessionWorkDir(Long agentId, String sessionUuid) {
+        if (!StringUtils.hasText(sessionUuid) || agentId == null) {
+            return;
+        }
+        String uuid;
+        try {
+            uuid = requireUuid(sessionUuid);
+        } catch (BizException e) {
+            log.warn("拒绝对非 Agent 目录执行递归删除（目录名不是会话 UUID）: {}", sessionUuid);
+            return;
+        }
+        Path agentRoot;
+        try {
+            agentRoot = agentDir(agentId);
+        } catch (Exception e) {
+            return;
+        }
+        Path target = agentRoot.resolve(uuid).normalize();
+        if (!target.startsWith(agentRoot) || target.equals(agentRoot)) {
+            log.warn("拒绝删除越界的 Agent 会话目录: {}", target);
+            return;
+        }
+        deleteRecursively(target);
+        // 会话目录清掉后若 Agent 主目录空了就一并删（避免留下大量空目录）；
+        // 里面有 README/知识文件时保留——那是作者维护的内容。
+        try (Stream<Path> rest = Files.list(agentRoot)) {
+            if (rest.findAny().isEmpty()) {
+                deleteRecursively(agentRoot);
+            }
+        } catch (IOException e) {
+            /* 目录不存在或不可读：无需处理 */
+        }
+    }
+
+    /** 递归删除一个目录（不存在视为成功）。 */
+    private void deleteRecursively(Path target) {
+        if (!Files.exists(target)) {
+            return;
+        }
+        try (Stream<Path> walk = Files.walk(target)) {
+            walk.sorted(Comparator.reverseOrder()).forEach(p -> {
+                try {
+                    Files.deleteIfExists(p);
+                } catch (IOException e) {
+                    log.warn("删除 Agent 目录文件失败 {}: {}", p, e.getMessage());
+                }
+            });
+            log.info("已清理 Agent 目录 {}", target);
+        } catch (IOException e) {
+            log.warn("清理 Agent 目录失败 {}: {}", target, e.getMessage());
+        }
     }
 
     /**

@@ -64,6 +64,7 @@ class AgentAdminPreviewTest {
                 agentMapper,
                 grantMapper,
                 mock(SkillService.class),
+                mock(AgentWorkspaceService.class), // AgentWorkspaceService：主目录初始化，测试里用 mock 即可
                 mock(SessionService.class),
                 mock(ConfigService.class));
         access = new AgentAccessService(agentMapper, grantMapper, agentService);
