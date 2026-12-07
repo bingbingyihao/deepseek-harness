@@ -187,6 +187,9 @@ public class AgentChatController {
         // 与 MessageController#send 保持完全一致的写法。
         com.deepseek.harness.business.rate.RateLimitInterceptor.markHandedOver(request);
         releaseChatSlotWhenDone(emitter, request);
+        // 确认交接：回调已经挂上，释放责任正式转移给它们。
+        // 若某条路径没走到这一步，afterCompletion 会兜底释放（见 RateLimitInterceptor）。
+        com.deepseek.harness.business.rate.RateLimitInterceptor.confirmHandedOver(request);
         return emitter;
     }
 

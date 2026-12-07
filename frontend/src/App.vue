@@ -2502,17 +2502,41 @@ async function onConvertToAgent() {
   // await 永远不返回，finally 也就永远不执行，遮罩一直挂着。
   // 现在请求一结束就先关遮罩，再弹后续对话。
   setLongTask('正在创建 Agent…', '正在读取会话内容并生成说明文档，可能需要十几秒')
-  let created
+  let created = null
   try {
-    // 名称交给服务端推导（入参留空 → 用会话标题 → 「我的 Agent」）。
-    // 不在这里让用户填：多一个输入框就多一步，而名称之后随时能改。
-    created = await api.createAgentFromSession(sid, null)
+    // 异步任务：立刻拿到 taskId，然后轮询进度。
+    //
+    // 为什么不再等一个长请求：转出要跑两次模型调用（生成 README + 挑工具），
+    // 最坏接近两分钟，会被 Nginx 的 60 秒读超时掐断——而服务端其实还在跑，
+    // 用户重试就会造出第二个 Agent。现在每个请求都是毫秒级，怎么配超时都不会误伤。
+    const submitted = await api.createAgentFromSession(sid, null)
+    const taskId = submitted?.taskId
+    if (!taskId) throw new Error('服务端未返回任务 id')
+
+    const deadline = Date.now() + 5 * 60 * 1000 // 5 分钟总上限，防前端无限轮询
+    while (Date.now() < deadline) {
+      const task = await api.agentCreateTask(taskId)
+      // 把服务端上报的步骤显示出来：用户能看到「正在生成说明文档」这类具体进展
+      if (task?.step) {
+        setLongTask('正在创建 Agent…', task.step + (task.percent ? `（${task.percent}%）` : ''))
+      }
+      if (task?.status === 'DONE') {
+        created = { id: task.agentId, name: task.agentName }
+        break
+      }
+      if (task?.status === 'FAILED') {
+        throw new Error(task.error || '创建失败')
+      }
+      // 1 秒一次：任务本身要几十秒，再密只是浪费请求
+      await new Promise((r) => setTimeout(r, 1000))
+    }
+    if (!created) throw new Error('创建超时，请稍后到 Agent 列表查看')
   } catch (e) {
     console.warn('createAgentFromSession failed:', e)
     showMessage(`转为 Agent 失败：${e.message}`, 'error')
     return
   } finally {
-    // 无论成功失败，请求一结束就收掉遮罩：后面的提示/确认框要让用户看见。
+    // 无论成功失败，任务一结束就收掉遮罩：后面的提示/确认框要让用户看见。
     clearLongTask()
   }
 

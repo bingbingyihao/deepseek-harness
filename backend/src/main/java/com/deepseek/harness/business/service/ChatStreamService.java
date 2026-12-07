@@ -1191,16 +1191,61 @@ public class ChatStreamService {
      *        切走再切回时为 true：此时从「已落库水位」续播，避免与库内过程行在界面上叠成两份。
      */
     public SseEmitter resume(Long sessionId, long cursorRunId, long afterSeq, boolean hasPersistedContent) {
+        // 无进行中任务时，这里**不立即 complete**。
+        //
+        // 为什么（这是一个真实泄漏过的地方）：SSE 连接名额的释放是由 Controller
+        // 把租约注册到 emitter 的 onCompletion/onTimeout/onError 回调上的。
+        // 若在这里就先 complete()，等 Controller 随后注册回调时，emitter 已经完成，
+        // 那些回调**永远不会触发** —— 而 Controller 又已经调过 markHandedOver，
+        // 拦截器的 afterCompletion 兜底也会跳过。两重保险同时失效，名额裸泄漏。
+        //
+        // 现象：每切换一次「没有在跑任务」的会话就漏 1 个名额，上限 20，
+        // 于是切十几次之后就开始报「同时打开的事件流过多」，但用户明明没开几个页面。
+        //
+        // 修法：立刻结束的语义交给调用方——Controller 先注册释放回调，再调
+        // {@link #completeIfIdle} 收尾。这样无论哪条路径，释放回调都已就位。
         SseEmitter emitter = createSseEmitter(sessionId);
         Run run = activeRuns.get(sessionId);
         if (run == null) {
-            Run.completeQuiet(emitter);
+            // 打标记而不 complete：等 Controller 挂完回调再收尾
+            requestIdleClose(emitter);
             return emitter;
         }
         run.attach(emitter, cursorRunId, Math.max(afterSeq, 0L), hasPersistedContent);
         // 续播方接入：确保心跳在运行（此前可能因客户端全部断开而被停掉）
         run.startHeartbeat();
         return emitter;
+    }
+
+    /**
+     * 「无进行中任务，需要在调用方挂完释放回调后立即结束」的标记键。
+     *
+     * <p>用 emitter 自身作为 map 的键（同一对象），而不是往 emitter 上塞属性——
+     * SseEmitter 没有通用的属性容器，而 WeakHashMap 能在 emitter 被回收后自动清理。
+     */
+    private final java.util.Map<SseEmitter, Boolean> idleClosePending =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
+    /** 标记「这个 emitter 一挂完回调就该收尾」。 */
+    private void requestIdleClose(SseEmitter emitter) {
+        idleClosePending.put(emitter, Boolean.TRUE);
+    }
+
+    /**
+     * 如果该 emitter 被标记为「无任务」，就立即结束它。
+     *
+     * <p><b>必须在 Controller 注册完释放回调之后调用</b>：
+     * 早于注册会让 onCompletion 永不触发（见 {@link #resume} 的说明）。
+     */
+    public boolean completeIfIdle(SseEmitter emitter) {
+        if (emitter == null) {
+            return false;
+        }
+        if (idleClosePending.remove(emitter) != null) {
+            Run.completeQuiet(emitter);
+            return true;
+        }
+        return false;
     }
 
     /**

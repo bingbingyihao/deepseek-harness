@@ -155,11 +155,18 @@ export const api = {
   // 把这个会话转成我的 Agent（草稿态，只有自己能用）。
   // 名称留空时由服务端按「会话标题 → 我的 Agent」推导，不强制用户先想名字。
   // 要给别人用必须由管理员在后台发布：那是跨用户授权，不是作者能自己决定的事。
+  // 转出 Agent：异步任务。立刻返回 { taskId }，用 agentCreateTask 轮询进度。
+  //
+  // 为什么改成异步：转出要跑两次模型调用，最坏接近两分钟；同步请求会被
+  // Nginx 的 proxy_read_timeout（默认 60s）掐断，而服务端其实还在跑，
+  // 用户重试就会造出第二个 Agent。
   createAgentFromSession: (sessionId, name) =>
     request(`/my-agents/from-session/${sessionId}`, {
       method: 'POST',
       body: JSON.stringify({ name: name || null }),
     }),
+  /** 查询转出任务的进度（status: PENDING/RUNNING/DONE/FAILED）。 */
+  agentCreateTask: (taskId) => request(`/my-agents/tasks/${taskId}`),
   // 临时会话转正：把临时目录产物复制到指定项目文件夹并改绑（原临时目录保持不动）
   promoteSession: (id, path) =>
     request(`/sessions/${id}/promote`, { method: 'POST', body: JSON.stringify({ path }) }),

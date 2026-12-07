@@ -10,6 +10,7 @@ import com.deepseek.harness.business.service.AgentService;
 import com.deepseek.harness.business.service.SkillService;
 import com.deepseek.harness.business.tool.ToolRegistry;
 import com.deepseek.harness.common.ApiResult;
+import com.deepseek.harness.common.BizException;
 import com.deepseek.harness.config.AuthFilter;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -65,6 +66,9 @@ public class MyAgentController {
     private final AgentService agentService;
     /** 转出 Agent 的编排（建记录 + 复制产物 + AI 补全 README/工具）在它里面。 */
     private final AgentChatService agentChatService;
+
+    /** 转出 Agent 的异步任务跟踪（避免同步请求被 Nginx 60 秒超时打断）。 */
+    private final com.deepseek.harness.business.service.AgentTaskTracker taskTracker;
 
     private final SkillService skillService;
 
@@ -144,7 +148,7 @@ public class MyAgentController {
      * <b>不接受客户端指定 ownerId</b>——归属永远由登录态决定。
      */
     @PostMapping("/from-session/{sessionId}")
-    public ApiResult<AgentVO> createFromSession(
+    public ApiResult<java.util.Map<String, Object>> createFromSession(
             @PathVariable Long sessionId,
             @RequestBody(required = false) FromSessionDTO dto,
             @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
@@ -152,11 +156,42 @@ public class MyAgentController {
         // 走 enrich 版本：建出 Agent 之后还会
         // ① 把会话产物复制进知识库 ② 让模型生成 README ③ 让模型挑工具。
         // 这三步都是尽力而为，失败不影响 Agent 创建。
-        return ApiResult.ok(agentChatService.createFromSessionEnriched(userId, sessionId, name));
+        // 改成异步：提交任务后立刻返回任务 id，前端轮询进度。
+        //
+        // 为什么必须这样：转出要跑两次模型调用（生成 README + 挑工具），最坏接近两分钟。
+        // 同步请求会被 Nginx 的 proxy_read_timeout（默认 60s）掐断，
+        // 而服务端其实还在跑 —— 用户一重试就造出第二个 Agent。
+        String taskId = taskTracker.submit(userId, sessionId, progress -> {
+            var vo = agentChatService.createFromSessionEnriched(userId, sessionId, name, progress);
+            return new com.deepseek.harness.business.service.AgentTaskTracker.Result(vo.getId(), vo.getName());
+        });
+        if (taskId == null) {
+            throw new BizException(429, "你已有多个 Agent 正在创建，请等它们完成后再试");
+        }
+        java.util.Map<String, Object> out = new java.util.LinkedHashMap<>();
+        out.put("taskId", taskId);
+        return ApiResult.ok(out);
     }
 
     /** 「从会话转 Agent」请求体：只允许指定名称，其余字段一律由服务端推导。 */
     public record FromSessionDTO(String name) {}
+
+    /**
+     * 查询转出任务的进度。
+     *
+     * <p>前端在提交后按固定间隔轮询本接口：status=DONE 时用返回的 agentId 跳转，
+     * FAILED 时展示 error。任务不存在（或已过期 10 分钟）返回 404，前端应提示重新发起。
+     */
+    @GetMapping("/tasks/{taskId}")
+    public ApiResult<com.deepseek.harness.business.service.AgentTaskTracker.Task> task(
+            @PathVariable String taskId,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        var t = taskTracker.get(taskId, userId);
+        if (t == null) {
+            throw new BizException(404, "任务不存在或已过期，请重新发起");
+        }
+        return ApiResult.ok(t);
+    }
 
     /**
      * 可挑选的技能清单（新建/编辑 Agent 时的技能选择器）。

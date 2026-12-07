@@ -117,8 +117,15 @@ public class AgentChatService {
      * @param name 可选名称
      * @return 新建的 Agent（已尽量补全）
      */
+    /** 无进度回调的版本（同步调用用）。 */
     public com.deepseek.harness.business.pojo.vo.AgentVO createFromSessionEnriched(
             Long userId, Long sessionId, String name) {
+        return createFromSessionEnriched(userId, sessionId, name, (step, percent) -> {});
+    }
+
+    /** 带进度回调的版本（异步任务用）。 */
+    public com.deepseek.harness.business.pojo.vo.AgentVO createFromSessionEnriched(
+            Long userId, Long sessionId, String name, AgentTaskTracker.Progress progress) {
         // 1) 建出主记录（此时主目录也已由 AgentService 初始化）
         com.deepseek.harness.business.pojo.vo.AgentVO created = agentService.createFromSession(userId, sessionId, name);
         Long agentId = created.getId();
@@ -126,6 +133,7 @@ public class AgentChatService {
             return created;
         }
 
+        progress.step("正在复制会话产物到知识库", 30);
         // 2) 复制会话产物到知识库（用户「在会话里做出的东西」跟着 Agent 走）
         try {
             ChatSession session = sessionService.findSession(sessionId);
@@ -139,6 +147,7 @@ public class AgentChatService {
             log.warn("复制会话文件到 Agent {} 失败（不影响创建）: {}", agentId, e.getMessage());
         }
 
+        progress.step("正在让模型生成说明文档", 50);
         // 3) 让模型补全 README 与工具建议
         try {
             enrichWithModel(userId, sessionId, agentId);
