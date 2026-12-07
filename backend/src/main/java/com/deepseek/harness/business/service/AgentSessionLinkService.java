@@ -76,6 +76,38 @@ public class AgentSessionLinkService {
     }
 
     /**
+     * 批量查「这些会话各自转出了哪些 Agent」。
+     *
+     * <p>回收站列表要一次展示多条会话的「会连带删除 Agent」标记，
+     * 逐条查就是 N+1；这里用一次 {@code IN} 查询拿到全部，再按来源分桶。
+     *
+     * @param sessionIds 会话 id 列表
+     * @return 会话 id → Agent 名称列表（没有转出的不出现在 map 里）
+     */
+    public java.util.Map<Long, List<String>> agentsBySessionIds(java.util.List<Long> sessionIds) {
+        java.util.Map<Long, List<String>> out = new java.util.HashMap<>();
+        if (sessionIds == null || sessionIds.isEmpty()) {
+            return out;
+        }
+        List<Agent> all;
+        try {
+            all = agentMapper.selectList(new LambdaQueryWrapper<Agent>().in(Agent::getSourceSessionId, sessionIds));
+        } catch (Exception e) {
+            log.warn("批量查询来源会话的 Agent 失败: {}", e.getMessage());
+            return out;
+        }
+        for (Agent a : all) {
+            Long sid = a.getSourceSessionId();
+            if (sid == null) {
+                continue;
+            }
+            String label = a.getName() == null || a.getName().isBlank() ? "Agent " + a.getId() : a.getName();
+            out.computeIfAbsent(sid, k -> new java.util.ArrayList<>()).add(label);
+        }
+        return out;
+    }
+
+    /**
      * 会话被删除时的联动清理。
      *
      * <p>调用时机：会话已经软删除之后（此时源会话本身已不可见）。

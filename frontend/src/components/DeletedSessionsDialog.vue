@@ -52,6 +52,9 @@ async function load() {
       ...teamItems.map((t) => ({ ...t, kind: 'team' })),
       ...sessionItems.map((s) => ({ ...s, kind: 'session' })),
     ].sort((a, b) => deletedTime(b) - deletedTime(a))
+    // 拉「哪些会话转出了 Agent」：让用户在列表里就看见「彻底删除会连它一起删」。
+    // 与列表并行发起（不 await）：这个标记是增强信息，不该拖慢回收站的打开速度。
+    loadLinkedAgents()
   } catch (e) {
     console.warn('load deleted failed:', e)
     showMessage(e.message || '读取最近删除失败', 'error')
@@ -121,28 +124,105 @@ async function onRestore(item) {
   }
 }
 
+/**
+ * 会话 id → 该会话转出的 Agent 名称列表。
+ *
+ * <p>用途：回收站列表里标出「彻底删除会连带删掉 Agent」，让用户在点之前就看见。
+ * 一次性批量查询而不是逐条查：列表里可能几十条，N+1 会让打开回收站明显变慢。
+ */
+const linkedAgents = ref({})
+
+/** 取某个条目的关联 Agent 名称（群没有这个概念，恒为空）。 */
+function linkedAgentsOf(item) {
+  if (!item?.id || isTeam(item)) return []
+  return linkedAgents.value[item.id] || []
+}
+
+/** 悬停提示：列出会跟着被删掉的 Agent 名字。 */
+function linkedTip(item) {
+  const names = linkedAgentsOf(item)
+  if (!names.length) return ''
+  return `彻底删除这个会话会同时删除：${names.map((n) => `「${n}」`).join('、')}`
+}
+
+/**
+ * 拉当前列表里各会话的关联 Agent。
+ *
+ * <p>失败不影响列表本身：只是少了那个提示标记，用户点彻底删除时仍会在确认框里看到。
+ */
+async function loadLinkedAgents() {
+  const ids = (items.value || []).filter((s) => !isTeam(s) && s.id).map((s) => s.id)
+  if (!ids.length) {
+    linkedAgents.value = {}
+    return
+  }
+  try {
+    const res = await api.deletedSessionsLinkedAgents(ids)
+    linkedAgents.value = res?.map || {}
+  } catch (e) {
+    console.warn('加载关联 Agent 失败:', e)
+    linkedAgents.value = {}
+  }
+}
+
 async function onPurge(item) {
   if (!item?.id || busyKey.value) return
+
+  // 普通会话：先查「它转出了哪些 Agent」。彻底删除会连带删掉这些 Agent，
+  // 所以必须在这里、在真正不可恢复的那一刻说清楚。
+  //
+  // 为什么不在「删除到回收站」那一步提示：那一步是可恢复的，
+  // 而 Agent 删了回不来；在那时删 Agent 会让「恢复会话」得到残缺状态。
+  // 变量名刻意不叫 linkedAgents：那是模块级的 ref（列表标记用），同名会让这里静默拿到 ref 而不是数组
+  let purgeLinkedAgents = []
+  if (!isTeam(item)) {
+    try {
+      const impact = await api.sessionDeleteImpact(item.id)
+      purgeLinkedAgents = impact?.agents || []
+    } catch (e) {
+      // 查不到影响面不该阻止删除：退化成「不提示」，但服务端仍会联动
+      console.warn('sessionDeleteImpact failed:', e)
+    }
+  }
+
   // 群的彻底删除会连工作目录一起递归删掉，措辞必须把这一点说清楚
-  const detail = isTeam(item)
+  let detail = isTeam(item)
     ? `将永久删除这个项目群的全部记录：成员、聊天记录、任务、产物，以及它在磁盘上的工作目录。\n\n`
     : `将永久删除会话「${titleOf(item)}」及其全部对话记录，无法恢复。\n\n`
+
+  if (purgeLinkedAgents.length) {
+    const names = purgeLinkedAgents.map((n) => `「${n}」`).join('、')
+    detail +=
+      `这个会话已经转成了 Agent：${names}。\n` +
+      '彻底删除会话会同时删除该 Agent、它名下的所有对话，以及它的知识库目录。\n\n'
+  }
+
   const ok = await confirmDialog({
-    title: '彻底删除',
+    title: purgeLinkedAgents.length ? '彻底删除（含 Agent）' : '彻底删除',
     message: `${detail}此操作不可恢复。确定彻底删除吗？`,
     danger: true,
     confirmText: '彻底删除',
   })
   if (!ok) return
+
   const key = `${item.kind}_${item.id}`
   busyKey.value = key
   try {
+    let removedAgents = []
     if (isTeam(item)) {
       await api.purgeTeam(item.id)
     } else {
-      await api.purgeSession(item.id)
+      const res = await api.purgeSession(item.id)
+      removedAgents = res?.removedAgents || []
     }
-    showMessage('已彻底删除')
+    // 说明「连带删了什么」：否则用户发现 Agent 列表少了东西却不知道为什么
+    if (removedAgents.length) {
+      showMessage(
+        `已彻底删除，并一并删除了 Agent ${removedAgents.map((n) => `「${n}」`).join('、')}`
+      )
+    } else {
+      showMessage('已彻底删除')
+    }
     items.value = items.value.filter((s) => !(s.id === item.id && s.kind === item.kind))
     emit('restored')
   } catch (e) {
@@ -199,6 +279,14 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
                     {{ item.time || '' }}
                     <template v-if="isTeam(item)"> · 含成员、消息、任务与产物</template>
                     <template v-else-if="item.workspacePath"> · 有工作区</template>
+                    <!-- 提前告知「彻底删除会连带删掉 Agent」，而不是等点了才在确认框里看到。
+                         这里只做提示，真正的拦住与文案在 onPurge 的确认框里。 -->
+                    <template v-if="linkedAgentsOf(item).length">
+                      ·
+                      <span class="deleted-item-linked" :title="linkedTip(item)">
+                        含 Agent {{ linkedAgentsOf(item).length }} 个
+                      </span>
+                    </template>
                   </span>
                 </div>
                 <div class="deleted-item-actions">
@@ -390,6 +478,18 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 .deleted-item-meta {
   font-size: 11.5px;
   color: var(--dsw-text-3);
+}
+
+/* 「含 Agent N 个」标记：提示彻底删除会连带删掉 Agent。
+   用轻量的圆角底而不是醒目告警色——它不是错误，只是一条需要知道的后果。 */
+.deleted-item-linked {
+  padding: 0 5px;
+  border-radius: var(--dsw-radius-pill);
+  background: var(--dsw-amber-soft, rgba(240, 178, 63, 0.13));
+  color: var(--dsw-amber, #d99a2b);
+  font-size: 11px;
+  line-height: 16px;
+  cursor: help;
 }
 
 .deleted-item-actions {

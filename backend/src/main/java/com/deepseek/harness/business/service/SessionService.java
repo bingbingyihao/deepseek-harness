@@ -819,54 +819,21 @@ public class SessionService {
     }
 
     /**
-     * 删除一个**普通会话**，并联动清理「由它转出的 Agent」。
+     * 删除会话（软删除，进回收站）。
      *
-     * <h2>为什么要联动</h2>
+     * <p><b>刻意不联动删除 Agent</b>：软删除是可以恢复的（见 {@link #restore}），
+     * 而 Agent 一旦删掉就恢复不了。若在这一步就删 Agent，用户从回收站恢复会话后
+     * 会得到一个「知识库没了、关联也没了」的残缺状态——那比不删更糟。
      *
-     * <p>Agent 的知识库来自源会话的产物、README 也照着那段对话生成，两者语义上绑定。
-     * 用户删掉源会话的意图通常是「这段东西我不要了」，若 Agent 还留着并继续被授权用户使用，
-     * 那是他没预期到的结果。反过来，只在界面提示「还会删 Agent」而服务端不做，
-     * 提示就是假的——换台机器或直接调接口就绕过了。
-     *
-     * <h2>删除顺序与失败处理</h2>
-     *
-     * <ol>
-     *   <li>先软删除本会话（用户的心智是「删掉了」，这一步必须成功）；</li>
-     *   <li>再清它的工作目录（尽力而为）；</li>
-     *   <li>最后联动删除由它转出的 Agent（尽力而为，失败只记日志）。</li>
-     * </ol>
-     *
-     * <p>为什么联动放在最后而不是放在事务里一起回滚：会话删除与 Agent 删除跨越
-     * 文件系统与多张表，强行绑成一个大事务会让「一个目录删不掉 → 整个删除失败」，
-     * 而用户看到的是「我点了删除但会话还在」。分步、每步尽力，结果更可预期。
+     * <p>真正的联动在 {@link #purgeCascade}（彻底删除，不可恢复）里做。
      *
      * @param ownerId 归属人（null 表示不校验归属，仅内部使用）
      * @param id 会话 id
-     * @return 被连带删除的 Agent 名称列表（供前端提示「已一并删除」）
+     * @return 恒为空列表（保留返回值是为了让调用方签名统一）
      */
-    @Transactional
     public java.util.List<String> deleteSessionCascade(Long ownerId, Long id) {
-        ChatSession session = ownerId == null ? require(id) : require(ownerId, id);
-        Long sessionId = session.getId();
-        boolean isAgentSession = session.getAgentId() != null;
-
-        // 1) 软删除本会话（复用既有逻辑：含目录清理与运行中断）
         deleteWithWorkspaceCleanup(ownerId, id);
-
-        // 2) 普通会话才有「由它转出的 Agent」；Agent 会话本身不可能是别人的来源
-        if (isAgentSession) {
-            return java.util.List.of();
-        }
-        AgentSessionLinkService link = agentLinkProvider.getIfAvailable();
-        if (link == null) {
-            return java.util.List.of();
-        }
-        try {
-            return link.cascadeOnSessionDeleted(sessionId, this::deleteAllSessionsOfAgentQuietly);
-        } catch (Exception e) {
-            log.warn("删除会话 {} 时联动清理 Agent 失败: {}", sessionId, e.getMessage());
-            return java.util.List.of();
-        }
+        return java.util.List.of();
     }
 
     /**
@@ -1048,6 +1015,73 @@ public class SessionService {
                     return vo;
                 })
                 .toList();
+    }
+
+    /**
+     * 彻底删除会话，并**联动清理由它转出的 Agent**。
+     *
+     * <h2>为什么联动放在这里，而不是软删除</h2>
+     *
+     * <p>软删除是可恢复的，而 Agent 删掉就回不来。若在软删除阶段就删 Agent，
+     * 用户从回收站恢复会话后会得到一个「知识库没了、关联也没了」的残缺状态——
+     * 那比不删更糟。只有在<b>彻底删除</b>（不可恢复）时，才谈得上「一并删掉」。
+     *
+     * <h2>顺序</h2>
+     *
+     * <p>先物理删除会话，再联动删 Agent：会话删除失败会抛异常，此时 Agent 不会被误删；
+     * 而 Agent 删除失败只记日志（会话已经删了，无法回退）。
+     *
+     * @param id 会话 id（必须是已软删除的，由调用方保证或由内部校验）
+     * @return 被连带删除的 Agent 名称（供前端提示）
+     */
+    @Transactional
+    public java.util.List<String> purgeCascade(Long id) {
+        ChatSession before = sessionMapper.selectById(id);
+        if (before == null) {
+            // 已被彻底删除：幂等返回，不报错（前端重复点击很常见）
+            return java.util.List.of();
+        }
+        Long sessionId = before.getId();
+        // Agent 会话本身不可能是「别的 Agent 的来源」
+        boolean couldBeSource = before.getAgentId() == null;
+
+        purge(id);
+
+        if (!couldBeSource) {
+            return java.util.List.of();
+        }
+        AgentSessionLinkService link = agentLinkProvider.getIfAvailable();
+        if (link == null) {
+            return java.util.List.of();
+        }
+        try {
+            return link.cascadeOnSessionDeleted(sessionId, this::deleteAllSessionsOfAgentQuietly);
+        } catch (Exception e) {
+            log.warn("彻底删除会话 {} 时联动清理 Agent 失败: {}", sessionId, e.getMessage());
+            return java.util.List.of();
+        }
+    }
+
+    /**
+     * 批量查「这些会话各自转出了哪些 Agent」。
+     *
+     * <p>回收站要一次性展示多条会话的「彻底删除会连带删 Agent」标记，
+     * 逐条查询会 N+1；这里一次查完。
+     *
+     * @return 会话 id → Agent 名称列表（没有转出的不出现在 map 里）
+     */
+    public java.util.Map<Long, java.util.List<String>> agentsBySessionIds(java.util.List<Long> sessionIds) {
+        java.util.Map<Long, java.util.List<String>> out = new java.util.HashMap<>();
+        AgentSessionLinkService link = agentLinkProvider.getIfAvailable();
+        if (link == null || sessionIds == null || sessionIds.isEmpty()) {
+            return out;
+        }
+        try {
+            out.putAll(link.agentsBySessionIds(sessionIds));
+        } catch (Exception e) {
+            log.warn("批量查询会话转出的 Agent 失败: {}", e.getMessage());
+        }
+        return out;
     }
 
     /**

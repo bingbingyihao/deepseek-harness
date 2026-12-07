@@ -230,13 +230,41 @@ public class SessionController {
     }
 
     /**
+     * 回收站列表用：批量查这些会话各自转出了哪些 Agent。
+     *
+     * <p>让用户在回收站里就看见「彻底删除会连它一起删」，而不是点了才知道。
+     * 一次性批量查（前端把 id 拼成逗号串）避免 N+1。
+     *
+     * <p>路由放在 {@code /{id}} 系列之前：Spring 的路径匹配里，
+     * 字面量段 {@code deleted} 与变量段 {@code {id}} 会按具体度优先，
+     * 但把它写在前面对读代码的人更清楚，也避免将来加正则约束时踩坑。
+     */
+    @GetMapping("/deleted/linked-agents")
+    public ApiResult<java.util.Map<String, Object>> deletedLinkedAgents(
+            @RequestParam(name = "ids", required = false) String ids) {
+        java.util.List<Long> sessionIds = new java.util.ArrayList<>();
+        if (ids != null && !ids.isBlank()) {
+            for (String part : ids.split(",")) {
+                try {
+                    sessionIds.add(Long.parseLong(part.trim()));
+                } catch (NumberFormatException ignored) {
+                    // 脏值跳过：这是展示用的增强信息，不该因为一个坏 id 让整个列表报错
+                }
+            }
+        }
+        java.util.Map<String, Object> out = new java.util.LinkedHashMap<>();
+        out.put("map", sessionService.agentsBySessionIds(sessionIds));
+        return ApiResult.ok(out);
+    }
+
+    /**
      * 彻底删除（不可恢复）：只对已软删除的会话生效。
      *
      * <p>用独立的 {@code /purge} 而不是给 DELETE 加参数：这是两件危险程度完全不同的事，
      * 让它们在 URL 上就分开，读代码和读访问日志时都不会混淆。
      */
     @DeleteMapping("/{id}/purge")
-    public ApiResult<Void> purge(
+    public ApiResult<java.util.Map<String, Object>> purge(
             @PathVariable Long id, @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
         // 同上：purge 的对象是已软删除的会话，归属校验走 getIncludingDeleted。
         // Agent 会话同样不归本控制器管理（理由见 restore）。
@@ -244,8 +272,13 @@ public class SessionController {
         if (view.getAgentId() != null) {
             throw new BizException(404, "会话不存在");
         }
-        sessionService.purge(id);
-        return ApiResult.ok();
+        // 彻底删除是**不可恢复**的，这里才联动删除「由这个会话转出的 Agent」。
+        // 软删除（DELETE /sessions/{id}）刻意不联动：软删除可恢复，
+        // 而 Agent 删了回不来，那会让「恢复会话」得到一个残缺状态。
+        java.util.List<String> removedAgents = sessionService.purgeCascade(id);
+        java.util.Map<String, Object> out = new java.util.LinkedHashMap<>();
+        out.put("removedAgents", removedAgents);
+        return ApiResult.ok(out);
     }
 
     /**

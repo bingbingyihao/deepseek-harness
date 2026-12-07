@@ -173,7 +173,12 @@ export const api = {
   // 从最近删除恢复会话
   restoreSession: (id) => request(`/sessions/${id}/restore`, { method: 'POST' }),
   // 彻底删除（不可恢复）：只对已软删除的会话生效
+  // 彻底删除：会**联动删除由该会话转出的 Agent**（返回体带 removedAgents）。
+  // 软删除（deleteSession）刻意不联动：软删可恢复，而 Agent 删了回不来。
   purgeSession: (id) => request(`/sessions/${id}/purge`, { method: 'DELETE' }),
+  // 回收站列表用：批量查这些会话各自转出了哪些 Agent（会话 id → 名称列表）
+  deletedSessionsLinkedAgents: (ids) =>
+    request(`/sessions/deleted/linked-agents?ids=${ids.join(',')}`),
   // 导出该会话的对话记录为 markdown：浏览器直链下载（走 GET，不经 fetch 包装）。
   // 必须带下载令牌——直链是浏览器顶层导航，加不上 X-Auth-Token 请求头。
   exportSessionUrl: (id, downloadToken = '') =>

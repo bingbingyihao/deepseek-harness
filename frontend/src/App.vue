@@ -2379,50 +2379,21 @@ async function onDeleteSession(id) {
   closeNav()
   const session = sessions.value.find((s) => s.id === id)
 
-  // 先查「这个会话转出了哪些 Agent」：删除会连带删掉它们，必须在确认框里说清楚。
+  // 这里只是「删除到回收站」，是可恢复的，因此**不**提示会连带删除 Agent。
   //
-  // 为什么由服务端查而不是看本地状态：本地只有当前列表，可能不含别人转出后又授权的 Agent；
-  // 且判定逻辑与删除时的联动必须是同一份，否则会出现「提示说删 1 个，实际删了 2 个」。
-  let linkedAgents = []
+  // 为什么：Agent 删掉就回不来，而会话能从回收站恢复。若在这一步就删 Agent，
+  // 用户恢复会话后会得到一个「知识库没了、关联也没了」的残缺状态。
+  // 真正不可恢复的是「彻底删除」，那里的确认框才说明会一并删掉哪些 Agent
+  // （见 DeletedSessionsDialog 的 onPurge）。
   try {
-    const impact = await api.sessionDeleteImpact(id)
-    linkedAgents = impact?.agents || []
-  } catch (e) {
-    // 查不到影响面不该阻止删除：退化成「不提示」，但删除本身仍会联动
-    console.warn('sessionDeleteImpact failed:', e)
-  }
-
-  if (linkedAgents.length) {
-    const names = linkedAgents.map((n) => `「${n}」`).join('、')
-    const ok = await confirmDialog({
-      title: '删除会话会一并删除 Agent',
-      message:
-        `这个会话已经转成了 Agent：${names}。\n\n` +
-        '删除会话将同时删除该 Agent、它名下的所有对话，以及它的知识库目录。\n' +
-        '此操作会一并失去对这些内容的访问，仅「最近删除」里的会话本身可恢复。\n\n' +
-        '确定删除吗？',
-      confirmText: '一并删除',
-      danger: true,
-    })
-    if (!ok) return
-  }
-
-  try {
-    const res = await api.deleteSession(id)
-    const removed = res?.removedAgents || []
-    if (removed.length) {
-      showMessage(
-        `已删除会话「${session?.title || '新会话'}」，并一并删除了 Agent ${removed.map((n) => `「${n}」`).join('、')}`
-      )
-    } else {
-      // 说明「可恢复」：用户以为删了就没了，就不会想到去最近删除里找
-      showMessage(`已删除会话「${session?.title || '新会话'}」，可在「最近删除」里恢复`)
-    }
+    await api.deleteSession(id)
   } catch (e) {
     console.warn('deleteSession failed:', e)
     showMessage(`删除失败：${e.message}`, 'error')
     return
   }
+  // 说明「可恢复」：用户以为删了就没了，就不会想到去最近删除里找
+  showMessage(`已删除会话「${session?.title || '新会话'}」，可在「最近删除」里恢复`)
   composerEl.value?.discardDraft(id)
   if (id === sessionId.value) resetToEmpty()
   await refreshSessions()
@@ -2520,33 +2491,42 @@ async function onConvertToAgent() {
     confirmText: '转为 Agent',
   })
   if (!ok) return
+
   // 转出要跑几步：复制会话产物 → 让模型生成 README → 让模型挑工具。
-  // 模型那两步可能各要十几秒，没有进度提示用户会以为点了没反应（本次修的问题）。
-  // 用一个带说明的 loading 遮罩，而不是轻提示：它会自动消失，撑不住几十秒的等待。
+  // 模型那两步可能各要十几秒，没有进度提示用户会以为点了没反应。
+  //
+  // ⚠️ 遮罩的关闭时机是这里最容易错的地方：它必须只覆盖「请求期间」。
+  // 之前把 clearLongTask 放在包住整个流程的 finally 里，于是出现了
+  // 「loading 一直不消失」——原因是后续那个 confirmDialog（z-index 2000）
+  // 被长任务遮罩（z-index 2200）盖住了，用户看不见也点不到，
+  // await 永远不返回，finally 也就永远不执行，遮罩一直挂着。
+  // 现在请求一结束就先关遮罩，再弹后续对话。
   setLongTask('正在创建 Agent…', '正在读取会话内容并生成说明文档，可能需要十几秒')
+  let created
   try {
     // 名称交给服务端推导（入参留空 → 用会话标题 → 「我的 Agent」）。
     // 不在这里让用户填：多一个输入框就多一步，而名称之后随时能改。
-    const created = await api.createAgentFromSession(sid, null)
-    showMessage(`已创建 Agent「${created?.name || ''}」`)
-    // 紧接着问一句「要不要现在去试试」。
-    // 只说「已创建」而不给下一步，用户就得自己找入口——这正是上一版的问题：
-    // 功能做完了，但界面上找不到它。
-    const go = await confirmDialog({
-      title: 'Agent 已创建',
-      message:
-        `「${created?.name || ''}」已保存为草稿，只有你自己能用。\n\n` +
-        '现在就去 Agent 对话页试试效果吗？\n（之后也可以从左侧底部的「Agent 对话」随时进入）',
-      confirmText: '立即体验',
-    })
-    if (go) openAgentPage(created?.id)
+    created = await api.createAgentFromSession(sid, null)
   } catch (e) {
     console.warn('createAgentFromSession failed:', e)
     showMessage(`转为 Agent 失败：${e.message}`, 'error')
     return
   } finally {
+    // 无论成功失败，请求一结束就收掉遮罩：后面的提示/确认框要让用户看见。
     clearLongTask()
   }
+
+  showMessage(`已创建 Agent「${created?.name || ''}」`)
+  // 紧接着问一句「要不要现在去试试」。
+  // 只说「已创建」而不给下一步，用户就得自己找入口。
+  const go = await confirmDialog({
+    title: 'Agent 已创建',
+    message:
+      `「${created?.name || ''}」已保存为草稿，只有你自己能用。\n\n` +
+      '现在就去 Agent 对话页试试效果吗？\n（之后也可以从左侧底部的「Agent 对话」随时进入）',
+    confirmText: '立即体验',
+  })
+  if (go) openAgentPage(created?.id)
 }
 
 /**
