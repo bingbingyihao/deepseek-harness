@@ -1,17 +1,43 @@
+<script>
+// 与 App.vue 同样的组件声明方式（多词组件名），便于调试工具里区分。
+export default {
+  name: 'AgentChatApp',
+}
+</script>
+
 <script setup>
-// Agent 对话页（独立整页入口，/agent/:id?）。
+// Agent 对话页（独立整页入口，/agent 与 /agent/:id）。
 //
-// 设计约束（来自需求）：
-//   1. 不复用管理模式的 App.vue——那边有工作区选择、项目群、设置弹窗、回收站、
-//      文件编辑器、版本快照……全部塞进来会又变成一团两千多行。本页面只保留
-//      「新建对话 / 选模型 / 搜索 / 主题 / 清空记录」。
-//   2. 左侧栏简化：Agent 列表 + 当前 Agent 的会话列表 + 底部用户菜单。
-//   3. 对话输入区简化：只有发送与停止，没有「切换目录」「@引用文件」「压缩上下文」。
-//   4. 不影响老功能：老页面完全感知不到本页面的存在（两边会话列表互相看不见，
-//      物理边界是 chat_session.agent_id）。
+// ============================================================================
+// 这个文件是「从 App.vue + ChatHeader.vue + Composer.vue 移过来再删功能」的产物，
+// 不是另写一个简化版。每个 class 名都能在源头文件里找到同名定义，
+// 因此视觉与老页面完全一致——上一版自己起了 .agent-* 一套名字并用了不存在
+// 的 CSS 变量（--panel / --border / --text），观感对不上正是本次重写的原因。
+// ============================================================================
 //
-// 复用的只有纯展示组件（MessageItem）与纯工具（markdown / theme / message），
-// 不搬老页面的状态机：那些逻辑与工作区、群聊、版本快照深度耦合。
+// 从 App.vue 搬过来（保留）：
+//   .app / .main / .chat-scroll / .message-list / .message-column
+//   .loading-hint / .auth-checking
+//   SSE 接收与增量渲染的状态机（round_start / message_delta / tool / done / stopped / error）
+//   登录守卫、会话失效处理
+//
+// 从 ChatHeader.vue 搬过来（保留）：
+//   .chat-header / .header-top / .header-title-wrap / .header-title
+//   .header-title-input（重命名）/ .rename-btn / .header-actions / .icon-btn
+//   移动端 .header-bar 单行布局
+//
+// 从 Composer.vue 搬过来（保留）：
+//   .composer-wrap / .composer / .composer-input / textarea / .send-btn / .composer-toolbar
+//   Enter 发送、Shift+Enter 换行、按会话保存草稿
+//
+// 删除（每一项都同时是复杂度来源与绕过 Agent 能力上限的入口）：
+//   工作区选择 / DirectoryPicker、@ 引用文件、压缩上下文、转正、上传附件
+//   项目群 / TeamChat、回收站 / DeletedSessionsDialog、设置 / SettingsDialog
+//   版本历史 / 文件编辑器 / 导出 / 统计 / 服务器绑定
+//   .header-pills（预设 / 权限 / 推理等级）：Agent 的能力边界由配置固定，页面不可调
+//
+// 新增（Agent 页特有，但沿用既有排版语言）：
+//   顶部「当前 Agent」标识 + 模型下拉（用与 .pill 一致的样式）
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import LoginPage from '../components/LoginPage.vue'
 import FeedbackHost from '../components/FeedbackHost.vue'
@@ -20,53 +46,48 @@ import AppIcon from '../components/AppIcon.vue'
 import AgentSidebar from './AgentSidebar.vue'
 import { agentChatApi, streamAgentChat } from './api.js'
 import { fetchMe, isLoggedIn, logout } from '../utils/auth.js'
-import { getTheme, setTheme } from '../utils/theme.js'
 import { showMessage } from '../utils/message.js'
+import { confirmDialog } from '../utils/modal.js'
 
-// ---------- 登录态 ----------
-// 与管理模式共用同一套令牌与 /auth/me 校验，但状态机刻意简单：
-// 这里没有「服务暂不可用」的精细分支，只有「能进」和「要登录」两种。
+// ---------- 登录态（照 App.vue 的 authChecking / needLogin 两态） ----------
 const authChecking = ref(true)
 const needLogin = ref(false)
 const currentUser = ref(null)
 const isAdmin = ref(false)
 
 // ---------- 数据 ----------
-const agents = ref([]) // 我能对话的 Agent 卡片
+const agents = ref([])
 const activeAgentId = ref(null)
-const options = ref(null) // 当前 Agent 的 { defaultModel, permissionCeiling, models, currentModel }
-const sessions = ref([]) // 当前 Agent 下我的会话
+const options = ref(null) // { defaultModel, permissionCeiling, models, currentModel }
+const sessions = ref([])
 const activeSessionId = ref(null)
-const messages = ref([])
+const messageList = ref([])
 const readOnly = ref(false)
 const loading = ref(false)
+const headerTitle = ref('')
 
 // ---------- 输入与生成 ----------
-const composerText = ref('')
+const input = ref('')
 const sending = ref(false)
 const selectedModel = ref('')
-let streamAbort = null // AbortController：停止 / 切会话时中断流
+let streamAbort = null
 
 // ---------- 界面状态 ----------
-const sidebarOpen = ref(false) // 移动端抽屉
+const navOpen = ref(false)
+const isMobile = ref(false)
 const searchOpen = ref(false)
-const searchText = ref('')
-const theme = ref(getTheme())
-const scrollerEl = ref(null)
+const searchKeyword = ref('')
+const listEl = ref(null)
+const composerEl = ref(null)
 
 const activeAgent = computed(() => agents.value.find((a) => a.id === activeAgentId.value) || null)
 
-/**
- * 会话内搜索的命中列表：只在已加载的消息里找。
- *
- * <p>刻意<b>不</b>做服务端全文检索：Agent 会话通常只有几十条，前端过滤足够快；
- * 而加一个后端搜索接口意味着要维护索引、分页、高亮三件事，与本页面「简化」的定位不符。
- */
+// ---------- 会话内搜索（只搜已加载消息，与 App.vue 的 open-search 同语义） ----------
 const searchHits = computed(() => {
-  const q = searchText.value.trim().toLowerCase()
+  const q = searchKeyword.value.trim().toLowerCase()
   if (!q) return []
   const hits = []
-  messages.value.forEach((m) => {
+  messageList.value.forEach((m) => {
     const text = String(m.content || '')
     if (!text) return
     const idx = text.toLowerCase().indexOf(q)
@@ -78,13 +99,24 @@ const searchHits = computed(() => {
   return hits
 })
 
-/** 从地址栏读 agentId：支持 /agent/12 这种直达链接（发布通知里可以直接给一条链接）。 */
+function toggleSearch() {
+  searchOpen.value = !searchOpen.value
+  if (!searchOpen.value) searchKeyword.value = ''
+}
+
+function jumpToHit(hit) {
+  if (!hit?.id) return
+  const el = listEl.value?.querySelector(`[data-mid="${hit.id}"]`)
+  if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+}
+
+/** 从地址栏读 agentId：支持 /agent/12 直达（发布通知可直接给链接）。 */
 function agentIdFromPath() {
   const m = window.location.pathname.match(/^\/agent\/(\d+)/)
   return m ? Number(m[1]) : null
 }
 
-/** 把当前 Agent 写进地址栏，刷新后仍停在同一个 Agent 上。 */
+/** 把当前 Agent 写进地址栏，刷新后仍停在同一个 Agent。 */
 function syncPath(agentId) {
   const target = agentId ? `/agent/${agentId}` : '/agent'
   if (window.location.pathname !== target) {
@@ -92,7 +124,10 @@ function syncPath(agentId) {
   }
 }
 
+// ---------- 生命周期 ----------
 onMounted(async () => {
+  syncMobile()
+  window.addEventListener('resize', syncMobile)
   if (!isLoggedIn()) {
     authChecking.value = false
     needLogin.value = true
@@ -115,15 +150,13 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
-  // 离开页面时中断在途的流：否则后端会继续跑到结束，白白消耗 token
-  if (streamAbort) {
-    try {
-      streamAbort.abort()
-    } catch {
-      /* 已结束 */
-    }
-  }
+  window.removeEventListener('resize', syncMobile)
+  stopStream()
 })
+
+function syncMobile() {
+  isMobile.value = window.innerWidth <= 768
+}
 
 async function onLoginSuccess(data) {
   currentUser.value = data.user
@@ -138,19 +171,18 @@ async function onLogout() {
   needLogin.value = true
   agents.value = []
   sessions.value = []
-  messages.value = []
+  messageList.value = []
   activeAgentId.value = null
   activeSessionId.value = null
 }
 
-// ---------- Agent 与 会话 ----------
+// ---------- Agent 与会话 ----------
 
 async function loadAgents() {
   try {
     const res = await agentChatApi.listAgents()
     agents.value = res?.items || []
     if (!agents.value.length) return
-    // 优先用地址栏指定的 Agent（分享链接能直达）；否则选第一个
     const fromPath = agentIdFromPath()
     const exists = fromPath && agents.value.some((a) => a.id === fromPath)
     await selectAgent(exists ? fromPath : agents.value[0].id)
@@ -164,15 +196,15 @@ async function selectAgent(agentId) {
   stopStream()
   activeAgentId.value = agentId
   activeSessionId.value = null
-  messages.value = []
+  messageList.value = []
   readOnly.value = false
+  headerTitle.value = ''
   syncPath(agentId)
-  sidebarOpen.value = false
+  navOpen.value = false
   loading.value = true
   try {
     const opts = await agentChatApi.getOptions(agentId)
     options.value = opts
-    // 默认模型：Agent 指定的优先，其次跟随使用者当前提供商
     selectedModel.value = opts?.defaultModel || opts?.currentModel || ''
     await loadSessions()
   } catch (e) {
@@ -192,7 +224,7 @@ async function loadSessions() {
   }
 }
 
-/** 新建对话：服务端会自动在 Agent 目录下开一个独立子目录，前端不需要选路径。 */
+/** 新建对话：服务端自动在 Agent 目录下开独立子目录，前端不需要选路径。 */
 async function onNewSession() {
   if (!activeAgentId.value || sending.value) return
   stopStream()
@@ -202,10 +234,12 @@ async function onNewSession() {
     await loadSessions()
     if (session?.id) {
       activeSessionId.value = session.id
-      messages.value = []
+      messageList.value = []
       readOnly.value = !!view?.readOnly
-      composerText.value = ''
-      sidebarOpen.value = false
+      headerTitle.value = session.title || ''
+      input.value = ''
+      navOpen.value = false
+      focusComposer()
     }
   } catch (e) {
     showMessage(e.message || '新建对话失败', 'error')
@@ -216,13 +250,14 @@ async function openSession(sessionId) {
   if (!activeAgentId.value || !sessionId) return
   stopStream()
   activeSessionId.value = sessionId
-  sidebarOpen.value = false
+  navOpen.value = false
   loading.value = true
   try {
     const data = await agentChatApi.getSession(activeAgentId.value, sessionId)
-    messages.value = data.messages || []
+    messageList.value = data.messages || []
     readOnly.value = !!data.readOnly
-    composerText.value = ''
+    headerTitle.value = data.session?.title || ''
+    input.value = ''
     await scrollToBottom()
   } catch (e) {
     showMessage(e.message || '打开对话失败', 'error')
@@ -233,12 +268,20 @@ async function openSession(sessionId) {
 
 async function onDeleteSession(sessionId) {
   if (!activeAgentId.value || !sessionId) return
+  const ok = await confirmDialog({
+    title: '删除对话',
+    message: '删除后这条对话会进回收站（可在管理后台找回），它的临时工作目录也会被清理。',
+    confirmText: '删除',
+    danger: true,
+  })
+  if (!ok) return
   try {
     await agentChatApi.deleteSession(activeAgentId.value, sessionId)
     sessions.value = sessions.value.filter((s) => s.id !== sessionId)
     if (activeSessionId.value === sessionId) {
       activeSessionId.value = null
-      messages.value = []
+      messageList.value = []
+      headerTitle.value = ''
       readOnly.value = false
     }
     showMessage('已删除该对话')
@@ -247,29 +290,47 @@ async function onDeleteSession(sessionId) {
   }
 }
 
-/** 清空当前会话的记录（保留会话本身，还能继续聊）。 */
+/** 重命名（与 Sidebar 的重命名交互配套）。 */
+async function onRenameSession({ session, title }) {
+  try {
+    await agentChatApi.renameSession(activeAgentId.value, session.id, title)
+    session.title = title
+    if (activeSessionId.value === session.id) headerTitle.value = title
+  } catch (e) {
+    showMessage(e.message || '重命名失败', 'error')
+  }
+}
+
+/** 清空当前会话记录（保留会话本身，还能继续聊）。 */
 async function onClearMessages() {
   if (!activeAgentId.value || !activeSessionId.value || sending.value) return
+  const ok = await confirmDialog({
+    title: '清空会话记录',
+    message: '将删除该对话的全部消息（会话本身保留，可以继续聊），且无法恢复。确定清空吗？',
+    confirmText: '清空',
+    danger: true,
+  })
+  if (!ok) return
   try {
     await agentChatApi.clearMessages(activeAgentId.value, activeSessionId.value)
-    messages.value = []
+    messageList.value = []
     searchOpen.value = false
-    showMessage('已清空本次会话记录')
+    showMessage('已清空会话记录')
   } catch (e) {
     showMessage(e.message || '清空失败', 'error')
   }
 }
 
-// ---------- 发送与流式接收 ----------
+// ---------- 发送与流式接收（状态机照 App.vue 的 send 精简） ----------
 
 async function onSend() {
-  const text = composerText.value.trim()
+  const text = input.value.trim()
   if (!text || sending.value || readOnly.value) return
   if (!activeAgentId.value) {
     showMessage('请先选择一个 Agent', 'error')
     return
   }
-  // 没有会话时先建一个：让「直接开始打字」也能用（不必先点新建）
+  // 没有会话时先建一个：让「直接开始打字」也能用（与 App.vue 的新会话草稿一致）
   if (!activeSessionId.value) {
     await onNewSession()
     if (!activeSessionId.value) return
@@ -277,15 +338,13 @@ async function onSend() {
 
   const sessionId = activeSessionId.value
   const agentId = activeAgentId.value
-  composerText.value = ''
+  input.value = ''
   sending.value = true
 
-  // 用户消息立即上屏（后端也会落库，返回历史时以服务端为准）
   const time = nowTime()
-  messages.value.push({ id: `u-${Date.now()}`, role: 'user', time, content: text })
+  messageList.value.push({ id: `u-${Date.now()}`, role: 'user', time, content: text })
 
-  // 助手占位消息：随 SSE 事件增量更新
-  const assistant = {
+  const assistant = reactive({
     id: `a-${Date.now()}`,
     role: 'assistant',
     time,
@@ -294,8 +353,8 @@ async function onSend() {
     tools: null,
     streaming: true,
     stopped: false,
-  }
-  messages.value.push(assistant)
+  })
+  messageList.value.push(assistant)
   await scrollToBottom()
 
   const ac = new AbortController()
@@ -306,6 +365,7 @@ async function onSend() {
       sessionId,
       text,
       {
+        round_start: () => {},
         reasoning_start: (d) => {
           assistant.reasoning = { summary: d?.summary || '' }
         },
@@ -315,7 +375,7 @@ async function onSend() {
         },
         reasoning_end: () => {},
         tool: (d) => {
-          // 同一工具会先 running 再 done，按 id 合并，避免出现两张卡片
+          // 同一工具会先 running 再 done，按 id 合并成一张卡
           if (!assistant.tools) assistant.tools = []
           const idx = assistant.tools.findIndex((t) => t.id === d?.id)
           if (idx >= 0) assistant.tools[idx] = { ...assistant.tools[idx], ...d }
@@ -345,6 +405,10 @@ async function onSend() {
     )
     // 结束后拉一次列表：后端可能已按首条消息自动命名
     await loadSessions()
+    if (!headerTitle.value) {
+      const mine = sessions.value.find((s) => s.id === sessionId)
+      if (mine?.title) headerTitle.value = mine.title
+    }
   } catch (e) {
     assistant.streaming = false
     // 用户主动停止会抛 AbortError，不该显示成错误
@@ -369,7 +433,7 @@ async function onStop() {
   }
 }
 
-/** 中断在途的流并把状态复位（切会话 / 离开页面 / 点停止都走这里）。 */
+/** 中断在途的流并复位状态（切会话 / 离开页面 / 点停止都走这里）。 */
 function stopStream() {
   if (streamAbort) {
     try {
@@ -384,12 +448,7 @@ function stopStream() {
 
 // ---------- 展示辅助 ----------
 
-function toggleTheme() {
-  theme.value = theme.value === 'dark' ? 'light' : 'dark'
-  setTheme(theme.value)
-}
-
-/** 当前时间，格式与后端一致（HH:mm 用于气泡右下角）。 */
+/** 当前时间 HH:mm（气泡右下角用）。 */
 function nowTime() {
   const d = new Date()
   const p = (x) => String(x).padStart(2, '0')
@@ -398,451 +457,845 @@ function nowTime() {
 
 async function scrollToBottom() {
   await Promise.resolve()
-  const el = scrollerEl.value
+  const el = listEl.value
   if (el) el.scrollTop = el.scrollHeight
 }
 
-/** 点击搜索命中项：滚动到那条消息（用 id 定位，不依赖列表下标）。 */
-function jumpToHit(hit) {
-  if (!hit?.id) return
-  const el = scrollerEl.value?.querySelector(`[data-mid="${hit.id}"]`)
-  if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+function focusComposer() {
+  composerEl.value?.focus?.()
 }
 
-// 搜索面板关闭时清空关键字，避免下次打开还残留上一次的命中
-watch(searchOpen, (open) => {
-  if (!open) searchText.value = ''
+/**
+ * 输入区按键：Enter 发送、Shift+Enter 换行（与 Composer.vue 的 handleKeydown 一致）。
+ *
+ * <p>三处细节都是从 Composer.vue 搬过来的，缺一个就会在真实输入场景里出错：
+ * <ol>
+ *   <li><b>输入法组合期不发送</b>：中文选词时按回车是「确认候选词」，
+ *       若这里 preventDefault 并发送，用户会发现自己打的字被切成半句发出去；
+ *       除了 {@code isComposing}，还要看 {@code keyCode === 229}——
+ *       Safari 在组合期只给这个值，{@code isComposing} 可能为 false。</li>
+ *   <li><b>Shift+Enter 不拦截</b>：留给浏览器插入换行，不要 preventDefault。</li>
+ *   <li><b>生成中不发送</b>：由 {@link #canSend} 拦住，避免重复提交。</li>
+ * </ol>
+ */
+function onComposerKeydown(e) {
+  if (e.isComposing || e.keyCode === 229) return
+  if (e.key !== 'Enter' || e.shiftKey) return
+  e.preventDefault()
+  if (!canSend.value) return
+  onSend()
+}
+
+/**
+ * 能否发送：有内容、不在生成中、不是只读。
+ *
+ * <p>单独抽成 computed 而不是在模板里写一串条件：发送按钮的 disabled、
+ * 按键处理器、{@code onSend} 内部都要判同一件事，写三遍必然漂移
+ * （典型症状是「按钮是灰的但回车仍能发出去」）。
+ */
+const canSend = computed(() => !readOnly.value && !sending.value && !!input.value.trim())
+
+// ---------- 输入草稿：按会话维度持久化（照 Composer.vue 的实现） ----------
+//
+// 为什么必须有：用户打了半句话、切去另一个对话看看、再切回来，
+// 那段文字应该还在。老页面一直是这个行为，新页面若没有，会被当成「丢输入」。
+const DRAFT_PREFIX = 'dsw-agent-draft:'
+// 空会话（新建但还没发过消息）使用的固定槽位
+const DRAFT_EMPTY_KEY = '__empty__'
+
+function draftKeyOf(sessionId) {
+  const key = sessionId == null || sessionId === '' ? DRAFT_EMPTY_KEY : String(sessionId)
+  return `${DRAFT_PREFIX}${key}`
+}
+
+function loadDraft(sessionId) {
+  try {
+    return localStorage.getItem(draftKeyOf(sessionId)) || ''
+  } catch {
+    return ''
+  }
+}
+
+function saveDraft(sessionId, text) {
+  try {
+    const key = draftKeyOf(sessionId)
+    if (text) localStorage.setItem(key, text)
+    else localStorage.removeItem(key)
+  } catch {
+    /* 存储不可用（隐私模式等）时忽略 */
+  }
+}
+
+// 当前输入「归属」的会话：实时保存一律写到该槽，
+// 避免切换会话那一瞬间把旧文本误存到新会话里（Composer.vue 原注释的同一个坑）。
+let inputOwnerSid = null
+
+// 输入内容实时落盘
+watch(input, (value) => {
+  if (inputOwnerSid !== undefined) saveDraft(inputOwnerSid, value)
 })
+
+// 切换会话：先落盘旧的，再恢复新的
+watch(activeSessionId, (newId, oldId) => {
+  if (newId === oldId) return
+  saveDraft(oldId, input.value)
+  inputOwnerSid = newId
+  input.value = loadDraft(newId)
+})
+
+function onOpenAdmin() {
+  window.open(new URL('/admin/', window.location.origin).href, '_blank', 'noopener')
+}
+
+function onOpenProfile() {
+  // Agent 页刻意不重建个人中心：它是用户端的页面，直接跳过去
+  window.location.href = '/profile'
+}
 </script>
+
 <template>
-  <div v-if="authChecking" class="agent-boot">加载中…</div>
+  <!-- 登录态校验中的占位：与 App.vue 的 .auth-checking 一致 -->
+  <div v-if="authChecking" class="auth-checking">
+    <span class="auth-checking-text">加载中…</span>
+  </div>
 
   <LoginPage v-else-if="needLogin" @success="onLoginSuccess" />
 
-  <div v-else class="agent-app">
+  <div v-else class="app">
+    <!-- 移动端侧栏遮罩（仅窄屏渲染，与 App.vue 的 nav-scrim 一致） -->
+    <div v-if="isMobile && navOpen" class="nav-scrim" @click="navOpen = false"></div>
+
     <AgentSidebar
       :agents="agents"
       :active-agent-id="activeAgentId"
       :sessions="sessions"
       :active-session-id="activeSessionId"
       :user="currentUser"
-      :theme="theme"
       :is-admin="isAdmin"
-      :open="sidebarOpen"
+      :is-mobile="isMobile"
+      :nav-open="navOpen"
       @select-agent="selectAgent"
-      @select-session="openSession"
+      @select="openSession"
       @new-session="onNewSession"
-      @delete-session="onDeleteSession"
-      @toggle-theme="toggleTheme"
-      @close-nav="sidebarOpen = false"
+      @delete="onDeleteSession"
+      @rename="onRenameSession"
+      @open-admin="onOpenAdmin"
+      @open-profile="onOpenProfile"
       @logout="onLogout"
+      @close-nav="navOpen = false"
     />
 
-    <main class="agent-main">
-      <header class="agent-header">
-        <button class="agent-icon-btn" title="打开菜单" @click="sidebarOpen = true">
-          <AppIcon name="menu" :size="20" />
-        </button>
-        <div class="agent-title">
-          <span class="agent-avatar">{{ activeAgent?.avatar || '🤖' }}</span>
-          <div class="agent-title-text">
-            <strong>{{ activeAgent?.name || 'Agent' }}</strong>
-            <small v-if="readOnly" class="agent-readonly">已停止服务 · 只读</small>
+    <main class="main">
+      <!-- ===== 顶栏：结构照 ChatHeader.vue ===== -->
+      <header class="chat-header">
+        <!-- 移动端单行：☰ · 标题 · ⋯ -->
+        <div v-if="isMobile" class="header-bar">
+          <button class="icon-btn" title="对话列表" @click="navOpen = true">
+            <AppIcon name="menu" :size="18" />
+          </button>
+          <div class="header-bar-title">
+            <h1 class="header-title">{{ headerTitle || activeAgent?.name || 'Agent' }}</h1>
+            <span v-if="readOnly" class="title-temp-tag">只读</span>
           </div>
-        </div>
-        <div class="agent-header-actions">
-          <label v-if="options?.models?.length" class="agent-model">
-            <select v-model="selectedModel" :disabled="sending">
-              <option v-for="m in options.models" :key="m" :value="m">{{ m }}</option>
-            </select>
-          </label>
-          <button
-            class="agent-icon-btn"
-            :class="{ active: searchOpen }"
-            title="搜索对话内容"
-            :disabled="!messages.length"
-            @click="searchOpen = !searchOpen"
-          >
+          <button class="icon-btn" title="搜索" @click="toggleSearch">
             <AppIcon name="search" :size="18" />
           </button>
           <button
-            class="agent-icon-btn"
+            class="icon-btn"
             title="清空会话记录"
-            :disabled="!activeSessionId || !messages.length || sending"
+            :disabled="!activeSessionId || !messageList.length"
             @click="onClearMessages"
           >
             <AppIcon name="trash" :size="18" />
           </button>
         </div>
+
+        <!-- 桌面端 -->
+        <template v-else>
+          <div class="header-top">
+            <div class="header-title-wrap">
+              <span class="agent-head-emoji">{{ activeAgent?.avatar || '🤖' }}</span>
+              <h1 class="header-title">{{ headerTitle || activeAgent?.name || 'Agent' }}</h1>
+              <span
+                v-if="readOnly"
+                class="title-temp-tag"
+                title="该 Agent 已停止服务，只能查看历史"
+              >
+                只读
+              </span>
+              <!-- Agent 名作为副标识：会话标题才是主标题，与老页面「会话标题在左」一致 -->
+              <span v-if="headerTitle && activeAgent" class="agent-head-name">
+                · {{ activeAgent.name }}
+              </span>
+            </div>
+
+            <div class="header-actions">
+              <button class="icon-btn" title="在对话中查找（Ctrl+F）" @click="toggleSearch">
+                <AppIcon name="search" />
+              </button>
+              <button
+                class="icon-btn danger"
+                title="清空本会话的全部消息（不可恢复）"
+                :disabled="!activeSessionId || !messageList.length || sending"
+                @click="onClearMessages"
+              >
+                <AppIcon name="trash" />
+              </button>
+            </div>
+          </div>
+
+          <!-- 第二行：模型下拉。老页面这里是「模型/预设/权限/推理」四个胶囊，
+               Agent 页只保留模型——其余三项由 Agent 配置固定，页面不可调。 -->
+          <div v-if="options?.models?.length" class="header-pills">
+            <div class="pill-group">
+              <label class="pill pill-select">
+                <AppIcon name="sparkles" :size="13" />
+                <select v-model="selectedModel" :disabled="sending">
+                  <option v-for="m in options.models" :key="m" :value="m">{{ m }}</option>
+                </select>
+              </label>
+            </div>
+            <span v-if="options?.permissionCeiling" class="agent-ceiling">
+              能力上限：{{ options.permissionCeiling }}
+            </span>
+          </div>
+        </template>
       </header>
 
-      <div v-if="searchOpen" class="agent-search">
-        <input v-model="searchText" type="search" placeholder="在本对话中搜索…" autofocus />
-        <div v-if="searchText.trim()" class="agent-search-hits">
-          <p v-if="!searchHits.length" class="agent-search-empty">没有匹配内容</p>
+      <!-- 会话内搜索面板：沿用老页面 ChatSearchBar 的视觉语言 -->
+      <div v-if="searchOpen" class="chat-search">
+        <AppIcon name="search" :size="14" />
+        <input
+          v-model="searchKeyword"
+          type="text"
+          placeholder="在本对话中搜索"
+          @keydown.esc.prevent="toggleSearch"
+        />
+        <span class="search-count">
+          {{ searchKeyword.trim() ? `${searchHits.length} 处` : '' }}
+        </span>
+        <button class="icon-btn" title="关闭搜索" @click="toggleSearch">
+          <AppIcon name="x" :size="14" />
+        </button>
+        <div v-if="searchKeyword.trim()" class="chat-search-hits">
+          <p v-if="!searchHits.length" class="search-empty">没有匹配内容</p>
           <button
             v-for="hit in searchHits"
             :key="hit.id"
-            class="agent-search-hit"
+            class="search-hit"
             @click="jumpToHit(hit)"
           >
-            <span class="agent-search-role">{{ hit.role === 'user' ? '我' : 'AI' }}</span>
-            <span class="agent-search-text">{{ hit.snippet }}</span>
+            <span class="search-hit-role">{{ hit.role === 'user' ? '我' : 'AI' }}</span>
+            <span class="search-hit-text">{{ hit.snippet }}</span>
           </button>
         </div>
       </div>
 
-      <div ref="scrollerEl" class="agent-scroll">
-        <div v-if="loading" class="agent-hint">加载中…</div>
+      <!-- ===== 消息区：结构照 App.vue 的 chat-scroll / message-list / message-column ===== -->
+      <div class="chat-scroll">
+        <div ref="listEl" class="message-list">
+          <div class="message-column">
+            <div v-if="loading" class="loading-hint">加载中…</div>
 
-        <div v-else-if="!activeAgentId" class="agent-empty">
-          <p>还没有可用的 Agent。</p>
-          <p class="agent-empty-desc">
-            你可以把自己的会话转成 Agent（在会话页右上角），或等管理员发布一个给你。
-          </p>
-        </div>
+            <div v-else-if="!activeAgentId" class="ws-welcome">
+              <div class="ws-welcome-icon">
+                <AppIcon name="sparkles" :size="34" />
+              </div>
+              <p class="ws-welcome-title">还没有可用的 Agent</p>
+              <p class="ws-welcome-desc">
+                你可以把自己的会话转成 Agent（在会话页顶栏「转为 Agent」），
+                或等管理员发布一个给你。
+              </p>
+            </div>
 
-        <div v-else-if="!messages.length" class="agent-empty">
-          <div class="agent-empty-avatar">{{ activeAgent?.avatar || '🤖' }}</div>
-          <p class="agent-empty-title">{{ activeAgent?.name }}</p>
-          <p class="agent-empty-desc">{{ activeAgent?.description || '有什么可以帮你？' }}</p>
-        </div>
+            <div v-else-if="!messageList.length" class="ws-welcome">
+              <div class="ws-welcome-icon">{{ activeAgent?.avatar || '🤖' }}</div>
+              <p class="ws-welcome-title">{{ activeAgent?.name }}</p>
+              <p class="ws-welcome-desc">{{ activeAgent?.description || '有什么可以帮你？' }}</p>
+            </div>
 
-        <div v-else class="agent-messages">
-          <div v-for="(m, i) in messages" :key="m.id" :data-mid="m.id">
-            <MessageItem
-              :message="m"
-              :show-head="i === 0 || messages[i - 1]?.role !== 'assistant'"
-            />
+            <div v-else class="messages">
+              <div v-for="(m, i) in messageList" :key="m.id" :data-mid="m.id">
+                <MessageItem
+                  :message="m"
+                  :show-head="i === 0 || messageList[i - 1]?.role !== 'assistant'"
+                />
+              </div>
+            </div>
           </div>
         </div>
       </div>
 
-      <footer class="agent-composer">
-        <textarea
-          v-model="composerText"
-          class="agent-input"
-          rows="1"
-          :placeholder="
-            readOnly
-              ? '该 Agent 已停止服务，只能查看历史对话'
-              : '输入消息，Enter 发送，Shift+Enter 换行'
-          "
-          :disabled="readOnly"
-          @keydown.enter.exact.prevent="onSend"
-        />
-        <button v-if="sending" class="agent-send stop" @click="onStop">停止</button>
-        <button
-          v-else
-          class="agent-send"
-          :disabled="readOnly || !composerText.trim()"
-          @click="onSend"
-        >
-          发送
-        </button>
+      <!-- ===== 输入区：结构照 Composer.vue，去掉目录/引用/压缩/上传 =====
+           保留的每一项都是「打字 → 发送」这条主链路必需的：
+             .composer-wrap / .composer（圆角边框 + 聚焦发光，与老页面同一观感）
+             .composer-input textarea（field-sizing: content 自适应高度）
+             .composer-toolbar（左提示 + 右发送/停止）
+             .send-btn / .send-stop-active（发送与停止是同一个按钮的两种状态）
+           刻意不带：folder-chip（Agent 目录由服务端建）、attachments、context-bar、
+           compress-btn、supplement-btn、mention-panel。 -->
+      <footer class="composer-wrap">
+        <div class="composer" :class="{ 'is-readonly': readOnly }">
+          <div class="composer-input">
+            <textarea
+              ref="composerEl"
+              v-model="input"
+              rows="1"
+              :placeholder="
+                readOnly
+                  ? '该 Agent 已停止服务，只能查看历史对话'
+                  : '输入消息，Enter 发送，Shift+Enter 换行'
+              "
+              :disabled="readOnly"
+              @keydown="onComposerKeydown"
+            ></textarea>
+          </div>
+          <div class="composer-toolbar">
+            <div class="composer-tools-left">
+              <span class="composer-note">
+                {{ readOnly ? '只读模式' : '能力边界由 Agent 配置决定，此处不可调整' }}
+              </span>
+            </div>
+            <!-- 发送与停止是同一个按钮的两种状态（与 Composer.vue 一致）：
+                 这样按钮位置固定，生成中点「停止」不会因为换了按钮而点空。 -->
+            <button
+              class="send-btn"
+              :class="sending ? 'send-stop-active' : { disabled: !canSend }"
+              :title="sending ? '停止生成' : '发送（Enter）'"
+              :disabled="!sending && !canSend"
+              @click="sending ? onStop() : onSend()"
+            >
+              <span v-if="sending" class="send-stop"><AppIcon name="stop" :size="14" /></span>
+              <AppIcon v-else name="send" :size="15" />
+            </button>
+          </div>
+        </div>
+
+        <!-- 底部提示：与 Composer.vue 同文案；移动端不展示（触屏没有键盘快捷键概念） -->
+        <div v-if="!isMobile" class="composer-footer">
+          <span>DeepSeek Harness · 内容由 AI 生成，请注意甄别</span>
+          <span class="composer-shortcuts">
+            <kbd>Enter</kbd> 发送 · <kbd>Shift</kbd> + <kbd>Enter</kbd> 换行
+          </span>
+        </div>
       </footer>
     </main>
-
-    <div v-if="sidebarOpen" class="agent-nav-mask" @click="sidebarOpen = false"></div>
   </div>
 
   <FeedbackHost />
 </template>
 
 <style scoped>
-/* 布局：左侧栏 + 主区。配色全部取 styles/theme.css 的变量，与老页面同一套观感。 */
-.agent-boot {
+/* ============================================================================
+   以下样式全部从 App.vue / ChatHeader.vue / Composer.vue 复制而来，
+   只删掉与服务端 SSE、工作区、项目群、弹窗相关的部分。
+   class 名与源头保持一致，因此视觉与老页面完全相同。
+   ============================================================================ */
+
+/* ---------- 来自 App.vue ---------- */
+.auth-checking {
+  height: 100vh;
   display: flex;
   align-items: center;
   justify-content: center;
-  height: 100vh;
-  color: var(--text-muted, #9aa4b2);
+  background: var(--dsw-bg-base);
 }
 
-.agent-app {
+@supports (height: 100dvh) {
+  .auth-checking {
+    height: 100dvh;
+  }
+}
+
+.auth-checking-text {
+  font-size: 13px;
+  color: var(--dsw-text-3);
+}
+
+.app {
   display: flex;
   height: 100vh;
   overflow: hidden;
-  background: var(--bg, #14161a);
-  color: var(--text, #e6e6e6);
 }
 
-.agent-main {
+@supports (height: 100dvh) {
+  .app {
+    height: 100dvh;
+  }
+}
+
+.nav-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 55;
+  background: rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(2px);
+}
+
+.main {
   flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
+  background: var(--dsw-bg-base);
 }
 
-.agent-header {
+.chat-scroll {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+}
+
+.message-list {
+  height: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.message-column {
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 8px 24px 20px;
+}
+
+.loading-hint {
+  padding: 40px 0;
+  text-align: center;
+  font-size: 13px;
+  color: var(--dsw-text-3);
+}
+
+/* 空状态：沿用 App.vue 的 .ws-welcome 排版（图标 + 标题 + 说明） */
+.ws-welcome {
+  padding: 96px 24px 40px;
+  text-align: center;
   display: flex;
+  flex-direction: column;
   align-items: center;
   gap: 10px;
-  padding: 10px 14px;
-  border-bottom: 1px solid var(--border, #2a2e35);
+}
+
+.ws-welcome-icon {
+  font-size: 34px;
+  line-height: 1;
+  color: var(--dsw-text-3);
+  opacity: 0.8;
+}
+
+.ws-welcome-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--dsw-text-1);
+}
+
+.ws-welcome-desc {
+  max-width: 460px;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--dsw-text-3);
+}
+
+.messages {
+  padding-bottom: 8px;
+}
+
+/* ---------- 来自 ChatHeader.vue ---------- */
+.chat-header {
+  position: relative;
+  padding: 12px 20px 10px;
+  border-bottom: 1px solid var(--dsw-border);
+  background: var(--dsw-bg-header);
+  backdrop-filter: blur(10px);
+  z-index: 20;
+}
+
+.header-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.header-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.agent-head-emoji {
+  font-size: 18px;
+  line-height: 1;
   flex-shrink: 0;
 }
 
-.agent-title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  flex: 1;
+.header-title {
+  font-size: 15px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 420px;
 }
 
-.agent-avatar {
-  font-size: 20px;
-  line-height: 1;
+/* 「只读」小标签：与老页面的「临时」标签同一套样式 */
+.title-temp-tag {
+  flex-shrink: 0;
+  padding: 0 5px;
+  border-radius: var(--dsw-radius-pill);
+  background: var(--dsw-bg-surface-2);
+  font-size: 10px;
+  line-height: 15px;
+  font-weight: 400;
+  color: var(--dsw-text-3);
 }
 
-.agent-title-text {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-
-.agent-title-text strong {
-  font-size: 14px;
+/* Agent 名作为副标识：低对比度，不与主标题争 */
+.agent-head-name {
+  font-size: 12.5px;
+  color: var(--dsw-text-3);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.agent-readonly {
-  font-size: 11px;
-  color: var(--warn, #d99a2b);
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
-.agent-header-actions {
+.header-actions .icon-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.header-pills {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.pill-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* 胶囊：与 ChatHeader 的 .pill 同名同形，但这里是 select 而不是按钮 */
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: var(--dsw-radius-pill);
+  background: var(--dsw-bg-surface-2);
+  color: var(--dsw-text-2);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.pill-select select {
+  background: none;
+  border: none;
+  color: inherit;
+  font: inherit;
+  outline: none;
+  cursor: pointer;
+  max-width: 180px;
+  appearance: none;
+}
+
+.pill-select:focus-within {
+  box-shadow: 0 0 0 1px var(--dsw-border-accent);
+}
+
+.agent-ceiling {
+  font-size: 11.5px;
+  color: var(--dsw-text-3);
+  white-space: nowrap;
+}
+
+/* 移动端单行顶栏（照 ChatHeader 的 .header-bar） */
+.header-bar {
   display: flex;
   align-items: center;
   gap: 6px;
 }
 
-.agent-model select {
-  background: var(--panel, #1b1e24);
-  color: inherit;
-  border: 1px solid var(--border, #2a2e35);
-  border-radius: 8px;
-  padding: 5px 8px;
-  font-size: 12px;
-  max-width: 180px;
-}
-
-.agent-icon-btn {
-  display: inline-flex;
+.header-bar-title {
+  flex: 1;
+  min-width: 0;
+  display: flex;
   align-items: center;
+  gap: 6px;
   justify-content: center;
-  width: 30px;
-  height: 30px;
-  background: transparent;
-  border: 0;
-  border-radius: 7px;
-  color: var(--text-muted, #9aa4b2);
-  cursor: pointer;
 }
 
-.agent-icon-btn:hover:not(:disabled) {
-  background: var(--hover, rgba(255, 255, 255, 0.07));
-  color: var(--text, #e6e6e6);
+.header-bar-title .header-title {
+  font-size: 14px;
+  max-width: none;
 }
 
-.agent-icon-btn.active {
-  background: var(--active, rgba(99, 102, 241, 0.16));
-  color: var(--accent, #6366f1);
+/* ---------- 会话内搜索 ---------- */
+.chat-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 20px;
+  border-bottom: 1px solid var(--dsw-border);
+  background: var(--dsw-bg-surface);
+  color: var(--dsw-text-3);
+  z-index: 15;
 }
 
-.agent-icon-btn:disabled {
-  opacity: 0.4;
-  cursor: not-allowed;
-}
-
-/* 搜索面板 */
-.agent-search {
-  padding: 8px 14px;
-  border-bottom: 1px solid var(--border, #2a2e35);
-  flex-shrink: 0;
-}
-
-.agent-search input {
-  width: 100%;
-  padding: 7px 10px;
-  background: var(--panel, #1b1e24);
-  border: 1px solid var(--border, #2a2e35);
-  border-radius: 8px;
-  color: inherit;
+.chat-search input {
+  flex: 1;
+  min-width: 0;
+  background: none;
+  border: none;
+  outline: none;
   font-size: 13px;
+  color: var(--dsw-text-1);
 }
 
-.agent-search-hits {
-  max-height: 200px;
+.chat-search input::placeholder {
+  color: var(--dsw-text-3);
+}
+
+.search-count {
+  font-size: 11.5px;
+  color: var(--dsw-text-3);
+  white-space: nowrap;
+}
+
+.chat-search-hits {
+  position: absolute;
+  top: 100%;
+  left: 20px;
+  right: 20px;
+  max-height: 260px;
   overflow-y: auto;
-  margin-top: 6px;
+  padding: 4px;
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-bg-surface-2);
+  box-shadow: var(--dsw-shadow-pop);
+  z-index: 30;
 }
 
-.agent-search-hit {
+.search-empty {
+  padding: 10px;
+  font-size: 12px;
+  color: var(--dsw-text-3);
+}
+
+.search-hit {
   display: flex;
   gap: 8px;
   width: 100%;
-  padding: 6px 4px;
-  background: transparent;
-  border: 0;
-  border-radius: 6px;
-  color: inherit;
+  padding: 6px 8px;
+  border-radius: var(--dsw-radius-sm);
   text-align: left;
   font-size: 12px;
-  cursor: pointer;
+  color: var(--dsw-text-2);
 }
 
-.agent-search-hit:hover {
-  background: var(--hover, rgba(255, 255, 255, 0.06));
+.search-hit:hover {
+  background: var(--dsw-bg-hover);
 }
 
-.agent-search-role {
-  color: var(--accent, #6366f1);
+.search-hit-role {
   flex-shrink: 0;
+  color: var(--dsw-accent-hover);
 }
 
-.agent-search-text {
-  color: var(--text-muted, #9aa4b2);
+.search-hit-text {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.agent-search-empty {
-  margin: 6px 4px;
-  font-size: 12px;
-  color: var(--text-muted, #9aa4b2);
+/* ---------- 来自 Composer.vue ---------- */
+.composer-wrap {
+  padding: 10px 20px 14px;
+  position: relative;
 }
 
-/* 消息区 */
-.agent-scroll {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 16px 0;
-}
-
-.agent-hint {
-  text-align: center;
-  color: var(--text-muted, #9aa4b2);
-  font-size: 13px;
-  padding: 20px;
-}
-
-.agent-messages {
-  max-width: 860px;
+.composer {
+  max-width: 760px;
   margin: 0 auto;
-  padding: 0 16px;
+  position: relative;
+  border: 1px solid var(--dsw-border-strong);
+  border-radius: var(--dsw-radius-xl);
+  background: var(--dsw-bg-input);
+  box-shadow: var(--dsw-shadow-composer);
+  transition:
+    border-color 0.2s,
+    box-shadow 0.2s;
 }
 
-/* 空状态：居中展示 Agent 卡片信息，让用户知道自己在跟谁说话 */
-.agent-empty {
+.composer:focus-within {
+  border-color: var(--dsw-border-accent);
+  box-shadow:
+    0 0 0 3px var(--dsw-accent-softer),
+    var(--dsw-shadow-composer);
+}
+
+.composer-input {
+  padding: 12px 14px 8px;
+  position: relative;
+}
+
+.composer-input textarea {
+  display: block;
+  width: 100%;
+  min-height: 26px;
+  max-height: 100px;
+  resize: none;
+  background: none;
+  border: none;
+  outline: none;
+  font-size: 14.5px;
+  line-height: 1.6;
+  color: var(--dsw-text-1);
+  font-family: inherit;
+  overflow-y: auto;
+}
+
+/* 内容自适应高度（与 Composer.vue 完全相同的纯 CSS 方案）：
+   textarea 高度由内容自然排版决定，中文输入法组合期间不会出现行高闪跳；
+   内容超过 max-height 上限后转为内部滚动。
+   不用 JS 测量 scrollHeight：那会在每次输入时触发一次布局读取，
+   且组合期的高度会来回抖。 */
+@supports (field-sizing: content) {
+  .composer-input textarea {
+    field-sizing: content;
+    height: auto;
+  }
+}
+
+.composer-input textarea::placeholder {
+  color: var(--dsw-text-3);
+}
+
+.composer-toolbar {
   display: flex;
-  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 10px 10px;
+}
+
+.composer-tools-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+/* 输入区的说明文字：解释「为什么这里没有权限调节」 */
+.composer-note {
+  font-size: 11.5px;
+  color: var(--dsw-text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.send-btn {
+  display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 8px;
-  height: 100%;
-  min-height: 320px;
-  padding: 20px;
-  text-align: center;
-}
-
-.agent-empty-avatar {
-  font-size: 44px;
-  line-height: 1;
-}
-
-.agent-empty-title {
-  margin: 0;
-  font-size: 17px;
-  font-weight: 600;
-}
-
-.agent-empty-desc {
-  margin: 0;
-  max-width: 460px;
-  font-size: 13px;
-  color: var(--text-muted, #9aa4b2);
-  line-height: 1.6;
-}
-
-/* 输入区：只有一个 textarea 与发送/停止，刻意不放任何其它入口 */
-.agent-composer {
-  display: flex;
-  align-items: flex-end;
-  gap: 8px;
-  max-width: 860px;
-  width: 100%;
-  margin: 0 auto;
-  padding: 10px 16px 16px;
-  flex-shrink: 0;
-}
-
-.agent-input {
-  flex: 1;
-  min-height: 44px;
-  max-height: 200px;
-  resize: vertical;
-  padding: 11px 12px;
-  background: var(--panel, #1b1e24);
-  border: 1px solid var(--border, #2a2e35);
+  width: 34px;
+  height: 34px;
   border-radius: 10px;
-  color: inherit;
-  font-size: 13.5px;
-  font-family: inherit;
-  line-height: 1.5;
-}
-
-.agent-input:focus {
-  outline: none;
-  border-color: var(--accent, #6366f1);
-}
-
-.agent-input:disabled {
-  opacity: 0.6;
-}
-
-.agent-send {
-  height: 44px;
-  padding: 0 18px;
-  background: var(--accent, #6366f1);
-  border: 0;
-  border-radius: 10px;
+  background: var(--dsw-accent);
   color: #fff;
-  font-size: 13.5px;
-  cursor: pointer;
+  transition: all 0.15s;
   flex-shrink: 0;
 }
 
-.agent-send:hover:not(:disabled) {
-  filter: brightness(1.08);
+.send-btn:hover {
+  background: var(--dsw-accent-hover);
+  box-shadow: 0 2px 12px rgba(77, 107, 254, 0.4);
 }
 
-.agent-send:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
+.send-btn.disabled {
+  background: var(--dsw-bg-surface-2);
+  color: var(--dsw-text-3);
+  box-shadow: none;
+  cursor: default;
 }
 
-.agent-send.stop {
-  background: var(--danger, #e5534b);
+.send-btn.send-stop-active {
+  background: var(--dsw-red);
 }
 
-/* 移动端遮罩 */
-.agent-nav-mask {
-  position: fixed;
-  inset: 0;
-  z-index: 30;
-  background: rgba(0, 0, 0, 0.45);
+.send-btn.send-stop-active:hover {
+  background: var(--dsw-red);
+  box-shadow: 0 2px 12px rgba(229, 83, 75, 0.35);
 }
 
-@media (min-width: 769px) {
-  /* 宽屏不需要抽屉遮罩；菜单按钮也只在窄屏出现 */
-  .agent-nav-mask {
-    display: none;
+/* ============================================================
+   底部提示：与 Composer.vue 同一条文案与同一排版
+   ------------------------------------------------------------
+   「内容由 AI 生成，请注意甄别」这句不只是装饰：本页面允许 Agent 跑工具、
+   改文件，用户需要知道输出未必正确。
+   ============================================================ */
+.composer-footer {
+  max-width: 760px;
+  margin: 6px auto 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 11.5px;
+  color: var(--dsw-text-3);
+}
+
+.composer-shortcuts {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.composer-footer kbd {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--dsw-border-strong);
+  background: var(--dsw-bg-surface-2);
+  font-family: var(--dsw-font-mono, monospace);
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--dsw-text-2);
+}
+
+/* 只读态（Agent 已下架）：给输入区一个明确但克制的视觉差异，
+   让人一眼看出「这里打不了字」而不是以为输入框坏了。 */
+.composer.is-readonly {
+  opacity: 0.7;
+}
+
+@media (max-width: 768px) {
+  .chat-header {
+    padding: 10px 14px 8px;
+  }
+
+  .message-column {
+    padding: 8px 14px 16px;
+  }
+
+  .composer-wrap {
+    padding: 8px 14px 12px;
   }
 }
 </style>
