@@ -38,7 +38,7 @@ export default {
 //
 // 新增（Agent 页特有，但沿用既有排版语言）：
 //   顶部「当前 Agent」标识 + 模型下拉（用与 .pill 一致的样式）
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import LoginPage from '../components/LoginPage.vue'
 import FeedbackHost from '../components/FeedbackHost.vue'
 import MessageItem from '../components/MessageItem.vue'
@@ -76,6 +76,7 @@ let streamAbort = null
 const navOpen = ref(false)
 const isMobile = ref(false)
 const searchOpen = ref(false)
+const modelMenuOpen = ref(false)
 const searchKeyword = ref('')
 const listEl = ref(null)
 const composerEl = ref(null)
@@ -225,6 +226,45 @@ async function loadSessions() {
 }
 
 /** 新建对话：服务端自动在 Agent 目录下开独立子目录，前端不需要选路径。 */
+// ---------- 模型下拉（与 ChatHeader.vue 的 pill 菜单同一交互） ----------
+
+/**
+ * 开关模型菜单。
+ *
+ * <p>生成中不给切：换模型会让本轮后续请求半途换成另一个模型，
+ * 结果既不可复现也难解释。按钮本身也已 disabled，这里再判一次是因为
+ * 键盘（Enter/Space）在 disabled 之外仍可能触达。
+ */
+function toggleModelMenu() {
+  if (sending.value) return
+  modelMenuOpen.value = !modelMenuOpen.value
+}
+
+/**
+ * 选中一个模型。
+ *
+ * <p>先改选中值再关菜单：顺序反过来会让菜单在关闭动画期间显示旧的选中项。
+ */
+function chooseModel(m) {
+  selectedModel.value = m
+  modelMenuOpen.value = false
+}
+
+/**
+ * 点页面其它地方时收起模型菜单。
+ *
+ * <p>照 ChatHeader.vue 的做法用 document 监听而不是给遮罩加一层：
+ * 菜单很小，为它铺一层全屏遮罩会挡住 hover 等其它交互。
+ */
+function onDocumentClick(e) {
+  if (!modelMenuOpen.value) return
+  const el = e.target?.closest?.('.pill-wrap')
+  if (!el) modelMenuOpen.value = false
+}
+
+onMounted(() => document.addEventListener('click', onDocumentClick))
+onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick))
+
 async function onNewSession() {
   if (!activeAgentId.value || sending.value) return
   stopStream()
@@ -644,18 +684,44 @@ function onOpenProfile() {
             </div>
           </div>
 
-          <!-- 第二行：模型下拉。老页面这里是「模型/预设/权限/推理」四个胶囊，
-               Agent 页只保留模型——其余三项由 Agent 配置固定，页面不可调。 -->
+          <!-- 第二行：模型选择。老页面这里是「模型/预设/权限/推理」四个胶囊，
+               Agent 页只保留模型——其余三项由 Agent 配置固定，页面不可调。
+
+               为什么不用原生 <select>：它套不进 .pill 的形状。原生下拉的箭头、
+               内边距、hover、选中项高亮全部由浏览器画，无法与主页面一致
+               （上一版把 select 塞进 .pill 里，结果那个胶囊是空的、宽度随文字跳动，
+               观感与主页面明显不同）。因此这里照 ChatHeader.vue 的做法：
+               <button class="pill"> 显示当前值 + 自绘下拉菜单。 -->
           <div v-if="options?.models?.length" class="header-pills">
             <div class="pill-group">
-              <label class="pill pill-select">
-                <AppIcon name="sparkles" :size="13" />
-                <select v-model="selectedModel" :disabled="sending">
-                  <option v-for="m in options.models" :key="m" :value="m">{{ m }}</option>
-                </select>
-              </label>
+              <div class="pill-wrap">
+                <button
+                  class="pill"
+                  :disabled="sending"
+                  :title="sending ? '生成中不可切换模型' : '选择模型'"
+                  @click="toggleModelMenu"
+                >
+                  <AppIcon name="sparkles" :size="13" />
+                  <span>{{ selectedModel || '跟随当前提供商' }}</span>
+                  <AppIcon name="chevron-down" :size="12" />
+                </button>
+                <transition name="menu">
+                  <div v-if="modelMenuOpen" class="pill-menu">
+                    <button
+                      v-for="m in options.models"
+                      :key="m"
+                      class="pill-menu-item"
+                      :class="{ selected: m === selectedModel }"
+                      @click="chooseModel(m)"
+                    >
+                      <span class="pill-menu-text">{{ m }}</span>
+                      <AppIcon v-if="m === selectedModel" name="check" :size="14" />
+                    </button>
+                  </div>
+                </transition>
+              </div>
             </div>
-            <span v-if="options?.permissionCeiling" class="agent-ceiling">
+            <span v-if="options?.permissionCeiling" class="header-hint">
               能力上限：{{ options.permissionCeiling }}
             </span>
           </div>
@@ -986,39 +1052,98 @@ function onOpenProfile() {
   flex-wrap: wrap;
 }
 
-/* 胶囊：与 ChatHeader 的 .pill 同名同形，但这里是 select 而不是按钮 */
-.pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 26px;
-  padding: 0 9px;
-  border-radius: var(--dsw-radius-pill);
+/* ---------- 模型胶囊 ----------
+   下面这段刻意**不再**重复定义 .pill：它已经是 theme.css 里的全局样式
+   （带边框、hover、12.5px 字号、bg-surface 底色）。
+   上一版在这里又写了一份 .pill，把边框、hover 全丢了、底色也换成了更暗的
+   bg-surface-2，于是那个胶囊和主页面的四个胶囊明显不是一套东西。
+   现在只补 Agent 页特有的部分：作为下拉锚点、菜单、当前项高亮。 */
+
+/* 每个 pill 作为其下拉框的定位锚点（与 ChatHeader.vue 一致） */
+.pill-wrap {
+  position: relative;
+}
+
+/* 生成中禁止切模型：降透明度并去掉 hover 反馈，避免「看起来能点但其实不行」 */
+.pill:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.pill-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 30;
+  min-width: 190px;
+  max-height: 320px;
+  overflow-y: auto;
+  padding: 5px;
   background: var(--dsw-bg-surface-2);
+  border: 1px solid var(--dsw-border-strong);
+  border-radius: var(--dsw-radius-md);
+  box-shadow: var(--dsw-shadow-pop);
+}
+
+.pill-menu-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 6px;
+  font-size: 13px;
   color: var(--dsw-text-2);
-  font-size: 12px;
+  text-align: left;
+  transition:
+    background 0.13s,
+    color 0.13s;
+}
+
+.pill-menu-item:hover {
+  background: var(--dsw-bg-hover);
+  color: var(--dsw-text-1);
+}
+
+/* 当前选中的模型：左侧留一条主色标记，与 hover 区分开
+   （只靠文字加粗在深色下不够明显） */
+.pill-menu-item.selected {
+  color: var(--dsw-accent-hover);
+}
+
+.pill-menu-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.pill-select select {
-  background: none;
-  border: none;
-  color: inherit;
-  font: inherit;
-  outline: none;
-  cursor: pointer;
-  max-width: 180px;
-  appearance: none;
+/* 菜单出现/消失：与 ChatHeader.vue 同一动效，避免两处手感不同 */
+.menu-enter-active,
+.menu-leave-active {
+  transition:
+    opacity 0.12s,
+    transform 0.12s;
 }
 
-.pill-select:focus-within {
-  box-shadow: 0 0 0 1px var(--dsw-border-accent);
+.menu-enter-from,
+.menu-leave-to {
+  opacity: 0;
+  transform: translateY(-4px);
 }
 
-.agent-ceiling {
-  font-size: 11.5px;
+/* 能力上限提示：与 ChatHeader.vue 的 .header-hint 同名同形
+   （右对齐、小字、弱化），这样「模型胶囊 + 右侧说明」这一行与主页面一致。 */
+.header-hint {
+  font-size: 12px;
   color: var(--dsw-text-3);
   white-space: nowrap;
+  flex: 1;
+  text-align: right;
 }
 
 /* 移动端单行顶栏（照 ChatHeader 的 .header-bar） */
