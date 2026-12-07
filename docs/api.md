@@ -2,6 +2,10 @@
 
 Base URL：`/api/v1`（开发环境由 MSW 拦截，生产环境由网关/后端提供）
 
+> **通用 Agent 平台的接口单独成篇**，见 [agent-platform.md](./agent-platform.md)：
+> `/api/v1/admin/agents/**`（创建/发布/下架）与 `/api/v1/agent-chat/**`（对话）。
+> 那份文档同时说明了「管理模式接口为什么不能操作 Agent 会话」这条鉴权约束。
+
 ## 通用约定
 
 ### 响应格式

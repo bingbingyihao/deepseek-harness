@@ -1,0 +1,138 @@
+package com.deepseek.harness.business.service;
+
+import com.deepseek.harness.business.pojo.entity.Agent;
+import com.deepseek.harness.business.pojo.entity.ChatSession;
+import com.deepseek.harness.business.pojo.entity.Skill;
+import com.deepseek.harness.business.pojo.vo.SessionVO;
+import com.deepseek.harness.common.BizException;
+import java.util.List;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.stereotype.Service;
+
+/**
+ * Agent 对话页的业务编排：新建对话 / 列会话 / 读会话 / 删除会话。
+ *
+ * <h2>它只做「编排」，不做「判定」和「执行」</h2>
+ *
+ * <ul>
+ *   <li>权限判定 → {@link AgentAccessService}（唯一入口，不要在这里另写一份）；</li>
+ *   <li>实际生成 → {@code ChatStreamService#streamForAgent}（复用既有 SSE 链路）；</li>
+ *   <li>会话落库 → {@code SessionService#createForAgent}。</li>
+ * </ul>
+ *
+ * <p>这样切的好处：<b>本类的每个方法开头都是同一句 {@code requireUsable}</b>，
+ * 一眼就能看出「哪条路径还没有校验」。若把判定散进来，就要逐个方法去读中间几行才能确认。
+ *
+ * <h2>为什么「清空会话记录」用删除而不是清消息</h2>
+ *
+ * <p>Agent 对话页的「清空会话记录」对用户的心智是「这些对话我不要了」。
+ * 管理模式的「清空消息」保留会话与工作区（因为那是项目目录里的产物）；
+ * 而 Agent 会话的工作目录是<b>为这次对话单独建的</b>，留着空目录只会越攒越多。
+ * 因此这里提供真正删除（软删除，与老功能一致：消息保留在库里，删错了还能从后台找回）。
+ */
+@Slf4j
+@Service
+@RequiredArgsConstructor
+public class AgentChatService {
+
+    private final AgentService agentService;
+    private final AgentAccessService accessService;
+    private final SessionService sessionService;
+
+    /** 该会话的元信息（Agent 页进入时需要：标题、工作区路径、是否只读）。 */
+    public record ChatSessionView(SessionVO session, boolean readOnly) {}
+
+    /** 当前用户能打开的 Agent 列表（对话页左侧栏）。 */
+    public List<Agent> listUsableAgents(Long userId) {
+        // 直接返 VO 会丢掉「技能解析」这一步；侧栏只需要 id/名字/头像/简介，
+        // 但用 VO 更安全（不会把 systemPrompt 这类不该给使用者看的字段漏出去）。
+        // 因此这里返回实体但由 Controller 转成精简 VO —— 见 AgentChatController#agents。
+        List<Agent> agents = accessService.listUsable(userId).stream()
+                .map(vo -> agentService.findById(vo.getId()))
+                .filter(java.util.Objects::nonNull)
+                .toList();
+        return agents;
+    }
+
+    /** 某个 Agent 下我的会话列表。 */
+    public List<SessionVO> listSessions(Long userId, Long agentId) {
+        accessService.requireUsable(userId, agentId);
+        return sessionService.listByAgent(userId, agentId);
+    }
+
+    /**
+     * 新建对话：自动在 Agent 目录下建独立子目录。
+     *
+     * <p>一次建一个目录而不是「共用 agent 目录」：用户常同时开两个话题，
+     * 共用目录会让两边的产物互相覆盖；而且删除单个会话时的清理边界也没法界定。
+     */
+    public ChatSessionView createSession(Long userId, Long agentId) {
+        Agent agent = accessService.requireUsable(userId, agentId);
+        SessionVO session = sessionService.createForAgent(userId, agentId, null);
+        return new ChatSessionView(session, !agent.isPublished());
+    }
+
+    /**
+     * 读取会话详情（含「是否只读」：Agent 已下架时转只读）。
+     *
+     * <p>只读的语义是「能看历史，不能继续生成」：用户自己的对话内容不该被拿掉。
+     */
+    public ChatSessionView getSession(Long userId, Long agentId, Long sessionId) {
+        Agent agent = accessService.requireUsable(userId, agentId);
+        ChatSession session = sessionService.findSession(sessionId);
+        // 双重校验：既属于这个 Agent，又属于当前用户（见 AgentAccessService 的说明）
+        accessService.requireSession(userId, agentId, session);
+        return new ChatSessionView(sessionService.get(userId, sessionId), !agent.isPublished());
+    }
+
+    /**
+     * 发消息前的最后一道校验，返回本次要用的 Agent / 技能 / 默认模型。
+     *
+     * <p>为什么把「能发消息」的判断集中在这里，而不是 Controller 里各写一份：
+     * 发消息是本功能里唯一的<b>写 + 花钱</b>操作（调模型要计费、能跑工具），
+     * 它的拦截条件最多（登录态、授权、状态、会话归属），最需要放在一处看清楚。
+     *
+     * @throws BizException 404 会话/Aent 不存在或不归你；409 Agent 已下架（只读）
+     */
+    public SendContext prepareSend(Long userId, Long agentId, Long sessionId) {
+        Agent agent = accessService.requireUsable(userId, agentId);
+        ChatSession session = sessionService.findSession(sessionId);
+        accessService.requireSession(userId, agentId, session);
+        if (!agent.isPublished()) {
+            // 下架后已有会话转只读：能看历史，不能继续生成。
+            // 用 409 而不是 403：这不是「你没权限」，而是「这个 Agent 现在不提供服务了」，
+            // 前端据此提示「该 Agent 已停止服务，你仍可查看历史对话」。
+            throw new BizException(409, "该 Agent 已停止服务，你仍可查看历史对话，但不能继续对话");
+        }
+        return new SendContext(agent, resolveSkillsQuietly(agent));
+    }
+
+    /** 发消息上下文：Agent 实体 + 已复核的技能清单。 */
+    public record SendContext(Agent agent, List<Skill> skills) {}
+
+    /** 删除会话（软删除；连同其工作目录一起清理）。 */
+    public void deleteSession(Long userId, Long agentId, Long sessionId) {
+        accessService.requireUsable(userId, agentId);
+        ChatSession session = sessionService.findSession(sessionId);
+        accessService.requireSession(userId, agentId, session);
+        // 走管理模式的同一个删除入口：软删除 + 清理工作区（那里已处理「只清 Agent 目录」的判据）
+        sessionService.deleteWithWorkspaceCleanup(userId, sessionId);
+        log.info("用户 {} 删除 Agent {} 的会话 {}", userId, agentId, sessionId);
+    }
+
+    /**
+     * 解析技能；失败时返回空列表而不是抛异常。
+     *
+     * <p>技能是「增强项」：读不到就不注入，不该让整轮对话起不来
+     * （与 {@code ChatStreamService#injectMemories} 的容错方向一致）。
+     */
+    private List<Skill> resolveSkillsQuietly(Agent agent) {
+        try {
+            return agentService.resolveSkills(agent);
+        } catch (Exception e) {
+            log.warn("解析 Agent {} 的技能失败，本次不注入任何技能: {}", agent.getId(), e.getMessage());
+            return List.of();
+        }
+    }
+}

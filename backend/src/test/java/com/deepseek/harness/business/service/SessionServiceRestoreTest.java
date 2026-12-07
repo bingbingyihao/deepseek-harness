@@ -68,6 +68,7 @@ class SessionServiceRestoreTest {
                 workspaceService,
                 remoteServerService,
                 tempSessionService,
+                mock(AgentWorkspaceService.class),
                 mock(com.deepseek.harness.business.team.TeamWorkspaceService.class),
                 chatStreamProvider);
     }

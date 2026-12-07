@@ -46,6 +46,19 @@ public class ChatSession {
     private Long serverId;
 
     /**
+     * 所属 Agent id（{@code agent.id}）；{@code null} 表示管理模式的普通会话。
+     *
+     * <p><b>这一列是「Agent 对话页」与「管理模式」两套界面互不越界的物理边界</b>：
+     * 老页面的会话列表一律带 {@code agent_id IS NULL}，新页面一律带
+     * {@code agent_id = ?}。任何一边漏了条件，另一边就会看到不该看的会话。
+     *
+     * <p>为什么不新建一套 {@code agent_session} 表：会话链路上的 SSE 网关、
+     * 上下文压缩、版本快照、工具审批全部围绕 {@code chat_session.id} 展开（两千多行）。
+     * 另起一张表等于把整条链路复制一遍，而复制品必然随时间走偏。
+     */
+    private Long agentId;
+
+    /**
      * 软删除时间（null = 未删除）。
      *
      * <p>删除会话时只写这一列，消息原样保留：误删之后对话文字就真的没了，
