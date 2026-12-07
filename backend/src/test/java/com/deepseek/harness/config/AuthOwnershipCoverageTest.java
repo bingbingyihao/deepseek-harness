@@ -2,6 +2,7 @@ package com.deepseek.harness.config;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.deepseek.harness.business.controller.AdminAgentController;
 import com.deepseek.harness.business.controller.AdminDashboardController;
 import com.deepseek.harness.business.controller.AdminSessionController;
 import com.deepseek.harness.business.controller.AdminUserController;
@@ -89,6 +90,9 @@ class AuthOwnershipCoverageTest {
             // 后台接口：路径前缀 /api/v1/admin/** 已由 AuthFilter 统一要求 admin 角色，
             // 且这些接口作用于「全站」而非「某个用户的行」，不需要再叠归属校验。
             Map.entry("AdminUserController#get", "后台接口，AuthFilter 已强制 admin 角色"),
+            // Agent 详情：后台只读页，路径前缀 /api/v1/admin/** 已由 AuthFilter 强制 admin 角色。
+            // 它不回任何秘密（只是配置 + 授权名单），且不需要按人过滤。
+            Map.entry("AdminAgentController#detail", "后台接口，AuthFilter 已强制 admin 角色；只回 Agent 自身配置"),
             Map.entry("AdminUserController#update", "后台接口，AuthFilter 已强制 admin 角色"),
             Map.entry("AdminUserController#resetPassword", "后台接口，AuthFilter 已强制 admin 角色"),
             Map.entry("AdminUserController#delete", "后台接口，AuthFilter 已强制 admin 角色"),
@@ -111,6 +115,7 @@ class AuthOwnershipCoverageTest {
 
     /** 这些包下的类会被扫描（业务控制器都在这里）。 */
     private static final List<Class<?>> CONTROLLERS = List.of(
+            AdminAgentController.class,
             AdminDashboardController.class,
             AdminSessionController.class,
             AdminUserController.class,
