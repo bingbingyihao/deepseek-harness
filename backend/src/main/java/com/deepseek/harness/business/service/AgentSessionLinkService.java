@@ -140,7 +140,9 @@ public class AgentSessionLinkService {
                 agentMapper.deleteById(agent.getId());
                 // 主目录（知识库）随之清理：Agent 都没了，留着只会变成无主目录
                 try {
-                    agentWorkspaceService.deleteAgentDir(agent.getId());
+                    // 按落库路径删除：主目录可能在来源会话工作区下，不能用 id 推导
+                    agentWorkspaceService.deleteAgentDir(
+                            agentWorkspaceService.resolveAgentDir(agent.getId(), agent.getWorkspaceDir()));
                 } catch (Exception e) {
                     log.warn("清理 Agent {} 主目录失败: {}", agent.getId(), e.getMessage());
                 }
@@ -151,6 +153,25 @@ public class AgentSessionLinkService {
             }
         }
         return removed;
+    }
+
+    /**
+     * 取某个 Agent 落库的主目录路径（可能为 null）。
+     *
+     * <p>供 {@code SessionService} 在「建/删会话目录」时定位真实主目录——
+     * 那个位置依赖来源会话工作区，不能按 id 推导。
+     */
+    public String workspaceDirOf(Long agentId) {
+        if (agentId == null) {
+            return null;
+        }
+        try {
+            Agent a = agentMapper.selectById(agentId);
+            return a == null ? null : a.getWorkspaceDir();
+        } catch (Exception e) {
+            log.warn("读取 Agent {} 的 workspaceDir 失败: {}", agentId, e.getMessage());
+            return null;
+        }
     }
 
     /**

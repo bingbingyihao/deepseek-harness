@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS `agent`  (
   `id` bigint NOT NULL AUTO_INCREMENT COMMENT '主键',
   `user_id` bigint NULL DEFAULT NULL COMMENT '创建人（sys_user.id）；NULL=历史/系统内置，仅 admin 可维护',
   `source_session_id` bigint NULL DEFAULT NULL COMMENT '来源会话 id（从会话转出时记录；手工新建为 NULL）。删会话会连带删该 Agent',
+  `workspace_dir` varchar(1000) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT 'Agent 主目录（知识库）绝对路径；NULL=用全局约定 {dataDir}/agent_workspaces/agent-{id}',
   `name` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL COMMENT 'Agent 名称（对话页顶部展示）',
   `avatar` varchar(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT '头像字符（emoji，不用图片资源，省一套静态文件）',
   `description` varchar(1000) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT '简介（列表与对话页开场白展示）',

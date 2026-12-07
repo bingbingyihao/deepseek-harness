@@ -13,6 +13,7 @@ import com.deepseek.harness.business.pojo.vo.AgentJson;
 import com.deepseek.harness.business.pojo.vo.AgentVO;
 import com.deepseek.harness.business.pojo.vo.ConfigVO;
 import com.deepseek.harness.common.BizException;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -487,8 +488,26 @@ public class AgentService {
                 Agent link = new Agent();
                 link.setId(created.getId());
                 link.setSourceSessionId(sessionId);
+                // 把主目录放到**来源会话的工作区**下：{工作区}/agent_workspaces/agent-{id}
+                //
+                // 为什么：这样「会话里做出的产物 → Agent 知识库」就在同一棵树里，
+                // 复制是本地的、语义直观（用户在自己的项目目录下就能看到 Agent 的文件夹）。
+                // 路径必须落库：源会话将来可能被彻底删除，那时已无法反查它指向哪个工作区，
+                // 靠推导会让 Agent 的知识库凭空「找不到」。
+                String sessionWs = null;
+                try {
+                    if (session.getWorkspaceId() != null) {
+                        sessionWs = sessionService.workspacePathOf(session.getWorkspaceId());
+                    }
+                } catch (Exception ignored) {
+                    /* 取不到工作区就退回全局约定目录 */
+                }
+                Path dir = agentWorkspaceService.agentDirUnderSession(sessionWs, created.getId());
+                agentWorkspaceService.ensureAgentDir(dir, created.getId(), created.getName());
+                link.setWorkspaceDir(dir.toString());
                 agentMapper.updateById(link);
                 created.setSourceSessionId(sessionId);
+                created.setWorkspaceDir(dir.toString());
             }
         } catch (Exception e) {
             // 记录失败不影响 Agent 本身可用，但要让人能查出来（否则联动会静默失效）

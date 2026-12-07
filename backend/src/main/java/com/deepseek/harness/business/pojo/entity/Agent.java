@@ -76,6 +76,24 @@ public class Agent {
      */
     private Long sourceSessionId;
 
+    /**
+     * Agent 主目录（知识库）的绝对路径。
+     *
+     * <h2>为什么要把它存下来，而不是每次按 id 推导</h2>
+     *
+     * <p>从会话转出的 Agent，主目录放在<b>该会话工作区下的 agent_workspaces/agent-{id}</b>，
+     * 这样「会话产物 → Agent 知识库」的复制天然成立（同一个树里）。
+     * 但这样一来，主目录位置就依赖「源会话的工作区」，而工作区是会变的：
+     * 源会话被彻底删除后，就再也查不到它原来指向哪个目录了——
+     * 那时若还靠反查推导，Agent 的知识库会凭空「消失」（找不到目录）。
+     *
+     * <p>把最终路径落库，等于把「这个 Agent 的家在哪」固定下来，不受源会话后续变化影响。
+     *
+     * <p><b>为空是正常的</b>：手工新建的 Agent 没有来源会话，用全局目录
+     * （{@code {dataDir}/agent_workspaces/agent-{id}}），此字段为空即表示走全局约定。
+     */
+    private String workspaceDir;
+
     /** 名称（对话页顶部与侧栏展示）。 */
     private String name;
 

@@ -69,6 +69,9 @@ public class AgentVO {
      */
     private Long sourceSessionId;
 
+    /** Agent 主目录（知识库）绝对路径；null 表示用全局约定目录。 */
+    private String workspaceDir;
+
     /** 创建人 id；null = 系统内置。 */
     private Long userId;
 
@@ -109,6 +112,7 @@ public class AgentVO {
         vo.setDefaultModel(agent.getDefaultModel());
         vo.setStatus(agent.getStatus());
         vo.setSourceSessionId(agent.getSourceSessionId());
+        vo.setWorkspaceDir(agent.getWorkspaceDir());
         vo.setUserId(agent.getUserId());
         vo.setCreatedAt(agent.getCreatedAt());
         vo.setUpdatedAt(agent.getUpdatedAt());

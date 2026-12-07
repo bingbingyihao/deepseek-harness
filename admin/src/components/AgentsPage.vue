@@ -356,11 +356,14 @@ async function doPublish() {
 }
 
 async function archive(row) {
-  const ok = await confirmDialog(
-    '下架 Agent',
-    `下架「${row.name}」后，被授权用户将无法再开新对话；已有会话转为只读，历史仍可查看。`,
-    { confirmText: '确认下架' }
-  )
+  // 注意：confirmDialog 收的是**对象参数**（见 utils/modal.js 的签名）。
+  // 之前这里传的是三个位置参数，解构后 title/message 全是 undefined，
+  // 弹窗里一个字都没有——用户根本不知道自己在确认什么。
+  const ok = await confirmDialog({
+    title: '下架 Agent',
+    message: `下架「${row.name}」后，被授权用户将无法再开新对话；已有会话转为只读，历史仍可查看。`,
+    confirmText: '确认下架',
+  })
   if (!ok) return
   try {
     await adminApi.archiveAgent(row.id)
@@ -382,11 +385,15 @@ async function unpublish(row) {
 }
 
 async function remove(row) {
-  const ok = await confirmDialog(
-    '删除 Agent',
-    `删除「${row.name}」将同时清除它的授权名单。使用者已有的对话记录会保留，但无法再打开。只想停止服务请用「下架」。`,
-    { confirmText: '确认删除', danger: true }
-  )
+  // 同上：必须是对象参数，否则弹窗没有任何文字。
+  const ok = await confirmDialog({
+    title: '删除 Agent',
+    message:
+      `删除「${row.name}」将同时清除它的授权名单、知识库目录，以及它名下的全部对话。\n\n` +
+      '使用者已有的对话记录会一并清理，无法恢复。只想停止服务请用「下架」。',
+    confirmText: '确认删除',
+    danger: true,
+  })
   if (!ok) return
   try {
     await adminApi.deleteAgent(row.id)

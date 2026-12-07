@@ -1673,7 +1673,10 @@ public class ChatStreamService {
         }
         String block;
         try {
-            block = agentWorkspaceService.describeAgentDir(agent.getId());
+            // 主目录位置不固定（从会话转出的 Agent 放在来源会话工作区下），
+            // 以落库的 workspaceDir 为准；为空才退回全局约定。
+            java.nio.file.Path agentDir = agentWorkspaceService.resolveAgentDir(agent.getId(), agent.getWorkspaceDir());
+            block = agentWorkspaceService.describeAgentDir(agentDir, agent.getId());
         } catch (Exception e) {
             log.warn("读取 Agent {} 的知识库失败，本次不注入: {}", agent.getId(), e.getMessage());
             return;

@@ -112,24 +112,93 @@ public class AgentWorkspaceService {
     }
 
     /**
-     * 某个 Agent 的主目录（绝对路径，不保证已存在）。
+     * 某个 Agent 的主目录（按全局约定推导，绝对路径，不保证已存在）。
      *
-     * <p>目录名固定为 {@code agent-{id}}：带前缀是为了与「会话 uuid 目录」在视觉上能区分开，
-     * 也避免将来 agentId 与某个 uuid 撞名（虽然形态不同，但一眼能认出更省心）。
+     * <p>目录为 {@code {父目录}/agent-{id}}。带前缀是为了与「会话 uuid 目录」在视觉上区分开。
      *
-     * @param agentId Agent id（必须为正数）
+     * <p><b>注意</b>：从会话转出的 Agent 主目录放在来源会话的工作区下（见 {@link #agentDirIn}），
+     * 那条路径已经落库到 {@code agent.workspace_dir}。因此调用方应优先用
+     * {@link #resolveAgentDir}，它会先看落库值，再退回这里。
      */
     public Path agentDir(Long agentId) {
         if (agentId == null || agentId <= 0) {
             throw new BizException(400, "缺少有效的 Agent id，无法定位主目录");
         }
-        Path parent = parentDir();
-        Path target = parent.resolve("agent-" + agentId).normalize();
-        // 与 createWorkDir 同一把尺子：不允许落点逃出父目录
-        if (!target.startsWith(parent) || target.equals(parent)) {
+        return agentDirIn(parentDir(), agentId);
+    }
+
+    /**
+     * 在指定父目录下推导 Agent 主目录（{@code parent/agent-{id}}）。
+     *
+     * <p>为什么需要显式传 parent：从会话转出的 Agent 要落在
+     * <b>该会话工作区下的 agent_workspaces/</b>，而不是全局目录。
+     * 这样「会话产物 → Agent 知识库」就在同一棵树里，复制天然成立。
+     */
+    public Path agentDirIn(Path parent, Long agentId) {
+        if (agentId == null || agentId <= 0) {
+            throw new BizException(400, "缺少有效的 Agent id，无法定位主目录");
+        }
+        Path base = parent.toAbsolutePath().normalize();
+        Path target = base.resolve("agent-" + agentId).normalize();
+        // 双保险：不允许落点逃出给定父目录
+        if (!target.startsWith(base) || target.equals(base)) {
             throw new BizException(400, "Agent 主目录越界，已拒绝");
         }
         return target;
+    }
+
+    /**
+     * 解析一个 Agent 实际的主目录：先看落库的 {@code workspaceDir}，没有再退回全局约定。
+     *
+     * <p>为什么以落库值为准：从会话转出的 Agent 主目录位于「源会话工作区」之下，
+     * 而源会话可能被彻底删除——那时已无法反查它原来指向哪个目录。
+     * 把路径存下来，Agent 的家就固定了，不受源会话后续变化影响。
+     *
+     * @param agentId Agent id
+     * @param workspaceDir 落库的主目录路径（可为 null）
+     */
+    public Path resolveAgentDir(Long agentId, String workspaceDir) {
+        if (StringUtils.hasText(workspaceDir)) {
+            try {
+                return Path.of(workspaceDir.trim()).toAbsolutePath().normalize();
+            } catch (Exception e) {
+                log.warn("Agent {} 的 workspaceDir 无法解析（{}），退回全局约定", agentId, workspaceDir);
+            }
+        }
+        return agentDir(agentId);
+    }
+
+    /**
+     * 会话工作区下用于放 Agent 的目录名。
+     *
+     * <p>放在会话工作区里的 {@code agent_workspaces/} 之下，而不是直接摊在工作区根：
+     * 用户的工作区往往是自己项目的根目录，直接往里塞 {@code agent-1} 会污染项目结构、
+     * 也可能被他自己项目的构建/提交带走。
+     */
+    public static final String WORKSPACE_AGENT_SUBDIR = "agent_workspaces";
+
+    /**
+     * 推导「从某个会话转出的 Agent」应放在哪个主目录：
+     * {@code {会话工作区}/agent_workspaces/agent-{id}}。
+     *
+     * <p>与 {@link #agentDir} 的区别只是父目录不同——这里用会话工作区，
+     * 因此源会话的产物和 Agent 知识库在同一个树里，复制是本地的、语义直观。
+     *
+     * @param sessionWorkspacePath 来源会话的工作区绝对路径（可为空）
+     * @param agentId Agent id
+     * @return 主目录；sessionWorkspacePath 为空时退回全局约定
+     */
+    public Path agentDirUnderSession(String sessionWorkspacePath, Long agentId) {
+        if (!StringUtils.hasText(sessionWorkspacePath)) {
+            return agentDir(agentId);
+        }
+        try {
+            Path ws = Path.of(sessionWorkspacePath.trim()).toAbsolutePath().normalize();
+            return agentDirIn(ws.resolve(WORKSPACE_AGENT_SUBDIR), agentId);
+        } catch (Exception e) {
+            log.warn("按会话工作区推导 Agent {} 主目录失败（{}），退回全局约定", agentId, e.getMessage());
+            return agentDir(agentId);
+        }
     }
 
     /**
@@ -142,7 +211,16 @@ public class AgentWorkspaceService {
      * @return 主目录路径
      */
     public Path ensureAgentDir(Long agentId, String agentName) {
-        Path dir = agentDir(agentId);
+        return ensureAgentDir(agentDir(agentId), agentId, agentName);
+    }
+
+    /**
+     * 在指定目录上初始化知识库（含 README）。
+     *
+     * <p>与 {@link #ensureAgentDir(Long, String)} 的差别只有「目录在哪」：
+     * 从会话转出的 Agent 落在会话工作区之下，因此必须由调用方把目标目录算好传进来。
+     */
+    public Path ensureAgentDir(Path dir, Long agentId, String agentName) {
         try {
             Files.createDirectories(dir);
             Path readme = dir.resolve("README.md");
@@ -184,13 +262,21 @@ public class AgentWorkspaceService {
      * @return 描述文本；主目录不存在或无内容时返回空串（调用方据此跳过注入）
      */
     public String describeAgentDir(Long agentId) {
-        if (agentId == null) {
+        try {
+            return describeAgentDir(agentDir(agentId), agentId);
+        } catch (Exception e) {
             return "";
         }
-        Path dir;
-        try {
-            dir = agentDir(agentId);
-        } catch (Exception e) {
+    }
+
+    /**
+     * 生成知识库描述（按给定目录）。
+     *
+     * <p>需要这个重载是因为主目录位置不再固定：从会话转出的 Agent 放在会话工作区下，
+     * 其路径落库在 {@code agent.workspace_dir}，调用方必须把真实路径传进来。
+     */
+    public String describeAgentDir(Path dir, Long agentId) {
+        if (agentId == null) {
             return "";
         }
         if (!Files.isDirectory(dir)) {
@@ -310,8 +396,16 @@ public class AgentWorkspaceService {
      * @param sessionUuid 后端生成的会话 uuid
      */
     public Path createSessionWorkDir(Long agentId, String sessionUuid) {
+        return createSessionWorkDir(agentDir(agentId), agentId, sessionUuid);
+    }
+
+    /**
+     * 在指定 Agent 主目录下创建会话工作目录。
+     *
+     * <p>同样的道理：主目录可能在会话工作区下，调用方要把算好的路径传进来。
+     */
+    public Path createSessionWorkDir(Path agentRoot, Long agentId, String sessionUuid) {
         String uuid = requireUuid(sessionUuid);
-        Path agentRoot = agentDir(agentId);
         Path target = agentRoot.resolve(uuid).normalize();
         if (!target.startsWith(agentRoot) || target.equals(agentRoot)) {
             throw new BizException(400, "Agent 会话目录越界，已拒绝创建");
@@ -333,7 +427,15 @@ public class AgentWorkspaceService {
      * 但主目录里还有知识库文件时绝不动它，那是作者的东西。
      */
     public void deleteSessionWorkDir(Long agentId, String sessionUuid) {
-        if (!StringUtils.hasText(sessionUuid) || agentId == null) {
+        if (agentId == null) {
+            return;
+        }
+        deleteSessionWorkDir(agentDir(agentId), sessionUuid);
+    }
+
+    /** 同上，但主目录由调用方给出（可能在会话工作区下）。 */
+    public void deleteSessionWorkDir(Path agentRoot, String sessionUuid) {
+        if (!StringUtils.hasText(sessionUuid) || agentRoot == null) {
             return;
         }
         String uuid;
@@ -341,12 +443,6 @@ public class AgentWorkspaceService {
             uuid = requireUuid(sessionUuid);
         } catch (BizException e) {
             log.warn("拒绝对非 Agent 目录执行递归删除（目录名不是会话 UUID）: {}", sessionUuid);
-            return;
-        }
-        Path agentRoot;
-        try {
-            agentRoot = agentDir(agentId);
-        } catch (Exception e) {
             return;
         }
         Path target = agentRoot.resolve(uuid).normalize();
@@ -377,23 +473,35 @@ public class AgentWorkspaceService {
      * 不接受任何外部输入；这里再校验一次它确实位于父目录之下。
      */
     public void deleteAgentDir(Long agentId) {
-        if (agentId == null) {
+        deleteAgentDir(agentDir(agentId));
+    }
+
+    /**
+     * 删除给定的 Agent 主目录。
+     *
+     * <p>安全校验与原来一致，只是把「路径从哪来」交给调用方：
+     * 主语允许位于会话工作区下（从会话转出的 Agent），因此不能再要求它
+     * 必须以全局 parentDir 为前缀——改为拒绝删除「过短/过浅」的路径（见下）。
+     */
+    public void deleteAgentDir(Path dir) {
+        if (dir == null) {
             return;
         }
-        Path parent = parentDir();
-        Path target;
-        try {
-            target = agentDir(agentId);
-        } catch (Exception e) {
-            log.warn("计算 Agent {} 主目录失败，跳过清理: {}", agentId, e.getMessage());
+        Path target = dir.toAbsolutePath().normalize();
+        // 安全底线：必须是一个 agent-* 目录，且自身有父目录。
+        // 不能再用「必须以全局 parentDir 开头」——主目录现在可能在会话工作区下。
+        // 改为按目录名形态判定：只有 {@code agent-{数字}} 这种由本服务生成的名字才允许删。
+        Path name = target.getFileName();
+        if (name == null || !name.toString().matches("agent-\\d+")) {
+            log.warn("拒绝删除非 Agent 主目录形态的路径: {}", target);
             return;
         }
-        if (!target.startsWith(parent) || target.equals(parent)) {
-            log.warn("拒绝删除越界的 Agent 主目录: {}", target);
+        if (target.getParent() == null) {
+            log.warn("拒绝删除没有父目录的路径: {}", target);
             return;
         }
         deleteRecursively(target);
-        log.info("已清理 Agent {} 的主目录（含知识库）: {}", agentId, target);
+        log.info("已清理 Agent 主目录（含知识库）: {}", target);
     }
 
     /** 递归删除一个目录（不存在视为成功）。 */
@@ -453,7 +561,18 @@ public class AgentWorkspaceService {
      * @return 实际复制的文件数（0 表示没有可复制的文件或源目录不合法）
      */
     public int copySessionFilesToAgentDir(Long agentId, String sourcePath) {
-        if (agentId == null || !StringUtils.hasText(sourcePath)) {
+        return copySessionFilesToAgentDir(agentDir(agentId), agentId, sourcePath);
+    }
+
+    /**
+     * 把会话工作目录的内容复制进**指定的** Agent 主目录。
+     *
+     * <p>重载的原因同上：主目录可能在会话工作区下，调用方要把真实路径传进来。
+     *
+     * @param targetDir Agent 主目录（调用方已算好）
+     */
+    public int copySessionFilesToAgentDir(Path targetDir, Long agentId, String sourcePath) {
+        if (targetDir == null || agentId == null || !StringUtils.hasText(sourcePath)) {
             return 0;
         }
         Path source;
@@ -480,13 +599,20 @@ public class AgentWorkspaceService {
             log.warn("拒绝从过于宽泛的目录复制（疑似误配置）: {}", source);
             return 0;
         }
-        Path targetDir = agentDir(agentId);
-        // 源目录就是 Agent 主目录本身（或它的祖先）：没有可复制的意义，还会自我递归
-        if (source.equals(targetDir) || targetDir.startsWith(source)) {
+        Path targetAbs = targetDir.toAbsolutePath().normalize();
+        // 只防「自己复制到自己」这一种情况。
+        //
+        // 不能用「源包含目标」来判：新布局下 Agent 主目录就位于会话工作区之内
+        // （{工作区}/agent_workspaces/agent-N），而「源」恰恰就是那个工作区——
+        // 于是 source.startsWith 关系天然成立。若沿用「包含即跳过」，复制会永远不发生。
+        //
+        // 真正需要避免的是：源 == 目标（把主目录复制进它自己，无限递归）。
+        // 另外源位于目标之下（源的路径以目标为前缀）也要跳过——那是「把 Agent 目录当来源」的误配。
+        if (source.equals(targetAbs) || source.startsWith(targetAbs)) {
             return 0;
         }
         try {
-            Files.createDirectories(targetDir);
+            Files.createDirectories(targetAbs);
         } catch (IOException e) {
             log.warn("创建 Agent {} 主目录失败: {}", agentId, e.getMessage());
             return 0;
@@ -507,9 +633,9 @@ public class AgentWorkspaceService {
                                 return;
                             }
                             Path rel = source.relativize(p);
-                            Path dest = targetDir.resolve(rel).normalize();
+                            Path dest = targetAbs.resolve(rel).normalize();
                             // 双保险：复制目标不能逃出主目录
-                            if (!dest.startsWith(targetDir)) {
+                            if (!dest.startsWith(targetAbs)) {
                                 return;
                             }
                             // 不覆盖：主目录里已有的可能是作者自己维护的版本
@@ -537,23 +663,41 @@ public class AgentWorkspaceService {
     /**
      * 判断来源是否「过于宽泛」，不该整目录复制进 Agent 知识库。
      *
-     * <p>要拒的是这几类：
-     * <ul>
-     *   <li><b>文件系统根</b>（{@code /}、{@code C:\}）：明显是配置错误，
-     *       照做会把整盘扫一遍；</li>
-     *   <li><b>用户主目录本身</b>（{@code ~}）：里面有 .ssh / .aws 等凭据目录，
-     *       复制进来等于把密钥写进所有被授权用户都能读到的知识库；</li>
-     *   <li><b>主目录下的一级系统目录</b>（{@code ~/Documents} 这类通常没问题，
-     *       但 {@code ~/.config}、{@code ~/.ssh} 之类要拒）。</li>
-     * </ul>
+     * <h2>这条检查在防什么</h2>
      *
-     * <p>注意：这里不是权限校验（调用方已经鉴权过），而是防「一次误操作搬空整盘」。
+     * <p>不是权限校验（调用方已经鉴权过），而是防「一次误操作搬空整盘」：
+     * 某个会话的 workspacePath 要是被填成了 {@code C:\} 或 {@code ~}，
+     * 照做会把整盘扫一遍、把凭据目录也复制进知识库。
+     *
+     * <h2>为什么必须放行「应用自己的数据目录」</h2>
+     *
+     * <p>本应用把临时会话放在 {@code ~/.deepseek-harness/temp_dir/...} 下——
+     * 它确实位于家目录，第一段也确实是 {@code .deepseek-harness}（以点开头）。
+     * 上一版用「家目录下第一段以 . 开头就拒绝」这条规则，于是把<b>应用自己的目录也拒了</b>，
+     * 表现为每次转出 Agent 都刷一条「拒绝从过于宽泛的目录复制」的 WARN，文件一个都过不去。
+     *
+     * <p>现在改成三档判定（顺序很重要）：
+     * <ol>
+     *   <li><b>先放行</b>应用自己的数据目录（含 temp_dir 与 Agent 父目录）；</li>
+     *   <li>再拒绝文件系统根；</li>
+     *   <li>最后拒绝家目录本身、以及家目录下真正的系统/凭据隐藏目录
+     *       （{@code .ssh}、{@code .aws}、{@code .config} 等）。</li>
+     * </ol>
      */
     private boolean isTooBroadSource(Path source) {
-        // 文件系统根
+        // ---- 1. 应用自己的目录：无条件放行 ----
+        // 这些是本应用写入的位置，谈不上「误配」，而且正是最常见的复制来源
+        // （临时会话就在 temp_dir 下）。
+        if (isOwnDataPath(source)) {
+            return false;
+        }
+
+        // ---- 2. 文件系统根 ----
         if (source.getParent() == null) {
             return true;
         }
+
+        // ---- 3. 家目录本身与凭据类隐藏目录 ----
         Path home = null;
         try {
             String h = System.getProperty("user.home");
@@ -566,17 +710,59 @@ public class AgentWorkspaceService {
         if (home == null) {
             return false;
         }
-        // 家目录本身
         if (source.equals(home)) {
             return true;
         }
-        // 家目录下的隐藏目录（.ssh / .aws / .config / .gnupg …）：凭据与系统配置的聚集地
-        if (source.startsWith(home)) {
-            Path rel = home.relativize(source);
-            if (rel.getNameCount() >= 1) {
-                String first = rel.getName(0).toString();
-                return first.startsWith(".");
+        if (!source.startsWith(home)) {
+            return false;
+        }
+        Path rel = home.relativize(source);
+        if (rel.getNameCount() == 0) {
+            return true;
+        }
+        String first = rel.getName(0).toString();
+        if (!first.startsWith(".")) {
+            return false;
+        }
+        // 到这里是「家目录下的隐藏目录」。其中有些是本应用自己的（已在第 1 步放行），
+        // 所以这里只剩两类：本应用的其它隐藏目录算安全，真正的系统凭据目录要拒。
+        return !isOwnDataPath(source);
+    }
+
+    /**
+     * 是否属于应用自己管理的路径（数据目录、Agent 父目录、临时会话目录）。
+     *
+     * <p>这三个位置都是本应用自己写入的，内容可控，复制到知识库不存在
+     * 「误搬用户凭据」的风险；反过来，把它们拒掉会让最常见的场景失效
+     * （临时会话的产物就在 temp_dir 下）。
+     */
+    private boolean isOwnDataPath(Path source) {
+        Path abs;
+        try {
+            abs = source.toAbsolutePath().normalize();
+        } catch (Exception e) {
+            return false;
+        }
+        // Agent 父目录
+        try {
+            if (abs.startsWith(parentDir())) {
+                return true;
             }
+        } catch (Exception e) {
+            /* ignore */
+        }
+        // 数据目录本身（默认 ~/.deepseek-harness）：temp_dir、uploads 等都在它下面
+        try {
+            String dataDir = props.getDataDir();
+            Path root = StringUtils.hasText(dataDir)
+                    ? Path.of(dataDir.trim())
+                    : Path.of(System.getProperty("user.home"), DEFAULT_DATA_DIR);
+            Path rootAbs = root.toAbsolutePath().normalize();
+            if (abs.startsWith(rootAbs)) {
+                return true;
+            }
+        } catch (Exception e) {
+            /* ignore */
         }
         return false;
     }
@@ -601,7 +787,12 @@ public class AgentWorkspaceService {
      * @return 是否写入成功
      */
     public boolean writeAgentFile(Long agentId, String fileName, String content) {
-        if (agentId == null || !StringUtils.hasText(fileName) || content == null) {
+        return writeAgentFile(agentDir(agentId), agentId, fileName, content);
+    }
+
+    /** 同上，但写入调用方指定的主目录（可能在会话工作区下）。 */
+    public boolean writeAgentFile(Path dir, Long agentId, String fileName, String content) {
+        if (dir == null || agentId == null || !StringUtils.hasText(fileName) || content == null) {
             return false;
         }
         // 文件名不接受路径分隔符：这是「往主目录写一个文件」，不是「任意路径写文件」
@@ -611,9 +802,9 @@ public class AgentWorkspaceService {
             return false;
         }
         try {
-            Path dir = agentDir(agentId);
-            Files.createDirectories(dir);
-            Files.writeString(dir.resolve(name), content, java.nio.charset.StandardCharsets.UTF_8);
+            Path target = dir.toAbsolutePath().normalize();
+            Files.createDirectories(target);
+            Files.writeString(target.resolve(name), content, java.nio.charset.StandardCharsets.UTF_8);
             return true;
         } catch (IOException e) {
             log.warn("写入 Agent {} 的 {} 失败: {}", agentId, fileName, e.getMessage());
