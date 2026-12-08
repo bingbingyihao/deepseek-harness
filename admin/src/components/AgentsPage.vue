@@ -902,33 +902,87 @@ defineExpose({ load })
   padding-top: 4px;
 }
 
+/* 单个工具项：三列网格「勾选框 / 工具名 / 描述」。
+ *
+ * 为什么不用 flex + baseline：工具名是等宽短词，描述却可能是一整段长文本
+ * （如 recognize_image 的说明有 200+ 字）。以基线对齐时，描述会先被强制挤成一行、
+ * 再用省略号截断，既读不到内容，勾选框也被拽得与工具名错位——整块看起来"没对齐"。
+ *
+ * 改成 grid 后：勾选框固定在首列并与工具名顶部对齐（checkbox 用 margin-top 微调
+ * 到文字视觉中线），工具名占第二列，描述跨列到第二列下方并允许换行。
+ * 长描述因此能完整读到，而每项的高度只随自己的描述增长，不影响相邻项的对齐。 */
 .tool-item {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  padding: 3px 2px 3px 10px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 8px;
+  row-gap: 1px;
+  align-items: start;
+  padding: 5px 8px 5px 10px;
   font-size: 12px;
   cursor: pointer;
   min-width: 0;
+  border-radius: 5px;
+}
+
+/* 勾选框在「工具名那一行」内垂直居中：
+ *
+ * 不用固定 margin-top 微调——那是个依赖 fontSize/lineHeight 的魔法数字，
+ * 字号一改就会偏。align-self: center 让它在 grid-row 1（工具名所在行）里
+ * 自动居中，与等宽字体的视觉中线对齐，且与字号解耦。
+ *
+ * 注意必须写 align-self：容器上是 align-items: start（描述那块要从顶开始排），
+ * 单独把勾选框拉回 center 才两者兼得。 */
+.tool-item input[type='checkbox'] {
+  grid-column: 1;
+  grid-row: 1;
+  align-self: center;
+  /* 覆盖通用规则里的 margin: 0 无关紧要，这里显式声明是为了让意图明确：
+     勾选框不参与网格的额外位移，位置完全由 align-self 决定 */
+  margin: 0;
 }
 
 .tool-item:hover {
   background: var(--dsw-bg-surface-2);
-  border-radius: 5px;
 }
 
 .tool-name {
+  grid-column: 2;
+  grid-row: 1;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 11.5px;
+  line-height: 1.5;
   color: var(--dsw-text-1);
-  flex-shrink: 0;
-}
-
-.tool-item small {
-  color: var(--dsw-text-3);
+  /* 工具名不会太长，但仍要能在窄屏下截断而不撑破网格 */
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 描述独立占一行并允许换行：这正是"看得清"与"对得齐"能同时成立的原因。
+   行高与字号略小于工具名，形成层次；最多 3 行，避免个别超长说明把列表拉得很长。 */
+.tool-item small {
+  grid-column: 2;
+  grid-row: 2;
+  color: var(--dsw-text-3);
+  font-size: 11px;
+  line-height: 1.55;
+  /* 允许换行（原先 white-space: nowrap + 省略号会把长描述截成一句看不懂的开头） */
+  white-space: normal;
+  overflow: hidden;
+  /* 最多 3 行，超出用省略号收尾：列表整体仍有边界，不会因某个工具说明特别长而失衡 */
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  /* 长英文/下划线串（如 data:image/png;base64,…）必须能断行，否则会横向溢出网格 */
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+/* 选中项：给一条极淡的主色底 + 左侧色条，便于在长列表里一眼看出勾了哪些。
+   用背景而不是只靠 checkbox，是因为描述文字区域很大，勾选态不够显眼。 */
+.tool-item:has(input[type='checkbox']:checked) {
+  background: var(--dsw-accent-soft, rgba(77, 107, 254, 0.1));
+  box-shadow: inset 2px 0 0 var(--dsw-accent, #4d6bfe);
 }
 
 /* 「一个都不选 = 用不了工具」这种会静默失效的选项，用警示色提醒 */

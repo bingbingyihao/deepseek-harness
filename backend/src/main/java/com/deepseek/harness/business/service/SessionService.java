@@ -606,29 +606,56 @@ public class SessionService {
      * 一律不带，因此新对话的上下文只有纯文本，可显著省掉后续每轮的输入 token。
      * 新会话沿用原会话的工作区与会话级权限覆盖。
      */
-    public SessionVO handoff(Long id) {
-        return handoff(null, id);
+    public SessionVO handoff(Long ownerId, Long id) {
+        return handoff(ownerId, id, null);
     }
 
     /**
-     * 「导入到新对话继续」（按归属人隔离）。
+     * 「导入到新对话继续」，并指定新会话归属于哪个 Agent（Agent 对话页用）。
      *
-     * <p>新会话的归属人<b>取自源会话而不是当前登录人</b>：内部链路（如项目群）调用时
-     * 当前登录人可能为空，而源会话已有明确归属；沿用源会话既正确又不会把无主会话
-     * 意外划给某个人。源会话的归属校验则由 {@code require(ownerId, id)} 负责。
+     * <h2>为什么不能沿用源会话的工作区</h2>
+     *
+     * <p>Agent 会话的工作目录是 {@code _sessions/{uuid}} 这种<b>按会话隔离</b>的沙箱。
+     * 若新会话照抄源会话的 {@code workspaceId}，两条会话就会共用同一个沙箱目录，
+     * 于是 A 会话的产物与 B 会话的产物互相覆盖，而「删除会话时清理它自己的目录」
+     * 这条规则也会把另一条会话的文件一起删掉。
+     *
+     * <p>因此这里为 Agent 会话<b>新开一个沙箱</b>（与 {@code AgentChatService#createSession}
+     * 走同一条 {@code createSessionDir}，知识库同样会被复制进去），
+     * 并沿用源会话的归属人。
+     *
+     * <p>会话级权限<b>不复制</b>：Agent 会话的权限上限由 Agent 配置决定，
+     * 会话级覆盖在 Agent 页没有调节入口，复制过来只会造成一份看不懂的残留配置。
+     *
+     * @param ownerId 当前登录人（null 表示不校验，仅内部链路）
+     * @param id 源会话
+     * @param agentId 新会话归属的 Agent；null 表示普通会话（沿用老行为）
      */
-    public SessionVO handoff(Long ownerId, Long id) {
+    public SessionVO handoffToAgent(Long ownerId, Long id, Long agentId) {
+        return handoff(ownerId, id, agentId);
+    }
+
+    /** handoff 的统一实现：agentId 为 null 时是「普通会话的导入」，否则为该 Agent 新开沙箱。 */
+    private SessionVO handoff(Long ownerId, Long id, Long agentId) {
         ChatSession source = require(ownerId, id);
         List<ChatMessage> history = messageMapper.selectList(new LambdaQueryWrapper<ChatMessage>()
                 .eq(ChatMessage::getSessionId, id)
                 .orderByAsc(ChatMessage::getId));
 
+        String uuid = UUID.randomUUID().toString();
         ChatSession target = new ChatSession();
-        target.setUuid(UUID.randomUUID().toString());
+        target.setUuid(uuid);
         target.setUserId(source.getUserId());
         target.setTitle(handoffTitle(source.getTitle()));
-        target.setWorkspaceId(source.getWorkspaceId());
-        target.setPermission(source.getPermission());
+        if (agentId != null) {
+            // Agent 会话：新开一个沙箱，绝不与源会话共用目录（理由见方法注释）
+            target.setAgentId(agentId);
+            Path workDir = agentWorkspaceService.createSessionDir(uuid, agentId);
+            target.setWorkspaceId(resolveWorkspaceId(workDir.toString(), target.getUserId()));
+        } else {
+            target.setWorkspaceId(source.getWorkspaceId());
+            target.setPermission(source.getPermission());
+        }
         LocalDateTime now = LocalDateTime.now();
         target.setCreatedAt(now);
         target.setUpdatedAt(now);

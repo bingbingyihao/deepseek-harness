@@ -41,8 +41,10 @@ export default {
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import LoginPage from '../components/LoginPage.vue'
 import FeedbackHost from '../components/FeedbackHost.vue'
+import TaskProgressHost from '../components/TaskProgressHost.vue'
 import MessageItem from '../components/MessageItem.vue'
 import AppIcon from '../components/AppIcon.vue'
+import Composer from '../components/Composer.vue'
 import AgentSidebar from './AgentSidebar.vue'
 import { agentChatApi, streamAgentChat } from './api.js'
 import { agentPath, findByUuid, unwrapSessionList } from './shape.js'
@@ -52,6 +54,7 @@ import {
   appendTool,
   closeLastRow,
   ensureOpenRow,
+  insertSupplementRow,
 } from '../utils/streamRows.js'
 import { fetchMe, isLoggedIn, logout } from '../utils/auth.js'
 import { showMessage } from '../utils/message.js'
@@ -75,7 +78,7 @@ const loading = ref(false)
 const headerTitle = ref('')
 
 // ---------- 输入与生成 ----------
-const input = ref('')
+// 输入内容与草稿由 Composer 组件自己持有（按会话维度持久化），本页只关心发送状态
 const sending = ref(false)
 const selectedModel = ref('')
 let streamAbort = null
@@ -87,7 +90,11 @@ const searchOpen = ref(false)
 const modelMenuOpen = ref(false)
 const searchKeyword = ref('')
 const listEl = ref(null)
+// Composer 组件实例：用它暴露的 refreshContext / focus / discardDraft
 const composerEl = ref(null)
+// 移动端底部抽屉当前内容：'' 未打开 / 'composer' 输入区工具
+// （与 App.vue 同样的互斥做法，Agent 页只有输入区这一个抽屉）
+const sheet = ref('')
 
 const activeAgent = computed(() => agents.value.find((a) => a.id === activeAgentId.value) || null)
 
@@ -407,7 +414,7 @@ async function onNewSession() {
       messageList.value = []
       readOnly.value = !!view?.readOnly
       headerTitle.value = session.title || ''
-      input.value = ''
+      // 输入草稿由 Composer 自己按会话维度管理与恢复，这里不再碰 input
       // 新会话也要进地址栏：否则刷新会回到「未选会话」，看起来像对话丢了
       syncPath(activeAgentId.value, session.uuid)
       navOpen.value = false
@@ -437,7 +444,7 @@ async function openSession(sessionId, opts = {}) {
     messageList.value = data.messages || []
     readOnly.value = !!data.readOnly
     headerTitle.value = data.session?.title || ''
-    input.value = ''
+    // 草稿由 Composer 按会话恢复
     // 地址栏带上这条会话的 uuid，刷新/后退/分享都能落到同一条
     const uuid = data.session?.uuid || sessions.value.find((s) => s.id === sessionId)?.uuid
     if (push) syncPath(activeAgentId.value, uuid)
@@ -550,8 +557,9 @@ function pushStreamTool(m, tool) {
 
 // ---------- 发送与流式接收（状态机照 App.vue 的 send 精简） ----------
 
-async function onSend() {
-  const text = input.value.trim()
+async function onSend(payload) {
+  // Composer 会把「正文 + 附件链接」拼成一段文本 emit 过来
+  const text = String(payload ?? '').trim()
   if (!text || sending.value || readOnly.value) return
   if (!activeAgentId.value) {
     showMessage('请先选择一个 Agent', 'error')
@@ -565,7 +573,6 @@ async function onSend() {
 
   const sessionId = activeSessionId.value
   const agentId = activeAgentId.value
-  input.value = ''
   sending.value = true
 
   const time = nowTime()
@@ -624,6 +631,19 @@ async function onSend() {
           // 非致命提示（超时重试、达到轮次上限等）也走正文行，
           // 保证它出现在「当时那一刻」的位置，而不是被堆到最末尾
           if (d?.message) pushStreamText(assistant, `\n\n> ${d.message}`)
+        },
+        // 用户追加的补充说明：由后端广播（带内容），插进本轮过程行。
+        // 与 App.vue 共用 insertSupplementRow，两条页面落点一致，不会重复显示。
+        supplement: (d) => {
+          if (d?.content)
+            insertSupplementRow(rowsOf(assistant), nextRowKey, {
+              content: d.content,
+              time: nowTime(),
+            })
+        },
+        // 补充已被 agent 接收（后端在轮次边界注入，前端只需轻提示）
+        supplement_applied: (d) => {
+          if (d?.count) showMessage(`agent 已收到你的补充（${d.count} 条），正在调整后续步骤`)
         },
         done: () => {
           assistant.streaming = false
@@ -700,86 +720,150 @@ async function scrollToBottom() {
 }
 
 function focusComposer() {
+  // 输入区换成了 Composer 组件：它自己暴露 focus()，这里转发一下
   composerEl.value?.focus?.()
 }
 
-/**
- * 输入区按键：Enter 发送、Shift+Enter 换行（与 Composer.vue 的 handleKeydown 一致）。
- *
- * <p>三处细节都是从 Composer.vue 搬过来的，缺一个就会在真实输入场景里出错：
- * <ol>
- *   <li><b>输入法组合期不发送</b>：中文选词时按回车是「确认候选词」，
- *       若这里 preventDefault 并发送，用户会发现自己打的字被切成半句发出去；
- *       除了 {@code isComposing}，还要看 {@code keyCode === 229}——
- *       Safari 在组合期只给这个值，{@code isComposing} 可能为 false。</li>
- *   <li><b>Shift+Enter 不拦截</b>：留给浏览器插入换行，不要 preventDefault。</li>
- *   <li><b>生成中不发送</b>：由 {@link #canSend} 拦住，避免重复提交。</li>
- * </ol>
- */
-function onComposerKeydown(e) {
-  if (e.isComposing || e.keyCode === 229) return
-  if (e.key !== 'Enter' || e.shiftKey) return
-  e.preventDefault()
-  if (!canSend.value) return
-  onSend()
-}
-
-/**
- * 能否发送：有内容、不在生成中、不是只读。
- *
- * <p>单独抽成 computed 而不是在模板里写一串条件：发送按钮的 disabled、
- * 按键处理器、{@code onSend} 内部都要判同一件事，写三遍必然漂移
- * （典型症状是「按钮是灰的但回车仍能发出去」）。
- */
-const canSend = computed(() => !readOnly.value && !sending.value && !!input.value.trim())
-
-// ---------- 输入草稿：按会话维度持久化（照 Composer.vue 的实现） ----------
+// ============================================================
+// 输入区：直接复用 Composer.vue
+// ------------------------------------------------------------
+// 早期版本在本页复制了一份「只有文本框 + 发送」的精简输入区，于是以下能力全部缺失：
+// 附件上传（OSS）、上传文件/目录到工作区、@ 引用文件、上下文占用、压缩、补充、导入新对话。
+// 那些能力与「是不是 Agent 会话」无关，复制一份的结果只能是「两个页面越用越不像」。
 //
-// 为什么必须有：用户打了半句话、切去另一个对话看看、再切回来，
-// 那段文字应该还在。老页面一直是这个行为，新页面若没有，会被当成「丢输入」。
-const DRAFT_PREFIX = 'dsw-agent-draft:'
-// 空会话（新建但还没发过消息）使用的固定槽位
-const DRAFT_EMPTY_KEY = '__empty__'
+// 现在这里只做「把 Agent 侧的会话标识喂给 Composer，并把它 emit 的动作接到 Agent 接口上」：
+//   · 不传 needsFolder / folderChangeable / sessionTemp / promote —— Agent 页没有
+//     「选择/更换工作区」这个概念（目录由服务端在开新对话时建好），因此这几个入口不出现；
+//   · 其余一切都与普通会话完全一致，视觉与行为都不需要再对齐一次。
+// ============================================================
 
-function draftKeyOf(sessionId) {
-  const key = sessionId == null || sessionId === '' ? DRAFT_EMPTY_KEY : String(sessionId)
-  return `${DRAFT_PREFIX}${key}`
+/** 当前会话的工作区路径：Claude 的 @ 引用与「上传到工作区」都要它作为 root。 */
+const folderPath = computed(() => {
+  if (!activeSessionId.value) return ''
+  const s = sessions.value.find((x) => x.id === activeSessionId.value)
+  return String(s?.workspacePath || '')
+})
+
+/**
+ * 还没有会话时先建一条（Composer 里点「上传到工作区」时会先问这里）。
+ *
+ * <p>为什么必须先建会话：上传接口需要一个 root，而 Agent 会话的沙箱目录只在
+ * 开新对话时才由服务端创建。空手点上传 → 没有落点 → 用户白选一次文件。
+ *
+ * @returns {Promise<boolean>} 是否已有可用的工作区路径
+ */
+async function ensureSessionForUpload() {
+  if (activeSessionId.value && folderPath.value) return true
+  if (!activeAgentId.value) {
+    showMessage('请先选择一个 Agent', 'error')
+    return false
+  }
+  await onNewSession()
+  return !!(activeSessionId.value && folderPath.value)
 }
 
-function loadDraft(sessionId) {
+/** 打开「选择文件夹」的兜底：Agent 页没有这个概念，只解释一下。 */
+function onPickFolder() {
+  showMessage('Agent 对话的工作目录由服务端自动创建，无需手动选择', 'info')
+}
+
+/**
+ * 上下文占用的取数函数（注入给 Composer）。
+ *
+ * <p>必须走 Agent 前缀：通用 {@code /sessions/{id}/context} 只校验会话归属，
+ * 不校验「这个 Agent 现在还可用」。两者不一致时会出现「占用条还在、发消息却 409」。
+ */
+function fetchContext(sessionId) {
+  if (!activeAgentId.value || !sessionId) return Promise.resolve({ used: 0, total: 0 })
+  return agentChatApi.getContext(activeAgentId.value, sessionId)
+}
+
+// ---------- 上下文占用 / 压缩 / 补充 / 导入新对话 ----------
+
+/** 当前会话是否正在压缩（压缩按钮的进度态）。 */
+const compressing = ref(false)
+
+/** 压缩点之后是否还有新对话：最后一条是压缩摘要时说明没有新内容。 */
+const compressable = computed(() => {
+  const list = messageList.value
+  if (!list.length) return true // 消息未加载完：交由后端判断
+  return list[list.length - 1].role !== 'summary'
+})
+
+/**
+ * 手动压缩上下文。
+ *
+ * <p>与 App.vue 的 onCompress 同语义：压缩后重新拉消息列表（摘要会以卡片形式出现），
+ * 并刷新占用。压缩期间用户可能已切走，因此只在「仍停在这条会话」时才改动当前视图。
+ */
+async function onCompress() {
+  const sid = activeSessionId.value
+  const agentId = activeAgentId.value
+  if (!sid || !agentId || compressing.value || sending.value) return
+  compressing.value = true
   try {
-    return localStorage.getItem(draftKeyOf(sessionId)) || ''
-  } catch {
-    return ''
+    const res = await agentChatApi.compressContext(agentId, sid)
+    const stillHere = activeSessionId.value === sid
+    if (stillHere) {
+      const data = await agentChatApi.getSession(agentId, sid)
+      messageList.value = data.messages || []
+      composerEl.value?.refreshContext?.()
+      await scrollToBottom()
+    }
+    const used = `${res?.used ?? 0}k / ${res?.total ?? 0}k tokens`
+    showMessage(
+      stillHere
+        ? `上下文已压缩：当前占用 ${used}`
+        : `会话「${sessions.value.find((s) => s.id === sid)?.title || '新会话'}」的上下文已压缩：当前占用 ${used}`
+    )
+  } catch (e) {
+    showMessage(`压缩失败：${e.message}`, 'error')
+  } finally {
+    compressing.value = false
   }
 }
 
-function saveDraft(sessionId, text) {
+/**
+ * 生成中追加补充说明：不中断本轮，后端在下一个轮次边界注入。
+ *
+ * <p>本地不插行：这句话由后端广播成 {@code supplement} 事件，
+ * 发送方与续播方都按事件插入，因此切走再回来也不会重复或丢失。
+ */
+async function onSupplement(text) {
+  const sid = activeSessionId.value
+  const agentId = activeAgentId.value
+  const content = String(text || '').trim()
+  if (!sid || !agentId || !content) return
   try {
-    const key = draftKeyOf(sessionId)
-    if (text) localStorage.setItem(key, text)
-    else localStorage.removeItem(key)
-  } catch {
-    /* 存储不可用（隐私模式等）时忽略 */
+    const res = await agentChatApi.supplement(agentId, sid, content)
+    if (res?.applied) showMessage('已补充，agent 会在下一步看到')
+    else showMessage('当前没有正在执行的任务，请直接发送', 'error')
+  } catch (e) {
+    showMessage(e.message || '补充失败', 'error')
   }
 }
 
-// 当前输入「归属」的会话：实时保存一律写到该槽，
-// 避免切换会话那一瞬间把旧文本误存到新会话里（Composer.vue 原注释的同一个坑）。
-let inputOwnerSid = null
-
-// 输入内容实时落盘
-watch(input, (value) => {
-  if (inputOwnerSid !== undefined) saveDraft(inputOwnerSid, value)
-})
-
-// 切换会话：先落盘旧的，再恢复新的
-watch(activeSessionId, (newId, oldId) => {
-  if (newId === oldId) return
-  saveDraft(oldId, input.value)
-  inputOwnerSid = newId
-  input.value = loadDraft(newId)
-})
+/**
+ * 导入到新对话继续：把对话正文复制到同 Agent 下的新会话并切过去。
+ *
+ * <p>新会话有自己的沙箱目录（后端新开，不与源会话共用），因此产物不会互相覆盖。
+ */
+async function onHandoff() {
+  const sid = activeSessionId.value
+  const agentId = activeAgentId.value
+  if (!sid || !agentId || sending.value) return
+  const sourceTitle = headerTitle.value || '新会话'
+  try {
+    const view = await agentChatApi.handoff(agentId, sid)
+    const session = view?.session || view
+    if (!session?.id) throw new Error('服务端未返回新会话')
+    await loadSessions()
+    await openSession(session.id)
+    showMessage(`已把「${sourceTitle}」的对话正文导入新对话，可继续聊`)
+  } catch (e) {
+    showMessage(`导入到新对话失败：${e.message}`, 'error')
+  }
+}
 
 function onOpenAdmin() {
   window.open(new URL('/admin/', window.location.origin).href, '_blank', 'noopener')
@@ -990,63 +1074,39 @@ function onOpenProfile() {
         </div>
       </div>
 
-      <!-- ===== 输入区：结构照 Composer.vue，去掉目录/引用/压缩/上传 =====
-           保留的每一项都是「打字 → 发送」这条主链路必需的：
-             .composer-wrap / .composer（圆角边框 + 聚焦发光，与老页面同一观感）
-             .composer-input textarea（field-sizing: content 自适应高度）
-             .composer-toolbar（左提示 + 右发送/停止）
-             .send-btn / .send-stop-active（发送与停止是同一个按钮的两种状态）
-           刻意不带：folder-chip（Agent 目录由服务端建）、attachments、context-bar、
-           compress-btn、supplement-btn、mention-panel。 -->
-      <footer class="composer-wrap">
-        <div class="composer" :class="{ 'is-readonly': readOnly }">
-          <div class="composer-input">
-            <textarea
-              ref="composerEl"
-              v-model="input"
-              rows="1"
-              :placeholder="
-                readOnly
-                  ? '该 Agent 已停止服务，只能查看历史对话'
-                  : '输入消息，Enter 发送，Shift+Enter 换行'
-              "
-              :disabled="readOnly"
-              @keydown="onComposerKeydown"
-            ></textarea>
-          </div>
-          <div class="composer-toolbar">
-            <div class="composer-tools-left">
-              <span class="composer-note">
-                {{ readOnly ? '只读模式' : '能力边界由 Agent 配置决定，此处不可调整' }}
-              </span>
-            </div>
-            <!-- 发送与停止是同一个按钮的两种状态（与 Composer.vue 一致）：
-                 这样按钮位置固定，生成中点「停止」不会因为换了按钮而点空。 -->
-            <button
-              class="send-btn"
-              :class="sending ? 'send-stop-active' : { disabled: !canSend }"
-              :title="sending ? '停止生成' : '发送（Enter）'"
-              :disabled="!sending && !canSend"
-              @click="sending ? onStop() : onSend()"
-            >
-              <span v-if="sending" class="send-stop"><AppIcon name="stop" :size="14" /></span>
-              <AppIcon v-else name="send" :size="15" />
-            </button>
-          </div>
-        </div>
-
-        <!-- 底部提示：与 Composer.vue 同文案；移动端不展示（触屏没有键盘快捷键概念） -->
-        <div v-if="!isMobile" class="composer-footer">
-          <span>DeepSeek Harness · 内容由 AI 生成，请注意甄别</span>
-          <span class="composer-shortcuts">
-            <kbd>Enter</kbd> 发送 · <kbd>Shift</kbd> + <kbd>Enter</kbd> 换行
-          </span>
-        </div>
-      </footer>
+      <!-- ===== 输入区：直接复用 Composer.vue =====
+           与普通会话完全同一套组件，因此这些能力天然一致：
+             附件上传（OSS）、上传文件/目录到工作区、@ 引用文件、
+             上下文占用条、压缩、生成中补充、导入到新对话继续、移动端输入抽屉。
+           刻意不传的只有「工作区」相关的三项（needsFolder / folderChangeable / sessionTemp）：
+           Agent 会话的目录由服务端在开新对话时创建，页面不提供选择/更换工作区的入口，
+           也不存在「临时会话转正」。这就是需求里「除了不展示更换工作空间，其它都展示」的落点。 -->
+      <Composer
+        ref="composerEl"
+        :sending="sending"
+        :session-id="activeSessionId"
+        :folder-path="folderPath"
+        :compressable="compressable"
+        :compressing="compressing"
+        :is-mobile="isMobile"
+        :read-only="readOnly"
+        :sheet="sheet"
+        :ensure-folder="ensureSessionForUpload"
+        :fetch-context="fetchContext"
+        @update:sheet="sheet = $event"
+        @send="onSend"
+        @stop="onStop"
+        @supplement="onSupplement"
+        @compress="onCompress"
+        @handoff="onHandoff"
+        @pick-folder="onPickFolder"
+      />
     </main>
   </div>
 
   <FeedbackHost />
+  <!-- 右上角后台任务进度（与轻提示分开：进度需持续可见、不自动消失） -->
+  <TaskProgressHost />
 </template>
 
 <style scoped>
@@ -1445,169 +1505,6 @@ function onOpenProfile() {
   white-space: nowrap;
 }
 
-/* ---------- 来自 Composer.vue ---------- */
-.composer-wrap {
-  padding: 10px 20px 14px;
-  position: relative;
-}
-
-.composer {
-  max-width: 760px;
-  margin: 0 auto;
-  position: relative;
-  border: 1px solid var(--dsw-border-strong);
-  border-radius: var(--dsw-radius-xl);
-  background: var(--dsw-bg-input);
-  box-shadow: var(--dsw-shadow-composer);
-  transition:
-    border-color 0.2s,
-    box-shadow 0.2s;
-}
-
-.composer:focus-within {
-  border-color: var(--dsw-border-accent);
-  box-shadow:
-    0 0 0 3px var(--dsw-accent-softer),
-    var(--dsw-shadow-composer);
-}
-
-.composer-input {
-  padding: 12px 14px 8px;
-  position: relative;
-}
-
-.composer-input textarea {
-  display: block;
-  width: 100%;
-  min-height: 26px;
-  max-height: 100px;
-  resize: none;
-  background: none;
-  border: none;
-  outline: none;
-  font-size: 14.5px;
-  line-height: 1.6;
-  color: var(--dsw-text-1);
-  font-family: inherit;
-  overflow-y: auto;
-}
-
-/* 内容自适应高度（与 Composer.vue 完全相同的纯 CSS 方案）：
-   textarea 高度由内容自然排版决定，中文输入法组合期间不会出现行高闪跳；
-   内容超过 max-height 上限后转为内部滚动。
-   不用 JS 测量 scrollHeight：那会在每次输入时触发一次布局读取，
-   且组合期的高度会来回抖。 */
-@supports (field-sizing: content) {
-  .composer-input textarea {
-    field-sizing: content;
-    height: auto;
-  }
-}
-
-.composer-input textarea::placeholder {
-  color: var(--dsw-text-3);
-}
-
-.composer-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 0 10px 10px;
-}
-
-.composer-tools-left {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-/* 输入区的说明文字：解释「为什么这里没有权限调节」 */
-.composer-note {
-  font-size: 11.5px;
-  color: var(--dsw-text-3);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.send-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 34px;
-  height: 34px;
-  border-radius: 10px;
-  background: var(--dsw-accent);
-  color: #fff;
-  transition: all 0.15s;
-  flex-shrink: 0;
-}
-
-.send-btn:hover {
-  background: var(--dsw-accent-hover);
-  box-shadow: 0 2px 12px rgba(77, 107, 254, 0.4);
-}
-
-.send-btn.disabled {
-  background: var(--dsw-bg-surface-2);
-  color: var(--dsw-text-3);
-  box-shadow: none;
-  cursor: default;
-}
-
-.send-btn.send-stop-active {
-  background: var(--dsw-red);
-}
-
-.send-btn.send-stop-active:hover {
-  background: var(--dsw-red);
-  box-shadow: 0 2px 12px rgba(229, 83, 75, 0.35);
-}
-
-/* ============================================================
-   底部提示：与 Composer.vue 同一条文案与同一排版
-   ------------------------------------------------------------
-   「内容由 AI 生成，请注意甄别」这句不只是装饰：本页面允许 Agent 跑工具、
-   改文件，用户需要知道输出未必正确。
-   ============================================================ */
-.composer-footer {
-  max-width: 760px;
-  margin: 6px auto 0;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  font-size: 11.5px;
-  color: var(--dsw-text-3);
-}
-
-.composer-shortcuts {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  flex-shrink: 0;
-}
-
-.composer-footer kbd {
-  display: inline-block;
-  padding: 1px 5px;
-  border-radius: 4px;
-  border: 1px solid var(--dsw-border-strong);
-  background: var(--dsw-bg-surface-2);
-  font-family: var(--dsw-font-mono, monospace);
-  font-size: 10.5px;
-  line-height: 1.5;
-  color: var(--dsw-text-2);
-}
-
-/* 只读态（Agent 已下架）：给输入区一个明确但克制的视觉差异，
-   让人一眼看出「这里打不了字」而不是以为输入框坏了。 */
-.composer.is-readonly {
-  opacity: 0.7;
-}
-
 @media (max-width: 768px) {
   .chat-header {
     padding: 10px 14px 8px;
@@ -1615,10 +1512,6 @@ function onOpenProfile() {
 
   .message-column {
     padding: 8px 14px 16px;
-  }
-
-  .composer-wrap {
-    padding: 8px 14px 12px;
   }
 }
 </style>

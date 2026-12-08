@@ -16,6 +16,7 @@ import MessageItem from './components/MessageItem.vue'
 import Composer from './components/Composer.vue'
 import DirectoryPicker from './components/DirectoryPicker.vue'
 import FeedbackHost from './components/FeedbackHost.vue'
+import TaskProgressHost from './components/TaskProgressHost.vue'
 import SettingsDialog from './components/SettingsDialog.vue'
 import DeletedSessionsDialog from './components/DeletedSessionsDialog.vue'
 import WorkspaceExportDialog from './components/WorkspaceExportDialog.vue'
@@ -38,7 +39,7 @@ import {
   isEmptyRow,
 } from './utils/streamRows.js'
 import { confirmDialog } from './utils/modal.js'
-import { setLongTask, clearLongTask } from './utils/longTask.js'
+import { startTask, clearTasks } from './utils/taskProgress.js'
 import { useIsMobile } from './utils/device.js'
 import {
   findAndHighlight,
@@ -2178,6 +2179,9 @@ async function onLogout() {
     // 复用同一函数可以保证两条路径不会出现行为差异
     // （例如漏停某个定时器，导致登录页背后还在打接口）。
     handleSessionExpired('')
+    // 后台任务进度是全局状态：退出后必须清掉，
+    // 否则下一个账号登录进来会看到「上一个人正在创建 Agent」的幽灵进度条。
+    clearTasks()
   }
 }
 async function onSelectSession(id) {
@@ -2493,64 +2497,69 @@ async function onConvertToAgent() {
   if (!ok) return
 
   // 转出要跑几步：复制会话产物 → 让模型生成 README → 让模型挑工具。
-  // 模型那两步可能各要十几秒，没有进度提示用户会以为点了没反应。
+  // 模型那两步可能各要十几秒，全程阻塞界面并不合理：用户在这段时间里
+  // 完全可能想翻历史、切会话、甚至去看别的 Agent。
   //
-  // ⚠️ 遮罩的关闭时机是这里最容易错的地方：它必须只覆盖「请求期间」。
-  // 之前把 clearLongTask 放在包住整个流程的 finally 里，于是出现了
-  // 「loading 一直不消失」——原因是后续那个 confirmDialog（z-index 2000）
-  // 被长任务遮罩（z-index 2200）盖住了，用户看不见也点不到，
-  // await 永远不返回，finally 也就永远不执行，遮罩一直挂着。
-  // 现在请求一结束就先关遮罩，再弹后续对话。
-  setLongTask('正在创建 Agent…', '正在读取会话内容并生成说明文档，可能需要十几秒')
-  let created = null
-  try {
-    // 异步任务：立刻拿到 taskId，然后轮询进度。
-    //
-    // 为什么不再等一个长请求：转出要跑两次模型调用（生成 README + 挑工具），
-    // 最坏接近两分钟，会被 Nginx 的 60 秒读超时掐断——而服务端其实还在跑，
-    // 用户重试就会造出第二个 Agent。现在每个请求都是毫秒级，怎么配超时都不会误伤。
-    const submitted = await api.createAgentFromSession(sid, null)
-    const taskId = submitted?.taskId
-    if (!taskId) throw new Error('服务端未返回任务 id')
-
-    const deadline = Date.now() + 5 * 60 * 1000 // 5 分钟总上限，防前端无限轮询
-    while (Date.now() < deadline) {
-      const task = await api.agentCreateTask(taskId)
-      // 把服务端上报的步骤显示出来：用户能看到「正在生成说明文档」这类具体进展
-      if (task?.step) {
-        setLongTask('正在创建 Agent…', task.step + (task.percent ? `（${task.percent}%）` : ''))
-      }
-      if (task?.status === 'DONE') {
-        created = { id: task.agentId, name: task.agentName }
-        break
-      }
-      if (task?.status === 'FAILED') {
-        throw new Error(task.error || '创建失败')
-      }
-      // 1 秒一次：任务本身要几十秒，再密只是浪费请求
-      await new Promise((r) => setTimeout(r, 1000))
-    }
-    if (!created) throw new Error('创建超时，请稍后到 Agent 列表查看')
-  } catch (e) {
-    console.warn('createAgentFromSession failed:', e)
-    showMessage(`转为 Agent 失败：${e.message}`, 'error')
-    return
-  } finally {
-    // 无论成功失败，任务一结束就收掉遮罩：后面的提示/确认框要让用户看见。
-    clearLongTask()
-  }
-
-  showMessage(`已创建 Agent「${created?.name || ''}」`)
-  // 紧接着问一句「要不要现在去试试」。
-  // 只说「已创建」而不给下一步，用户就得自己找入口。
-  const go = await confirmDialog({
-    title: 'Agent 已创建',
-    message:
-      `「${created?.name || ''}」已保存为草稿，只有你自己能用。\n\n` +
-      '现在就去 Agent 对话页试试效果吗？\n（之后也可以从左侧底部的「Agent 对话」随时进入）',
-    confirmText: '立即体验',
+  // 因此改成「右上角进度条 + 完成后弹一条提示」：
+  //   · 进度卡片由 utils/taskProgress.js 管理，全局反馈层渲染（TaskProgressHost）；
+  //   · 任务本身仍然在后台轮询，这里不 await 它的完成 —— 用户可以继续用界面。
+  //
+  // 早期版本用全屏遮罩（setLongTask）等它跑完，带来两个真实问题：
+  //   ① 遮罩期间整页不可用，而任务本身并不需要独占界面；
+  //   ② 遮罩必须在「请求期间」精确关闭，稍有不慎（比如把它放在包住整个流程的
+  //      finally 里、而后面又弹了一个 confirmDialog）就会形成互相等待，loading 永不消失。
+  // 现在任务收尾只发生在 done/fail 两个回调里，不存在这个耦合。
+  const task = startTask({
+    title: '正在创建 Agent',
+    step: '正在读取会话内容并生成说明文档',
+    percent: 5,
   })
-  if (go) openAgentPage(created?.id)
+  const created = { id: null, name: '' }
+
+  // 注意：这里刻意不 await —— 一旦 await，「用户可以继续用界面」就无从谈起
+  // （虽然界面本身没被遮住，但调用方的后续代码会一直挂着）。
+  void (async () => {
+    try {
+      // 异步任务：立刻拿到 taskId，然后轮询进度。
+      //
+      // 为什么不再等一个长请求：转出要跑两次模型调用（生成 README + 挑工具），
+      // 最坏接近两分钟，会被 Nginx 的 60 秒读超时掐断——而服务端其实还在跑，
+      // 用户重试就会造出第二个 Agent。现在每个请求都是毫秒级，怎么配超时都不会误伤。
+      const submitted = await api.createAgentFromSession(sid, null)
+      const taskId = submitted?.taskId
+      if (!taskId) throw new Error('服务端未返回任务 id')
+
+      const deadline = Date.now() + 5 * 60 * 1000 // 5 分钟总上限，防前端无限轮询
+      let done = false
+      while (Date.now() < deadline) {
+        const row = await api.agentCreateTask(taskId)
+        // 把服务端上报的步骤与百分比显示出来：「正在生成说明文档 45%」比一个转圈有信息量
+        if (row?.step || typeof row?.percent === 'number') {
+          task.update(row.step, row.percent)
+        }
+        if (row?.status === 'DONE') {
+          created.id = row.agentId
+          created.name = row.agentName
+          done = true
+          break
+        }
+        if (row?.status === 'FAILED') {
+          throw new Error(row.error || '创建失败')
+        }
+        // 1 秒一次：任务本身要几十秒，再密只是浪费请求
+        await new Promise((r) => setTimeout(r, 1000))
+      }
+      if (!done) throw new Error('创建超时，请稍后到 Agent 列表查看')
+
+      // 完成：卡片转绿并自行收起，同时弹一条会自动消失的完成提示。
+      // 这里不跳转、不弹确认框：用户可能正在别的会话里做事，
+      // 完成任务只该「告诉他一声」，不该打断他。入口在左侧「Agent 对话」。
+      task.done(`已创建 Agent「${created.name || ''}」`)
+    } catch (e) {
+      console.warn('createAgentFromSession failed:', e)
+      task.fail(`转为 Agent 失败：${e.message || '未知错误'}`)
+    }
+  })()
 }
 
 /**
@@ -3636,6 +3645,8 @@ onBeforeUnmount(() => {
   </div>
   <!-- 全局反馈层（确认弹窗 + 轻提示）：对话页与编辑器页共用 -->
   <FeedbackHost />
+  <!-- 右上角后台任务进度：与轻提示分开（进度需要持续可见、不自动消失） -->
+  <TaskProgressHost />
 </template>
 
 <style scoped>

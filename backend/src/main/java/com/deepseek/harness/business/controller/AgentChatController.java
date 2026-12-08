@@ -3,15 +3,18 @@ package com.deepseek.harness.business.controller;
 import com.deepseek.harness.business.config.Permissions;
 import com.deepseek.harness.business.pojo.entity.Agent;
 import com.deepseek.harness.business.pojo.vo.ConfigVO;
+import com.deepseek.harness.business.pojo.vo.ContextVO;
 import com.deepseek.harness.business.pojo.vo.ItemsVO;
 import com.deepseek.harness.business.pojo.vo.SessionVO;
 import com.deepseek.harness.business.service.AgentChatService;
 import com.deepseek.harness.business.service.ChatStreamService;
 import com.deepseek.harness.business.service.ConfigService;
+import com.deepseek.harness.business.service.ContextCompressService;
 import com.deepseek.harness.business.service.MessageService;
 import com.deepseek.harness.business.service.SessionService;
 import com.deepseek.harness.business.service.UserService;
 import com.deepseek.harness.common.ApiResult;
+import com.deepseek.harness.common.BizException;
 import com.deepseek.harness.config.AuthFilter;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -22,6 +25,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestAttribute;
@@ -64,6 +68,9 @@ public class AgentChatController {
     private final AgentChatService agentChatService;
     private final ChatStreamService chatStreamService;
     private final ConfigService configService;
+    /** 手动压缩上下文：与 {@code ContextController} 共用同一份实现，避免两套摘要口径。 */
+    private final ContextCompressService contextCompressService;
+
     private final SessionService sessionService;
     private final MessageService messageService;
     private final UserService userService;
@@ -216,6 +223,34 @@ public class AgentChatController {
     }
 
     /**
+     * 重命名会话（Agent 页侧栏的重命名）。
+     *
+     * <p>为什么必须在本前缀下提供：{@code PATCH /sessions/{id}} 对 Agent 会话返回 404
+     * （见 {@code SessionController#requireManageableSession}），那是「管理模式不碰 Agent 会话」
+     * 的边界。前端侧栏一直有这个入口却没有对应端点，于是重命名只会弹一句「重命名失败」。
+     */
+    @PatchMapping("/agents/{agentId}/sessions/{sessionId}")
+    public ApiResult<SessionVO> renameSession(
+            @PathVariable Long agentId,
+            @PathVariable Long sessionId,
+            @RequestBody(required = false) RenameDTO dto,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        AgentChatService.ChatSessionView view =
+                agentChatService.getSession(userId, agentId, sessionId, isAdmin(userId));
+        if (view.readOnly()) {
+            throw new BizException(409, "该 Agent 已停止服务，不能重命名对话");
+        }
+        String title = dto == null || dto.title() == null ? "" : dto.title().trim();
+        if (title.isEmpty()) {
+            throw new BizException(400, "标题不能为空");
+        }
+        return ApiResult.ok(sessionService.rename(sessionId, title));
+    }
+
+    /** 重命名请求体。 */
+    public record RenameDTO(String title) {}
+
+    /**
      * 清空该会话的记录（Agent 页的「清空会话记录」）。
      *
      * <p>语义是「把这条会话的消息清掉、但保留会话本身」，与老页面的「清空消息」一致。
@@ -233,6 +268,98 @@ public class AgentChatController {
 
     /** 发消息请求体。 */
     public record SendDTO(String content, String model) {}
+
+    /**
+     * 会话上下文占用（Agent 页输入区那条占用条）。
+     *
+     * <p>直接复用 {@code ContextController} 的实现，但<b>必须走这里</b>：
+     * 那个控制器的归属校验只判「会话是不是你的」，不判「你是不是还能用这个 Agent」。
+     * Agent 下架后仍能读到占用没有任何价值，而两个入口判定不一致时，
+     * 页面就会出现「占用条还在、发消息却被 409」的错位。
+     *
+     * <p>与 {@code MessageController} 的做法一致：Agent 会话的读写只从本前缀进入
+     * （见那边的 {@code requireManageableSession}），上下文也属于会话内容。
+     */
+    @GetMapping("/agents/{agentId}/sessions/{sessionId}/context")
+    public ApiResult<ContextVO> context(
+            @PathVariable Long agentId,
+            @PathVariable Long sessionId,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        agentChatService.getSession(userId, agentId, sessionId, isAdmin(userId));
+        // 补上「正在生成、尚未落库」的实时增量，直播时占用条才会随生成增长
+        return ApiResult.ok(messageService.getContext(sessionId, chatStreamService.liveContextChars(sessionId)));
+    }
+
+    /**
+     * 手动压缩上下文（Agent 页输入区的「压缩」按钮）。
+     *
+     * <p>压缩是<b>写操作</b>（会落一条 {@code role=summary} 消息），因此除了归属校验，
+     * 还要挡只读：下架的 Agent 不允许再往会话里写东西——否则「只读」只是一句界面提示，
+     * 用户仍能通过这个接口改写自己的上下文起点。
+     */
+    @PostMapping("/agents/{agentId}/sessions/{sessionId}/context/compress")
+    public ApiResult<ContextVO> compress(
+            @PathVariable Long agentId,
+            @PathVariable Long sessionId,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        AgentChatService.ChatSessionView view =
+                agentChatService.getSession(userId, agentId, sessionId, isAdmin(userId));
+        if (view.readOnly()) {
+            throw new BizException(409, "该 Agent 已停止服务，只能查看历史对话，不能再改写上下文");
+        }
+        return ApiResult.ok(contextCompressService.compress(sessionId));
+    }
+
+    /**
+     * 生成过程中追加补充说明（Agent 页输入区的「补充」按钮）。
+     *
+     * <p>语义与 {@code MessageController#supplement} 完全一致：不中断本轮，
+     * 后端在下一个轮次边界把这句话注入模型上下文。
+     *
+     * <p>只在<b>确实有生成任务在跑</b>时才有意义，因此这里先判一次 running：
+     * 否则用户会收到「已补充」而实际上什么也没发生（applied=0 的语义要靠调用方解释）。
+     * 这里直接给出明确文案，前端不必再分情况。
+     */
+    @PostMapping("/agents/{agentId}/sessions/{sessionId}/messages/supplement")
+    public ApiResult<Map<String, Object>> supplement(
+            @PathVariable Long agentId,
+            @PathVariable Long sessionId,
+            @RequestBody(required = false) SupplementDTO dto,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        AgentChatService.ChatSessionView view =
+                agentChatService.getSession(userId, agentId, sessionId, isAdmin(userId));
+        if (view.readOnly()) {
+            throw new BizException(409, "该 Agent 已停止服务，不能追加补充说明");
+        }
+        String content = dto == null || dto.content() == null ? "" : dto.content();
+        int applied = chatStreamService.supplement(sessionId, content);
+        return ApiResult.ok(Map.of("applied", applied, "running", chatStreamService.isRunning(sessionId)));
+    }
+
+    /**
+     * 导入到新对话继续（Agent 页上下文接近上限时的出口）。
+     *
+     * <p>新会话<b>仍在同一个 Agent 下</b>，并新开一个沙箱：
+     * 直接沿用源会话目录会让两条会话的产物互相覆盖（见 {@code SessionService#handoffToAgent}）。
+     */
+    @PostMapping("/agents/{agentId}/sessions/{sessionId}/handoff")
+    public ApiResult<AgentChatService.ChatSessionView> handoff(
+            @PathVariable Long agentId,
+            @PathVariable Long sessionId,
+            @RequestAttribute(name = AuthFilter.ATTR_USER_ID, required = false) Long userId) {
+        // 只读直接拦掉；requireUsable 与会话归属由 getSession 内部完成，
+        // 因此这里不必再调 prepareSend（那会把同一批校验再跑一遍）。
+        boolean admin = isAdmin(userId);
+        AgentChatService.ChatSessionView view = agentChatService.getSession(userId, agentId, sessionId, admin);
+        if (view.readOnly()) {
+            throw new BizException(409, "该 Agent 已停止服务，不能发起新对话");
+        }
+        SessionVO created = sessionService.handoffToAgent(userId, sessionId, agentId);
+        return ApiResult.ok(new AgentChatService.ChatSessionView(created, false));
+    }
+
+    /** 补充说明请求体。 */
+    public record SupplementDTO(String content) {}
 
     // ------------------------------------------------------------------
     // 内部

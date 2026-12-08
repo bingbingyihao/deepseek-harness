@@ -1,10 +1,14 @@
 <script setup>
-// 全局反馈层：确认弹窗 + 轻提示，在 App 根节点挂载一次
+// 全局反馈层：确认弹窗 + 轻提示，在 App / Agent 页根节点各挂载一次。
+//
+// 这里**不再提供长任务遮罩**：需要跑十几秒的操作（如「转为 Agent」）改由
+// TaskProgressHost 在右上角显示进度，用户全程可以继续用界面。
+// 遮罩的老问题很实际——它必须在「请求期间」精确关闭，一旦与后续的 confirmDialog
+// 形成互相等待（遮罩盖住了本该点的按钮），loading 就永不消失。
 import { onMounted, onBeforeUnmount } from 'vue'
 import AppIcon from './AppIcon.vue'
 import { modalState, closeConfirmDialog } from '../utils/modal.js'
 import { messageState, dismissMessage } from '../utils/message.js'
-import { longTaskState } from '../utils/longTask.js'
 
 function confirm() {
   closeConfirmDialog(true)
@@ -24,23 +28,6 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 
 <template>
   <Teleport to="body">
-    <!--
-      长任务遮罩：用于「要跑十几秒且不能被打断」的操作（如转为 Agent）。
-      层级高于确认弹窗与轻提示——此时界面上的其它交互都没有意义，
-      让用户明确知道「正在忙，别重复点」比让他继续乱点要好。
-      刻意不提供「取消」：这类操作的每一步都不可回滚，给一个取消按钮
-      反而会让人以为中途停下是安全的。
-    -->
-    <Transition name="modal">
-      <div v-if="longTaskState.show" class="longtask-mask">
-        <div class="longtask-card">
-          <span class="longtask-spinner" aria-hidden="true"></span>
-          <p class="longtask-title">{{ longTaskState.title }}</p>
-          <p v-if="longTaskState.detail" class="longtask-detail">{{ longTaskState.detail }}</p>
-        </div>
-      </div>
-    </Transition>
-
     <!-- 确认弹窗 -->
     <Transition name="modal">
       <div v-if="modalState.show" class="modal-mask" @click.self="cancel">
@@ -291,82 +278,6 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 .toast-leave-to {
   opacity: 0;
   transform: translateY(-8px);
-}
-
-/* ===== 长任务遮罩 =====
-   层级高于确认弹窗（2000）：它表示「正在执行、请勿操作」，
-   此时任何其它弹窗都不该盖在它上面。 */
-.longtask-mask {
-  position: fixed;
-  inset: 0;
-  z-index: 2200;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: rgba(0, 0, 0, 0.45);
-  backdrop-filter: blur(2px);
-}
-
-.longtask-card {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 10px;
-  width: 320px;
-  max-width: calc(100vw - 40px);
-  padding: 22px 20px 20px;
-  border-radius: var(--dsw-radius-lg);
-  background: var(--dsw-bg-surface-2);
-  border: 1px solid var(--dsw-border-strong);
-  box-shadow: var(--dsw-shadow-pop);
-  text-align: center;
-}
-
-/* 纯 CSS 转圈：不引入 SVG 动画，避免和图标体系耦合 */
-.longtask-spinner {
-  width: 26px;
-  height: 26px;
-  border-radius: 50%;
-  border: 2.5px solid var(--dsw-border-strong);
-  border-top-color: var(--dsw-accent);
-  animation: longtask-spin 0.8s linear infinite;
-}
-
-@keyframes longtask-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-/* 尊重「减少动效」偏好：改用缓慢呼吸，避免旋转引起不适 */
-@media (prefers-reduced-motion: reduce) {
-  .longtask-spinner {
-    animation: longtask-pulse 1.4s ease-in-out infinite;
-    border-top-color: var(--dsw-border-strong);
-    border-color: var(--dsw-accent);
-  }
-
-  @keyframes longtask-pulse {
-    0%,
-    100% {
-      opacity: 0.35;
-    }
-    50% {
-      opacity: 1;
-    }
-  }
-}
-
-.longtask-title {
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--dsw-text-1);
-}
-
-.longtask-detail {
-  font-size: 12.5px;
-  line-height: 1.6;
-  color: var(--dsw-text-3);
 }
 </style>
 /* ============================================================ 窄屏适配：确认弹窗与轻提示

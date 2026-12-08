@@ -5,7 +5,7 @@ export default {
 </script>
 
 <script setup>
-import { ref, computed, watch, onMounted, onBeforeUnmount, reactive } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount, reactive, nextTick } from 'vue'
 import AppIcon from './AppIcon.vue'
 import BottomSheet from './BottomSheet.vue'
 import { api } from '../api/index.js'
@@ -33,6 +33,22 @@ const props = defineProps({
   sheet: { type: String, default: '' },
   // 是否为临时会话：临时会话的产物可弃，因此多一个「转正」入口（搬到项目文件夹并改绑）
   sessionTemp: { type: Boolean, default: false },
+  // 只读（Agent 已停止服务 / 无权限）：输入、附件、上传、补充、压缩、handoff 全部禁用。
+  //
+  // 为什么做成一个 prop 而不是让调用方 v-if 掉整个输入框：只读态下仍然要展示
+  // 上下文占用与占用提示（用户得能看懂「为什么这里打不了字」），整块消失会让人以为页面坏了。
+  readOnly: { type: Boolean, default: false },
+  // 缺工作区路径时的兜底准备：返回 true 表示已就绪，可以继续点选文件。
+  //
+  // Agent 页用它实现「先建一条会话」——Agent 会话的沙箱目录由服务端在开新对话时创建，
+  // 页面上没有「选文件夹」这个概念（也不该有），因此不能走 pick-folder 那条路。
+  ensureFolder: { type: Function, default: null },
+  // 上下文占用的取数函数：(sessionId) => Promise<{used, total}>。
+  //
+  // 为什么允许注入：Agent 页的会话必须走 /agent-chat/** 前缀（那里会校验 Agent 是否仍可用），
+  // 而默认实现走的是通用 /sessions/{id}/context。不注入的话，Agent 下架后
+  // 占用条还在、发消息却 409，看起来像页面坏了。不传则沿用通用接口。
+  fetchContext: { type: Function, default: null },
 })
 const emit = defineEmits([
   'send',
@@ -127,13 +143,14 @@ const showHandoffTip = computed(
  * <p>只在生成中可用：空闲时「发消息」就是正常新对话，不该走补充这条路
  * （补充不新开一轮，语义完全不同）。
  */
-const canSupplement = computed(() => props.sending && !!input.value.trim())
+const canSupplement = computed(() => !props.readOnly && props.sending && !!input.value.trim())
 
 // ---------- 手动压缩上下文：不等 80%，只要上下文里还有对话内容就能压缩 ----------
-/** 是否可压缩：有会话、未在生成/压缩中（含其它会话在压缩），且当前上下文里有内容。 */
+/** 是否可压缩：有会话、非只读、未在生成/压缩中（含其它会话在压缩），且当前上下文里有内容。 */
 const canCompress = computed(
   () =>
     !!props.sessionId &&
+    !props.readOnly &&
     !props.sending &&
     !props.compressing &&
     !props.compressBusy &&
@@ -143,6 +160,7 @@ const canCompress = computed(
 
 /** 压缩按钮提示：说明当前状态与压缩后的效果。 */
 const compressTitle = computed(() => {
+  if (props.readOnly) return '只读模式下不能压缩上下文'
   if (!props.sessionId) return '新会话还没有可压缩的对话内容'
   if (props.sending) return '生成中，完成或停止后才能压缩上下文'
   if (props.compressing) return '正在压缩上下文…'
@@ -157,9 +175,11 @@ function dismissHandoffTip() {
   handoffDismissedFor.value = props.sessionId
 }
 
-/** 文本非空，或有至少一个已上传成功的附件时可以发送。 */
+/** 文本非空，或有至少一个已上传成功的附件时可以发送；只读态一律不可发。 */
 const canSend = computed(
-  () => input.value.trim().length > 0 || attachments.value.some((a) => a.status === 'done')
+  () =>
+    !props.readOnly &&
+    (input.value.trim().length > 0 || attachments.value.some((a) => a.status === 'done'))
 )
 
 /** 附件链接可能是相对地址（后端代理下载），统一转成绝对地址后交给模型。 */
@@ -184,7 +204,13 @@ async function loadContext(id) {
   if (contextOwner !== id) resetContext()
   contextOwner = id
   try {
-    const data = await api.getContext(id)
+    // 优先用调用方注入的取数函数：Agent 页的会话必须走 /agent-chat/** 前缀，
+    // 那里会额外校验「你是不是还能用这个 Agent」。走通用 /sessions/{id}/context
+    // 会得到「占用条还在、发消息却被 409」的错位观感。
+    const data =
+      typeof props.fetchContext === 'function'
+        ? await props.fetchContext(id)
+        : await api.getContext(id)
     if (seq !== contextSeq || contextOwner !== id) return // 已有更新的请求：丢弃过期响应，避免写串
     context.value = {
       used: Number(data?.used) || 0,
@@ -463,7 +489,7 @@ function onInputChange() {
 }
 
 function send() {
-  if (props.needsFolder || props.sending || !canSend.value) return
+  if (props.needsFolder || props.readOnly || props.sending || !canSend.value) return
   const text = input.value.trim()
   const parts = []
   if (text) parts.push(text)
@@ -485,7 +511,7 @@ function send() {
  * 留在框里会让人以为没发出去、于是再点一次。
  */
 function supplement() {
-  if (!props.sending) return
+  if (!props.sending || props.readOnly) return
   const text = input.value.trim()
   if (!text) return
   input.value = ''
@@ -639,9 +665,22 @@ function closeSheetThen(fn) {
   fn()
 }
 
-function pickFiles(dirMode) {
+/**
+ * 打开「上传到工作区」的系统文件选择器。
+ *
+ * <p>没有工作区路径时先问调用方能不能准备一个（Agent 页：先建会话拿到服务端沙箱目录），
+ * 准备好之后才点开选择器。为什么必须先准备好：文件选择器是原生弹窗，
+ * 选完文件才发现没有落点，用户白选一次且没有补救路径。
+ */
+async function pickFiles(dirMode) {
   fileMenuOpen.value = false
-  if (fileBusy.value) return
+  if (fileBusy.value || props.readOnly) return
+  if (!props.folderPath && typeof props.ensureFolder === 'function') {
+    const ready = await props.ensureFolder()
+    // 等一帧让父组件把新的 folderPath 传下来（props 异步更新）
+    await nextTick()
+    if (!ready) return
+  }
   if (!props.folderPath) {
     showMessage('请先为会话选择文件夹作为工作区', 'error')
     emit('pick-folder')
@@ -731,9 +770,14 @@ function onDocClick(e) {
 onMounted(() => document.addEventListener('click', onDocClick))
 onBeforeUnmount(() => document.removeEventListener('click', onDocClick))
 
-// 供父组件（App）在流式回复结束后刷新上下文占用
+// 供父组件（App / AgentApp）在流式回复结束后刷新上下文占用
 function refreshContext() {
   loadContext(props.sessionId)
+}
+
+/** 供父组件在「新建/切换会话后想直接开打」时聚焦输入框。 */
+function focus() {
+  textareaEl.value?.focus?.()
 }
 
 /** 删除会话后清理其保存在 localStorage 的输入草稿。 */
@@ -741,7 +785,7 @@ function discardDraft(sessionId) {
   saveDraft(sessionId, '')
 }
 
-defineExpose({ refreshContext, discardDraft })
+defineExpose({ refreshContext, discardDraft, focus })
 
 function formatSize(bytes) {
   if (bytes < 1024) return bytes + ' B'
@@ -767,7 +811,7 @@ function formatSize(bytes) {
     <div
       v-else
       class="composer"
-      :class="{ 'is-drag-over': dragActive }"
+      :class="{ 'is-drag-over': dragActive, 'is-readonly': readOnly }"
       @dragenter="onDragEnter"
       @dragover="onDragOver"
       @dragleave="onDragLeave"
@@ -880,7 +924,10 @@ function formatSize(bytes) {
           ref="textareaEl"
           v-model="input"
           rows="1"
-          placeholder="输入指令，或使用 @ 引用工作区文件…"
+          :placeholder="
+            readOnly ? '只读模式：只能查看历史对话' : '输入指令，或使用 @ 引用工作区文件…'
+          "
+          :disabled="readOnly"
           @keydown="handleKeydown"
           @input="onInputChange"
           @click="syncMention"
@@ -966,16 +1013,22 @@ function formatSize(bytes) {
             <div class="composer-tools-left">
               <label
                 class="composer-icon-btn"
-                title="添加附件（上传到对象存储，随消息把文件名+链接发给模型）"
+                :class="{ 'btn-busy': readOnly }"
+                :title="
+                  readOnly
+                    ? '只读模式下不能添加附件'
+                    : '添加附件（上传到对象存储，随消息把文件名+链接发给模型）'
+                "
               >
                 <AppIcon name="paperclip" :size="16" />
-                <input type="file" multiple hidden @change="addAttachment" />
+                <input type="file" multiple hidden :disabled="readOnly" @change="addAttachment" />
               </label>
               <div ref="fileMenuEl" class="file-add-wrap">
                 <button
                   class="composer-icon-btn"
-                  :class="{ 'btn-busy': fileBusy }"
-                  title="上传文件/目录到工作区"
+                  :class="{ 'btn-busy': fileBusy || readOnly }"
+                  :disabled="readOnly"
+                  :title="readOnly ? '只读模式下不能上传文件' : '上传文件/目录到工作区'"
                   @click.stop="toggleFileMenu"
                 >
                   <span v-if="fileBusy" class="mini-spinner"></span>
@@ -1053,17 +1106,17 @@ function formatSize(bytes) {
 
       <!-- ===== 移动端「输入区工具」抽屉：附件 / 上传 / 语音 / 上下文 ===== -->
       <BottomSheet v-if="isMobile" v-model="toolsOpen" title="输入选项">
-        <label class="sheet-item">
+        <label class="sheet-item" :class="{ 'is-busy': readOnly }">
           <AppIcon name="paperclip" :size="17" />
           <span class="sheet-item-label">添加附件</span>
           <span class="sheet-item-note">上传到对象存储</span>
-          <input type="file" multiple hidden @change="addAttachment" />
+          <input type="file" multiple hidden :disabled="readOnly" @change="addAttachment" />
         </label>
 
         <button
           class="sheet-item"
-          :class="{ 'is-busy': fileBusy }"
-          :disabled="fileBusy"
+          :class="{ 'is-busy': fileBusy || readOnly }"
+          :disabled="fileBusy || readOnly"
           @click="closeSheetThen(() => pickFiles(false))"
         >
           <span v-if="fileBusy" class="mini-spinner"></span>
@@ -1074,7 +1127,7 @@ function formatSize(bytes) {
 
         <button
           class="sheet-item"
-          :disabled="fileBusy"
+          :disabled="fileBusy || readOnly"
           @click="closeSheetThen(() => pickFiles(true))"
         >
           <AppIcon name="folder-open" :size="17" />
@@ -1115,7 +1168,7 @@ function formatSize(bytes) {
 
         <button
           class="sheet-item"
-          :disabled="sending"
+          :disabled="sending || readOnly"
           @click="closeSheetThen(() => emit('handoff'))"
         >
           <AppIcon name="sparkles" :size="17" />
@@ -1157,6 +1210,13 @@ function formatSize(bytes) {
 .composer.is-drag-over {
   border-color: var(--dsw-border-accent);
   background: var(--dsw-accent-softer);
+}
+
+/* 只读态（Agent 已停止服务 / 无权限）：给输入区一个明确但克制的视觉差异，
+   让人一眼看出「这里打不了字」而不是以为输入框坏了。
+   只降透明度而不隐藏：占用条与「导入到新对话继续」提示仍要能看到 */
+.composer.is-readonly {
+  opacity: 0.7;
 }
 
 .composer-drop-hint {

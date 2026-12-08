@@ -58,7 +58,6 @@ async function request(path, options = {}) {
   }
   return body.data
 }
-
 /** 对话页接口：只有「用 Agent 聊天」这一组能力。 */
 export const agentChatApi = {
   /** 我能对话的 Agent 列表（被授权的已发布 + 我自己的草稿）。 */
@@ -89,6 +88,51 @@ export const agentChatApi = {
   /** 停止当前生成。 */
   stop: (agentId, sessionId) =>
     request(`/agent-chat/agents/${agentId}/sessions/${sessionId}/stop`, { method: 'POST' }),
+
+  /**
+   * 重命名会话。
+   *
+   * <p>走 Agent 前缀而不是 {@code PATCH /sessions/{id}}：后者对 Agent 会话返回 404
+   * （见 {@code SessionController#requireManageableSession}），那是「管理模式不碰 Agent 会话」
+   * 的边界。本方法此前<b>根本没定义</b>，于是侧栏重命名会抛
+   * {@code agentChatApi.renameSession is not a function} —— 界面只弹一句「重命名失败」。
+   */
+  renameSession: (agentId, sessionId, title) =>
+    request(`/agent-chat/agents/${agentId}/sessions/${sessionId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ title }),
+    }),
+
+  // ---------- 上下文（与普通会话对齐的四件事） ----------
+
+  /** 上下文占用（k tokens）。 */
+  getContext: (agentId, sessionId) =>
+    request(`/agent-chat/agents/${agentId}/sessions/${sessionId}/context`),
+
+  /** 手动压缩上下文：把已有对话汇总成摘要，作为后续对话的上下文起点。 */
+  compressContext: (agentId, sessionId) =>
+    request(`/agent-chat/agents/${agentId}/sessions/${sessionId}/context/compress`, {
+      method: 'POST',
+    }),
+
+  /**
+   * 生成过程中追加补充说明（不中断本轮，下一个轮次边界注入）。
+   *
+   * <p>返回 {@code { applied, running }}：applied=0 表示当时没有在跑的任务。
+   */
+  supplement: (agentId, sessionId, content) =>
+    request(`/agent-chat/agents/${agentId}/sessions/${sessionId}/messages/supplement`, {
+      method: 'POST',
+      body: JSON.stringify({ content }),
+    }),
+
+  /**
+   * 导入到新对话继续：把对话正文复制到同 Agent 下的新会话（原会话不变）。
+   *
+   * <p>新会话会拿到自己的沙箱目录，不与源会话共用（见 {@code SessionService#handoffToAgent}）。
+   */
+  handoff: (agentId, sessionId) =>
+    request(`/agent-chat/agents/${agentId}/sessions/${sessionId}/handoff`, { method: 'POST' }),
 
   /** 我拥有的 Agent（含已下架）——用于「我的 Agent」管理与从会话转出后的回看。 */
   listMyAgents: () => request('/my-agents'),
