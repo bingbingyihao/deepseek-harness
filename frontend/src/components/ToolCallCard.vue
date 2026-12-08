@@ -20,6 +20,35 @@ const expanded = ref(false)
 const alwaysAllow = ref(false) // 「本次任务都允许」勾选状态（仅 ask 卡片可见）
 const deciding = ref(false)
 
+/**
+ * 「改动预览」是否展开。
+ *
+ * <p><b>为什么默认收起</b>：写文件的预览动辄几十行，历史消息里每条写操作都铺开一块代码，
+ * 会把整段对话淹没——用户想看的是「它改了什么结论」，而不是被三张 diff 顶到屏幕外。
+ * 需要细节时再点开，这与上方工具卡本身的折叠逻辑一致（点一次看细节）。
+ *
+ * <p><b>为什么 Ask 待批准时默认展开</b>：此时用户必须看清「要改什么」才能决定批准与否，
+ * 把它折起来等于让人蒙着眼点允许。这也是唯一「有充分理由自动展开」的场景——
+ * 它需要用户操作，而历史消息只是阅读。
+ */
+const previewOpen = ref(props.tool?.status === 'ask')
+/** 切换预览展开态。 */
+function togglePreview() {
+  previewOpen.value = !previewOpen.value
+}
+
+/**
+ * 预览文本的行数（收起时也显示，让用户知道这次改动有多大）。
+ *
+ * <p>用 split 计数而不是渲染后测量：文本本来就在手上，一次分割的成本远低于布局读取；
+ * 空文本按 0 处理，避免出现「1 行」这种对空内容的误导。
+ */
+const previewLines = computed(() => {
+  const text = String(props.tool?.preview || '')
+  if (!text) return 0
+  return text.split(/\r?\n/).length
+})
+
 // ---------- 远程操作（ssh_*） ----------
 // 是否为远程工具调用：后端在 ask 事件里带 remote=true，历史卡片按工具名兜底判断
 const REMOTE_TOOLS = ['ssh_exec', 'ssh_read', 'ssh_write', 'ssh_upload']
@@ -220,13 +249,29 @@ function submitManualOutput() {
       </button>
     </div>
 
-    <!-- 写类工具的改动预览：Ask 阶段即可见，也用于已落库卡片回放 -->
+    <!-- 写类工具的改动预览：Ask 阶段默认展开（要看清才能批准），其余情况默认收起（点开再看） -->
     <div v-if="tool.preview" class="tool-preview" @click.stop>
-      <div class="tool-preview-head">
+      <button
+        class="tool-preview-head"
+        type="button"
+        :title="previewOpen ? '收起改动预览' : '展开改动预览'"
+        :aria-expanded="previewOpen"
+        @click="togglePreview"
+      >
         <AppIcon name="file-modified" :size="12" />
-        改动预览
-      </div>
-      <pre class="tool-preview-pre">{{ tool.preview }}</pre>
+        <span class="tool-preview-label">改动预览</span>
+        <!-- 行数放在头部：收起状态下也能知道这次改了多少，否则折起来就完全看不出规模 -->
+        <span class="tool-preview-lines">{{ previewLines }} 行</span>
+        <AppIcon
+          :name="previewOpen ? 'chevron-up' : 'chevron-down'"
+          :size="13"
+          class="tool-preview-chevron"
+        />
+      </button>
+      <!-- 用 v-if 而不是 v-show：默认收起时连 DOM 都不建。
+           一段对话里可能有几十条写操作，每条预览都留着 DOM 是无谓的开销；
+           展开是用户主动点击（有交互预算），重新构建纯文本节点的成本可以忽略。 -->
+      <pre v-if="previewOpen" class="tool-preview-pre">{{ tool.preview }}</pre>
     </div>
 
     <!-- Ask 权限：等待人工批准的操作区 -->
@@ -494,25 +539,63 @@ function submitManualOutput() {
   overflow-y: auto;
 }
 
-/* 写类工具的改动预览（Ask 批准前 + 历史卡片） */
+/* 写类工具的改动预览（Ask 批准前 + 历史卡片）
+   收起/展开由 .tool-preview-head 那个按钮控制，这里只管容器外观 */
 .tool-preview {
   border-top: 1px dashed rgba(240, 178, 63, 0.5);
   background: var(--dsw-bg-code);
-  padding: 8px 12px 10px;
+  padding: 6px 12px 8px;
 }
 
+/* 头部本身就是折叠开关：整行都可点，而不是只有那个小箭头 */
 .tool-preview-head {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 5px;
+  width: 100%;
+  padding: 2px 0;
+  border: none;
+  background: none;
+  font-family: inherit;
   font-size: 12px;
   font-weight: 600;
   color: var(--dsw-amber);
-  margin-bottom: 5px;
+  cursor: pointer;
+  text-align: left;
+  transition: color 0.13s;
+}
+
+.tool-preview-head:hover {
+  color: var(--dsw-text-1);
+}
+
+.tool-preview-label {
+  flex-shrink: 0;
+}
+
+/* 行数：低对比度的次要信息，收起时也可见 */
+.tool-preview-lines {
+  flex: 1;
+  min-width: 0;
+  font-weight: 400;
+  font-size: 11px;
+  color: var(--dsw-text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.tool-preview-chevron {
+  flex-shrink: 0;
+  color: var(--dsw-text-3);
+}
+
+.tool-preview-head:hover .tool-preview-chevron {
+  color: var(--dsw-text-1);
 }
 
 .tool-preview-pre {
   margin: 0;
+  /* 与上方折叠头部留一点距离：否则预览正文会紧贴「改动预览 12 行」那一行 */
+  padding-top: 6px;
   font-family: var(--dsw-font-mono);
   font-size: 12px;
   line-height: 1.55;
