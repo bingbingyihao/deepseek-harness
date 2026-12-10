@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.deepseek.harness.business.dao.TokenUsageMapper;
 import com.deepseek.harness.business.pojo.entity.TokenUsage;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -152,9 +153,15 @@ public class TokenUsageService {
         return tokenUsageMapper.sumField(column);
     }
 
-    /** 最近 N 天的消耗趋势。 */
+    /**
+     * 最近 N 天的消耗趋势。
+     *
+     * <p>起始时间在这里算好再传给 SQL，而不是让数据库用 {@code CURDATE()} 自己推：
+     * 那是 MySQL 专有函数，H2 兜底模式（{@code harness.db.type=h2}）下会让整个图表接口报错，
+     * 而那时恰恰是最需要看到用量的时候。
+     */
     public List<Map<String, Object>> dailyTrend(int days) {
-        return tokenUsageMapper.dailyTrend(Math.min(Math.max(days, 1), 365));
+        return tokenUsageMapper.dailyTrend(trendStart(days));
     }
 
     /** 按模型的消耗分布。 */
@@ -199,9 +206,24 @@ public class TokenUsageService {
         return value == null ? 0L : value;
     }
 
-    /** 当前用户的消耗趋势。 */
+    /** 当前用户的消耗趋势（起点语义同 {@link #dailyTrend}）。 */
     public List<Map<String, Object>> dailyTrendOfUser(Long userId, int days) {
-        return tokenUsageMapper.dailyTrendOfUser(userId, Math.min(Math.max(days, 1), 365));
+        return tokenUsageMapper.dailyTrendOfUser(userId, trendStart(days));
+    }
+
+    /**
+     * 「最近 N 天」的统计起点：今天 00:00 往前推 N 天。
+     *
+     * <p>与旧 SQL 的 {@code DATE_SUB(CURDATE(), INTERVAL days DAY)} 语义对齐：
+     * 先截断到今天零点、再减 N 天，而不是「此刻减去 N×24 小时」——
+     * 后者会让图表第一天的数据因为跨过零点而被少算一部分。
+     *
+     * <p>days 在这里夹到 1..365：接口层已有兜底，这里再拦一道，
+     * 防止把 1e9 这类值传下去扫全表。
+     */
+    private static LocalDateTime trendStart(int days) {
+        int safeDays = Math.min(Math.max(days, 1), 365);
+        return LocalDate.now().minusDays(safeDays).atStartOfDay();
     }
 
     /** 当前用户按模型的消耗分布。 */

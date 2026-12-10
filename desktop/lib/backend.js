@@ -1,5 +1,6 @@
 'use strict'
 
+const { app } = require('electron')
 const { spawn, execSync } = require('child_process')
 const fs = require('fs')
 const http = require('http')
@@ -12,11 +13,69 @@ function javaExecutable() {
 }
 
 /**
+ * 是否为 H2 兜底模式。
+ *
+ * <p>只认 settings.json 里的 dbType；缺失或非法值一律按 mysql 处理——
+ * 这是历史行为，也是绝大多数用户的实际情况。写错类型时不该「莫名其妙换库」，
+ * 而应该继续连 MySQL（连不上会有明确的错误页提示去改配置）。
+ */
+function isH2(settings) {
+  return String((settings && settings.dbType) || 'mysql').trim().toLowerCase() === 'h2'
+}
+
+/**
+ * H2 文件库路径：<userData>/db/harness.mv.db
+ *
+ * <p>为什么放在 userData 而不是安装目录：安装目录在 Program Files 下，
+ * 普通用户没有写权限；而 userData（%APPDATA%\deepseek-harness）是每个用户
+ * 独占且一定可写的，卸载时也能保留数据供重新安装后使用。
+ *
+ * <p>目录必须提前建好：H2 不会自动创建父目录，缺目录时报
+ * 「Database ... not found, either pre-create it or allow remote creation」，
+ * 那句话对用户毫无指导意义。
+ */
+function h2Url() {
+  const dbDir = path.join(app.getPath('userData'), 'db')
+  fs.mkdirSync(dbDir, { recursive: true })
+  // 参数含义见 backend/src/main/resources/application-h2.yml：
+  //   MODE=MySQL                       对齐 MySQL 语法（AUTO_INCREMENT 等）
+  //   DATABASE_TO_LOWER=TRUE           否则 H2 折成大写表名，MyBatis 小写查不到
+  //   CASE_INSENSITIVE_IDENTIFIERS     大小写混写也能命中
+  //   NON_KEYWORDS=DAY                 把 DAY 从保留字降级：按天聚合用的是 `AS day`，
+  //                                    不改这个参数会报 Syntax error "... AS [*]day"
+  //   DB_CLOSE_ON_EXIT=FALSE           交给 JVM 正常关闭，避免 shutdown 顺序问题
+  const file = path.join(dbDir, 'harness')
+  return (
+    `jdbc:h2:file:${file}` +
+    ';MODE=MySQL;DATABASE_TO_LOWER=TRUE;CASE_INSENSITIVE_IDENTIFIERS=TRUE;NON_KEYWORDS=DAY;DB_CLOSE_ON_EXIT=FALSE'
+  )
+}
+
+/**
+ * MySQL 连接串。
+ *
+ * <p>注意 host 只允许主机名字符集（在 main.js 的 normalizeSettings 里已做校验），
+ * 这里原样拼进去不会引入连接参数注入。
+ */
+function mysqlUrl(settings) {
+  return (
+    `jdbc:mysql://${settings.mysqlHost}:${settings.mysqlPort}/deepseek_harness` +
+    '?createDatabaseIfNotExist=true&useUnicode=true&characterEncoding=utf8&useSSL=false' +
+    '&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai'
+  )
+}
+
+/**
  * 以“桌面模式参数”拉起 Spring Boot 后端：
  *  - 动态端口，且强制只监听回环地址（127.0.0.1），不暴露到局域网
- *  - 数据源指向本机 MySQL，createDatabaseIfNotExist=true（<b>库不存在才创建，已存在则原样沿用</b>）
- *  - spring.sql.init 自动执行 classpath:schema.sql：该脚本全部是
- *    CREATE TABLE IF NOT EXISTS，<b>不含 DROP</b>，因此重启不会清空已有数据
+ *  - 数据源由 settings.dbType 决定，两种模式：
+ *      mysql（默认）→ 指向本机 MySQL，createDatabaseIfNotExist=true
+ *                     （<b>库不存在才创建，已存在则原样沿用</b>），
+ *                     建表脚本 classpath:schema.sql
+ *      h2          → 内嵌 H2 文件库，落在 <userData>/db/harness.mv.db，
+ *                     不需要任何外部数据库；建表脚本 classpath:schema-h2.sql
+ *  - 两个建表脚本全部是 CREATE TABLE IF NOT EXISTS，<b>不含 DROP</b>，
+ *    因此重启不会清空已有数据
  *  - apiKey 非空时通过环境变量 DEEPSEEK_API_KEY 注入（与现有读取机制一致）
  *  - localToken 非空时通过 HARNESS_TOKEN 注入：后端据此要求所有 /api 请求携带 X-Harness-Token
  *  - 数据库账号口令通过 SPRING_DATASOURCE_USERNAME/PASSWORD 环境变量注入，
@@ -30,10 +89,7 @@ function spawnBackend(jar, settings, backendPort, logFile, localToken) {
   logStream.on('error', (e) => {
     console.error('[desktop] 后端日志写入失败:', e && e.message)
   })
-  const url =
-    `jdbc:mysql://${settings.mysqlHost}:${settings.mysqlPort}/deepseek_harness` +
-    '?createDatabaseIfNotExist=true&useUnicode=true&characterEncoding=utf8&useSSL=false' +
-    '&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai'
+  const h2 = isH2(settings)
   const args = [
     // JVM 参数必须放在 -jar 之前：-jar 之后的内容会被当作应用程序参数传给 main()，
     // 系统属性不会生效（此处的注释与 pom 中 spring-boot:run 的 jvmArguments 对应）
@@ -42,15 +98,40 @@ function spawnBackend(jar, settings, backendPort, logFile, localToken) {
     jar,
     `--server.port=${backendPort}`,
     `--server.address=127.0.0.1`,
-    `--spring.datasource.url=${url}`,
-    '--spring.sql.init.mode=always',
-    '--spring.sql.init.schema-locations=classpath:schema.sql',
   ]
+  if (h2) {
+    args.push(`--spring.datasource.url=${h2Url()}`, '--spring.datasource.driver-class-name=org.h2.Driver')
+    // H2 内嵌库的账号没有实际意义（访问控制由库文件的系统权限决定），
+    // 用固定的 sa/空口令即可；不用 settings 里的 MySQL 账号，避免「选了 H2
+    // 却因为 MySQL 口令为空而连不上」这种莫名其妙的现象。
+    args.push('--spring.datasource.username=sa', '--spring.datasource.password=')
+    args.push('--spring.sql.init.mode=always')
+    args.push('--spring.sql.init.schema-locations=classpath:schema-h2.sql')
+  } else {
+    args.push(`--spring.datasource.url=${mysqlUrl(settings)}`)
+    args.push('--spring.sql.init.mode=always')
+    args.push('--spring.sql.init.schema-locations=classpath:schema.sql')
+  }
   const env = { ...process.env }
   if (settings.apiKey) env.DEEPSEEK_API_KEY = settings.apiKey
   if (localToken) env.HARNESS_TOKEN = localToken
-  if (settings.mysqlUser) env.SPRING_DATASOURCE_USERNAME = settings.mysqlUser
-  if (settings.mysqlPassword != null) env.SPRING_DATASOURCE_PASSWORD = settings.mysqlPassword
+  if (h2) {
+    // 【必须】把开关交给后端：这一个变量同时决定
+    //   · spring.profiles.active=h2 → 加载 application-h2.yml
+    //   · MybatisPlusConfig 的分页方言 → DbType.H2
+    //   · DbStartupReport 打印「当前为 H2 兜底模式」
+    // 只覆盖 datasource.url 而漏掉它，会出现「连着 H2、却按 MySQL 语法分页」的错配，
+    // 表现是后台列表分页报语法错误——非常难查。
+    env.HARNESS_DB_TYPE = 'h2'
+    // 宿主环境里可能残留 SPRING_DATASOURCE_*（老部署/手工测试留下的），
+    // 它们会覆盖 yml 里的 sa/空口令。命令行参数优先级更高、已经显式指定，
+    // 但顺手删掉可以让子进程环境干净一些，避免排查时被误导。
+    delete env.SPRING_DATASOURCE_USERNAME
+    delete env.SPRING_DATASOURCE_PASSWORD
+  } else {
+    if (settings.mysqlUser) env.SPRING_DATASOURCE_USERNAME = settings.mysqlUser
+    if (settings.mysqlPassword != null) env.SPRING_DATASOURCE_PASSWORD = settings.mysqlPassword
+  }
   // 邮件（初始管理员凭据投递）：由设置界面填写，存 settings.json 后在此注入环境变量。
   // 优先级：settings.json 里填了就用它，否则回落到宿主环境变量（便于运维临时覆盖）。
   // 两者都没有 = 后端跳过发信，不影响启动。
@@ -161,4 +242,4 @@ async function waitBackendReady({ port, child, timeoutMs = 120000, localToken })
   return false
 }
 
-module.exports = { spawnBackend, stopBackend, waitBackendReady, javaExecutable }
+module.exports = { spawnBackend, stopBackend, waitBackendReady, javaExecutable, isH2 }
