@@ -230,24 +230,62 @@ function Invoke-Streaming {
 
     $startTime = Get-Date
 
-    $exePath = $FilePath
     $argList = ($Arguments | ForEach-Object {
         if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
     }) -join ' '
 
-    # .cmd / .bat（Windows 上的 mvn、npm 都是这种）不能直接 CreateProcess，
-    # 必须经 cmd.exe 转一手，否则报「不是有效的 Win32 应用程序」。
-    if ($FilePath -match '\.(cmd|bat)$') {
-        $resolved = $FilePath
-        if (-not (Test-Path $resolved)) {
-            $cmdInfo = Get-Command $FilePath -ErrorAction SilentlyContinue
-            if ($cmdInfo) { $resolved = $cmdInfo.Source }
+    # ---------------------------------------------------------------------
+    # 解析真正可执行的文件
+    # ---------------------------------------------------------------------
+    # 这里不能简单用 Get-Command 的 Source：Windows 上同名命令常有多个载体，
+    # 而 PowerShell 的默认优先级对 CreateProcess 并不合适。
+    #
+    # 实测本机 `Get-Command npm` 返回的是 npm.ps1（ExternalScript），
+    # 拿它给 ProcessStartInfo 会直接报
+    #   「指定的可执行文件不是此操作系统平台的有效应用程序」
+    # —— .ps1 是脚本、不是可执行体，CreateProcess 当然起不来。
+    # 而同一个目录下其实还有 npm.cmd，那才是能跑的。
+    #
+    # 因此按「可执行优先级」自己挑：
+    #   .exe → 直接执行
+    #   .cmd / .bat → 经 cmd.exe /c 转一手
+    #   .ps1 → 经 powershell.exe 执行（最后手段，仍比直接报错好）
+    $exePath = $null
+    $resolved = $null
+
+    # 先看是不是已给的绝对路径
+    if (Test-Path $FilePath -ErrorAction SilentlyContinue) {
+        $resolved = (Get-Item $FilePath).FullName
+    } else {
+        $cands = @(Get-Command $FilePath -All -ErrorAction SilentlyContinue)
+        if (-not $cands -or $cands.Count -eq 0) {
+            Write-Warn "$What 启动失败：找不到命令 $FilePath"
+            return @{ Code = 1; Output = @() }
         }
+        # 优先 .exe，其次 .cmd/.bat，最后才考虑 .ps1 之类
+        $exe  = $cands | Where-Object { $_.Source -match '\.exe$' }        | Select-Object -First 1
+        $btch = $cands | Where-Object { $_.Source -match '\.(cmd|bat)$' }  | Select-Object -First 1
+        $pick = if ($exe) { $exe } elseif ($btch) { $btch } else { $cands[0] }
+        $resolved = $pick.Source
+        if (-not $resolved) { $resolved = $pick.Path }
+    }
+
+    if (-not $resolved) {
+        Write-Warn "$What 启动失败：无法解析 $FilePath 的可执行文件"
+        return @{ Code = 1; Output = @() }
+    }
+
+    if ($resolved -match '\.(cmd|bat)$') {
+        # .cmd / .bat 不能直接 CreateProcess，必须经 cmd.exe 转一手
         $exePath = "$env:ComSpec"
         $argList = '/c "' + $resolved + '" ' + $argList
+    } elseif ($resolved -match '\.ps1$') {
+        # .ps1 只能由 powershell 执行
+        $exePath = (Get-Command powershell.exe -ErrorAction SilentlyContinue).Source
+        if (-not $exePath) { $exePath = 'powershell.exe' }
+        $argList = '-NoProfile -ExecutionPolicy Bypass -File "' + $resolved + '" ' + $argList
     } else {
-        $cmdInfo = Get-Command $FilePath -ErrorAction SilentlyContinue
-        if ($cmdInfo -and $cmdInfo.Source) { $exePath = $cmdInfo.Source }
+        $exePath = $resolved
     }
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
