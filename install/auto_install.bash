@@ -1,0 +1,1705 @@
+#!/usr/bin/env bash
+# ============================================================================
+# DeepSeek Harness —— 自动安装与启动脚本（Linux / Bash）
+#
+# 用法：
+#   sudo bash install/auto_install.bash
+#
+# 或者一条命令直接从远端拉取执行（无需先克隆仓库）：
+#   curl -fsSL https://gitee.com/bingbingyihao/deepseek-harness/raw/master/install/auto_install.bash | sudo bash
+#
+# 支持两种部署方式：
+#   1) Docker   - 自动检测/安装 Docker + Compose，再 compose 一键起
+#   2) 本机直装 - 自选是否使用 MySQL / Redis，检测并安装缺失项，
+#                 然后打包后端、初始化数据库、启动前后端
+#
+# 设计要点：
+#   · 幂等：重复执行只补缺失步骤，不推翻已有环境；
+#   · 可回退：任一步失败都给出明确的「接下来该做什么」；
+#   · 与 auto_install.ps1 逻辑一一对应（只有命令不同），改动时请同步两个文件。
+# ============================================================================
+
+set -o pipefail
+
+# 刻意不用 set -e：本脚本大量使用「命令失败 → 走兜底分支」的写法，
+# set -e 会让这些兜底逻辑直接退出，反而更难用。
+
+# ---------------------------------------------------------------------------
+# 全局变量
+# ---------------------------------------------------------------------------
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
+PROJECT_ROOT=""
+STEP_NO=0
+TOTAL_STEPS=7
+LOG_FILE="/tmp/dsh-install-$(date +%Y%m%d-%H%M%S).log"
+
+# 命令行参数（与 ps1 同名同义）
+MODE=""
+REPO_URL="https://gitee.com/bingbingyihao/deepseek-harness.git"
+ARCHIVE_URL="https://gitee.com/bingbingyihao/deepseek-harness/repository/archive/master.zip"
+BRANCH="master"
+INSTALL_DIR=""
+DATABASE=""
+CACHE=""
+DB_HOST="127.0.0.1"
+DB_PORT="3306"
+DB_USER="root"
+DB_PASSWORD=""
+DB_NAME="deepseek_harness"
+REDIS_HOST="127.0.0.1"
+REDIS_PORT="6379"
+REDIS_PASSWORD=""
+FRONTEND_PORT="8080"
+BIND_IP="127.0.0.1"
+API_KEY=""
+CHECK_ONLY=0
+ASSUME_YES=0
+NO_CLONE=0
+FORCE_BUILD=0
+
+# ---------------------------------------------------------------------------
+# 输出
+# ---------------------------------------------------------------------------
+C_RESET=''; C_RED=''; C_GREEN=''; C_YELLOW=''; C_CYAN=''; C_GRAY=''; C_DCYAN=''; C_DYELLOW=''
+if [ -t 1 ] && [ "${TERM:-dumb}" != "dumb" ]; then
+    C_RESET='\033[0m'; C_RED='\033[31m'; C_GREEN='\033[32m'; C_YELLOW='\033[33m'
+    C_CYAN='\033[36m'; C_GRAY='\033[90m'; C_DCYAN='\033[36m'; C_DYELLOW='\033[33m'
+fi
+
+banner() {
+    printf '\n%s%s%s\n' "$C_DCYAN" "$(printf '=%.0s' $(seq 1 74))" "$C_RESET"
+    printf '  %s%s%s\n' "$C_CYAN" "$1" "$C_RESET"
+    printf '%s%s%s\n' "$C_DCYAN" "$(printf '=%.0s' $(seq 1 74))" "$C_RESET"
+}
+
+step() {
+    STEP_NO=$((STEP_NO + 1))
+    printf '\n%s[%s/%s] %s%s\n' "$C_CYAN" "$STEP_NO" "$TOTAL_STEPS" "$1" "$C_RESET"
+}
+
+ok()   { printf '  %s[OK]%s   %s\n' "$C_GREEN" "$C_RESET" "$1"; }
+info() { printf '  %s[信息]%s %s\n' "$C_GRAY" "$C_RESET" "$1"; }
+warn() { printf '  %s[注意]%s %s\n' "$C_YELLOW" "$C_RESET" "$1"; }
+err()  { printf '  %s[失败]%s %s\n' "$C_RED" "$C_RESET" "$1"; }
+
+# 致命错误：打印定位建议后退出
+die() {
+    local message="$1"
+    local hint="${2:-}"
+    printf '\n%s%s%s\n' "$C_RED" "$(printf -- '-%.0s' $(seq 1 74))" "$C_RESET"
+    printf '  %s安装中止：%s%s\n' "$C_RED" "$message" "$C_RESET"
+    if [ -n "$hint" ]; then
+        printf '\n  %s建议：%s\n' "$C_YELLOW" "$C_RESET"
+        printf '%s\n' "$hint" | while IFS= read -r line; do
+            printf '  %s%s%s\n' "$C_YELLOW" "$line" "$C_RESET"
+        done
+    fi
+    if [ -f "$LOG_FILE" ]; then
+        printf '\n  %s完整日志：%s%s\n' "$C_GRAY" "$LOG_FILE" "$C_RESET"
+    fi
+    printf '%s%s%s\n\n' "$C_RED" "$(printf -- '-%.0s' $(seq 1 74))" "$C_RESET"
+    exit 1
+}
+
+# 执行命令并落日志
+run_logged() {
+    local what="$1"; shift
+    local out
+    out="$("$@" 2>&1)"
+    local code=$?
+    {
+        printf '\n### %s (exit=%s)\n' "$what" "$code"
+        printf '%s\n' "$out"
+    } >> "$LOG_FILE" 2>/dev/null
+    printf '%s\n' "$out"
+    return $code
+}
+
+cmd_exists() { command -v "$1" >/dev/null 2>&1; }
+
+# 读取选择：非交互时直接取默认
+read_choice() {
+    local prompt="$1"; shift
+    local default="$1"; shift
+    local -a options=("$@")
+
+    if [ "$ASSUME_YES" -eq 1 ]; then
+        info "非交互模式，自动选择：${options[$((default - 1))]}"
+        echo "$default"
+        return 0
+    fi
+
+    local i
+    while true; do
+        printf '\n'
+        for i in "${!options[@]}"; do
+            printf '    %s) %s\n' "$((i + 1))" "${options[$i]}"
+        done
+        printf '  %s [默认 %s] : ' "$prompt" "$default"
+        local raw
+        read -r raw </dev/tty || raw=""
+        if [ -z "${raw// /}" ]; then
+            echo "$default"
+            return 0
+        fi
+        if [[ "$raw" =~ ^[0-9]+$ ]] && [ "$raw" -ge 1 ] && [ "$raw" -le "${#options[@]}" ]; then
+            echo "$raw"
+            return 0
+        fi
+        warn "请输入 1-${#options[@]} 之间的序号"
+    done
+}
+
+# 读取一个值
+read_value() {
+    local prompt="$1"
+    local default="${2:-}"
+    local secret="${3:-0}"
+    local allow_empty="${4:-0}"
+
+    if [ "$ASSUME_YES" -eq 1 ] && { [ -n "$default" ] || [ "$allow_empty" -eq 1 ]; }; then
+        echo "$default"
+        return 0
+    fi
+
+    local hint=""
+    [ -n "$default" ] && hint=" [默认 $default]"
+
+    local raw=""
+    while true; do
+        if [ "$secret" -eq 1 ]; then
+            printf '  %s%s (输入不回显) : ' "$prompt" "$hint"
+            read -rs raw </dev/tty || raw=""
+            printf '\n'
+        else
+            printf '  %s%s : ' "$prompt" "$hint"
+            read -r raw </dev/tty || raw=""
+        fi
+
+        if [ -z "$raw" ]; then
+            if [ -n "$default" ]; then echo "$default"; return 0; fi
+            if [ "$allow_empty" -eq 1 ]; then echo ""; return 0; fi
+            warn '此项不能为空，请重新输入'
+            continue
+        fi
+        echo "$raw"
+        return 0
+    done
+}
+
+# 端口探测（TCP 连通性）
+port_open() {
+    local host="$1"
+    local port="$2"
+    if cmd_exists nc; then
+        nc -z -w 2 "$host" "$port" >/dev/null 2>&1 && return 0 || return 1
+    elif cmd_exists timeout; then
+        timeout 2 bash -c "cat < /dev/null > /dev/tcp/$host/$port" 2>/dev/null && return 0 || return 1
+    else
+        (exec 3<>"/dev/tcp/$host/$port") 2>/dev/null && { exec 3<&-; return 0; } || return 1
+    fi
+}
+
+http_ok() {
+    local url="$1"
+    local timeout="${2:-5}"
+    if cmd_exists curl; then
+        curl -fsS -o /dev/null --max-time "$timeout" "$url" 2>/dev/null && return 0 || return 1
+    elif cmd_exists wget; then
+        wget -q -T "$timeout" -O /dev/null "$url" 2>/dev/null && return 0 || return 1
+    fi
+    return 1
+}
+
+# 生成随机串
+random_secret() {
+    local bytes="${1:-16}"
+    if cmd_exists openssl; then
+        openssl rand -hex "$bytes"
+    else
+        head -c "$bytes" /dev/urandom | od -An -tx1 | tr -d ' \n'
+    fi
+}
+# ---------------------------------------------------------------------------
+# 命令行参数解析
+# ---------------------------------------------------------------------------
+usage() {
+    cat <<'EOF'
+DeepSeek Harness 自动安装脚本
+
+用法：
+  sudo bash install/auto_install.bash [选项]
+
+选项：
+  --mode docker|native     部署方式（不填则交互选择）
+  --database mysql|h2      本机直装时的数据库（不填则交互选择）
+  --cache redis|memory     本机直装时的缓存（不填则交互选择）
+  --db-host HOST           MySQL 地址（默认 127.0.0.1）
+  --db-port PORT           MySQL 端口（默认 3306）
+  --db-user USER           MySQL 用户（默认 root）
+  --db-password PASS       MySQL 口令
+  --db-name NAME           数据库名（默认 deepseek_harness）
+  --redis-host HOST        Redis 地址（默认 127.0.0.1）
+  --redis-port PORT        Redis 端口（默认 6379）
+  --redis-password PASS    Redis 口令
+  --port PORT              对外访问端口（默认 8080）
+  --bind IP                监听地址（默认 127.0.0.1）
+  --api-key KEY            模型 API Key（可随后在设置中心配置）
+  --install-dir DIR        安装目录（默认 /opt/deepseek-harness）
+  --repo URL               Git 仓库地址
+  --branch NAME            分支（默认 master）
+  --check-only             只做环境检查，不安装、不启动
+  --yes                    非交互模式，全部取默认值
+  --no-clone               不下载源码，使用当前目录/安装目录已有代码
+  --force-build            强制重新构建镜像（Docker 模式）
+  -h, --help               显示本帮助
+
+示例：
+  # 交互式安装（推荐首次使用）
+  sudo bash install/auto_install.bash
+
+  # 全自动 Docker 部署
+  sudo bash install/auto_install.bash --mode docker --yes --bind 0.0.0.0
+
+  # 本机直装 + 内置 H2 + 进程内缓存（零外部依赖）
+  sudo bash install/auto_install.bash --mode native --database h2 --cache memory --yes
+EOF
+}
+
+parse_args() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --mode)            MODE="$2"; shift 2 ;;
+            --database)        DATABASE="$2"; shift 2 ;;
+            --cache)           CACHE="$2"; shift 2 ;;
+            --db-host)         DB_HOST="$2"; shift 2 ;;
+            --db-port)         DB_PORT="$2"; shift 2 ;;
+            --db-user)         DB_USER="$2"; shift 2 ;;
+            --db-password)     DB_PASSWORD="$2"; shift 2 ;;
+            --db-name)         DB_NAME="$2"; shift 2 ;;
+            --redis-host)      REDIS_HOST="$2"; shift 2 ;;
+            --redis-port)      REDIS_PORT="$2"; shift 2 ;;
+            --redis-password)  REDIS_PASSWORD="$2"; shift 2 ;;
+            --port)            FRONTEND_PORT="$2"; shift 2 ;;
+            --bind)            BIND_IP="$2"; shift 2 ;;
+            --api-key)         API_KEY="$2"; shift 2 ;;
+            --install-dir)     INSTALL_DIR="$2"; shift 2 ;;
+            --repo)            REPO_URL="$2"; shift 2 ;;
+            --archive)         ARCHIVE_URL="$2"; shift 2 ;;
+            --branch)          BRANCH="$2"; shift 2 ;;
+            --check-only)      CHECK_ONLY=1; shift ;;
+            --yes|-y)          ASSUME_YES=1; shift ;;
+            --no-clone)        NO_CLONE=1; shift ;;
+            --force-build)     FORCE_BUILD=1; shift ;;
+            -h|--help)         usage; exit 0 ;;
+            *)
+                err "未知参数：$1"
+                usage
+                exit 1
+                ;;
+        esac
+    done
+}
+
+# ---------------------------------------------------------------------------
+# 系统与包管理器检测
+# ---------------------------------------------------------------------------
+PKG_MANAGER=""
+PKG_INSTALL=""
+PKG_UPDATE=""
+OS_NAME=""
+OS_VERSION=""
+OS_ARCH=""
+OS_ID=""
+
+detect_package_manager() {
+    if cmd_exists apt-get; then
+        PKG_MANAGER="apt"
+        PKG_INSTALL="apt-get install -y"
+        PKG_UPDATE="apt-get update"
+    elif cmd_exists dnf; then
+        PKG_MANAGER="dnf"
+        PKG_INSTALL="dnf install -y"
+        PKG_UPDATE="dnf makecache"
+    elif cmd_exists yum; then
+        PKG_MANAGER="yum"
+        PKG_INSTALL="yum install -y"
+        PKG_UPDATE="yum makecache"
+    elif cmd_exists zypper; then
+        PKG_MANAGER="zypper"
+        PKG_INSTALL="zypper install -y"
+        PKG_UPDATE="zypper refresh"
+    elif cmd_exists pacman; then
+        PKG_MANAGER="pacman"
+        PKG_INSTALL="pacman -S --noconfirm"
+        PKG_UPDATE="pacman -Sy"
+    else
+        PKG_MANAGER=""
+    fi
+}
+
+is_root() { [ "$(id -u)" -eq 0 ]; }
+
+# 需要 root 的操作统一走这里：非 root 时提示用 sudo 重跑，而不是静默失败
+require_root() {
+    if ! is_root; then
+        die "$1 需要 root 权限" "请用 sudo 重新执行：
+  sudo bash $0 ${ORIGINAL_ARGS:-}"
+    fi
+}
+
+show_system_info() {
+    OS_ID="unknown"
+    OS_NAME="$(uname -s)"
+    OS_ARCH="$(uname -m)"
+    OS_VERSION="$(uname -r)"
+
+    if [ -f /etc/os-release ]; then
+        # shellcheck disable=SC1091
+        . /etc/os-release 2>/dev/null || true
+        OS_ID="${ID:-unknown}"
+        OS_NAME="${PRETTY_NAME:-$OS_NAME}"
+        OS_VERSION="${VERSION_ID:-$OS_VERSION}"
+    fi
+
+    detect_package_manager
+
+    info "操作系统  : $OS_NAME"
+    info "内核      : $OS_VERSION  ($OS_ARCH)"
+    info "包管理器  : ${PKG_MANAGER:-未识别}"
+    if is_root; then
+        info "当前权限  : root（可自动安装系统组件）"
+    else
+        warn "当前权限  : 非 root。自动安装 Docker / MySQL 需要 root，请用 sudo 运行"
+    fi
+
+    printf '\n'
+    info '已安装的工具与服务：'
+    local item label state color
+    for item in "git:Git" "docker:Docker" "java:JDK" "node:Node.js" "mvn:Maven"; do
+        label="${item#*:}"
+        if cmd_exists "${item%%:*}"; then
+            printf '    \033[32m%-12s 已安装\033[0m\n' "$label"
+        else
+            printf '    \033[90m%-12s 未安装\033[0m\n' "$label"
+        fi
+    done
+    # MySQL / Redis 用「进程 or 服务 or 命令」三重判断：
+    # 只查命令会把「装好并且正在跑，但不在 PATH」的情况误判成未安装。
+    if cmd_exists mysqld || cmd_exists mysql || systemctl is-active --quiet mysqld 2>/dev/null \
+       || systemctl is-active --quiet mysql 2>/dev/null || pgrep -x mysqld >/dev/null 2>&1; then
+        printf '    \033[32m%-12s 已安装\033[0m\n' 'MySQL'
+    else
+        printf '    \033[90m%-12s 未安装\033[0m\n' 'MySQL'
+    fi
+    if cmd_exists redis-server || systemctl is-active --quiet redis 2>/dev/null \
+       || systemctl is-active --quiet redis-server 2>/dev/null || pgrep -x redis-server >/dev/null 2>&1; then
+        printf '    \033[32m%-12s 已安装\033[0m\n' 'Redis'
+    else
+        printf '    \033[90m%-12s 未安装\033[0m\n' 'Redis'
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# 源码获取
+# ---------------------------------------------------------------------------
+is_project_root() {
+    local dir="$1"
+    [ -n "$dir" ] && [ -d "$dir" ] \
+        && [ -f "$dir/docker-compose.yml" ] \
+        && [ -d "$dir/backend" ] \
+        && [ -d "$dir/frontend" ]
+}
+
+default_install_dir() {
+    echo "/opt/deepseek-harness"
+}
+
+fetch_source() {
+    local target="$1"
+
+    local here
+    here="$(pwd)"
+    if [ "$NO_CLONE" -eq 1 ] || is_project_root "$here"; then
+        if is_project_root "$here"; then
+            PROJECT_ROOT="$here"
+            ok "使用当前目录的项目代码：$here"
+            return 0
+        fi
+        warn '--no-clone 已指定，但当前目录不是项目根，改为按安装目录查找'
+    fi
+
+    [ -z "$target" ] && target="$(default_install_dir)"
+
+    if is_project_root "$target"; then
+        PROJECT_ROOT="$target"
+        ok "安装目录已有项目，直接复用：$target"
+        return 0
+    fi
+
+    require_root "创建安装目录 $target"
+
+    if [ ! -d "$target" ]; then
+        mkdir -p "$target" || die "无法创建安装目录：$target" '请确认路径可写，或换用 --install-dir。'
+        info "已创建安装目录：$target"
+    else
+        info "安装目录已存在，将下载到其中：$target"
+    fi
+
+    # ---- 方式 A：压缩包（优先，因为不需要本地有 git）----
+    local zip_path="/tmp/dsh-$(date +%Y%m%d%H%M%S).zip"
+    info '正在下载项目源码包（约 11MB）…'
+    info "  来源：$ARCHIVE_URL"
+
+    local downloaded=0
+    if cmd_exists curl; then
+        curl -fL --connect-timeout 30 --max-time 300 -o "$zip_path" "$ARCHIVE_URL" 2>>"$LOG_FILE" \
+            && downloaded=1
+    elif cmd_exists wget; then
+        wget -q -T 300 -O "$zip_path" "$ARCHIVE_URL" 2>>"$LOG_FILE" && downloaded=1
+    fi
+
+    if [ "$downloaded" -eq 1 ] && [ -s "$zip_path" ]; then
+        info '下载完成，正在解压…'
+        local tmp_extract="/tmp/dsh-extract-$(date +%Y%m%d%H%M%S)"
+        mkdir -p "$tmp_extract"
+        if cmd_exists unzip; then
+            unzip -q "$zip_path" -d "$tmp_extract" 2>>"$LOG_FILE"
+        else
+            # 没装 unzip 时先装：这是后面必须用到的工具
+            if [ -n "$PKG_MANAGER" ]; then
+                info '需要 unzip，正在安装…'
+                $PKG_INSTALL unzip >>"$LOG_FILE" 2>&1
+            fi
+            unzip -q "$zip_path" -d "$tmp_extract" 2>>"$LOG_FILE"
+        fi
+
+        local inner
+        inner="$(find "$tmp_extract" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+        if [ -n "$inner" ]; then
+            # 剥掉压缩包自带的那层 <repo>-<branch>/ 目录
+            (shopt -s dotglob; mv "$inner"/* "$target"/ 2>/dev/null)
+        fi
+        rm -rf "$tmp_extract" "$zip_path"
+
+        if is_project_root "$target"; then
+            PROJECT_ROOT="$target"
+            ok "源码已就位：$target"
+            return 0
+        fi
+        warn '解压后目录结构不符合预期'
+    fi
+    rm -f "$zip_path"
+
+    # ---- 方式 B：git clone 兜底 ----
+    if cmd_exists git; then
+        info "改用 git clone（分支 $BRANCH）…"
+        local clone_target="$target/src"
+        rm -rf "$clone_target"
+        if git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$clone_target" >>"$LOG_FILE" 2>&1; then
+            if is_project_root "$clone_target"; then
+                PROJECT_ROOT="$clone_target"
+                ok "源码已克隆到：$clone_target"
+                return 0
+            fi
+        fi
+        warn 'git clone 同样失败'
+    fi
+
+    die '无法获取项目源码' "请手动把仓库克隆或解压到指定目录，然后带 --no-clone 重新执行：
+  git clone $REPO_URL \"$target\"
+  sudo bash $0 --no-clone --install-dir \"$target\"
+如果本机无法访问代码托管站，可先在能联网的机器上下载源码包再拷过来。"
+}
+# ---------------------------------------------------------------------------
+# Docker 模式
+# ---------------------------------------------------------------------------
+
+# Docker 可用性分三层判断：CLI 存在 / daemon 在跑 / compose 可用。
+# 三层要分开报错：只说「docker 不可用」用户不知道该装哪个、还是该启动它。
+DOCKER_CLI=0
+DOCKER_DAEMON=0
+DOCKER_COMPOSE=0
+DOCKER_COMPOSE_CMD=""
+
+detect_docker() {
+    DOCKER_CLI=0; DOCKER_DAEMON=0; DOCKER_COMPOSE=0; DOCKER_COMPOSE_CMD=""
+    cmd_exists docker || return 0
+    DOCKER_CLI=1
+
+    if docker info >/dev/null 2>&1; then
+        DOCKER_DAEMON=1
+    else
+        return 0
+    fi
+
+    if docker compose version >/dev/null 2>&1; then
+        DOCKER_COMPOSE=1
+        DOCKER_COMPOSE_CMD="docker compose"
+    elif cmd_exists docker-compose; then
+        if docker-compose version >/dev/null 2>&1; then
+            DOCKER_COMPOSE=1
+            DOCKER_COMPOSE_CMD="docker-compose"
+        fi
+    fi
+}
+
+install_docker() {
+    info '准备安装 Docker…'
+    require_root '安装 Docker'
+
+    if [ -z "$PKG_MANAGER" ]; then
+        die '无法识别包管理器，不能自动安装 Docker' \
+'请参考官方文档手动安装 Docker 后重新运行：
+  https://docs.docker.com/engine/install/'
+    fi
+
+    # 优先用官方一键脚本：它同时处理了源配置、依赖与 compose 插件，
+    # 在各发行版上比手写 apt/yum 命令更稳。国内网络下会走官方 CDN，
+    # 失败再退回包管理器安装（版本可能旧一些，但能用）。
+    info '使用官方安装脚本（get.docker.com）…'
+    if cmd_exists curl && curl -fsSL --connect-timeout 30 --max-time 120 \
+            https://get.docker.com -o /tmp/get-docker.sh 2>>"$LOG_FILE"; then
+        if sh /tmp/get-docker.sh >>"$LOG_FILE" 2>&1; then
+            ok 'Docker 安装完成'
+        else
+            warn '官方脚本执行失败，改用包管理器安装'
+            $PKG_UPDATE >>"$LOG_FILE" 2>&1
+            case "$PKG_MANAGER" in
+                apt)    $PKG_INSTALL docker.io docker-compose-plugin >>"$LOG_FILE" 2>&1 ;;
+                dnf|yum) $PKG_INSTALL docker docker-compose-plugin >>"$LOG_FILE" 2>&1 ;;
+                zypper) $PKG_INSTALL docker docker-compose >>"$LOG_FILE" 2>&1 ;;
+                pacman) $PKG_INSTALL docker docker-compose >>"$LOG_FILE" 2>&1 ;;
+            esac
+        fi
+        rm -f /tmp/get-docker.sh
+    else
+        warn '无法下载官方脚本，改用包管理器安装'
+        $PKG_UPDATE >>"$LOG_FILE" 2>&1
+        case "$PKG_MANAGER" in
+            apt)    $PKG_INSTALL docker.io >>"$LOG_FILE" 2>&1 ;;
+            dnf|yum) $PKG_INSTALL docker >>"$LOG_FILE" 2>&1 ;;
+            zypper) $PKG_INSTALL docker >>"$LOG_FILE" 2>&1 ;;
+            pacman) $PKG_INSTALL docker >>"$LOG_FILE" 2>&1 ;;
+        esac
+    fi
+
+    start_docker_daemon
+    detect_docker
+
+    if [ "$DOCKER_CLI" -ne 1 ]; then
+        die 'Docker 安装失败' '请手动安装后重新运行：https://docs.docker.com/engine/install/'
+    fi
+}
+
+# 启动 daemon 并等它就绪。
+# 只 systemctl start 不够：进程起来到 daemon 能响应通常需要几秒，
+# 期间任何 docker 命令都会失败，直接往下走会在 compose up 时莫名报错。
+start_docker_daemon() {
+    if docker info >/dev/null 2>&1; then
+        ok 'Docker daemon 已在运行'
+        return 0
+    fi
+
+    info '正在启动 Docker daemon…'
+    if cmd_exists systemctl; then
+        systemctl enable docker >>"$LOG_FILE" 2>&1
+        systemctl start docker >>"$LOG_FILE" 2>&1
+    elif cmd_exists service; then
+        service docker start >>"$LOG_FILE" 2>&1
+    fi
+
+    local waited=0
+    while [ "$waited" -lt 60 ]; do
+        if docker info >/dev/null 2>&1; then
+            ok 'Docker daemon 已就绪'
+            return 0
+        fi
+        sleep 2
+        waited=$((waited + 2))
+        printf '.'
+    done
+    printf '\n'
+    warn '等待 60 秒后 Docker 仍未就绪'
+    return 1
+}
+
+assert_docker_ready() {
+    detect_docker
+
+    if [ "$DOCKER_CLI" -ne 1 ]; then
+        warn '未检测到 Docker，开始安装'
+        install_docker
+    fi
+
+    if [ "$DOCKER_DAEMON" -ne 1 ]; then
+        warn 'Docker 已安装但 daemon 未运行，尝试启动'
+        if ! start_docker_daemon; then
+            die 'Docker daemon 无法启动' \
+'请手动启动并确认可用后重新执行：
+  systemctl start docker
+  systemctl status docker
+常见原因：当前系统不支持 cgroups v2，或需要重启机器。'
+        fi
+        detect_docker
+    fi
+
+    if [ "$DOCKER_COMPOSE" -ne 1 ]; then
+        warn '未检测到 compose 插件，尝试安装'
+        require_root '安装 docker compose'
+        if [ -z "$(docker compose version 2>/dev/null)" ]; then
+            case "$PKG_MANAGER" in
+                apt)     $PKG_INSTALL docker-compose-plugin >>"$LOG_FILE" 2>&1 ;;
+                dnf|yum) $PKG_INSTALL docker-compose-plugin >>"$LOG_FILE" 2>&1 ;;
+                zypper)  $PKG_INSTALL docker-compose >>"$LOG_FILE" 2>&1 ;;
+                pacman)  $PKG_INSTALL docker-compose >>"$LOG_FILE" 2>&1 ;;
+            esac
+        fi
+        detect_docker
+        if [ "$DOCKER_COMPOSE" -ne 1 ]; then
+            die '缺少 docker compose' \
+'请安装 compose 插件后重新运行：
+  https://docs.docker.com/compose/install/'
+        fi
+    fi
+
+    ok "Docker 就绪（$DOCKER_COMPOSE_CMD）"
+}
+
+# ---------------------------------------------------------------------------
+# .env 读写
+# ---------------------------------------------------------------------------
+env_get() {
+    local file="$1"
+    local key="$2"
+    [ -f "$file" ] || { echo ""; return; }
+    local line
+    line="$(grep -E "^${key}=" "$file" 2>/dev/null | head -n 1)"
+    [ -z "$line" ] && { echo ""; return; }
+    echo "${line#*=}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+}
+
+env_set() {
+    local file="$1"
+    local key="$2"
+    local value="$3"
+    if grep -qE "^${key}=" "$file" 2>/dev/null; then
+        # 用 | 作分隔符，避免口令里出现 / 时破坏 sed 表达式
+        sed -i "s|^${key}=.*|${key}=${value}|" "$file"
+    else
+        printf '%s=%s\n' "$key" "$value" >> "$file"
+    fi
+}
+
+# 镜像源探测。
+# 为什么必须探测：.env 里的 DOCKERHUB_MIRROR 一旦指向已失效的镜像站
+# （如 docker.m.daocloud.io 曾开始返回 denied），后续每次 pull 都报
+# 一个看不懂的 registry 错误。这里主动试拉并自动改回可用源。
+test_mirror() {
+    local mirror="$1"
+    local timeout="${2:-60}"
+    if cmd_exists timeout; then
+        timeout "$timeout" docker pull "$mirror/redis:7-alpine" >/dev/null 2>&1
+        return $?
+    fi
+    docker pull "$mirror/redis:7-alpine" >/dev/null 2>&1
+}
+
+resolve_image_mirror() {
+    local env_file="$1"
+    local -a candidates=()
+    local cur
+    cur="$(env_get "$env_file" 'DOCKERHUB_MIRROR')"
+    [ -n "$cur" ] && candidates+=("$cur")
+    candidates+=('docker.1ms.run/library' 'docker.m.daocloud.io/library' 'dockerproxy.net/library' 'docker.io/library')
+
+    local chosen=""
+    local m
+    for m in "${candidates[@]}"; do
+        printf '  探测镜像源 %s ... ' "$m"
+        if test_mirror "$m"; then
+            printf '\033[32m可用\033[0m\n'
+            chosen="$m"
+            break
+        fi
+        printf '\033[33m不可用\033[0m\n'
+    done
+
+    if [ -z "$chosen" ]; then
+        die '所有镜像源都不可达' \
+'请检查本机网络 / 代理设置，或手动在 .env 里把 DOCKERHUB_MIRROR 改成你能访问的镜像站。
+可选项：docker.1ms.run/library 、dockerproxy.net/library 、docker.io/library（能直连 Docker Hub 时）'
+    fi
+
+    if [ "$cur" != "$chosen" ]; then
+        warn "更新 .env 中的 DOCKERHUB_MIRROR：'$cur' -> '$chosen'"
+        env_set "$env_file" 'DOCKERHUB_MIRROR' "$chosen"
+    fi
+    export DOCKERHUB_MIRROR="$chosen"
+}
+
+# 首次运行准备 .env：模板拷贝 + 补齐必填项
+init_env_file() {
+    local root="$1"
+    local env_file="$root/.env"
+    local example="$root/.env.example"
+
+    if [ ! -f "$env_file" ]; then
+        if [ ! -f "$example" ]; then
+            die '找不到 .env.example，无法生成配置文件' \
+'项目目录可能不完整（下载中断或被清理）。请删掉目录后重新运行本脚本。'
+        fi
+        cp "$example" "$env_file"
+        ok '已根据模板生成 .env'
+    else
+        info '.env 已存在，保留原有配置'
+    fi
+
+    # MYSQL_ROOT_PASSWORD 是 compose 的硬性要求（:? 语法），空值直接拒绝启动
+    local pwd_val
+    pwd_val="$(env_get "$env_file" 'MYSQL_ROOT_PASSWORD')"
+    if [ -z "$pwd_val" ] || [ "$pwd_val" = 'change-me-please' ]; then
+        if [ "$ASSUME_YES" -eq 1 ]; then
+            pwd_val="$(random_secret 12)"
+        else
+            printf '\n'
+            info '数据库 root 口令（首次初始化时写入数据库，之后改动不会同步到库里）'
+            pwd_val="$(read_value '请输入 MySQL root 口令' "$(random_secret 12)" 1)"
+        fi
+        env_set "$env_file" 'MYSQL_ROOT_PASSWORD' "$pwd_val"
+        ok '已写入 MYSQL_ROOT_PASSWORD'
+    fi
+
+    [ -n "$FRONTEND_PORT" ] && env_set "$env_file" 'FRONTEND_PORT' "$FRONTEND_PORT"
+    [ -n "$BIND_IP" ] && env_set "$env_file" 'HOST_BIND_IP' "$BIND_IP"
+
+    # 对外暴露时必须有访问令牌，否则等于把文件读写与命令执行接口公开
+    case "$BIND_IP" in
+        0.0.0.0|'')
+            local token
+            token="$(env_get "$env_file" 'HARNESS_TOKEN')"
+            if [ -z "$token" ]; then
+                env_set "$env_file" 'HARNESS_TOKEN' "$(random_secret 32)"
+                warn '已监听非本机地址，自动生成访问令牌 HARNESS_TOKEN（Nginx 会代为注入，浏览器端无感）'
+            fi
+            ;;
+    esac
+
+    if [ -n "$API_KEY" ]; then
+        env_set "$env_file" 'DEEPSEEK_API_KEY' "$API_KEY"
+        ok '已写入 DEEPSEEK_API_KEY'
+    else
+        local existing
+        existing="$(env_get "$env_file" 'DEEPSEEK_API_KEY')"
+        if [ -z "$existing" ] && [ "$ASSUME_YES" -ne 1 ]; then
+            printf '\n'
+            info '模型 API Key 可以现在填，也可以稍后在页面「设置中心 → 模型提供商」里配'
+            local key
+            key="$(read_value '请输入 DeepSeek API Key（直接回车跳过）' '' 0 1)"
+            [ -n "$key" ] && env_set "$env_file" 'DEEPSEEK_API_KEY' "$key"
+        fi
+    fi
+}
+# ---------------------------------------------------------------------------
+# 等待应用就绪 / 输出部署结果
+# ---------------------------------------------------------------------------
+
+# 轮询页面可用性。
+# 为什么值得等：compose up -d 一返回容器就是 Up，但 Spring Boot 还要
+# 初始化数据源、跑 schema、建管理员账号，这段时间页面是 502。
+# 直接报「部署完成」会让用户点开一个打不开的页面，以为装坏了。
+wait_app_ready() {
+    local url="$1"
+    local timeout="${2:-180}"
+    local waited=0
+    local dots=0
+
+    while [ "$waited" -lt "$timeout" ]; do
+        if http_ok "$url" 5; then
+            printf '\n'
+            return 0
+        fi
+        printf '.'
+        dots=$((dots + 1))
+        if [ $((dots % 20)) -eq 0 ]; then
+            printf '\n'
+            info '仍在等待（后端首次启动要初始化数据库，可能需要 1~2 分钟）'
+        fi
+        sleep 3
+        waited=$((waited + 3))
+    done
+    printf '\n'
+    return 1
+}
+
+show_deploy_result() {
+    local url="$1"
+    local ready="$2"
+    local mode="$3"
+    local compose_str="$4"
+
+    printf '\n'
+    if [ "$ready" -eq 1 ]; then
+        printf '%s%s%s\n' "$C_GREEN" "$(printf '=%.0s' $(seq 1 74))" "$C_RESET"
+        printf '  %s部署完成，服务已可访问%s\n' "$C_GREEN" "$C_RESET"
+        printf '%s%s%s\n' "$C_GREEN" "$(printf '=%.0s' $(seq 1 74))" "$C_RESET"
+    else
+        printf '%s%s%s\n' "$C_YELLOW" "$(printf '=%.0s' $(seq 1 74))" "$C_RESET"
+        printf '  %s容器已启动，但页面暂时还没响应%s\n' "$C_YELLOW" "$C_RESET"
+        printf '%s%s%s\n' "$C_YELLOW" "$(printf '=%.0s' $(seq 1 74))" "$C_RESET"
+        printf '\n'
+        printf '  首次启动后端要初始化数据库，通常再等 1~2 分钟即可。\n'
+        printf '  如果一直打不开，用下面的命令看后端日志。\n'
+    fi
+
+    printf '\n'
+    printf '  %s访问地址：%s%s\n' "$C_CYAN" "$url" "$C_RESET"
+    printf '\n'
+    printf '  %s初始管理员：admin / admin123%s\n' "$C_YELLOW" "$C_RESET"
+    printf '  %s（首次登录后请立即在「个人中心 → 修改口令」里改掉）%s\n' "$C_DYELLOW" "$C_RESET"
+
+    printf '\n  常用命令：\n'
+    if [ "$mode" = 'docker' ]; then
+        printf '    %s查看日志  %s %s logs -f%s\n' "$C_GRAY" "$DOCKER_COMPOSE_CMD" "$compose_str" "$C_RESET"
+        printf '    %s停止服务  %s %s down%s\n' "$C_GRAY" "$DOCKER_COMPOSE_CMD" "$compose_str" "$C_RESET"
+        printf '    %s重启服务  %s %s restart%s\n' "$C_GRAY" "$DOCKER_COMPOSE_CMD" "$compose_str" "$C_RESET"
+        printf '    %s彻底重置  %s %s down -v   (会删除数据库数据)%s\n' "$C_GRAY" "$DOCKER_COMPOSE_CMD" "$compose_str" "$C_RESET"
+    else
+        printf '    %s查看日志  见安装目录下的 logs/ 文件夹%s\n' "$C_GRAY" "$C_RESET"
+        printf '    %s停止服务  bash install/stop.sh（若存在），或 kill 日志里记录的 PID%s\n' "$C_GRAY" "$C_RESET"
+    fi
+    printf '\n'
+}
+
+# ---------------------------------------------------------------------------
+# Docker 部署
+# ---------------------------------------------------------------------------
+deploy_docker() {
+    local root="$1"
+    cd "$root" || die "无法进入项目目录：$root" ''
+
+    local files="docker-compose.yml"
+    info '部署方式：Docker（MySQL + Redis）'
+    info "编排文件：$files"
+
+    assert_docker_ready
+
+    if [ "$CHECK_ONLY" -eq 1 ]; then
+        ok 'Docker 环境检查通过（--check-only 模式，未实际启动）'
+        return 0
+    fi
+
+    init_env_file "$root"
+    resolve_image_mirror "$root/.env"
+
+    info '正在启动容器（首次构建需要下载依赖，通常 5~15 分钟）…'
+    info '构建过程可能长时间无输出，属正常现象'
+
+    local compose_file_args="-f $files"
+    $DOCKER_COMPOSE_CMD $compose_file_args up -d --build >>"$LOG_FILE" 2>&1
+    local code=$?
+
+    if [ "$code" -ne 0 ]; then
+        printf '\n'
+        printf '  %s---- 最近 30 行输出 ----%s\n' "$C_GRAY" "$C_RESET"
+        tail -n 30 "$LOG_FILE" | sed 's/^/  /'
+        die 'docker compose up 失败' \
+"常见原因与处理：
+  1) 端口被占用：改 .env 里的 FRONTEND_PORT（当前 $FRONTEND_PORT）后重试；
+  2) 镜像拉取失败：脚本会自动换源，若仍失败请检查网络/代理；
+  3) 内存不足：建议至少 4GB 可用内存。
+只需重跑本脚本即可，已构建的层会被复用。"
+    fi
+
+    # 等页面真正可用再报成功：容器 Up 不等于应用起来了
+    local bind_host="$BIND_IP"
+    [ "$bind_host" = '0.0.0.0' ] || [ -z "$bind_host" ] && bind_host='127.0.0.1'
+    local url="http://${bind_host}:${FRONTEND_PORT}"
+
+    info '容器已启动，正在等待应用就绪…'
+    local ready=0
+    wait_app_ready "$url" 180 && ready=1
+
+    show_deploy_result "$url" "$ready" 'docker' "$compose_file_args"
+}
+
+# ---------------------------------------------------------------------------
+# 本机直装：中间件检测与安装
+# ---------------------------------------------------------------------------
+
+mysql_available() { port_open "$DB_HOST" "$DB_PORT"; }
+redis_available() { port_open "$REDIS_HOST" "$REDIS_PORT"; }
+
+install_mysql() {
+    # 已装过就不要再装一遍：端口没通更可能是服务没起来，
+    # 重复安装会失败或装出第二份实例。
+    if cmd_exists mysqld || systemctl list-unit-files 2>/dev/null | grep -qE '^(mysql|mysqld)\.service'; then
+        info '检测到 MySQL 已安装，尝试启动服务而不是重新安装'
+        if cmd_exists systemctl; then
+            systemctl enable mysqld >>"$LOG_FILE" 2>&1
+            systemctl start mysqld >>"$LOG_FILE" 2>&1
+            systemctl enable mysql >>"$LOG_FILE" 2>&1
+            systemctl start mysql >>"$LOG_FILE" 2>&1
+        elif cmd_exists service; then
+            service mysqld start >>"$LOG_FILE" 2>&1
+            service mysql start >>"$LOG_FILE" 2>&1
+        fi
+        sleep 5
+        mysql_available && return 0
+    fi
+
+    info '准备安装 MySQL Server…'
+    require_root '安装 MySQL'
+    if [ -z "$PKG_MANAGER" ]; then
+        die '无法识别包管理器，不能自动安装 MySQL' \
+'请任选其一：
+  a) 手动安装 MySQL 8；
+  b) 改用内置 H2 数据库（无需安装任何数据库）：
+     sudo bash install/auto_install.bash --mode native --database h2'
+    fi
+
+    $PKG_UPDATE >>"$LOG_FILE" 2>&1
+    case "$PKG_MANAGER" in
+        apt)     $PKG_INSTALL mysql-server >>"$LOG_FILE" 2>&1 ;;
+        dnf)     $PKG_INSTALL mysql-server >>"$LOG_FILE" 2>&1 ;;
+        yum)     $PKG_INSTALL mysql-server >>"$LOG_FILE" 2>&1 ;;
+        zypper)  $PKG_INSTALL mysql >>"$LOG_FILE" 2>&1 ;;
+        pacman)  $PKG_INSTALL mariadb-server >>"$LOG_FILE" 2>&1 ;;
+    esac
+
+    if cmd_exists systemctl; then
+        systemctl enable mysqld >>"$LOG_FILE" 2>&1 || systemctl enable mysql >>"$LOG_FILE" 2>&1
+        systemctl start mysqld >>"$LOG_FILE" 2>&1 || systemctl start mysql >>"$LOG_FILE" 2>&1
+    fi
+
+    # 等端口真正可连：服务刚启动时 mysqld 有一段初始化窗口，
+    # 立刻探测会失败，误判成「装失败」。
+    local waited=0
+    while [ "$waited" -lt 60 ]; do
+        mysql_available && return 0
+        sleep 3
+        waited=$((waited + 3))
+        printf '.'
+    done
+    printf '\n'
+    return 1
+}
+
+install_redis() {
+    if cmd_exists redis-server || systemctl list-unit-files 2>/dev/null | grep -qE '^redis(-server)?\.service'; then
+        info '检测到 Redis 已安装，尝试启动服务而不是重新安装'
+        if cmd_exists systemctl; then
+            systemctl enable redis >>"$LOG_FILE" 2>&1 || systemctl enable redis-server >>"$LOG_FILE" 2>&1
+            systemctl start redis >>"$LOG_FILE" 2>&1 || systemctl start redis-server >>"$LOG_FILE" 2>&1
+        fi
+        sleep 2
+        redis_available && return 0
+    fi
+
+    info '准备安装 Redis…'
+    require_root '安装 Redis'
+    if [ -z "$PKG_MANAGER" ]; then
+        warn '无法识别包管理器，不能自动安装 Redis'
+        return 1
+    fi
+
+    $PKG_UPDATE >>"$LOG_FILE" 2>&1
+    $PKG_INSTALL redis >>"$LOG_FILE" 2>&1 || $PKG_INSTALL redis-server >>"$LOG_FILE" 2>&1
+
+    if cmd_exists systemctl; then
+        systemctl enable redis >>"$LOG_FILE" 2>&1 || systemctl enable redis-server >>"$LOG_FILE" 2>&1
+        systemctl start redis >>"$LOG_FILE" 2>&1 || systemctl start redis-server >>"$LOG_FILE" 2>&1
+    fi
+
+    local waited=0
+    while [ "$waited" -lt 30 ]; do
+        redis_available && return 0
+        sleep 2
+        waited=$((waited + 2))
+    done
+    return 1
+}
+
+# 确保 JDK 17+
+java_major() {
+    cmd_exists java || { echo 0; return; }
+    local out
+    out="$(java -version 2>&1 | head -n 1)"
+    local v
+    v="$(printf '%s' "$out" | sed -n 's/.*version "\([0-9]*\)\(\.[0-9]*\)*.*/\1/p')"
+    [ -z "$v" ] && { echo 0; return; }
+    [ "$v" = "1" ] && echo 8 || echo "$v"
+}
+
+assert_jdk17() {
+    local major
+    major="$(java_major)"
+    if [ "$major" -ge 17 ] 2>/dev/null; then
+        ok "JDK 版本满足要求（Java $major）"
+        return 0
+    fi
+
+    warn '未检测到 JDK 17+，准备安装'
+    require_root '安装 JDK 17'
+    if [ -n "$PKG_MANAGER" ]; then
+        case "$PKG_MANAGER" in
+            apt)     $PKG_UPDATE >>"$LOG_FILE" 2>&1; $PKG_INSTALL openjdk-17-jdk >>"$LOG_FILE" 2>&1 ;;
+            dnf|yum) $PKG_INSTALL java-17-openjdk-devel >>"$LOG_FILE" 2>&1 ;;
+            zypper)  $PKG_INSTALL java-17-openjdk-devel >>"$LOG_FILE" 2>&1 ;;
+            pacman)  $PKG_INSTALL jdk17-openjdk >>"$LOG_FILE" 2>&1 ;;
+        esac
+    fi
+
+    major="$(java_major)"
+    if [ "$major" -ge 17 ] 2>/dev/null; then
+        ok "JDK 安装完成（Java $major）"
+        return 0
+    fi
+    die '本项目需要 JDK 17 或更高版本' \
+'请安装 JDK 17+ 后重新运行：
+  Debian/Ubuntu : apt-get install -y openjdk-17-jdk
+  RHEL/CentOS   : yum install -y java-17-openjdk-devel'
+}
+
+assert_node() {
+    if ! cmd_exists node; then
+        warn '未检测到 Node.js，准备安装'
+        require_root '安装 Node.js'
+        if [ -n "$PKG_MANAGER" ]; then
+            case "$PKG_MANAGER" in
+                apt)     $PKG_INSTALL nodejs npm >>"$LOG_FILE" 2>&1 ;;
+                dnf|yum) $PKG_INSTALL nodejs npm >>"$LOG_FILE" 2>&1 ;;
+                zypper)  $PKG_INSTALL nodejs npm >>"$LOG_FILE" 2>&1 ;;
+                pacman)  $PKG_INSTALL nodejs npm >>"$LOG_FILE" 2>&1 ;;
+            esac
+        fi
+        if ! cmd_exists node; then
+            die '本项目前端构建需要 Node.js 18+' \
+'请安装 Node.js 后重新运行：
+  https://nodejs.org/ （推荐 LTS）
+或使用 nvm：curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.39.7/install.sh | bash'
+        fi
+    fi
+    ok "Node.js $(node --version 2>&1)"
+}
+
+assert_maven() {
+    if cmd_exists mvn; then
+        ok "Maven 就绪：$(mvn -version 2>&1 | head -n 1)"
+        return 0
+    fi
+    warn '未检测到 Maven，准备安装'
+    require_root '安装 Maven'
+    if [ -n "$PKG_MANAGER" ]; then
+        case "$PKG_MANAGER" in
+            apt)     $PKG_INSTALL maven >>"$LOG_FILE" 2>&1 ;;
+            dnf|yum) $PKG_INSTALL maven >>"$LOG_FILE" 2>&1 ;;
+            zypper)  $PKG_INSTALL maven >>"$LOG_FILE" 2>&1 ;;
+            pacman)  $PKG_INSTALL maven >>"$LOG_FILE" 2>&1 ;;
+        esac
+    fi
+    if ! cmd_exists mvn; then
+        die '本项目后端构建需要 Maven 3.6+' \
+'请安装 Maven 后重新运行：
+  Debian/Ubuntu : apt-get install -y maven
+  RHEL/CentOS   : yum install -y maven'
+    fi
+    ok 'Maven 安装完成'
+}
+# ---------------------------------------------------------------------------
+# 本机直装：中间件选择与配置
+# ---------------------------------------------------------------------------
+
+resolve_database_choice() {
+    if [ -n "$DATABASE" ]; then
+        info "数据库：$DATABASE（来自命令行参数）"
+        echo "$DATABASE"
+        return 0
+    fi
+    local idx
+    idx="$(read_choice '数据库选择' 1 \
+        'MySQL（数据持久化到 MySQL，适合长期使用；未安装会自动装）' \
+        'H2 内置数据库（零依赖，数据存本地文件，适合快速试用）')"
+    if [ "$idx" -eq 1 ]; then echo 'mysql'; else echo 'h2'; fi
+}
+
+resolve_cache_choice() {
+    if [ -n "$CACHE" ]; then
+        info "缓存：$CACHE（来自命令行参数）"
+        echo "$CACHE"
+        return 0
+    fi
+    local idx
+    idx="$(read_choice '缓存选择' 1 \
+        'Redis（限流与会话走 Redis，支持重启后不掉登录；未安装会自动装）' \
+        '进程内缓存（零依赖，重启后需重新登录，仅适合单实例试用）')"
+    if [ "$idx" -eq 1 ]; then echo 'redis'; else echo 'memory'; fi
+}
+
+# 配置 MySQL：优先复用已有实例，没有才提议安装。
+#
+# 交互顺序很关键：先探测端口，通了就问账号密码（复用），不通才提议装。
+# 反过来会让「本来就有库」的用户白装一遍。
+resolve_mysql_config() {
+    printf '\n'
+    info "正在检测 MySQL（$DB_HOST:$DB_PORT）…"
+
+    if ! mysql_available; then
+        warn "未检测到可用的 MySQL（$DB_HOST:$DB_PORT）"
+        local choice
+        choice="$(read_choice '如何处理' 1 \
+            '自动安装 MySQL Server（需要 root 权限，耗时几分钟）' \
+            '改用 H2 内置数据库（跳过 MySQL，零依赖）' \
+            '稍后手动安装，现在退出')"
+
+        case "$choice" in
+            1)
+                if ! install_mysql; then
+                    die 'MySQL 安装后仍无法连接' \
+"请确认：
+  1) 服务已启动：systemctl status mysqld
+  2) 端口可连通：ss -lntp | grep $DB_PORT
+仍不行可改用 H2（无需任何数据库）：
+  sudo bash install/auto_install.bash --mode native --database h2"
+                fi
+                ok 'MySQL 已可用'
+                ;;
+            2)
+                info '改用 H2 内置数据库'
+                echo 'h2'
+                return 0
+                ;;
+            *)
+                die '用户选择退出' '已完成的步骤不会回滚，可随时重新运行本脚本继续。'
+                ;;
+        esac
+    else
+        ok "检测到 MySQL 已在 $DB_HOST:$DB_PORT 运行"
+        info '将复用这个已有实例（不需要重新安装）'
+    fi
+
+    # 复用已有实例：账号信息让用户确认，不猜默认值
+    if [ -z "$DB_PASSWORD" ] && [ "$ASSUME_YES" -ne 1 ]; then
+        printf '\n'
+        info '请提供连接这个 MySQL 的账号信息（脚本会用它在库里建表）'
+        DB_USER="$(read_value 'MySQL 用户名' "$DB_USER")"
+        DB_PASSWORD="$(read_value 'MySQL 口令' '' 1)"
+        DB_NAME="$(read_value '数据库名（不存在会自动创建）' "$DB_NAME")"
+    fi
+
+    # 真正验一次登录：口令错了要在这里就说清楚，
+    # 而不是等打包完、启动后端时才在日志里报 Access denied。
+    if cmd_exists mysql; then
+        info '正在验证数据库账号…'
+        if mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" -p"$DB_PASSWORD" -e 'SELECT 1;' >>"$LOG_FILE" 2>&1; then
+            ok '数据库账号验证通过'
+        else
+            warn '用该账号登录 MySQL 失败'
+            if [ "$ASSUME_YES" -eq 1 ]; then
+                die '数据库账号验证失败' \
+"请确认参数里的 MySQL 账号口令正确，或先启动 MySQL 服务：
+  systemctl start mysqld"
+            fi
+            info '请重新输入（也可以先确认 MySQL 已启动、口令正确）'
+            DB_USER="$(read_value 'MySQL 用户名' "$DB_USER")"
+            DB_PASSWORD="$(read_value 'MySQL 口令' '' 1)"
+            if mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" -p"$DB_PASSWORD" -e 'SELECT 1;' >>"$LOG_FILE" 2>&1; then
+                ok '数据库账号验证通过'
+            else
+                warn '仍然验证失败，将在后端启动时再次校验'
+            fi
+        fi
+    else
+        info '未安装 mysql 客户端，跳过登录验证（构建后由后端连接时再校验）'
+    fi
+
+    echo 'mysql'
+}
+
+resolve_redis_config() {
+    printf '\n'
+    info "正在检测 Redis（$REDIS_HOST:$REDIS_PORT）…"
+
+    if ! redis_available; then
+        warn "未检测到可用的 Redis（$REDIS_HOST:$REDIS_PORT）"
+        local choice
+        choice="$(read_choice '如何处理' 1 \
+            '自动安装 Redis（需要 root 权限）' \
+            '改用进程内缓存（跳过 Redis，重启后需重新登录）' \
+            '稍后手动安装，现在退出')"
+
+        case "$choice" in
+            1)
+                if install_redis && redis_available; then
+                    ok 'Redis 已可用'
+                else
+                    warn 'Redis 未能自动就绪'
+                    local fallback
+                    fallback="$(read_choice '要改用进程内缓存吗' 1 \
+                        '是，改用进程内缓存（无需 Redis）' \
+                        '否，我自己装好 Redis 后再重新运行脚本')"
+                    if [ "$fallback" -eq 1 ]; then
+                        echo 'memory'
+                        return 0
+                    fi
+                    die 'Redis 不可用' '安装好 Redis 并启动后重新运行本脚本即可。'
+                fi
+                ;;
+            2)
+                echo 'memory'
+                return 0
+                ;;
+            *)
+                die '用户选择退出' '可随时重新运行本脚本继续。'
+                ;;
+        esac
+    else
+        ok "检测到 Redis 已在 $REDIS_HOST:$REDIS_PORT 运行"
+    fi
+
+    if [ -z "$REDIS_PASSWORD" ] && [ "$ASSUME_YES" -ne 1 ]; then
+        printf '\n'
+        info '如果这个 Redis 设置了访问口令请填写，没有就直接回车'
+        REDIS_PASSWORD="$(read_value 'Redis 口令（无则回车跳过）' '' 0 1)"
+    fi
+
+    echo 'redis'
+}
+
+# ---------------------------------------------------------------------------
+# 本机直装：配置、打包、初始化、启动
+# ---------------------------------------------------------------------------
+
+write_native_env() {
+    local root="$1"
+    local db_type="$2"
+    local cache_type="$3"
+    local env_file="$root/install/.env.native"
+
+    mkdir -p "$root/install" 2>/dev/null
+
+    {
+        printf '# 由 auto_install.bash 生成：本机直装模式的运行配置\n'
+        printf '# 想改端口/数据库，重跑脚本并带上对应参数即可\n'
+        printf '\n'
+        printf 'HARNESS_DB_TYPE=%s\n' "$db_type"
+        printf 'HARNESS_CACHE_TYPE=%s\n' "$cache_type"
+        printf 'HARNESS_HTTP_PORT=%s\n' "$FRONTEND_PORT"
+        printf 'HARNESS_ADDRESS=127.0.0.1\n'
+        printf '\n'
+        if [ "$db_type" = 'mysql' ]; then
+            printf 'DB_HOST=%s\n' "$DB_HOST"
+            printf 'DB_PORT=%s\n' "$DB_PORT"
+            printf 'DB_USERNAME=%s\n' "$DB_USER"
+            printf 'DB_PASSWORD=%s\n' "$DB_PASSWORD"
+            printf 'DB_NAME=%s\n' "$DB_NAME"
+        fi
+        printf '\n'
+        if [ "$cache_type" = 'redis' ]; then
+            printf 'REDIS_HOST=%s\n' "$REDIS_HOST"
+            printf 'REDIS_PORT=%s\n' "$REDIS_PORT"
+            printf 'REDIS_PASSWORD=%s\n' "$REDIS_PASSWORD"
+        fi
+        printf '\n'
+        [ -n "$API_KEY" ] && printf 'DEEPSEEK_API_KEY=%s\n' "$API_KEY"
+    } > "$env_file"
+
+    chmod 600 "$env_file" 2>/dev/null
+    ok "已写入运行配置：$env_file"
+    echo "$env_file"
+}
+
+# 构建后端 jar
+build_backend() {
+    local root="$1"
+    local backend_dir="$root/backend"
+    [ -d "$backend_dir" ] || die "找不到后端目录：$backend_dir" '项目源码可能不完整，请删掉安装目录后重新运行本脚本。'
+
+    info '正在构建后端（mvn package，首次需要下载依赖，约 3~8 分钟）…'
+    if ! (cd "$backend_dir" && mvn -B -q package -DskipTests >>"$LOG_FILE" 2>&1); then
+        printf '\n'
+        printf '  %s---- 最近 30 行日志 ----%s\n' "$C_GRAY" "$C_RESET"
+        tail -n 30 "$LOG_FILE" | sed 's/^/  /'
+        die '后端构建失败' \
+"常见原因：
+  1) JDK 版本不足 17（java -version 确认一下）；
+  2) 依赖下载失败：检查网络，或配置 Maven 镜像；
+  3) 内存不足：可设 MAVEN_OPTS=-Xmx1g。
+完整日志见上面的日志文件路径。"
+    fi
+
+    local jar
+    jar="$(find "$backend_dir/target" -maxdepth 1 -name '*.jar' ! -name '*.original' -printf '%T@ %p\n' 2>/dev/null \
+           | sort -rn | head -n 1 | cut -d' ' -f2-)"
+    [ -z "$jar" ] && jar="$(ls -t "$backend_dir"/target/*.jar 2>/dev/null | grep -v original | head -n 1)"
+    [ -z "$jar" ] && die '后端构建完成但找不到 jar 包' "请检查 $backend_dir/target 目录。"
+
+    ok "后端构建完成：$(basename "$jar")"
+    echo "$jar"
+}
+
+# 构建前端 dist
+build_frontend() {
+    local root="$1"
+    local fe_dir="$root/frontend"
+    [ -d "$fe_dir" ] || die "找不到前端目录：$fe_dir" '项目源码可能不完整，请删掉安装目录后重新运行本脚本。'
+
+    if [ ! -d "$fe_dir/node_modules" ]; then
+        info '正在安装前端依赖（npm install，约 1~3 分钟）…'
+        if ! (cd "$fe_dir" && npm install --registry=https://registry.npmmirror.com --no-audit --no-fund >>"$LOG_FILE" 2>&1); then
+            die '前端依赖安装失败' \
+"常见原因：网络无法访问 npm 镜像。可手动执行看详细报错：
+  cd \"$fe_dir\"
+  npm install --registry=https://registry.npmmirror.com"
+        fi
+    else
+        info '前端依赖已存在，跳过 npm install'
+    fi
+
+    info '正在构建前端（vite build）…'
+    if ! (cd "$fe_dir" && npm run build >>"$LOG_FILE" 2>&1); then
+        printf '\n'
+        tail -n 30 "$LOG_FILE" | sed 's/^/  /'
+        die '前端构建失败' '完整日志见上面的日志文件路径。'
+    fi
+
+    [ -f "$fe_dir/dist/index.html" ] || die '前端构建完成但找不到 dist/index.html' "请检查 $fe_dir/dist 目录。"
+    ok '前端构建完成'
+    echo "$fe_dir/dist"
+}
+
+# 初始化数据库（建库 + 导入 schema）
+init_database() {
+    local root="$1"
+    local db_type="$2"
+
+    if [ "$db_type" != 'mysql' ]; then
+        info '使用 H2 内置数据库，无需初始化（后端首次启动会自动建表）'
+        return 0
+    fi
+
+    if ! cmd_exists mysql; then
+        warn '未找到 mysql 客户端，跳过手动初始化（后端启动时会自动建库建表）'
+        return 0
+    fi
+
+    local schema="$root/backend/doc/schema.sql"
+    if [ ! -f "$schema" ]; then
+        warn "找不到 schema.sql（$schema），跳过手动初始化"
+        return 0
+    fi
+
+    info "正在创建数据库 $DB_NAME（若不存在）…"
+    if mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" -p"$DB_PASSWORD" \
+        -e "CREATE DATABASE IF NOT EXISTS \`$DB_NAME\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;" >>"$LOG_FILE" 2>&1; then
+        ok "数据库 $DB_NAME 已就绪"
+    else
+        warn '创建数据库失败（后端启动时会用 createDatabaseIfNotExist 再试一次）'
+    fi
+
+    info '正在导入表结构…'
+    if mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" -p"$DB_PASSWORD" "$DB_NAME" < "$schema" >>"$LOG_FILE" 2>&1; then
+        ok '表结构导入完成'
+    else
+        warn '表结构导入未成功（若是权限问题，后端启动时仍会自动建表）'
+    fi
+}
+
+# 启动后端 jar（nohup 脱离当前会话）
+start_backend() {
+    local root="$1"
+    local jar="$2"
+    local env_file="$3"
+
+    local log_dir="$root/install/logs"
+    local data_dir="$root/install/data"
+    mkdir -p "$log_dir" "$data_dir"
+
+    # 数据目录必须固定：主密钥 .secret.key 与临时会话都放这里，
+    # 随工作目录变化会导致重启后已保存的服务器密码解不开。
+    set -a
+    # shellcheck disable=SC1090
+    . "$env_file" 2>/dev/null || true
+    set +a
+    export DEEPSEEK_HARNESS_DATA_DIR="$data_dir"
+    export HARNESS_ADDRESS='127.0.0.1'
+    export HARNESS_HTTP_PORT="$FRONTEND_PORT"
+
+    info "正在启动后端（日志：$log_dir/backend.log）…"
+    nohup java -jar "$jar" >>"$log_dir/backend.log" 2>&1 &
+    local pid=$!
+    sleep 3
+
+    # 进程若已退出就要立刻报错，而不是谎报「启动成功」
+    if ! kill -0 "$pid" 2>/dev/null; then
+        tail -n 20 "$log_dir/backend.log" | sed 's/^/  /'
+        die '后端启动失败（进程已退出）' "详见 $log_dir/backend.log"
+    fi
+
+    ok "后端进程已启动（PID $pid）"
+    echo "$pid"
+}
+
+# 启动前端。
+#
+# 直装模式不引入 Nginx：用 vite preview 托管 dist 并把 /api 反代到后端。
+# 零额外依赖，代价是 preview 不是生产级网关，因此会提示长期使用建议用 Docker。
+start_frontend() {
+    local root="$1"
+    local fe_dir="$root/frontend"
+    local log_dir="$root/install/logs"
+    mkdir -p "$log_dir"
+
+    local preview_config="$fe_dir/vite.preview.config.mjs"
+    cat > "$preview_config" <<EOF
+// 由 auto_install.bash 生成：vite preview 托管 dist 并把 /api 反代到后端。
+// 直装模式不引入 Nginx，用这个文件替代生产网关的最小职责。
+import { defineConfig } from 'vite'
+
+export default defineConfig({
+  preview: {
+    host: '127.0.0.1',
+    port: $FRONTEND_PORT,
+    strictPort: true,
+    proxy: {
+      '/api': {
+        target: 'http://127.0.0.1:8080',
+        changeOrigin: true,
+      },
+    },
+  },
+})
+EOF
+
+    info "正在启动前端（日志：$log_dir/frontend.log）…"
+    ( cd "$fe_dir" && nohup npx vite preview --config "$preview_config" \
+        >>"$log_dir/frontend.log" 2>&1 & echo $! > "$log_dir/frontend.pid" )
+    sleep 2
+
+    local pid
+    pid="$(cat "$log_dir/frontend.pid" 2>/dev/null)"
+    ok "前端进程已启动（PID ${pid:-未知}）"
+    echo "$pid"
+}
+
+# 本机直装总流程
+deploy_native() {
+    local root="$1"
+    cd "$root" || die "无法进入项目目录：$root" ''
+
+    # ---- 1. 构建工具链 ----
+    # check-only 时主流程已打印过结论，这里不能再去安装，
+    # 否则「预检」会变成「顺手把 JDK 装上」。
+    if [ "$CHECK_ONLY" -ne 1 ]; then
+        info '检查构建工具链…'
+        assert_jdk17
+        assert_maven
+        assert_node
+    fi
+
+    # ---- 2. 中间件选择与探测 ----
+    local db_type cache_type
+    db_type="$(resolve_database_choice | tail -n 1)"
+    cache_type="$(resolve_cache_choice | tail -n 1)"
+
+    if [ "$CHECK_ONLY" -eq 1 ]; then
+        # 预检只探测端口，绝不安装、绝不提问：
+        # 用户跑 --check-only 的意图就是「先看看环境行不行」。
+        printf '\n'
+        if [ "$db_type" = 'mysql' ]; then
+            if mysql_available; then
+                ok "MySQL 可用（$DB_HOST:$DB_PORT）"
+            else
+                warn "MySQL 不可用（$DB_HOST:$DB_PORT 未监听）—— 实际部署时可自动安装，或改用 --database h2"
+            fi
+        else
+            ok '数据库选择：H2 内置（零依赖）'
+        fi
+        if [ "$cache_type" = 'redis' ]; then
+            if redis_available; then
+                ok "Redis 可用（$REDIS_HOST:$REDIS_PORT）"
+            else
+                warn "Redis 不可用（$REDIS_HOST:$REDIS_PORT 未监听）—— 实际部署时可自动安装，或改用 --cache memory"
+            fi
+        else
+            ok '缓存选择：进程内（无需 Redis）'
+        fi
+        printf '\n'
+        ok "环境预检结束：数据库=$db_type，缓存=$cache_type（未做任何改动）"
+        return 0
+    fi
+
+    if [ "$db_type" = 'mysql' ]; then
+        db_type="$(resolve_mysql_config | tail -n 1)"
+    else
+        info '数据库：H2 内置（零依赖）'
+    fi
+    if [ "$cache_type" = 'redis' ]; then
+        cache_type="$(resolve_redis_config | tail -n 1)"
+    else
+        info '缓存：进程内（无需 Redis）'
+    fi
+
+    # ---- 3. 写运行配置 ----
+    local env_file
+    env_file="$(write_native_env "$root" "$db_type" "$cache_type" | tail -n 1)"
+
+    # ---- 4. 打包 ----
+    info '开始构建项目（后端 + 前端）…'
+    local jar dist
+    jar="$(build_backend "$root" | tail -n 1)"
+    dist="$(build_frontend "$root" | tail -n 1)"
+
+    # ---- 5. 初始化数据库 ----
+    init_database "$root" "$db_type"
+
+    # ---- 6. 启动 ----
+    local backend_pid
+    backend_pid="$(start_backend "$root" "$jar" "$env_file" | tail -n 1)"
+
+    local backend_ready=0
+    info '等待后端就绪…'
+    wait_app_ready 'http://127.0.0.1:8080/api/v1/auth/health' 180 && backend_ready=1
+    if [ "$backend_ready" -eq 1 ]; then
+        ok '后端已就绪'
+    else
+        warn '后端启动较慢，继续启动前端（稍后可用）'
+    fi
+
+    local frontend_pid
+    frontend_pid="$(start_frontend "$root" | tail -n 1)"
+
+    local url="http://127.0.0.1:$FRONTEND_PORT"
+    info '等待页面可访问…'
+    local ready=0
+    wait_app_ready "$url" 120 && ready=1
+
+    local pid_file="$root/install/logs/pids.txt"
+    printf 'backend_pid=%s\nfrontend_pid=%s\n' "$backend_pid" "$frontend_pid" > "$pid_file"
+
+    show_deploy_result "$url" "$ready" 'native' ''
+    printf '  %s进程号已记录：%s%s\n' "$C_GRAY" "$pid_file" "$C_RESET"
+    printf '  %s停止服务：kill %s %s%s\n' "$C_GRAY" "$backend_pid" "$frontend_pid" "$C_RESET"
+    printf '\n'
+    printf '  %s提示：直装模式用的是 vite preview，适合试用与内网验证。%s\n' "$C_DYELLOW" "$C_RESET"
+    printf '  %s      长期运行建议改用 Docker 部署（自带 Nginx 与进程守护）。%s\n' "$C_DYELLOW" "$C_RESET"
+    printf '\n'
+}
+# ===========================================================================
+# 主流程
+# ===========================================================================
+# 预检模式下的工具链报告：只判断、不安装。
+# 用户跑 --check-only 的意图是「先看看环境行不行」，
+# 这时候替他装 JDK 既越界又可能失败，直接把结论报出来即可。
+report_toolchain_checkonly() {
+    local major need_install=0
+    major="$(java_major)"
+    if [ "$major" -ge 17 ] 2>/dev/null; then
+        ok "JDK 版本满足要求（Java $major）"
+    else
+        warn "JDK 未就绪（当前：${major:-未安装}，需要 17+）—— 实际部署时可自动安装"
+        need_install=1
+    fi
+    if cmd_exists mvn; then
+        ok "Maven 就绪：$(mvn -version 2>&1 | head -n 1)"
+    else
+        warn 'Maven 未就绪 —— 实际部署时可自动安装'
+        need_install=1
+    fi
+    if cmd_exists node; then
+        ok "Node.js $(node --version 2>&1)"
+    else
+        warn 'Node.js 未就绪 —— 实际部署时可自动安装'
+        need_install=1
+    fi
+    if [ "$need_install" -eq 1 ]; then
+        printf '\n'
+        info '缺少的组件会在实际部署时自动安装（需要 root 权限）'
+    fi
+}
+
+main() {
+    ORIGINAL_ARGS="$*"
+    parse_args "$@"
+
+    banner 'DeepSeek Harness 自动安装向导'
+
+    printf '\n  本脚本会依次完成：\n'
+    printf '    1) 检测当前系统环境\n'
+    printf '    2) 下载项目源码到指定目录\n'
+    printf '    3) 按你选择的方式部署并启动\n'
+    printf '    4) 输出访问地址\n'
+    printf '\n'
+    printf '  %s安装日志：%s%s\n' "$C_GRAY" "$LOG_FILE" "$C_RESET"
+
+    # ---- 第 1 步：环境检测 ----
+    step '检测系统环境'
+    show_system_info
+
+    # ---- 第 2 步：获取源码 ----
+    step '获取项目源码'
+    fetch_source "$INSTALL_DIR"
+    [ -z "$PROJECT_ROOT" ] && die '项目源码路径为空' '请用 --install-dir 指定一个可写目录后重试。'
+
+    # ---- 第 3 步：选择部署方式 ----
+    step '选择部署方式'
+    local deploy_mode="$MODE"
+    if [ -z "$deploy_mode" ]; then
+        local idx
+        idx="$(read_choice '请选择部署方式' 1 \
+            'Docker 部署（推荐：环境隔离、自带 Nginx、可一条命令停启）' \
+            '本机直接安装（不使用 Docker：自行选择 MySQL / Redis，直接用 JDK + Node 运行）')"
+        if [ "$idx" -eq 1 ]; then deploy_mode='docker'; else deploy_mode='native'; fi
+    fi
+    if [ "$deploy_mode" = 'docker' ]; then
+        ok '部署方式：Docker'
+    else
+        ok '部署方式：本机直装'
+    fi
+
+    # ---- 第 4~6 步：按方式分支 ----
+    if [ "$deploy_mode" = 'docker' ]; then
+        step '检查 Docker 环境'
+        if [ "$CHECK_ONLY" -eq 1 ]; then
+            detect_docker
+            if [ "$DOCKER_CLI" -eq 1 ] && [ "$DOCKER_DAEMON" -eq 1 ] && [ "$DOCKER_COMPOSE" -eq 1 ]; then
+                ok 'Docker 环境完好'
+            else
+                warn "Docker 状态：CLI=$DOCKER_CLI daemon=$DOCKER_DAEMON compose=$DOCKER_COMPOSE"
+                info '实际部署时脚本会自动安装/启动缺失的部分'
+            fi
+            printf '\n'
+            ok '环境检查结束（--check-only 模式，未做任何改动）'
+            return 0
+        fi
+        step '部署并启动（Docker）'
+        deploy_docker "$PROJECT_ROOT"
+    else
+        step '检查本机运行环境'
+        info '检查构建工具链…'
+        if [ "$CHECK_ONLY" -eq 1 ]; then
+            report_toolchain_checkonly
+        else
+            assert_jdk17
+            assert_maven
+            assert_node
+        fi
+
+        step '部署并启动（本机直装）'
+        deploy_native "$PROJECT_ROOT"
+    fi
+
+    # ---- 收尾 ----
+    printf '\n'
+    printf '%s%s%s\n' "$C_DCYAN" "$(printf '=%.0s' $(seq 1 74))" "$C_RESET"
+    printf '  %s安装流程结束%s\n' "$C_CYAN" "$C_RESET"
+    printf '%s%s%s\n' "$C_DCYAN" "$(printf '=%.0s' $(seq 1 74))" "$C_RESET"
+    if [ -f "$LOG_FILE" ]; then
+        printf '  %s完整日志：%s%s\n' "$C_GRAY" "$LOG_FILE" "$C_RESET"
+    fi
+    printf '\n'
+}
+
+# 入口：统一兜住未预期错误
+trap 'die "执行被中断（用户按了 Ctrl+C 或进程被终止）" "已完成的步骤不会回滚，可重新运行本脚本继续。"' INT TERM
+main "$@"

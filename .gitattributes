@@ -19,3 +19,16 @@ docker-compose.yml   text eol=lf
 # 带 CRLF 会报 $'\r': command not found。既有 bash/*.sh 是 CRLF 且靠 dos2unix 兜底，
 # 这里只约束新增的这个脚本，不改动既有文件的习惯。
 bash/install_gmssh.sh text eol=lf
+
+# 一键安装脚本必须强制 LF，且 .ps1 必须保持 BOM。
+#
+# .bash：Linux 上通过 curl | bash 或 sudo bash 直接执行，
+#   行尾一旦是 CRLF 就会报 $'\r': command not found —— 本脚本用相对路径
+#   调用自身与其它脚本，这个错会让人完全摸不着头脑。
+# .ps1：文件里写着中文，Windows PowerShell 5.1 把无 BOM 的 UTF-8 当 ANSI 读，
+#   中文会全部乱码甚至语法解析失败。BOM 由文件内容自带，这里只固定行尾。
+install/auto_install.bash text eol=lf
+# .ps1 只固定行尾为 CRLF（Windows PowerShell 习惯）；文件内已自带 UTF-8 BOM，
+# 不用 working-tree-encoding —— 那会重写整个文件字节，容易把 BOM 弄丢。
+install/auto_install.ps1  text eol=crlf
+docs/auto-install.md      text eol=lf
