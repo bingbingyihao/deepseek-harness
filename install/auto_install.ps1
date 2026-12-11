@@ -1044,7 +1044,7 @@ function Invoke-DockerDeploy {
         $envPath = Initialize-EnvFile -Root $Root
         Resolve-ImageMirror -EnvPath $envPath | Out-Null
 
-Write-Info '开始构建并启动容器（首次需要下载依赖，通常 5~15 分钟）…'
+        Write-Info '开始构建并启动容器（首次需要下载依赖，通常 5~15 分钟）…'
         Write-Info '下面会实时显示构建输出；长时间没有新内容时会显示已运行时长。'
 
         # 用 --build 保证代码改动后镜像不过期；
@@ -1053,15 +1053,20 @@ Write-Info '开始构建并启动容器（首次需要下载依赖，通常 5~15
         if ($ForceBuild) { $upArgs += '--no-cache' }
 
         # 流式执行：构建输出逐行实时显示 + 空闲心跳，
-        # 避免用户盯着白屏 5~15 分钟不知道是不是卡死了
-        $fullArgs = @($composeArgs) + $upArgs
+        # 避免用户盯着白屏 5~15 分钟不知道是不是卡死了。
+        #
+        # 注意参数顺序：必须是 `docker compose -f <file> up ...`。
+        # 这里一开始漏掉了 'compose' 子命令，拼成 `docker -f <file> up`，
+        # docker 把 -f 当成自己的全局参数，直接报
+        # "unknown shorthand flag: 'f' in -f" —— 一次很典型的拼接漏项。
+        $fullArgs = @('compose') + @($composeArgs) + $upArgs
         $r = Invoke-Streaming -FilePath 'docker' -Arguments $fullArgs `
             -What '构建镜像并启动容器' -HeartbeatSec 5
         if ($r.Code -ne 0) {
+            # 输出是直接流到控制台的（本函数不重定向），因此这里没有可回放的
+            # 尾部日志；把最后一行特别指出来，方便用户一眼看到失败原因。
             Write-Host ''
-            Write-Host '  ---- 最近 40 行输出 ----' -ForegroundColor DarkGray
-            $tail = @($r.Output | Where-Object { $_ -and $_.Trim() } | Select-Object -Last 40)
-            $tail | ForEach-Object { Write-Host "  $_" -ForegroundColor DarkGray }
+            Write-Host '  构建/启动失败，请查看上方输出的最后几行（错误原因通常在那）。' -ForegroundColor DarkGray
             Exit-WithError 'docker compose up 失败' @"
 常见原因与处理：
   1) 端口被占用：改 .env 里的 FRONTEND_PORT（当前 $FrontendPort）后重试；
