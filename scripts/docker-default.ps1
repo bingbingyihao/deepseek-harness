@@ -148,7 +148,15 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # ---------- report ----------
-$port = if ($env:FRONTEND_PORT) { $env:FRONTEND_PORT } else { "8080" }
+# Read FRONTEND_PORT from .env (that is where users change it); fall back to 8080.
+# Reading $env:FRONTEND_PORT here would almost always be empty, which made the
+# summary print 8080 even when .env said 18080 -- confusing during troubleshooting.
+$port = "8080"
+$envLine = Select-String -Path ".env" -Pattern '^FRONTEND_PORT=(.+)$' -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($envLine) {
+    $candidate = $envLine.Matches[0].Groups[1].Value.Trim()
+    if ($candidate) { $port = $candidate }
+}
 Write-Host ""
 Write-Host "Started. Open:  http://localhost:$port" -ForegroundColor Green
 Write-Host "Initial admin:  admin / admin123  (change it after first login)" -ForegroundColor Yellow
