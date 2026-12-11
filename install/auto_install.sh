@@ -2224,13 +2224,27 @@ start_backend() {
 #
 # 直装模式不引入 Nginx：用 vite preview 托管 dist 并把 /api 反代到后端。
 # 零额外依赖，代价是 preview 不是生产级网关，因此会提示长期使用建议用 Docker。
+# 启动前端（vite preview）。参数：$1=root  $2=backend_port
+#
+# 【位置参数踩过坑，别改成 $4】
+# 之前这里写的是 local backend_port="$4"，但调用方只传两个参数
+# （start_frontend "$root" "$backend_port"），于是 $4 是空的，
+# 生成的 vite.preview.config.mjs 里 target 变成 "http://127.0.0.1:"，
+# 端口缺省成 80 —— 前端页面能打开，但所有 /api 请求都报
+#   http proxy error: connect ECONNREFUSED 127.0.0.1:80
+# 这种「静态页正常、接口全挂」的表现很容易被误判成后端问题。
 start_frontend() {
     local root="$1"
+    local backend_port="$2"
     local fe_dir="$root/frontend"
     local log_dir="$root/install/logs"
     mkdir -p "$log_dir"
 
-    local backend_port="$4"
+    # 端口必须有值，否则生成的代理地址会缺端口（见上面的注释）
+    if [ -z "$backend_port" ]; then
+        die '内部错误：启动前端时未拿到后端端口' '请把这条信息反馈给维护者。'
+    fi
+
     local preview_config="$fe_dir/vite.preview.config.mjs"
     cat > "$preview_config" <<EOF
 // 由 auto_install.sh 生成：vite preview 托管 dist 并把 /api 反代到后端。
