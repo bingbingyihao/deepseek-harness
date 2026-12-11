@@ -65,6 +65,84 @@ if (-not (Test-Path ".env")) {
     Fail "Neither .env nor .env.example exists."
 }
 
+# ---------- preflight: image registry reachability ----------
+#
+# An existing .env may point DOCKERHUB_MIRROR at a mirror that has since gone away
+# (docker.m.daocloud.io started returning "denied"). Because .env is never
+# overwritten by .env.example, that stale value makes every pull fail with a
+# confusing registry error. Probe here and self-heal instead of making the user
+# hand-edit .env.
+function Get-EnvValue([string]$Path, [string]$Key) {
+    $m = Select-String -Path $Path -Pattern "^$Key=(.*)$" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($m) { return $m.Matches[0].Groups[1].Value.Trim() }
+    return ""
+}
+
+function Set-EnvValue([string]$Path, [string]$Key, [string]$Value) {
+    $content = [IO.File]::ReadAllText($Path)
+    if ($content -match "(?m)^$Key=.*$") {
+        $content = $content -replace "(?m)^$Key=.*$", "$Key=$Value"
+    } else {
+        $content = $content.TrimEnd() + "`r`n$Key=$Value`r`n"
+    }
+    [IO.File]::WriteAllText($Path, $content, (New-Object Text.UTF8Encoding($false)))
+}
+
+# Probe with an image the project actually pulls (redis:7-alpine).
+# Do NOT probe with an arbitrary tag like alpine:3.20 -- a mirror may simply not
+# carry that tag, and a false negative would send us to a worse mirror.
+# Do NOT use `docker manifest inspect` either: it returned non-zero even for a
+# mirror that `docker pull` handles fine.
+function Test-Mirror([string]$Mirror, [int]$TimeoutSec = 60) {
+    $job = Start-Job -ScriptBlock {
+        param($m)
+        & docker pull "$m/redis:7-alpine" *> $null
+        $LASTEXITCODE
+    } -ArgumentList $Mirror
+    $null = Wait-Job $job -Timeout $TimeoutSec
+    $completed = $job.State -eq 'Completed'
+    if (-not $completed) {
+        Stop-Job $job -ErrorAction SilentlyContinue
+        Remove-Job $job -Force -ErrorAction SilentlyContinue
+        return $false
+    }
+    $code = Receive-Job $job
+    Remove-Job $job -Force -ErrorAction SilentlyContinue
+    return ($code -eq 0)
+}
+
+$candidates = @(
+    (Get-EnvValue ".env" "DOCKERHUB_MIRROR"),
+    "docker.1ms.run/library",
+    "dockerproxy.net/library",
+    "docker.io/library"
+) | Where-Object { $_ } | Select-Object -Unique
+
+$chosen = $null
+foreach ($mirror in $candidates) {
+    Write-Host "Checking image registry: $mirror ... " -NoNewline
+    if (Test-Mirror $mirror) {
+        Write-Host "OK" -ForegroundColor Green
+        $chosen = $mirror
+        break
+    }
+    Write-Host "unavailable" -ForegroundColor DarkYellow
+}
+
+if (-not $chosen) {
+    Write-Host ""
+    Write-Host "Could not reach any image registry. Check your network / proxy," -ForegroundColor Red
+    Write-Host "or set DOCKERHUB_MIRROR manually in .env." -ForegroundColor Red
+    exit 1
+}
+
+$current = Get-EnvValue ".env" "DOCKERHUB_MIRROR"
+if ($current -ne $chosen) {
+    Write-Host "Updating DOCKERHUB_MIRROR in .env: '$current' -> '$chosen'" -ForegroundColor Yellow
+    Set-EnvValue ".env" "DOCKERHUB_MIRROR" $chosen
+}
+$env:DOCKERHUB_MIRROR = $chosen
+
 # ---------- resolve mode ----------
 # -memory implies -h2: memory mode exists to avoid *both* MySQL and Redis,
 # so silently keeping MySQL would defeat its purpose.
