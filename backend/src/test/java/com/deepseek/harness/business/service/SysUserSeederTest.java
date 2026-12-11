@@ -13,29 +13,32 @@ import static org.mockito.Mockito.when;
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.conditions.Wrapper;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
-import com.deepseek.harness.business.config.MailProperties;
 import com.deepseek.harness.business.dao.SysUserMapper;
 import com.deepseek.harness.business.pojo.entity.SysUser;
-import java.util.HashSet;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 
 /**
  * 初始管理员建号逻辑的测试。
  *
- * <p><b>最需要钉住的是「第二次启动不创建」</b>。用户名随机化之后，
- * 如果把「是否已有管理员」的判断从 {@code role = 'admin'} 误改成按用户名匹配，
- * 那个条件会永远为假 —— 表现是<b>每次重启都多一个管理员账号</b>，
- * 而且日志里会再打印一次凭据。这种 bug 在人工点测时几乎发现不了
- * （重启一次看起来「正常」），但会给生产环境塞进一堆无主管理员。
+ * <h2>这个类为什么值得认真测</h2>
  *
- * <p>其次是<b>生成的用户名必须能通过登录校验</b>：seeder 不走
- * {@code UserService.validateUsername}，写错字符集不会报错，
- * 只会表现成「日志给了账号，登录说用户名非法」。
+ * <p>初始账号是<b>固定的 admin / admin123</b>，风险完全集中在「什么时候创建」上：
+ *
+ * <ul>
+ *   <li>如果判断条件写错（比如按用户名而不是按 {@code role='admin'} 计数），
+ *       就会出现<b>每次重启都重置口令</b>——用户改过的口令被悄悄改回公开值，
+ *       等于系统带着一个后门在跑。人工点测时重启一次看起来「正常」，几乎发现不了；</li>
+ *   <li>如果「已有 admin 账号」的升级路径顺手把口令也改了，
+ *       那个账号的主人会当场登不进来。</li>
+ * </ul>
+ *
+ * <p>因此这里重点钉住三件事：<b>只建一次</b>、<b>口令是 BCrypt 摘要</b>、
+ * <b>提升路径绝不改口令</b>。
  */
 class SysUserSeederTest {
 
@@ -43,14 +46,10 @@ class SysUserSeederTest {
 
     private SysUserSeeder seeder;
 
-    /** 发信服务的 mock：被测逻辑只关心『有没有调用发信』，不需要真连 SMTP。 */
-    private MailService mailService;
-
-    /** 邮件配置（控制邮件是否启用、以及登录入口地址）。 */
-    private MailProperties mailProperties;
-
     /** 记录 insert 进来的实体，便于断言。 */
     private final AtomicReference<SysUser> inserted = new AtomicReference<>();
+
+    private final BCryptPasswordEncoder encoder = new BCryptPasswordEncoder();
 
     @BeforeEach
     @SuppressWarnings("unchecked")
@@ -60,10 +59,8 @@ class SysUserSeederTest {
             TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), ""), SysUser.class);
         }
         sysUserMapper = mock(SysUserMapper.class);
-        mailService = mock(MailService.class);
-        mailProperties = new MailProperties();
         inserted.set(null);
-        seeder = new SysUserSeeder(sysUserMapper, mailService, mailProperties);
+        seeder = new SysUserSeeder(sysUserMapper);
     }
 
     /** 造一个「库里还没有任何管理员、也没有 admin 账号」的 mapper。 */
@@ -77,58 +74,31 @@ class SysUserSeederTest {
         });
     }
 
-    // ---------------- 随机用户名本身 ----------------
+    // ---------------- 固定账号本身 ----------------
 
-    /** 生成的名字必须能通过登录侧的校验规则（否则账号建了也登不进）。 */
+    /** 常量就是需求本身：admin / admin123。改动它会直接影响所有部署的默认登录方式。 */
     @Test
-    void 随机用户名满足登录校验规则() {
-        for (int i = 0; i < 200; i++) {
-            String name = SysUserSeeder.randomUsername();
-            assertTrue(name.length() <= UserService.MAX_USERNAME_LEN, "超长: " + name);
-            assertTrue(UserService.USERNAME_PATTERN.matcher(name).matches(), "不满足登录校验规则: " + name);
-        }
+    void 默认账号与口令符合约定() {
+        assertEquals("admin", SysUserSeeder.DEFAULT_ADMIN_USERNAME);
+        assertEquals("admin123", SysUserSeeder.DEFAULT_ADMIN_PASSWORD);
     }
 
-    /** 带可辨识前缀，便于运维在用户列表里认出初始账号。 */
+    /**
+     * 默认口令必须能通过登录侧的校验规则（长度 ≥ 6、≤ 72）。
+     *
+     * <p>否则会出现「文档说用 admin123 登录，实际校验直接拒绝」这种自相矛盾的情况。
+     */
     @Test
-    void 随机用户名带可辨识前缀() {
-        assertTrue(SysUserSeeder.randomUsername().startsWith("adm-"));
-    }
-
-    /** 不能退回成固定值：连续生成必须互不相同。 */
-    @Test
-    void 随机用户名不可预测() {
-        Set<String> seen = new HashSet<>();
-        for (int i = 0; i < 1000; i++) {
-            String name = SysUserSeeder.randomUsername();
-            assertTrue(seen.add(name), "出现重复: " + name);
-            // 明确断言：不再是固定的 admin
-            assertTrue(!"admin".equals(name), "不应再生成固定用户名 admin");
-        }
-    }
-
-    /** 后缀不允许出现易混淆字符（照抄日志时容易输错）。 */
-    @Test
-    void 随机用户名不含易混淆字符() {
-        for (int i = 0; i < 200; i++) {
-            String suffix = SysUserSeeder.randomUsername().substring(SysUserSeeder.USERNAME_PREFIX.length());
-            assertTrue(!suffix.contains("0"), "不应含 0: " + suffix);
-            assertTrue(!suffix.contains("1"), "不应含 1: " + suffix);
-            assertTrue(!suffix.contains("l"), "不应含 l: " + suffix);
-            assertTrue(!suffix.contains("o"), "不应含 o: " + suffix);
-        }
-    }
-
-    @Test
-    void 随机口令长度符合预期() {
-        assertEquals(16, SysUserSeeder.randomPassword().length());
+    void 默认口令满足改密校验规则() {
+        String pwd = SysUserSeeder.DEFAULT_ADMIN_PASSWORD;
+        assertTrue(pwd.length() >= 6 && pwd.length() <= 72, "默认口令长度必须落在合法区间: " + pwd.length());
     }
 
     // ---------------- 建号分支 ----------------
 
-    /** 全新库：创建一条 role=admin、启用的管理员，用户名是随机的。 */
+    /** 全新库：创建固定用户名、role=admin、启用的管理员，口令为默认口令的摘要。 */
     @Test
-    void 空库时创建随机名管理员() {
+    void 空库时创建固定账号管理员() {
         givenEmptyDatabase();
 
         SysUser created = seeder.seed();
@@ -136,77 +106,28 @@ class SysUserSeederTest {
         assertNotNull(created, "空库应当创建管理员");
         SysUser saved = inserted.get();
         assertNotNull(saved);
+        assertEquals("admin", saved.getUsername(), "用户名应为固定 admin");
         assertEquals(SysUser.ROLE_ADMIN, saved.getRole());
         assertEquals(SysUser.STATUS_ENABLED, saved.getStatus());
         assertEquals(0, saved.getTokenVersion());
-        assertTrue(saved.getUsername().startsWith("adm-"), "用户名应为随机名而非固定 admin: " + saved.getUsername());
-        assertTrue(UserService.USERNAME_PATTERN.matcher(saved.getUsername()).matches(), "建出来的用户名必须能通过登录校验");
         // 口令必须是 BCrypt 摘要，绝不能是明文
         assertTrue(saved.getPasswordHash().startsWith("$2"), "口令必须已哈希");
-        assertEquals(1, inserted.get() == saved ? 1 : 0);
-        assertEquals(1, inserted.get() == saved ? 1 : 0);
+        assertTrue(encoder.matches("admin123", saved.getPasswordHash()), "摘要必须对应默认口令 admin123");
     }
 
-    /**
-     * 建号成功后必须调用发信，且发信时传的是<b>明文口令</b>与<b>刚建出的用户名</b>。
-     *
-     * <p>这条是「凭据走邮件」这个新出口的核心断言：邮件是唯一出口，
-     * 一旦这里漏调，部署方就再也拿不到随机口令（控制台已经不再打印）。
-     */
+    /** 建出来的账号必须能通过登录校验规则（否则文档里的默认账号根本登不进）。 */
     @Test
-    void 建号成功后发送凭据邮件() {
-        givenEmptyDatabase();
-        mailProperties.setLoginUrl("https://example.com");
-
-        seeder.seed();
-
-        // 抓取实际传给发信服务的参数，校验「用户名对得上、口令是明文而非摘要」
-        ArgumentCaptor<String> userCaptor = ArgumentCaptor.forClass(String.class);
-        ArgumentCaptor<String> pwdCaptor = ArgumentCaptor.forClass(String.class);
-        ArgumentCaptor<String> urlCaptor = ArgumentCaptor.forClass(String.class);
-        verify(mailService, times(1))
-                .sendAdminCredentials(userCaptor.capture(), pwdCaptor.capture(), urlCaptor.capture());
-
-        assertEquals(inserted.get().getUsername(), userCaptor.getValue(), "邮件里的用户名必须是刚建出的那个");
-        assertEquals(
-                SysUserSeeder.randomPassword().length(), pwdCaptor.getValue().length(), "邮件里应为明文口令（长度与生成规则一致）");
-        // 明文口令绝不能等于库里的摘要（发错成摘要等于让人拿它登录，必然失败）
-        assertTrue(!"".equals(pwdCaptor.getValue()));
-        assertTrue(!inserted.get().getPasswordHash().equals(pwdCaptor.getValue()), "传给邮件的必须是明文口令，不能是 BCrypt 摘要");
-        assertEquals("https://example.com", urlCaptor.getValue(), "配置了 login-url 时应透传给邮件");
-    }
-
-    /** 未配置 login-url 时传 null（而不是空串或猜出来的 localhost）。 */
-    @Test
-    void 未配置登录入口时传null() {
-        givenEmptyDatabase();
-
-        seeder.seed();
-
-        ArgumentCaptor<String> urlCaptor = ArgumentCaptor.forClass(String.class);
-        verify(mailService).sendAdminCredentials(any(), any(), urlCaptor.capture());
-        assertNull(urlCaptor.getValue(), "未配置 login-url 时应为 null，邮件里就不写入口");
-    }
-
-    /**
-     * 已有管理员时<b>绝不发信</b>。
-     *
-     * <p>否则每次重启都给邮箱投一封「初始管理员已创建」的邮件，
-     * 而账号根本没变——既泄露「系统被重启了」，也会让人误以为口令被重置。
-     */
-    @Test
-    void 已有管理员时不发信() {
-        when(sysUserMapper.selectCount(any())).thenReturn(1L);
-
-        seeder.seed();
-
-        verify(mailService, times(0)).sendAdminCredentials(any(), any(), any());
+    void 默认用户名满足登录校验规则() {
+        assertTrue(UserService.USERNAME_PATTERN
+                .matcher(SysUserSeeder.DEFAULT_ADMIN_USERNAME)
+                .matches());
     }
 
     /**
      * 已有管理员：必须什么都不做。
      *
-     * <p>这是本类最重要的断言 —— 用户名随机化之后，判断依据必须仍是 role。
+     * <p>这是本类最重要的断言：一旦这里漏判，重启就会把用户改过的口令
+     * 重置回公开的默认值。
      */
     @Test
     void 已有管理员时不再创建() {
@@ -216,16 +137,18 @@ class SysUserSeederTest {
 
         assertNull(created, "已有管理员时不该创建");
         verify(sysUserMapper, times(0)).insert(any(SysUser.class));
+        // 也不能有「顺手把口令改回默认值」的动作
+        verify(sysUserMapper, times(0)).updateById(any(SysUser.class));
     }
 
     /**
-     * 第二次启动（同一个库）不创建。
+     * 第二次启动（同一个库）不创建、不重置口令。
      *
-     * <p>模拟方式：第一次 seed 建了管理员后，让 selectCount 返回 1，
-     * 再调一次 seed。这直接对应「重启」场景。
+     * <p>模拟方式：第一次 seed 建了管理员后，让 selectCount 返回 1，再调一次 seed。
+     * 这直接对应「重启」场景。
      */
     @Test
-    void 第二次启动不重复创建() {
+    void 第二次启动不重复创建也不重置口令() {
         givenEmptyDatabase();
         seeder.seed();
         verify(sysUserMapper, times(1)).insert(any(SysUser.class));
@@ -236,12 +159,35 @@ class SysUserSeederTest {
 
         assertNull(second, "重启不该再建管理员");
         verify(sysUserMapper, times(1)).insert(any(SysUser.class)); // 仍然只有第一次那一次
+        verify(sysUserMapper, times(0)).updateById(any(SysUser.class)); // 也绝不能重置口令
     }
 
     /**
-     * 老部署里已存在固定名 admin：提升为管理员，且<b>不改它的口令</b>。
+     * 用户改过口令后，重启不能把它改回去。
      *
-     * <p>升级兼容路径。不能生成新口令——那等于悄悄改掉一个已有账号的凭据。
+     * <p>用一个「已被改密」的 admin 账号模拟：口令摘要不再匹配 admin123。
+     * 断言 seed() 既不插入也不更新——即用户的新口令被完整保留。
+     */
+    @Test
+    void 用户改过口令后重启不覆盖() {
+        when(sysUserMapper.selectCount(any())).thenReturn(1L);
+        SysUser changed = new SysUser();
+        changed.setId(7L);
+        changed.setUsername("admin");
+        changed.setPasswordHash(encoder.encode("my-own-secret"));
+        changed.setRole(SysUser.ROLE_ADMIN);
+        when(sysUserMapper.selectOne(any())).thenReturn(changed);
+
+        SysUser created = seeder.seed();
+
+        assertNull(created);
+        verify(sysUserMapper, times(0)).insert(any(SysUser.class));
+        verify(sysUserMapper, times(0)).updateById(any(SysUser.class));
+    }
+
+    /**
+     * 老部署里已存在固定名 admin（但被降级成普通用户）：提升为管理员，
+     * 且<b>绝不改它的口令</b>——悄悄改口令会让账号主人当场登不进来。
      */
     @Test
     void 已存在admin账号时提升为管理员且不改口令() {
@@ -263,49 +209,11 @@ class SysUserSeederTest {
         SysUser patch = captor.getValue();
         assertEquals(9L, patch.getId());
         assertEquals(SysUser.ROLE_ADMIN, patch.getRole(), "应提升为管理员");
+        assertEquals(SysUser.STATUS_ENABLED, patch.getStatus(), "应同时启用（停用状态下提升没有意义）");
         assertNull(patch.getPasswordHash(), "绝不能改动已有账号的口令");
     }
 
-    /**
-     * 生成的用户名撞车时自动重试，最终用一个不冲突的名字。
-     *
-     * <p>验证「重试」这件事真的生效：前两次返回已存在，第三次才空。
-     */
-    @Test
-    void 用户名撞车时重试() {
-        when(sysUserMapper.selectCount(any())).thenReturn(0L);
-        AtomicReference<Integer> calls = new AtomicReference<>(0);
-        AtomicReference<Integer> uniqueChecks = new AtomicReference<>(0);
-        when(sysUserMapper.selectOne(any())).thenAnswer(inv -> {
-            calls.set(calls.get() + 1);
-            // 第 1 次 selectOne 是「查固定名 legacy admin」——必须返回 null，
-            // 否则会走「提升为管理员」那条分支，测不到重试逻辑。
-            if (calls.get() == 1) {
-                return null;
-            }
-            // 之后是「随机名是否撞车」的检查：让它前两次都撞车
-            uniqueChecks.set(uniqueChecks.get() + 1);
-            if (uniqueChecks.get() <= 2) {
-                SysUser existing = new SysUser();
-                existing.setId(200L + uniqueChecks.get());
-                existing.setUsername("taken-" + uniqueChecks.get());
-                return existing;
-            }
-            return null;
-        });
-        when(sysUserMapper.insert(any(SysUser.class))).thenAnswer(inv -> {
-            inserted.set(inv.getArgument(0));
-            return 1;
-        });
-
-        SysUser created = seeder.seed();
-
-        assertNotNull(created, "重试后应当成功建号");
-        assertTrue(uniqueChecks.get() >= 3, "随机名应重试到不冲突，实际检查次数=" + uniqueChecks.get());
-        assertNotNull(inserted.get());
-    }
-
-    /** 用户名重复查询必须带条件（不能查全表第一条），否则任何库都会被判成「已存在」。 */
+    /** 用户名查重必须带条件（不能查全表第一条），否则任何库都会被判成「已存在」。 */
     @Test
     @SuppressWarnings("unchecked")
     void 查重是按用户名的等值查询() {
@@ -315,5 +223,21 @@ class SysUserSeederTest {
         ArgumentCaptor<Wrapper<SysUser>> captor = ArgumentCaptor.forClass(Wrapper.class);
         verify(sysUserMapper, org.mockito.Mockito.atLeastOnce()).selectOne(captor.capture());
         assertNotNull(captor.getValue(), "查重必须构造查询条件");
+    }
+
+    /**
+     * 建号时数据库异常不能把应用拖垮。
+     *
+     * <p>老库可能还没执行 schema.sql（没有 sys_user 表）。此时应当只记日志、
+     * 让用户端功能照常可用，而不是整个应用起不来。
+     */
+    @Test
+    void 建表缺失时不影响启动() {
+        when(sysUserMapper.selectCount(any())).thenThrow(new RuntimeException("Table 'sys_user' doesn't exist"));
+
+        // run() 内部捕获异常，不应抛出
+        seeder.run(null);
+
+        verify(sysUserMapper, times(0)).insert(any(SysUser.class));
     }
 }

@@ -87,13 +87,6 @@
             <version>0.2.20</version>
         </dependency>
 
-        <!-- 邮件：初始管理员账号与口令通过邮件投递给部署方（见 MailService / harness.mail.*）。
-                     只用到 JavaMailSenderImpl 这一个发信工具，不涉及任何收信能力。 -->
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-mail</artifactId>
-        </dependency>
-
         <!-- Lombok -->
         <dependency>
             <groupId>org.projectlombok</groupId>
