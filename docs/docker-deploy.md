@@ -18,6 +18,68 @@
 
 原有的 `bash/` 脚本、`scripts/` 脚本、桌面版打包**都保留不动**，Docker 是新增的一种部署方式，不影响现有功能。
 
+## 四种部署组合（推荐用脚本一键切换）
+
+项目依赖的两个中间件都可以省掉，因此有四种组合。
+**不需要手动改 `.env`**：脚本会按参数选好 compose 文件组合并注入环境变量。
+
+| 命令 | MySQL | Redis | 适用场景 |
+| --- | --- | --- | --- |
+| `.\scripts\docker-default.ps1` | 需要 | 需要 | 正式部署（完整能力） |
+| `.\scripts\docker-default.ps1 -h2` | — | 需要 | 装不上 MySQL |
+| `.\scripts\docker-default.ps1 -memory` | — | — | 只想要一键跑起来 |
+| `.\scripts\docker-default.ps1 -h2 -memory` | — | — | 同上（显式写法） |
+
+> `-memory` 本身就会带上 H2（因为「省掉 Redis」的场景通常也不想装 MySQL），
+> 所以 `-memory` 与 `-h2 -memory` 等价，两种写法都支持。
+
+其它开关：
+
+| 开关 | 作用 |
+| --- | --- |
+| `-Down` | 停止当前组合（会用同一组 `-f`，因此能正确清理） |
+| `-Logs` | 启动后持续跟踪 backend 日志 |
+| `-NoBuild` | 跳过 `--build`，复用已有镜像（改完代码后不要加） |
+
+示例：
+
+```powershell
+# 最省事：没有 MySQL、也没有 Redis
+.\scripts\docker-default.ps1 -h2 -memory
+
+# 看日志
+.\scripts\docker-default.ps1 -h2 -memory -Logs
+
+# 停掉
+.\scripts\docker-default.ps1 -h2 -memory -Down
+```
+
+脚本做了这几件事，避免踩坑：
+
+1. **首次运行自动从 `.env.example` 生成 `.env`**（compose 缺少 `MYSQL_ROOT_PASSWORD` 会拒绝启动），并提示你先填口令；
+2. **切换组合时清理上一个组合遗留的容器**。例如从 `-h2`（有 redis）切到 `-h2 -memory`（不需要 redis），
+   脚本会主动删除残留的 `redis` 容器——否则你会看到一个本该不存在的容器，误以为内存模式仍依赖 Redis；
+3. **启动后打印访问地址、初始账号与停止命令**，不用回翻文档。
+
+> 若执行策略阻止运行：
+> `powershell -ExecutionPolicy Bypass -File scripts\docker-default.ps1 -h2 -memory`
+
+### 不使用脚本时
+
+脚本只是把 compose 参数拼好，等价于手动执行：
+
+```bash
+# 默认：MySQL + Redis
+docker compose up -d --build
+
+# 只有 H2
+docker compose -f docker-compose.yml -f docker-compose.h2.yml up -d --build
+
+# H2 + 进程内缓存（MySQL、Redis 都不需要）
+docker compose -f docker-compose.yml -f docker-compose.h2.yml -f docker-compose.memory.yml up -d --build
+```
+
+
 ## 国内镜像源
 
 拉取速度是这套方案的重点，全部默认走国内源，实测可用：
