@@ -138,12 +138,20 @@ const showHandoffTip = computed(
 
 // ---------- 生成中追加补充说明 ----------
 /**
- * 是否可追加补充：正在生成、且有输入内容（没有附件的场景——补充是纯文字）。
+ * 是否可追加补充：正在生成、且有可发内容（正文或已上传成功的附件）。
  *
  * <p>只在生成中可用：空闲时「发消息」就是正常新对话，不该走补充这条路
  * （补充不新开一轮，语义完全不同）。
+ *
+ * <p>附件也算内容：用户常常是「补一个日志/截图」而不是打字，此前只认正文，
+ * 于是传好附件却点不动补充按钮。
  */
-const canSupplement = computed(() => !props.readOnly && props.sending && !!input.value.trim())
+const canSupplement = computed(
+  () =>
+    !props.readOnly &&
+    props.sending &&
+    (!!input.value.trim() || attachments.value.some((a) => a.status === 'done'))
+)
 
 // ---------- 手动压缩上下文：不等 80%，只要上下文里还有对话内容就能压缩 ----------
 /** 是否可压缩：有会话、非只读、未在生成/压缩中（含其它会话在压缩），且当前上下文里有内容。 */
@@ -488,15 +496,27 @@ function onInputChange() {
   syncMention()
 }
 
+/**
+ * 已上传成功的附件拼成给模型的引用行（文件名 + 链接），发送与补充共用。
+ *
+ * <p>只取 status='done'：上传中/失败的附件对模型没有任何意义，
+ * 塞进正文只会让它去读一个不存在的地址。
+ */
+function attachmentLines() {
+  const lines = []
+  attachments.value.forEach((a) => {
+    if (a.status === 'done') lines.push(`[附件] ${a.name}: ${modelUrl(a)}`)
+  })
+  return lines
+}
+
 function send() {
   if (props.needsFolder || props.readOnly || props.sending || !canSend.value) return
   const text = input.value.trim()
   const parts = []
   if (text) parts.push(text)
   // 已上传成功的附件：文件名 + 链接统一交给模型自行获取
-  attachments.value.forEach((a) => {
-    if (a.status === 'done') parts.push(`[附件] ${a.name}: ${modelUrl(a)}`)
-  })
+  parts.push(...attachmentLines())
   if (!parts.length) return
   input.value = ''
   // 发送后清空本轮附件（上传中/失败的可继续处理）
@@ -507,15 +527,26 @@ function send() {
 /**
  * 生成中追加补充说明：不中断本轮，agent 会在下一个轮次看到。
  *
+ * <p><b>附件要一起带上</b>：补充场景里用户常常是「截个图 / 传个日志补一句」，
+ * 此前只把正文发出去，附件留在输入框里——用户以为已经给出去了，agent 却完全看不到，
+ * 于是反复追问「请提供日志」，而用户这边看起来附件明明已经传好。
+ * 现在与正常发送走同一条拼接规则（正文 + `[附件] 名字: 链接`），
+ * 并同样在补完之后清掉已发送的附件。
+ *
  * <p>补完立即清空输入框——用户的心理预期是「这句话已经交给它了」，
  * 留在框里会让人以为没发出去、于是再点一次。
  */
 function supplement() {
   if (!props.sending || props.readOnly) return
   const text = input.value.trim()
-  if (!text) return
+  const parts = []
+  if (text) parts.push(text)
+  parts.push(...attachmentLines())
+  if (!parts.length) return
   input.value = ''
-  emit('supplement', text)
+  // 与 send 一致：已交给 agent 的附件清掉，上传中/失败留着继续处理
+  attachments.value = attachments.value.filter((a) => a.status !== 'done')
+  emit('supplement', parts.join('\n'))
 }
 
 /** 生成中点击按钮 = 停止当前生成；空闲时点击 = 发送。 */

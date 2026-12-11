@@ -128,12 +128,17 @@ public class ChatStreamService {
     private static final int MAX_CONCURRENT_RUNS = 16;
 
     /**
-     * 单次任务允许追加的补充说明条数上限。
+     * 单次任务追加补充说明的<b>软上限</b>（只用于日志提示，不再拒绝请求）。
      *
-     * <p>补充说明会插进模型上下文并影响后续决策，无限追加既会让上下文迅速膨胀，
-     * 也容易变成「边跑边改需求」导致任务永远收敛不了。上限之外明确拒绝，让用户开新一轮。
+     * <p>历史实现是一条硬上限：超过 5 条直接 429。实际使用中 5 条远远不够——
+     * 长任务里用户「看到跑偏就补一句」往往十几次，被硬拦住只得中断重发，
+     * 既丢掉了已经跑完的探测结果，也要重新组织语言。
+     *
+     * <p>补充说明本身已经受两道约束：单条正文有字符上限（{@link #MAX_SUPPLEMENT_CHARS}），
+     * 且只在轮次边界注入（不会破坏 tool_calls 配对）。因此这里放开条数限制，
+     * 只保留一个「追加得比较多了」的日志提示，便于排查上下文膨胀。
      */
-    private static final int MAX_SUPPLEMENTS_PER_RUN = 5;
+    private static final int SUPPLEMENTS_HINT_THRESHOLD = 20;
 
     /**
      * SSE 心跳间隔（秒）：长时间无业务事件时周期性下发 heartbeat 事件。
@@ -1382,22 +1387,23 @@ public class ChatStreamService {
         if (run == null) {
             return 0;
         }
-        long used = run.supplementCount.get();
-        if (used >= MAX_SUPPLEMENTS_PER_RUN) {
-            throw new BizException(429, "本次任务已追加 " + MAX_SUPPLEMENTS_PER_RUN + " 条补充说明，请等本轮结束或直接开新对话");
-        }
-        run.supplementCount.incrementAndGet();
+        long used = run.supplementCount.incrementAndGet();
         run.pendingSupplements.add(text);
+        // 只做提示、不做拦截：条数不再设硬上限（见 SUPPLEMENTS_HINT_THRESHOLD 的说明），
+        // 但上下文确实会随补充持续增长，超过一定条数时留一行日志便于排查。
+        if (used == SUPPLEMENTS_HINT_THRESHOLD) {
+            log.info("会话 {} 已追加 {} 条补充说明，注意上下文占用", sessionId, used);
+        }
         // 落库：用户能在界面上看到自己补了什么，刷新后也还在（顺序即真实发生顺序）
         messageService.save(sessionId, "user", text, null, null, null, null, null, null, null);
         // 这句已进库：此后切回该会话的客户端拉消息列表就能拿到它，续播不必再回放一次
         run.markPersisted();
-        log.info("会话 {} 收到补充说明（第 {} 条，{} 字符），将在下一轮注入", sessionId, used + 1, text.length());
+        log.info("会话 {} 收到补充说明（第 {} 条，{} 字符），将在下一轮注入", sessionId, used, text.length());
         // 广播给所有在线客户端（含刚接入的续播方）：内容随事件下发，前端不再依赖本地插行。
         // seq 之外带上 index，便于前端在同一轮里保持顺序（并发补充时 order 由服务端定）。
         Map<String, Object> event = new LinkedHashMap<>();
         event.put("content", text);
-        event.put("index", used + 1);
+        event.put("index", used);
         send(run, "supplement", event);
         return 1;
     }

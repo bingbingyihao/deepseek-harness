@@ -149,4 +149,54 @@ class ChatStreamSupplementBroadcastTest {
             assertEquals(400, e.getCode());
         }
     }
+
+    /**
+     * 补充条数不再设硬上限：连补 20 条都必须被接受。
+     *
+     * <p><b>为什么必须钉住</b>：历史实现有一条 {@code MAX_SUPPLEMENTS_PER_RUN = 5} 的硬上限，
+     * 第 6 条直接抛 429。真实长任务里用户「看到跑偏就补一句」往往十几次，
+     * 被硬拦住只能中断重发——已经跑完的探测结果白丢，还要重新组织语言。
+     * 现在放开条数限制（单条字符上限与轮次边界注入这两道约束照旧），
+     * 这里用 20 条（原来软提示阈值本身）来锁住「不会再因为条数被拒」。
+     */
+    @Test
+    void 补充条数不再有硬上限() throws Exception {
+        Long sessionId = 11L;
+        ChatStreamService.Run run = new ChatStreamService.Run(sessionId);
+        ChatStreamService service = serviceWithRun(sessionId, run);
+
+        for (int i = 1; i <= 20; i++) {
+            assertEquals(1, service.supplement(sessionId, "第 " + i + " 条补充"), "第 " + i + " 条补充不应被拒绝");
+        }
+        assertEquals(20, run.supplementCount.get(), "20 条补充应全部入队计数");
+    }
+
+    /**
+     * 补充内容里的附件引用要原样保留在注入上下文里。
+     *
+     * <p><b>为什么必须钉住</b>：前端会把附件拼成 {@code [附件] 名字: 链接} 附在补充正文后面。
+     * 后端如果对补充内容做「摘要化」或截断处理，附件链接就会在注入模型前丢掉，
+     * 表现就是「用户补了日志，agent 却一直追问要日志」。
+     */
+    @Test
+    void 补充内容里的附件引用原样进入模型上下文() throws Exception {
+        Long sessionId = 12L;
+        ChatStreamService.Run run = new ChatStreamService.Run(sessionId);
+        ChatStreamService service = serviceWithRun(sessionId, run);
+
+        String content = "补上刚才那份日志\n[附件] app.log: https://oss.example.com/attachments/202601/app.log";
+        service.supplement(sessionId, content);
+
+        List<Map<String, Object>> messages = new ArrayList<>();
+        java.lang.reflect.Method inject =
+                ChatStreamService.class.getDeclaredMethod("injectSupplements", ChatStreamService.Run.class, List.class);
+        inject.setAccessible(true);
+        inject.invoke(service, run, messages);
+
+        assertEquals(1, messages.size(), "应注入一条补充说明消息");
+        String injected = String.valueOf(messages.get(0).get("content"));
+        assertTrue(
+                injected.contains("[附件] app.log: https://oss.example.com/attachments/202601/app.log"),
+                "附件引用必须原样保留，否则 agent 拿不到附件地址");
+    }
 }
