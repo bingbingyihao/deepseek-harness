@@ -46,7 +46,13 @@ function checkJava(timeoutMs = 10000) {
   })
 }
 
-/** 检测 MySQL：仅 TCP 探测端口是否可达（账号校验由后端启动时完成）。 */
+/**
+ * 检测 MySQL：仅 TCP 探测端口是否可达（账号校验由后端启动时完成）。
+ *
+ * <p>只在 dbType=mysql 时调用。H2 兜底模式下没有外部数据库可探测，
+ * 调用方会跳过这一步（见 main.js 的 boot 流程）——否则用户会卡在
+ * 「无法连接 MySQL」的错误页，而这恰恰是他选 H2 想绕开的问题。
+ */
 function checkMySql(host, port, timeoutMs = 2000) {
   return new Promise((resolve) => {
     const socket = net.connect({ host, port })

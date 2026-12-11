@@ -3,6 +3,7 @@ package com.deepseek.harness.config;
 import com.baomidou.mybatisplus.annotation.DbType;
 import com.baomidou.mybatisplus.extension.plugins.MybatisPlusInterceptor;
 import com.baomidou.mybatisplus.extension.plugins.inner.PaginationInnerInterceptor;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
@@ -16,16 +17,49 @@ import org.springframework.context.annotation.Configuration;
  *
  * <p>本项目此前没有任何分页查询（列表都是一次取全），所以缺这个 Bean 一直没暴露；
  * 后台管理的用户列表与 token 消耗明细是按页查的，必须补上。
+ *
+ * <h2>为什么要按开关选方言</h2>
+ *
+ * <p>分页插件是<b>生成 SQL</b> 的组件：{@code DbType.MYSQL} 下它会拼 {@code LIMIT ?, ?}，
+ * 而 H2 兜底模式（{@code harness.db.type=h2}）需要它拼自己的分页语法。
+ * 写死 {@code DbType.MYSQL} 时 H2 下不是「分页慢一点」，而是直接语法错误或结果错乱，
+ * 因此方言必须跟着数据源走，不能固定在代码里。
+ *
+ * <p>取值来源与环境变量 {@code HARNESS_DB_TYPE} 同源（该变量同时决定激活哪个
+ * {@code application-*.yml}），保证「数据源」和「分页方言」不会各说各话。
  */
 @Configuration
 public class MybatisPlusConfig {
 
+    /**
+     * 当前生效的数据库类型（{@code mysql} / {@code h2}）。
+     *
+     * <p>用 {@code @Value} 而不是注入某个 Properties 类：这个值只在建 Bean 的这一刻用一次，
+     * 没有别处要读，多立一个配置类只是把「一个开关」拆成三处。
+     */
+    private final String dbType;
+
+    public MybatisPlusConfig(@Value("${harness.db.type:mysql}") String dbType) {
+        this.dbType = dbType;
+    }
+
     @Bean
     public MybatisPlusInterceptor mybatisPlusInterceptor() {
         MybatisPlusInterceptor interceptor = new MybatisPlusInterceptor();
-        // 指定 DbType 而不是让插件运行时猜：本项目只连 MySQL，
-        // 显式声明可省掉每次分页时「探测数据库类型」的那次额外连接/元数据查询。
-        interceptor.addInnerInterceptor(new PaginationInnerInterceptor(DbType.MYSQL));
+        // 显式指定 DbType 而不是让插件运行时猜：省掉每次分页时「探测数据库类型」的
+        // 那次额外连接/元数据查询，也让行为在启动时就确定下来。
+        interceptor.addInnerInterceptor(new PaginationInnerInterceptor(dialect()));
         return interceptor;
+    }
+
+    /**
+     * 开关值 → MyBatis-Plus 方言。
+     *
+     * <p>非法/空值一律回落 MySQL：这是历史行为，也是绝大多数部署的真实情况；
+     * 宁可让「写错开关的人」继续跑在原来的库上，也不要因为一个拼写错误就换一套方言。
+     * 真正生效的类型会由 {@code DbStartupReport} 在启动日志里打出来。
+     */
+    private DbType dialect() {
+        return "h2".equalsIgnoreCase(dbType == null ? null : dbType.trim()) ? DbType.H2 : DbType.MYSQL;
     }
 }
