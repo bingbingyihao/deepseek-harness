@@ -2185,16 +2185,35 @@ start_backend() {
     # 用的，写死了 MySQL 数据源），只要工作目录是项目根，它就会把
     # application-h2.yml 的 H2 数据源整个覆盖掉 —— 表现是「选了 H2 却连 MySQL
     # 并报 Access denied」。改用 install/data（下面没有 config/）即可避开。
-    ( cd "$data_dir" && nohup java -jar "$jar" "--server.port=$backend_port" >>"$log_dir/backend.log" 2>&1 & echo $! > "$log_dir/backend.pid" )
+    # 【$! 的取值位置很关键，这里踩过坑】
+    # 旧写法是：
+    #     ( cd "$data_dir" && nohup java ... & echo $! > pid文件 )
+    #     local pid=$!          # ← 这里 $! 是「外层子 shell」的 PID，不是 java 的
+    # 结果 java 真实 PID 是 10000、pid 文件里也写了 10000，
+    # 但后面的 kill -0 检查用的是外层 shell 的 PID，它启动完就退出了，
+    # 于是脚本误报「后端启动失败（进程已退出）」—— 实际上后端好好地在监听端口。
+    #
+    # 现在改为：在子 shell 里把 job 的 $! 写进文件，父 shell 只从文件读，
+    # 不再用 $! 覆盖。
+    ( cd "$data_dir" \
+      && nohup java -jar "$jar" "--server.port=$backend_port" >>"$log_dir/backend.log" 2>&1 &
+      echo $! > "$log_dir/backend.pid" )
+
     local pid
     pid="$(cat "$log_dir/backend.pid" 2>/dev/null)"
-    local pid=$!
+
+    if [ -z "$pid" ]; then
+        tail -n 20 "$log_dir/backend.log" | sed 's/^/  /'
+        die '后端启动失败（拿不到进程号）' "详见 $log_dir/backend.log"
+    fi
+
+    # 给进程一点启动时间：JVM 起来后即使随后自己退出，也要能反应过来
     sleep 3
 
     # 进程若已退出就要立刻报错，而不是谎报「启动成功」
     if ! kill -0 "$pid" 2>/dev/null; then
         tail -n 20 "$log_dir/backend.log" | sed 's/^/  /'
-        die '后端启动失败（进程已退出）' "详见 $log_dir/backend.log"
+        die "后端启动失败（进程 $pid 已退出）" "详见 $log_dir/backend.log"
     fi
 
     ok "后端进程已启动（PID $pid）"
