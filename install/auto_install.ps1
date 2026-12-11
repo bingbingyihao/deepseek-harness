@@ -145,15 +145,48 @@ function Test-ServicePresent {
 }
 
 # 执行命令并把输出落日志，便于失败后排查（用户看不到滚过去的几百行）
+#
+# 【必须临时降级 ErrorActionPreference，不能省】
+# 原生程序（git / mvn / npm / docker / winget）会把进度与告警写到 stderr，
+# 例如 git clone 的 "Cloning into '...'..."。
+# 在 $ErrorActionPreference='Stop' 下，2>&1 会把这类 stderr 包装成 ErrorRecord，
+# 进而被当成「终止性错误」直接抛出 —— 于是明明命令能成功，脚本却在第一行
+# 进度输出处崩掉，报出一句莫名其妙的「未预期的错误：Cloning into '...'」。
+# 这里改为 Continue 只收集文本，真实成败仍由 $LASTEXITCODE 判断。
 function Invoke-Logged {
     param(
         [Parameter(Mandatory = $true)][scriptblock]$Command,
         [string]$What = 'command'
     )
-    $output = & $Command 2>&1
+
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = & $Command 2>&1
+    } catch {
+        # 真·终止性异常（如可执行文件不存在）：当作失败返回，交给调用方处理
+        if ($script:LogFile) {
+            ("`n### $What (threw: $($_.Exception.Message))`n") |
+                Out-File -FilePath $script:LogFile -Append -Encoding utf8
+        }
+        return @{ Output = @($_.Exception.Message); Code = 1 }
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+
     $code = $LASTEXITCODE
+    if ($null -eq $code) { $code = 0 }
+
+    # 把 ErrorRecord 摊平成可读文本，日志里不出现 "System.Management.Automation..."
+    $lines = foreach ($item in $output) {
+        if ($item -is [System.Management.Automation.ErrorRecord]) { $item.Exception.Message }
+        elseif ($item -is [System.Management.Automation.WarningRecord]) { $item.Message }
+        else { [string]$item }
+    }
+    $text = ($lines -join "`n")
+
     if ($script:LogFile) {
-        ("`n### $What (exit=$code)`n" + ($output | Out-String)) |
+        ("`n### $What (exit=$code)`n" + $text + "`n") |
             Out-File -FilePath $script:LogFile -Append -Encoding utf8
     }
     return @{ Output = $output; Code = $code }
@@ -343,6 +376,70 @@ function Get-DefaultInstallDir {
     return (Join-Path $HOME 'DeepSeekHarness')
 }
 
+# 下载文件到本地。
+#
+# 【为什么不用 Invoke-WebRequest】
+# Gitee 的 repository/archive 接口会按 User-Agent 返回不同内容：
+# 用 PowerShell 默认 UA 请求时，返回的是一个 46KB 的 HTML 提示页
+# （HTTP 200，看不出异常），带 curl 的 UA 才给真正的 zip（11MB）。
+# 实测 WebClient + 显式 UA 可以稳定拿到真实包。
+#
+# 另外下载完必须校验「是不是真的 zip」：只看文件大小容易漏，
+# 因为错误页也有几十 KB，解压时才炸会更难定位。
+function Invoke-FileDownload {
+    param(
+        [string]$Url,
+        [string]$OutPath,
+        [int]$TimeoutSec = 300
+    )
+
+    try {
+        # 老版本 PowerShell 默认可能还是 TLS1.0，gitee 已不支持
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        } catch { }
+
+        $wc = New-Object System.Net.WebClient
+        try {
+            # 关键：伪装成 curl，否则 Gitee 回 HTML 而不是压缩包
+            $wc.Headers.Add('User-Agent', 'curl/8.5.0')
+            $wc.Headers.Add('Accept', '*/*')
+            $wc.DownloadFile($Url, $OutPath)
+        } finally {
+            $wc.Dispose()
+        }
+    } catch {
+        Write-Warn "下载失败：$($_.Exception.Message)"
+        return $false
+    }
+
+    if (-not (Test-Path $OutPath)) { return $false }
+
+    # 校验 zip 魔数 PK：拿到 HTML 错误页时这里就失败，
+    # 从而正确落到 git clone 兜底分支，而不是把 HTML 当压缩包去解压。
+    $sig = New-Object byte[] 4
+    $n = 0
+    try {
+        $fs = [IO.File]::OpenRead($OutPath)
+        try {
+            $n = $fs.Read($sig, 0, 4)
+        } finally {
+            $fs.Close()
+        }
+    } catch {
+        return $false
+    }
+
+    if ($n -lt 4 -or $sig[0] -ne 0x50 -or $sig[1] -ne 0x4B) {
+        $size = (Get-Item $OutPath).Length
+        Write-Warn "下载到的不是压缩包（$size 字节，可能被重定向到了提示页）"
+        return $false
+    }
+
+    Write-Info ("下载完成（{0:N1} MB）" -f ((Get-Item $OutPath).Length / 1MB))
+    return $true
+}
+
 function Expand-ProjectArchive {
     param([string]$ZipPath, [string]$TargetDir)
     Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
@@ -404,21 +501,7 @@ function Get-ProjectSource {
     $zipPath = Join-Path $env:TEMP ("dsh-{0}.zip" -f (Get-Date -Format 'yyyyMMddHHmmss'))
     Write-Info '正在下载项目源码包（约 11MB）…'
     Write-Info "  来源：$ArchiveUrl"
-    $ok = $false
-    try {
-        $oldProgress = $ProgressPreference
-        $ProgressPreference = 'SilentlyContinue'   # 进度条会让 IWR 慢一个数量级
-        try {
-            Invoke-WebRequest -Uri $ArchiveUrl -OutFile $zipPath -UseBasicParsing -TimeoutSec 300
-        } finally {
-            $ProgressPreference = $oldProgress
-        }
-        $ok = (Test-Path $zipPath) -and ((Get-Item $zipPath).Length -gt 1MB)
-        if (-not $ok) { Write-Warn '下载内容异常（文件过小）' }
-    } catch {
-        Write-Warn "下载失败：$($_.Exception.Message)"
-        $ok = $false
-    }
+    $ok = Invoke-FileDownload -Url $ArchiveUrl -OutPath $zipPath
 
     if ($ok) {
         Write-Info '下载完成，正在解压…'

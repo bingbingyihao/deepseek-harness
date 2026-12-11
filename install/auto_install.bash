@@ -453,14 +453,31 @@ fetch_source() {
 
     local downloaded=0
     if cmd_exists curl; then
-        curl -fL --connect-timeout 30 --max-time 300 -o "$zip_path" "$ARCHIVE_URL" 2>>"$LOG_FILE" \
-            && downloaded=1
+        # 显式带 UA：Gitee 对某些默认 UA 会回 HTML 提示页而不是压缩包
+        curl -fL --connect-timeout 30 --max-time 300 \
+            -A 'curl/8.5.0' -H 'Accept: */*' \
+            -o "$zip_path" "$ARCHIVE_URL" 2>>"$LOG_FILE" && downloaded=1
     elif cmd_exists wget; then
         wget -q -T 300 -O "$zip_path" "$ARCHIVE_URL" 2>>"$LOG_FILE" && downloaded=1
     fi
 
+    # 校验是不是真的 zip（魔数 PK）。
+    # Gitee 的 archive 接口会按 User-Agent 返回不同内容：拿到的可能是
+    # 一个几十 KB 的 HTML 提示页（HTTP 200，看不出异常）。只看文件大小会漏判，
+    # 校验魔数才能确保「不是包就落到 git clone 兜底」，而不是拿 HTML 去解压。
+    if [ "$downloaded" -eq 1 ] && [ -f "$zip_path" ]; then
+        local magic
+        magic="$(head -c 2 "$zip_path" 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \n')"
+        if [ "$magic" != "504b" ]; then
+            warn "下载到的不是压缩包（$(wc -c < "$zip_path" 2>/dev/null | tr -d ' ') 字节，可能被重定向到了提示页）"
+            downloaded=0
+        else
+            info "下载完成（$(($(wc -c < "$zip_path") / 1024 / 1024)) MB）"
+        fi
+    fi
+
     if [ "$downloaded" -eq 1 ] && [ -s "$zip_path" ]; then
-        info '下载完成，正在解压…'
+        info '正在解压…'
         local tmp_extract="/tmp/dsh-extract-$(date +%Y%m%d%H%M%S)"
         mkdir -p "$tmp_extract"
         if cmd_exists unzip; then
