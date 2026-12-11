@@ -192,6 +192,123 @@ function Invoke-Logged {
     return @{ Output = $output; Code = $code }
 }
 
+# ---------------------------------------------------------------------------
+# 长任务执行：实时输出 + 空闲心跳
+# ---------------------------------------------------------------------------
+#
+# 【为什么需要它】
+# Invoke-Logged 是「先全收完再返回」：docker compose build 要 5~15 分钟，
+# 这期间控制台一个字都没有，用户完全不知道是在下载、编译，还是已经卡死。
+# 本函数让子进程输出直接流到控制台（天然逐行实时），同时在「一段时间没有
+# 新内容」时打印一次心跳（已运行时长 + 旋转指示），让用户知道脚本还活着。
+#
+# 【为什么是「不重定向 + 轮询 HasExited」这个看起来最朴素的写法】
+# 其它几种写法在 PS 5.1 上都有硬伤，踩过才定下来：
+#   a) `& cmd 2>&1 | ForEach-Object`：同步阻塞，拿不到「空闲多久」，做不出心跳。
+#   b) Start-Process -RedirectStandard* + 轮询临时文件：心跳可行，但
+#      $proc.ExitCode 在本环境恒为 $null（PowerShell 已知缺陷），
+#      于是「构建失败」会被误判成成功 —— 这是会掩盖真故障的严重问题。
+#   c) Diagnostics.Process + BeginOutputReadLine（异步事件）：退出码可靠，
+#      但 PowerShell 的 scriptblock 不能作为 .NET 事件委托在后台线程执行，
+#      会抛「此线程中没有可用于运行脚本的运行空间」并让整个进程崩溃。
+#   d) Diagnostics.Process + RedirectStandardOutput（同步读）：先读完 stdout
+#      再读 stderr 会死锁（两个缓冲区互相等），且期间无法做心跳。
+# 最终方案：Process 不重定向 —— 子进程直接写控制台，实时性最好；
+# 主线程只负责轮询 HasExited 并打心跳；退出码在进程结束后读，稳定可靠。
+#
+# 代价：无法在这里捕获输出写进日志文件（输出已经直接进控制台了）。
+# 需要留存完整输出的场景，请在排障时用 `docker compose logs` / `mvn ... > log`。
+function Invoke-Streaming {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [string[]]$Arguments = @(),
+        [string]$What = 'command',
+        # 空闲多少秒后打印一次心跳
+        [int]$HeartbeatSec = 5,
+        [string]$WorkingDirectory = ''
+    )
+
+    $startTime = Get-Date
+
+    $exePath = $FilePath
+    $argList = ($Arguments | ForEach-Object {
+        if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
+    }) -join ' '
+
+    # .cmd / .bat（Windows 上的 mvn、npm 都是这种）不能直接 CreateProcess，
+    # 必须经 cmd.exe 转一手，否则报「不是有效的 Win32 应用程序」。
+    if ($FilePath -match '\.(cmd|bat)$') {
+        $resolved = $FilePath
+        if (-not (Test-Path $resolved)) {
+            $cmdInfo = Get-Command $FilePath -ErrorAction SilentlyContinue
+            if ($cmdInfo) { $resolved = $cmdInfo.Source }
+        }
+        $exePath = "$env:ComSpec"
+        $argList = '/c "' + $resolved + '" ' + $argList
+    } else {
+        $cmdInfo = Get-Command $FilePath -ErrorAction SilentlyContinue
+        if ($cmdInfo -and $cmdInfo.Source) { $exePath = $cmdInfo.Source }
+    }
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $exePath
+    $psi.Arguments = $argList
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $false
+    $psi.RedirectStandardError = $false
+    $psi.CreateNoWindow = $false
+    if ($WorkingDirectory) { $psi.WorkingDirectory = $WorkingDirectory }
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+
+    Write-Host ''
+    try {
+        if (-not $proc.Start()) {
+            Write-Warn "$What 启动失败"
+            return @{ Code = 1; Output = @() }
+        }
+    } catch {
+        Write-Warn "$What 启动失败：$($_.Exception.Message)"
+        return @{ Code = 1; Output = @($_.Exception.Message) }
+    }
+
+    # 主线程只做一件事：轮询 + 心跳。子进程输出已经直接进控制台。
+    $spin = @('|', '/', '-', '\')
+    $spinIdx = 0
+    $lastMark = Get-Date
+    $beatShown = $false
+
+    while (-not $proc.HasExited) {
+        $now = Get-Date
+        if (($now - $lastMark).TotalSeconds -ge $HeartbeatSec) {
+            $elapsed = $now - $startTime
+            $mm = [int]$elapsed.TotalMinutes
+            $ss = $elapsed.Seconds
+            if ($beatShown) { Write-Host ("`r" + (' ' * 78) + "`r") -NoNewline }
+            Write-Host ("  正在$What … 已运行 {0:00}:{1:00}  {2}" -f $mm, $ss, $spin[$spinIdx]) -NoNewline
+            $spinIdx = ($spinIdx + 1) % $spin.Length
+            $beatShown = $true
+            $lastMark = $now
+        }
+        Start-Sleep -Milliseconds 250
+    }
+
+    $proc.WaitForExit()
+    if ($beatShown) { Write-Host '' }
+
+    $code = $proc.ExitCode
+    $proc.Dispose()
+
+    $elapsedSec = [int]((Get-Date) - $startTime).TotalSeconds
+    if ($script:LogFile) {
+        ("`n### $What (exit=$code, ${elapsedSec}s) —— 输出已直接打印到控制台`n") |
+            Out-File -FilePath $script:LogFile -Append -Encoding utf8
+    }
+
+    return @{ Code = $code; Output = @() }
+}
+
 # 非交互（-Yes）时不阻塞：直接取默认值
 function Read-Choice {
     param(
@@ -927,24 +1044,23 @@ function Invoke-DockerDeploy {
         $envPath = Initialize-EnvFile -Root $Root
         Resolve-ImageMirror -EnvPath $envPath | Out-Null
 
-        Write-Info '正在启动容器（首次构建需要下载依赖，通常 5~15 分钟）…'
-        Write-Info '构建过程可能长时间无输出，属正常现象'
+Write-Info '开始构建并启动容器（首次需要下载依赖，通常 5~15 分钟）…'
+        Write-Info '下面会实时显示构建输出；长时间没有新内容时会显示已运行时长。'
 
-        # 用 --build 保证代码改动后镜像不过期；-ForceBuild 可强制无缓存重建
-        $upArgs = @('up', '-d')
-        if ($ForceBuild) {
-            $upArgs += '--build'
-        } else {
-            $upArgs += '--build'
-        }
+        # 用 --build 保证代码改动后镜像不过期；
+        # -ForceBuild 额外加 --no-cache，强制不复用旧层
+        $upArgs = @('up', '-d', '--build')
+        if ($ForceBuild) { $upArgs += '--no-cache' }
 
-        $r = Invoke-Logged -What 'docker compose up' -Command {
-            & docker compose @composeArgs @upArgs
-        }
+        # 流式执行：构建输出逐行实时显示 + 空闲心跳，
+        # 避免用户盯着白屏 5~15 分钟不知道是不是卡死了
+        $fullArgs = @($composeArgs) + $upArgs
+        $r = Invoke-Streaming -FilePath 'docker' -Arguments $fullArgs `
+            -What '构建镜像并启动容器' -HeartbeatSec 5
         if ($r.Code -ne 0) {
             Write-Host ''
             Write-Host '  ---- 最近 40 行输出 ----' -ForegroundColor DarkGray
-            $tail = @($r.Output | Select-Object -Last 40)
+            $tail = @($r.Output | Where-Object { $_ -and $_.Trim() } | Select-Object -Last 40)
             $tail | ForEach-Object { Write-Host "  $_" -ForegroundColor DarkGray }
             Exit-WithError 'docker compose up 失败' @"
 常见原因与处理：
@@ -1529,12 +1645,14 @@ function Build-Backend {
         Exit-WithError "找不到后端目录：$backendDir" '项目源码可能不完整，请删掉安装目录后重新运行本脚本。'
     }
 
-    Write-Info '正在构建后端（mvn package，首次需要下载依赖，约 3~8 分钟）…'
+Write-Info '正在构建后端（mvn package，首次需要下载依赖，约 3~8 分钟）…'
+    Write-Info '下面会实时显示 Maven 输出；长时间没有新内容时会显示已运行时长。'
     Push-Location $backendDir
     try {
-        $r = Invoke-Logged -What 'mvn package' -Command {
-            mvn -B -q package -DskipTests
-        }
+        # 去掉 -q：静默模式下 Maven 只输出错误，用户看不到任何进展，
+        # 与「让用户知道还在跑」的目标相悖
+        $r = Invoke-Streaming -FilePath 'mvn' -Arguments @('-B', 'package', '-DskipTests') `
+            -What '编译打包后端' -HeartbeatSec 5
         if ($r.Code -ne 0) {
             Write-Host ''
             Write-Host '  ---- 最近 40 行输出 ----' -ForegroundColor DarkGray
@@ -1575,12 +1693,13 @@ function Build-Frontend {
 
     Push-Location $frontendDir
     try {
-        if (-not (Test-Path 'node_modules')) {
+if (-not (Test-Path 'node_modules')) {
             Write-Info '正在安装前端依赖（npm install，约 1~3 分钟）…'
+            Write-Info '下面会实时显示 npm 输出。'
             # 用国内镜像，否则干净机器上会卡在 registry.npmjs.org
-            $r = Invoke-Logged -What 'npm install' -Command {
-                npm install --registry=https://registry.npmmirror.com --no-audit --no-fund
-            }
+            $r = Invoke-Streaming -FilePath 'npm' `
+                -Arguments @('install', '--registry=https://registry.npmmirror.com', '--no-audit', '--no-fund') `
+                -What '安装前端依赖' -HeartbeatSec 5
             if ($r.Code -ne 0) {
                 Exit-WithError '前端依赖安装失败' @"
 常见原因：网络无法访问 npm 镜像。可手动执行看详细报错：
@@ -1593,12 +1712,13 @@ function Build-Frontend {
         }
 
         Write-Info '正在构建前端（vite build）…'
-        $r2 = Invoke-Logged -What 'npm run build' -Command { npm run build }
+        Write-Info '下面会实时显示构建输出。'
+        $r2 = Invoke-Streaming -FilePath 'npm' -Arguments @('run', 'build') `
+            -What '构建前端' -HeartbeatSec 5
         if ($r2.Code -ne 0) {
             Write-Host ''
-            @($r2.Output | Select-Object -Last 40) | ForEach-Object {
-                Write-Host "  $_" -ForegroundColor DarkGray
-            }
+            @($r2.Output | Where-Object { $_ -and $_.Trim() } | Select-Object -Last 40) |
+                ForEach-Object { Write-Host "  $_" -ForegroundColor DarkGray }
             Exit-WithError '前端构建失败' '完整日志见上面的日志文件路径。'
         }
     } finally {

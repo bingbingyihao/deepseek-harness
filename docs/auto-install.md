@@ -105,6 +105,23 @@ bash auto_install.bash --check-only --mode native
   - Linux：`/tmp/dsh-install-<时间戳>.log`
 - 直装模式的运行配置与日志在安装目录下：`install/.env.native`、`install/logs/`。
 
+### 长任务会实时显示进度
+
+Docker 构建、`mvn package`、`npm install` 等长步骤不会让屏幕空着：
+
+- 子进程输出**逐行实时打印**到控制台；
+- 若连续 5 秒没有新输出，会打印一行心跳（已运行时长 + 旋转指示），
+  例如 `正在构建镜像 … 已运行 02:35 /`，让人知道它没卡死。
+
+Windows 侧的实现刻意用了「不重定向子进程输出、只轮询退出状态」的朴素写法。
+原因是在 PowerShell 5.1 上其它几种写法都有硬伤（详见脚本内注释）：
+用 `Start-Process -PassThru` 拿不到 `ExitCode`，会把**构建失败误判成成功**；
+用 `Diagnostics.Process` 的异步输出事件则会因「scriptblock 不能作为
+.NET 事件委托在后台线程执行」而让整个进程崩溃。
+
+因为输出直接进控制台，这类步骤不会把完整输出写进安装日志（日志里只有
+退出码与耗时）。需要完整输出时用 `docker compose logs` 或手动重定向。
+
 ### 默认账号
 
 首次启动会自动创建管理员：**`admin` / `admin123`**，登录后请立即在「个人中心 → 修改口令」里改掉。

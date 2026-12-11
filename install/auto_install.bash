@@ -117,6 +117,88 @@ run_logged() {
 
 cmd_exists() { command -v "$1" >/dev/null 2>&1; }
 
+# ---------------------------------------------------------------------------
+# 长任务执行：实时输出 + 空闲心跳
+# ---------------------------------------------------------------------------
+#
+# 【为什么需要它】
+# run_logged 把输出全导向日志文件，docker compose build 跑 5~15 分钟期间
+# 控制台一个字都没有，用户不知道是在下载、编译，还是已经卡死。
+# 本函数把子进程输出实时打到控制台（同时留一份进日志），并在
+# 「一段时间没有新内容」时打印心跳（已运行时长 + 旋转指示）。
+#
+# 【实现方式，以及为什么不能更简单】
+#   a) 直接 `docker ... | tee -a "$LOG_FILE"`：stdout 能实时，但 stderr 不行，
+#      而 docker build 大量输出走 stderr；两路混排还会乱序。
+#   b) 把 stdout/stderr 重定向到文件再 tail -f：tail 会一直等到文件 EOF，
+#      无法与「进程是否已退出」联动，退出码也不好拿。
+# 这里用：两个管道分别喂给后台 cat（各自追写日志），主进程自身用 $! 拿 PID，
+# 循环里 kill -0 判活并统计空闲时间。输出经 tee 到控制台，天然实时。
+#
+# 用法：run_stream "描述" cmd args...
+# 返回：子进程的退出码
+run_stream() {
+    local what="$1"; shift
+
+    local start_ts
+    start_ts=$(date +%s)
+
+    # 用 FIFO 汇聚两路输出：一个管道串行化，避免 stdout/stderr 交错把行切碎
+    local fifo
+    fifo="$(mktemp -u /tmp/dsh-stream-XXXXXX)"
+    mkfifo "$fifo" 2>/dev/null || { fifo=""; }
+
+    if [ -z "$fifo" ]; then
+        # 没有 mkfifo（极简环境）：退化成「直接跑、输出全进控制台」
+        "$@" 2>&1 | tee -a "$LOG_FILE"
+        return "${PIPESTATUS[0]}"
+    fi
+
+    # cat 负责把 FIFO 内容同时送控制台与日志
+    cat "$fifo" | tee -a "$LOG_FILE" &
+    local cat_pid=$!
+
+    ( "$@" >"$fifo" 2>&1 ) &
+    local cmd_pid=$!
+
+    local spin='|/-\\'
+    local i=0
+    local last_mark
+    last_mark=$(date +%s)
+    local beat_shown=0
+
+    while kill -0 "$cmd_pid" 2>/dev/null; do
+        local now
+        now=$(date +%s)
+        if [ $((now - last_mark)) -ge 5 ]; then
+            local elapsed=$((now - start_ts))
+            local mm=$((elapsed / 60))
+            local ss=$((elapsed % 60))
+            local ch
+            ch=$(printf '%s' "$spin" | cut -c$((i % 4 + 1)))
+            printf '\r  正在%s … 已运行 %02d:%02d  %s' "$what" "$mm" "$ss" "$ch"
+            i=$((i + 1))
+            beat_shown=1
+            last_mark=$now
+        fi
+        sleep 0.25
+    done
+
+    wait "$cmd_pid"
+    local code=$?
+    wait "$cat_pid" 2>/dev/null
+
+    if [ "$beat_shown" -eq 1 ]; then
+        printf '\r%*s\r' 78 ''
+    fi
+
+    rm -f "$fifo"
+    printf '\n' >> "$LOG_FILE"
+    printf '### %s (exit=%s)\n\n' "$what" "$code" >> "$LOG_FILE"
+
+    return "$code"
+}
+
 # 读取选择：非交互时直接取默认
 read_choice() {
     local prompt="$1"; shift
@@ -913,7 +995,8 @@ deploy_docker() {
     info '构建过程可能长时间无输出，属正常现象'
 
     local compose_file_args="-f $files"
-    $DOCKER_COMPOSE_CMD $compose_file_args up -d --build >>"$LOG_FILE" 2>&1
+    # 流式执行：构建输出实时显示 + 空闲心跳，避免白屏 5~15 分钟
+    run_stream '构建镜像并启动容器' $DOCKER_COMPOSE_CMD $compose_file_args up -d --build
     local code=$?
 
     if [ "$code" -ne 0 ]; then
@@ -1333,7 +1416,9 @@ build_backend() {
     [ -d "$backend_dir" ] || die "找不到后端目录：$backend_dir" '项目源码可能不完整，请删掉安装目录后重新运行本脚本。'
 
     info '正在构建后端（mvn package，首次需要下载依赖，约 3~8 分钟）…'
-    if ! (cd "$backend_dir" && mvn -B -q package -DskipTests >>"$LOG_FILE" 2>&1); then
+    # 去掉 -q：静默模式下 Maven 只输出错误，看不到任何进展
+    info '下面会实时显示 Maven 输出；长时间没有新内容时会显示已运行时长。'
+    if ! (cd "$backend_dir" && run_stream '编译打包后端' mvn -B package -DskipTests); then
         printf '\n'
         printf '  %s---- 最近 30 行日志 ----%s\n' "$C_GRAY" "$C_RESET"
         tail -n 30 "$LOG_FILE" | sed 's/^/  /'
@@ -1363,7 +1448,7 @@ build_frontend() {
 
     if [ ! -d "$fe_dir/node_modules" ]; then
         info '正在安装前端依赖（npm install，约 1~3 分钟）…'
-        if ! (cd "$fe_dir" && npm install --registry=https://registry.npmmirror.com --no-audit --no-fund >>"$LOG_FILE" 2>&1); then
+        if ! (cd "$fe_dir" && run_stream '安装前端依赖' npm install --registry=https://registry.npmmirror.com --no-audit --no-fund); then
             die '前端依赖安装失败' \
 "常见原因：网络无法访问 npm 镜像。可手动执行看详细报错：
   cd \"$fe_dir\"
@@ -1374,7 +1459,7 @@ build_frontend() {
     fi
 
     info '正在构建前端（vite build）…'
-    if ! (cd "$fe_dir" && npm run build >>"$LOG_FILE" 2>&1); then
+    if ! (cd "$fe_dir" && run_stream '构建前端' npm run build); then
         printf '\n'
         tail -n 30 "$LOG_FILE" | sed 's/^/  /'
         die '前端构建失败' '完整日志见上面的日志文件路径。'
