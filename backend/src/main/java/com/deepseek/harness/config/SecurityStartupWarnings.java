@@ -7,6 +7,7 @@ import java.util.ArrayList;
 import java.util.List;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.web.ServerProperties;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
@@ -35,8 +36,15 @@ public class SecurityStartupWarnings {
 
     private final ServerProperties serverProperties;
 
-    /** 用于启动时探测一次连通性：Redis 不可用时登录会 503，必须让人在日志里看到原因。 */
-    private final RedisConnectionFactory redisConnectionFactory;
+    /**
+     * 用于启动时探测一次连通性：Redis 不可用时登录会 503，必须让人在日志里看到原因。
+     *
+     * <p>用 {@link ObjectProvider} 而不是直接注入：内存模式
+     * （{@code HARNESS_CACHE_TYPE=memory}）下不应强依赖 Redis 的任何 Bean。
+     * 取不到时跳过探测即可——本类只负责「打印诊断信息」，
+     * 绝不能因为少一个诊断对象就让应用起不来。
+     */
+    private final ObjectProvider<RedisConnectionFactory> redisConnectionFactoryProvider;
 
     /**
      * 启动即净化豁免清单，<b>早于任何请求</b>。
@@ -119,8 +127,10 @@ public class SecurityStartupWarnings {
             log.warn("[限流] 已关闭（harness.rate-limit.enabled=false）——仅适用于排障，生产环境不应关闭");
             return;
         }
+        boolean memory = harnessProperties.getCache().isMemory();
         log.info(
-                "[限流] 已启用：倍数={}，信任 X-Forwarded-For={}，Redis 故障时业务接口={}",
+                "[限流] 已启用：存放位置={}，倍数={}，信任 X-Forwarded-For={}，故障时业务接口={}",
+                memory ? "进程内存(memory)" : "Redis",
                 cfg.getMultiplier(),
                 cfg.isTrustForwardedFor(),
                 cfg.isFailOpenWhenRedisDown() ? "放行(fail-open)" : "拒绝(fail-closed)");
@@ -131,18 +141,56 @@ public class SecurityStartupWarnings {
         for (var rule : RateLimitRules.all()) {
             var effective = rule.scaled(cfg.getMultiplier());
             log.info(
-                    "[限流] 规则 {}：容量 {}，平均 {} 秒补满一枚，Redis 故障时={}",
+                    "[限流] 规则 {}：容量 {}，平均 {} 秒补满一枚，{}={}",
                     effective.id(),
                     effective.capacity(),
                     String.format("%.0f", (double) effective.windowSeconds() / effective.capacity()),
+                    memory ? "内存实现故障(不会发生)" : "Redis 故障",
                     effective.failClosed() ? "拒绝" : "放行");
         }
-        probeRedis();
+        // 内存模式没有 Redis 可探测：跳过，改为打印模式告警
+        if (memory) {
+            warnOnMemoryCache();
+        } else {
+            probeRedis();
+        }
+    }
+
+    /**
+     * 内存模式的醒目告警。
+     *
+     * <p>这套模式下「限流」和「登录会话」都在进程内，两个后果必须让人看到：
+     *
+     * <ul>
+     *   <li><b>重启即失效</b>：所有人被踢回登录页，限流额度被刷满
+     *       （意味着「重启」这个动作本身成了一种绕过限流的手段）；</li>
+     *   <li><b>不跨实例</b>：多副本部署时各实例只认自己的会话与计数，
+     *       限流实际额度会变成「单实例额度 × 副本数」。</li>
+     * </ul>
+     *
+     * <p>按监听范围分级：非回环（可能已暴露）打 ERROR，回环仅 WARN——
+     * 与 {@link #warnOnLoginDisabled} 同一套判定逻辑。
+     */
+    private void warnOnMemoryCache() {
+        String consequence = "登录会话与限流计数都只存在于当前进程："
+                + "重启后所有人需重新登录，且限流额度会被刷满；"
+                + "多实例部署时各实例互不共享（限流额度会按副本数放大）。"
+                + "如需跨实例或重启不掉登录，请部署 Redis 并设 HARNESS_CACHE_TYPE=redis。";
+        if (isLoopbackOnly()) {
+            log.warn("[缓存] 当前使用进程内存实现（HARNESS_CACHE_TYPE=memory）。{}", consequence);
+        } else {
+            log.error("[缓存] 当前使用进程内存实现（HARNESS_CACHE_TYPE=memory）且后端监听非回环地址！{}", consequence);
+        }
     }
 
     /** 探测一次 Redis：连不上就在启动日志里明确说出来，而不是等用户登录失败才发现。 */
     private void probeRedis() {
-        try (RedisConnection connection = redisConnectionFactory.getConnection()) {
+        RedisConnectionFactory factory = redisConnectionFactoryProvider.getIfAvailable();
+        if (factory == null) {
+            log.warn("[限流] 上下文中没有 Redis 连接工厂，跳过连通性探测");
+            return;
+        }
+        try (RedisConnection connection = factory.getConnection()) {
             log.info("[限流] Redis 连接正常（{}）", connection.ping());
         } catch (Exception e) {
             log.error(

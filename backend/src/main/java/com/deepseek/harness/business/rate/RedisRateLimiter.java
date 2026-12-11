@@ -6,7 +6,6 @@ import java.util.concurrent.atomic.AtomicLong;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
-import org.springframework.stereotype.Component;
 
 /**
  * 基于 Redis 的令牌桶限流实现。
@@ -41,7 +40,6 @@ import org.springframework.stereotype.Component;
  * 而业务接口因为限流组件故障整体 503，影响面远大于「被多刷几次」。
  */
 @Slf4j
-@Component
 public class RedisRateLimiter implements RateLimiter {
 
     /** key 前缀：所有限流 key 都以此开头，便于监控与清理。 */
