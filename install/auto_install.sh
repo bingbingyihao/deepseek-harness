@@ -97,10 +97,16 @@ step() {
     printf '\n%s[%s/%s] %s%s\n' "$C_CYAN" "$STEP_NO" "$TOTAL_STEPS" "$1" "$C_RESET"
 }
 
-ok()   { printf '  %s[OK]%s   %s\n' "$C_GREEN" "$C_RESET" "$1"; }
-info() { printf '  %s[信息]%s %s\n' "$C_GRAY" "$C_RESET" "$1"; }
-warn() { printf '  %s[注意]%s %s\n' "$C_YELLOW" "$C_RESET" "$1"; }
-err()  { printf '  %s[失败]%s %s\n' "$C_RED" "$C_RESET" "$1"; }
+# 所有日志统一输出到 stderr。
+#
+# 为什么不写 stdout：这些函数可能被「命令替换」间接调用
+# （历史上就踩过：x="$(some_func)" 把菜单和日志一起吞进变量，
+#   终端只剩一个孤零零的光标在等输入）。日志走 stderr 后，
+# stdout 就干净地留给「真正要给调用方取的值」，两者互不干扰。
+ok()   { printf '  %s[OK]%s   %s\n' "$C_GREEN" "$C_RESET" "$1" >&2; }
+info() { printf '  %s[信息]%s %s\n' "$C_GRAY" "$C_RESET" "$1" >&2; }
+warn() { printf '  %s[注意]%s %s\n' "$C_YELLOW" "$C_RESET" "$1" >&2; }
+err()  { printf '  %s[失败]%s %s\n' "$C_RED" "$C_RESET" "$1" >&2; }
 
 # 致命错误：打印定位建议后退出
 die() {
@@ -196,7 +202,9 @@ run_stream() {
             local ss=$((elapsed % 60))
             local ch
             ch=$(printf '%s' "$spin" | cut -c$((i % 4 + 1)))
-            printf '\r  正在%s … 已运行 %02d:%02d  %s' "$what" "$mm" "$ss" "$ch"
+            # 心跳走 stderr（与其它日志一致），并带颜色以便一眼看到
+            printf '\r  %s正在%s … 已运行 %02d:%02d  %s%s' \
+                "$C_GRAY" "$what" "$mm" "$ss" "$ch" "$C_RESET" >&2
             i=$((i + 1))
             beat_shown=1
             last_mark=$now
@@ -219,48 +227,65 @@ run_stream() {
     return "$code"
 }
 
-# 读取选择：非交互时直接取默认
+# ---------------------------------------------------------------------------
+# 交互函数的两条铁律（这里踩过坑，务必遵守）
+# ---------------------------------------------------------------------------
+# 这类函数是配合 `x="$(read_choice ...)"` 这种「命令替换」调用的。
+# 命令替换只捕获 **stdout**，而 stdout 会被赋给变量、不会显示在终端上。
+# 于是如果菜单/提示符用 printf 写到 stdout：
+#     用户看不到任何选项，屏幕上却已经停在等待输入的状态
+# —— 这就是「没输出待选项就让我输入」的真实原因（实测可复现）。
+#
+# 所以：
+#   1) 所有给人看的内容（菜单、提示符、警告）一律 >&2 走 stderr；
+#   2) stdout 只输出「结果值」这一行，供调用方捕获；
+#   3) 不用 echo 返回值，改用全局变量 + 函数返回码，进一步避免被污染。
+
+# 读取选择。结果写入全局变量 $REPLY_CHOICE（1-based 序号）。
 read_choice() {
     local prompt="$1"; shift
     local default="$1"; shift
     local -a options=("$@")
 
+    REPLY_CHOICE=""
+
     if [ "$ASSUME_YES" -eq 1 ]; then
-        info "非交互模式，自动选择：${options[$((default - 1))]}"
-        echo "$default"
+        printf '  %s[信息]%s 非交互模式，自动选择：%s\n' "$C_GRAY" "$C_RESET" "${options[$((default - 1))]}" >&2
+        REPLY_CHOICE="$default"
         return 0
     fi
 
-    local i
+    local i raw
     while true; do
-        printf '\n'
+        printf '\n' >&2
         for i in "${!options[@]}"; do
-            printf '    %s) %s\n' "$((i + 1))" "${options[$i]}"
+            printf '    %s) %s\n' "$((i + 1))" "${options[$i]}" >&2
         done
-        printf '  %s [默认 %s] : ' "$prompt" "$default"
-        local raw
+        printf '  %s [默认 %s] : ' "$prompt" "$default" >&2
         read -r raw </dev/tty || raw=""
         if [ -z "${raw// /}" ]; then
-            echo "$default"
+            REPLY_CHOICE="$default"
             return 0
         fi
         if [[ "$raw" =~ ^[0-9]+$ ]] && [ "$raw" -ge 1 ] && [ "$raw" -le "${#options[@]}" ]; then
-            echo "$raw"
+            REPLY_CHOICE="$raw"
             return 0
         fi
-        warn "请输入 1-${#options[@]} 之间的序号"
+        printf '  %s[注意]%s 请输入 1-%s 之间的序号\n' "$C_YELLOW" "$C_RESET" "${#options[@]}" >&2
     done
 }
 
-# 读取一个值
+# 读取一个值。结果写入全局变量 $REPLY_VALUE。
 read_value() {
     local prompt="$1"
     local default="${2:-}"
     local secret="${3:-0}"
     local allow_empty="${4:-0}"
 
+    REPLY_VALUE=""
+
     if [ "$ASSUME_YES" -eq 1 ] && { [ -n "$default" ] || [ "$allow_empty" -eq 1 ]; }; then
-        echo "$default"
+        REPLY_VALUE="$default"
         return 0
     fi
 
@@ -270,21 +295,21 @@ read_value() {
     local raw=""
     while true; do
         if [ "$secret" -eq 1 ]; then
-            printf '  %s%s (输入不回显) : ' "$prompt" "$hint"
+            printf '  %s%s (输入不回显) : ' "$prompt" "$hint" >&2
             read -rs raw </dev/tty || raw=""
-            printf '\n'
+            printf '\n' >&2
         else
-            printf '  %s%s : ' "$prompt" "$hint"
+            printf '  %s%s : ' "$prompt" "$hint" >&2
             read -r raw </dev/tty || raw=""
         fi
 
         if [ -z "$raw" ]; then
-            if [ -n "$default" ]; then echo "$default"; return 0; fi
-            if [ "$allow_empty" -eq 1 ]; then echo ""; return 0; fi
-            warn '此项不能为空，请重新输入'
+            if [ -n "$default" ]; then REPLY_VALUE="$default"; return 0; fi
+            if [ "$allow_empty" -eq 1 ]; then REPLY_VALUE=""; return 0; fi
+            printf '  %s[注意]%s 此项不能为空，请重新输入\n' "$C_YELLOW" "$C_RESET" >&2
             continue
         fi
-        echo "$raw"
+        REPLY_VALUE="$raw"
         return 0
     done
 }
@@ -1120,7 +1145,8 @@ init_env_file() {
         else
             printf '\n'
             info '数据库 root 口令（首次初始化时写入数据库，之后改动不会同步到库里）'
-            pwd_val="$(read_value '请输入 MySQL root 口令' "$(random_secret 12)" 1)"
+            read_value '请输入 MySQL root 口令' "$(random_secret 12)" 1
+            pwd_val="$REPLY_VALUE"
         fi
         env_set "$env_file" 'MYSQL_ROOT_PASSWORD' "$pwd_val"
         ok '已写入 MYSQL_ROOT_PASSWORD'
@@ -1150,9 +1176,8 @@ init_env_file() {
         if [ -z "$existing" ] && [ "$ASSUME_YES" -ne 1 ]; then
             printf '\n'
             info '模型 API Key 可以现在填，也可以稍后在页面「设置中心 → 模型提供商」里配'
-            local key
-            key="$(read_value '请输入 DeepSeek API Key（直接回车跳过）' '' 0 1)"
-            [ -n "$key" ] && env_set "$env_file" 'DEEPSEEK_API_KEY' "$key"
+            read_value '请输入 DeepSeek API Key（直接回车跳过）' '' 0 1
+            [ -n "$REPLY_VALUE" ] && env_set "$env_file" 'DEEPSEEK_API_KEY' "$REPLY_VALUE"
         fi
     fi
 }
@@ -1484,30 +1509,30 @@ assert_maven() {
 # 本机直装：中间件选择与配置
 # ---------------------------------------------------------------------------
 
+# 结果写入 $DB_TYPE
 resolve_database_choice() {
     if [ -n "$DATABASE" ]; then
         info "数据库：$DATABASE（来自命令行参数）"
-        echo "$DATABASE"
+        DB_TYPE="$DATABASE"
         return 0
     fi
-    local idx
-    idx="$(read_choice '数据库选择' 1 \
+    read_choice '数据库选择' 1 \
         'MySQL（数据持久化到 MySQL，适合长期使用；未安装会自动装）' \
-        'H2 内置数据库（零依赖，数据存本地文件，适合快速试用）')"
-    if [ "$idx" -eq 1 ]; then echo 'mysql'; else echo 'h2'; fi
+        'H2 内置数据库（零依赖，数据存本地文件，适合快速试用）'
+    if [ "$REPLY_CHOICE" -eq 1 ]; then DB_TYPE='mysql'; else DB_TYPE='h2'; fi
 }
 
+# 结果写入 $CACHE_TYPE
 resolve_cache_choice() {
     if [ -n "$CACHE" ]; then
         info "缓存：$CACHE（来自命令行参数）"
-        echo "$CACHE"
+        CACHE_TYPE="$CACHE"
         return 0
     fi
-    local idx
-    idx="$(read_choice '缓存选择' 1 \
+    read_choice '缓存选择' 1 \
         'Redis（限流与会话走 Redis，支持重启后不掉登录；未安装会自动装）' \
-        '进程内缓存（零依赖，重启后需重新登录，仅适合单实例试用）')"
-    if [ "$idx" -eq 1 ]; then echo 'redis'; else echo 'memory'; fi
+        '进程内缓存（零依赖，重启后需重新登录，仅适合单实例试用）'
+    if [ "$REPLY_CHOICE" -eq 1 ]; then CACHE_TYPE='redis'; else CACHE_TYPE='memory'; fi
 }
 
 # 配置 MySQL：优先复用已有实例，没有才提议安装。
@@ -1520,13 +1545,12 @@ resolve_mysql_config() {
 
     if ! mysql_available; then
         warn "未检测到可用的 MySQL（$DB_HOST:$DB_PORT）"
-        local choice
-        choice="$(read_choice '如何处理' 1 \
+        read_choice '如何处理' 1 \
             '自动安装 MySQL Server（需要 root 权限，耗时几分钟）' \
             '改用 H2 内置数据库（跳过 MySQL，零依赖）' \
-            '稍后手动安装，现在退出')"
+            '稍后手动安装，现在退出'
 
-        case "$choice" in
+        case "$REPLY_CHOICE" in
             1)
                 if ! install_mysql; then
                     die 'MySQL 安装后仍无法连接' \
@@ -1540,7 +1564,7 @@ resolve_mysql_config() {
                 ;;
             2)
                 info '改用 H2 内置数据库'
-                echo 'h2'
+                DB_TYPE='h2'
                 return 0
                 ;;
             *)
@@ -1554,11 +1578,11 @@ resolve_mysql_config() {
 
     # 复用已有实例：账号信息让用户确认，不猜默认值
     if [ -z "$DB_PASSWORD" ] && [ "$ASSUME_YES" -ne 1 ]; then
-        printf '\n'
+        printf '\n' >&2
         info '请提供连接这个 MySQL 的账号信息（脚本会用它在库里建表）'
-        DB_USER="$(read_value 'MySQL 用户名' "$DB_USER")"
-        DB_PASSWORD="$(read_value 'MySQL 口令' '' 1)"
-        DB_NAME="$(read_value '数据库名（不存在会自动创建）' "$DB_NAME")"
+        read_value 'MySQL 用户名' "$DB_USER";            DB_USER="$REPLY_VALUE"
+        read_value 'MySQL 口令' '' 1;                     DB_PASSWORD="$REPLY_VALUE"
+        read_value '数据库名（不存在会自动创建）' "$DB_NAME"; DB_NAME="$REPLY_VALUE"
     fi
 
     # 真正验一次登录：口令错了要在这里就说清楚，
@@ -1575,8 +1599,8 @@ resolve_mysql_config() {
   systemctl start mysqld"
             fi
             info '请重新输入（也可以先确认 MySQL 已启动、口令正确）'
-            DB_USER="$(read_value 'MySQL 用户名' "$DB_USER")"
-            DB_PASSWORD="$(read_value 'MySQL 口令' '' 1)"
+            read_value 'MySQL 用户名' "$DB_USER";  DB_USER="$REPLY_VALUE"
+            read_value 'MySQL 口令' '' 1;           DB_PASSWORD="$REPLY_VALUE"
             if mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" -p"$DB_PASSWORD" -e 'SELECT 1;' >>"$LOG_FILE" 2>&1; then
                 ok '数据库账号验证通过'
             else
@@ -1587,7 +1611,7 @@ resolve_mysql_config() {
         info '未安装 mysql 客户端，跳过登录验证（构建后由后端连接时再校验）'
     fi
 
-    echo 'mysql'
+    DB_TYPE='mysql'
 }
 
 resolve_redis_config() {
@@ -1596,31 +1620,29 @@ resolve_redis_config() {
 
     if ! redis_available; then
         warn "未检测到可用的 Redis（$REDIS_HOST:$REDIS_PORT）"
-        local choice
-        choice="$(read_choice '如何处理' 1 \
+        read_choice '如何处理' 1 \
             '自动安装 Redis（需要 root 权限）' \
             '改用进程内缓存（跳过 Redis，重启后需重新登录）' \
-            '稍后手动安装，现在退出')"
+            '稍后手动安装，现在退出'
 
-        case "$choice" in
+        case "$REPLY_CHOICE" in
             1)
                 if install_redis && redis_available; then
                     ok 'Redis 已可用'
                 else
                     warn 'Redis 未能自动就绪'
-                    local fallback
-                    fallback="$(read_choice '要改用进程内缓存吗' 1 \
+                    read_choice '要改用进程内缓存吗' 1 \
                         '是，改用进程内缓存（无需 Redis）' \
-                        '否，我自己装好 Redis 后再重新运行脚本')"
-                    if [ "$fallback" -eq 1 ]; then
-                        echo 'memory'
+                        '否，我自己装好 Redis 后再重新运行脚本'
+                    if [ "$REPLY_CHOICE" -eq 1 ]; then
+                        CACHE_TYPE='memory'
                         return 0
                     fi
                     die 'Redis 不可用' '安装好 Redis 并启动后重新运行本脚本即可。'
                 fi
                 ;;
             2)
-                echo 'memory'
+                CACHE_TYPE='memory'
                 return 0
                 ;;
             *)
@@ -1634,16 +1656,18 @@ resolve_redis_config() {
     if [ -z "$REDIS_PASSWORD" ] && [ "$ASSUME_YES" -ne 1 ]; then
         printf '\n'
         info '如果这个 Redis 设置了访问口令请填写，没有就直接回车'
-        REDIS_PASSWORD="$(read_value 'Redis 口令（无则回车跳过）' '' 0 1)"
+        read_value 'Redis 口令（无则回车跳过）' '' 0 1
+        REDIS_PASSWORD="$REPLY_VALUE"
     fi
 
-    echo 'redis'
+    CACHE_TYPE='redis'
 }
 
 # ---------------------------------------------------------------------------
 # 本机直装：配置、打包、初始化、启动
 # ---------------------------------------------------------------------------
 
+# 结果写入 $NATIVE_ENV_FILE
 write_native_env() {
     local root="$1"
     local db_type="$2"
@@ -1680,10 +1704,10 @@ write_native_env() {
 
     chmod 600 "$env_file" 2>/dev/null
     ok "已写入运行配置：$env_file"
-    echo "$env_file"
+    NATIVE_ENV_FILE="$env_file"
 }
 
-# 构建后端 jar
+# 构建后端 jar。结果写入 $BUILT_JAR
 build_backend() {
     local root="$1"
     local backend_dir="$root/backend"
@@ -1734,7 +1758,7 @@ build_backend() {
     [ -z "$jar" ] && die '后端构建完成但找不到 jar 包' "请检查 $backend_dir/target 目录。"
 
     ok "后端构建完成：$(basename "$jar")"
-    echo "$jar"
+    BUILT_JAR="$jar"
 }
 
 # 构建前端 dist
@@ -1764,7 +1788,7 @@ build_frontend() {
 
     [ -f "$fe_dir/dist/index.html" ] || die '前端构建完成但找不到 dist/index.html' "请检查 $fe_dir/dist 目录。"
     ok '前端构建完成'
-    echo "$fe_dir/dist"
+    BUILT_DIST="$fe_dir/dist"
 }
 
 # 初始化数据库（建库 + 导入 schema）
@@ -1851,7 +1875,7 @@ start_backend() {
     fi
 
     ok "后端进程已启动（PID $pid）"
-    echo "$pid"
+    STARTED_BACKEND_PID="$pid"
 }
 
 # 启动前端。
@@ -1894,7 +1918,7 @@ EOF
     local pid
     pid="$(cat "$log_dir/frontend.pid" 2>/dev/null)"
     ok "前端进程已启动（PID ${pid:-未知}）"
-    echo "$pid"
+    STARTED_FRONTEND_PID="$pid"
 }
 
 # 本机直装总流程
@@ -1913,9 +1937,13 @@ deploy_native() {
     fi
 
     # ---- 2. 中间件选择与探测 ----
-    local db_type cache_type
-    db_type="$(resolve_database_choice | tail -n 1)"
-    cache_type="$(resolve_cache_choice | tail -n 1)"
+    # 注意：这些函数不再用 $(...) 捕获 —— 那样会把菜单与进度全部吞掉，
+    # 用户既看不到选项、也看不到构建输出（这正是之前的病根）。
+    # 现在统一走「函数设置全局变量」的写法。
+    DB_TYPE=''; CACHE_TYPE=''
+    resolve_database_choice
+    resolve_cache_choice
+    local db_type="$DB_TYPE" cache_type="$CACHE_TYPE"
 
     if [ "$CHECK_ONLY" -eq 1 ]; then
         # 预检只探测端口，绝不安装、绝不提问：
@@ -1945,34 +1973,37 @@ deploy_native() {
     fi
 
     if [ "$db_type" = 'mysql' ]; then
-        db_type="$(resolve_mysql_config | tail -n 1)"
+        resolve_mysql_config
+        db_type="$DB_TYPE"
     else
         info '数据库：H2 内置（零依赖）'
     fi
     if [ "$cache_type" = 'redis' ]; then
-        cache_type="$(resolve_redis_config | tail -n 1)"
+        resolve_redis_config
+        cache_type="$CACHE_TYPE"
     else
         info '缓存：进程内（无需 Redis）'
     fi
 
     # ---- 3. 写运行配置 ----
-    local env_file
-    env_file="$(write_native_env "$root" "$db_type" "$cache_type" | tail -n 1)"
+    write_native_env "$root" "$db_type" "$cache_type"
+    local env_file="$NATIVE_ENV_FILE"
 
     # ---- 4. 打包 ----
     info '开始构建项目（后端 + 前端）…'
-    local jar dist
-    jar="$(build_backend "$root" | tail -n 1)"
-    dist="$(build_frontend "$root" | tail -n 1)"
+    build_backend "$root"
+    local jar="$BUILT_JAR"
+    build_frontend "$root"
+    local dist="$BUILT_DIST"
 
     # ---- 5. 初始化数据库 ----
     init_database "$root" "$db_type"
 
     # ---- 6. 启动 ----
-    local backend_pid
     local backend_port=$((FRONTEND_PORT + 1))
     info "后端监听端口：$backend_port（前端 $FRONTEND_PORT 会把 /api 反代过去）"
-    backend_pid="$(start_backend "$root" "$jar" "$env_file" "$backend_port" | tail -n 1)"
+    start_backend "$root" "$jar" "$env_file" "$backend_port"
+    local backend_pid="$STARTED_BACKEND_PID"
 
     local backend_ready=0
     info '等待后端就绪…'
@@ -1983,8 +2014,8 @@ deploy_native() {
         warn '后端启动较慢，继续启动前端（稍后可用）'
     fi
 
-    local frontend_pid
-    frontend_pid="$(start_frontend "$root" "$backend_port" | tail -n 1)"
+    start_frontend "$root" "$backend_port"
+    local frontend_pid="$STARTED_FRONTEND_PID"
 
     local url="http://127.0.0.1:$FRONTEND_PORT"
     info '等待页面可访问…'
@@ -2062,11 +2093,10 @@ main() {
     step '选择部署方式'
     local deploy_mode="$MODE"
     if [ -z "$deploy_mode" ]; then
-        local idx
-        idx="$(read_choice '请选择部署方式' 1 \
+        read_choice '请选择部署方式' 1 \
             'Docker 部署（推荐：环境隔离、自带 Nginx、可一条命令停启）' \
-            '本机直接安装（不使用 Docker：自行选择 MySQL / Redis，直接用 JDK + Node 运行）')"
-        if [ "$idx" -eq 1 ]; then deploy_mode='docker'; else deploy_mode='native'; fi
+            '本机直接安装（不使用 Docker：自行选择 MySQL / Redis，直接用 JDK + Node 运行）'
+        if [ "$REPLY_CHOICE" -eq 1 ]; then deploy_mode='docker'; else deploy_mode='native'; fi
     fi
     if [ "$deploy_mode" = 'docker' ]; then
         ok '部署方式：Docker'
