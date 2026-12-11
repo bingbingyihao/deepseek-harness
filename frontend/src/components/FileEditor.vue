@@ -417,11 +417,19 @@ function ensureEditor() {
     fontSize: isMobile.value ? 14 : 13,
     fontFamily: "'SF Mono', 'JetBrains Mono', 'Cascadia Code', Consolas, 'Courier New', monospace",
     minimap: { enabled: !isMobile.value },
-    scrollBeyondLastLine: false,
+    // 末尾行可继续上滚：关掉它，最后几行会贴死在视口最底部，改到它们时
+    // 光标几乎贴着窗口下沿，下面的内容一概看不到，也很难判断自己在文件里到哪了。
+    scrollBeyondLastLine: true,
     renderLineHighlight: 'all',
     smoothScrolling: true,
     cursorBlinking: 'smooth',
-    padding: { top: 8 },
+    // padding 与 scrollBeyondLastLine 是两件不同的事，缺一不可：
+    //   · scrollBeyondLastLine 只是「允许」把内容滚到视口上方；
+    //   · padding.bottom 则是给内容区本身垫高一段空白。
+    // 只开前者时，末尾行最多停在视口顶部，紧跟着的就是编辑器底边；
+    // 补上一段底部留白，最后几行才有一个可读的缓冲带（约 6 行高，
+    // 按 13px 字号 / 1.4 行距估算 ≈ 110px），滚动到底时视线不必贴着屏幕下沿。
+    padding: { top: 8, bottom: isMobile.value ? 72 : 112 },
     bracketPairColorization: { enabled: true },
     guides: { bracketPairs: true, indentation: true },
     stickyScroll: { enabled: false },
@@ -670,8 +678,11 @@ async function goChat() {
           @click="activePath = t.path"
           @auxclick.middle.prevent="closeTab(t)"
         >
-          <span v-if="t.dirty" class="fe-tab-dot"></span>
-          <span v-else class="fe-tab-name">{{ t.name }}</span>
+          <!-- 文件名始终展示：未保存只额外加一个小圆点。
+               此前把「名字」和「圆点」写成 v-if / v-else 的二选一，
+               结果一改动文件名就整块消失、只剩一个孤零零的点，用户看不出是哪个文件没存。 -->
+          <span class="fe-tab-name">{{ t.name }}</span>
+          <span v-if="t.dirty" class="fe-tab-dot" title="未保存"></span>
           <button class="fe-tab-close" title="关闭" @click.stop="closeTab(t)">
             <AppIcon name="x" :size="12" />
           </button>
@@ -978,11 +989,13 @@ async function goChat() {
   white-space: nowrap;
 }
 
+/* 未保存标记：跟在文件名后面的小圆点，比数字/星号更轻，也不占额外宽度。
+   用强调色而不是灰：它是「这里还有东西没落盘」的提醒，要一眼能看到。 */
 .fe-tab-dot {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
-  background: var(--dsw-text-2);
+  background: var(--dsw-accent);
   flex-shrink: 0;
 }
 

@@ -449,74 +449,73 @@ function modelWidth(item) {
     </div>
   </div>
 
-    <!-- 修改口令弹层 -->
-    <Teleport to="body">
-      <div v-if="pwdOpen" class="pwd-mask" @click.self="closePasswordDialog">
-        <div class="pwd-dialog" role="dialog" aria-modal="true">
-          <div class="pwd-head">
-            <h2>修改口令</h2>
-            <button v-if="!pwdDone" class="pwd-close" title="关闭" @click="closePasswordDialog">
-              <AppIcon name="x" :size="14" />
+  <!-- 修改口令弹层 -->
+  <Teleport to="body">
+    <div v-if="pwdOpen" class="pwd-mask" @click.self="closePasswordDialog">
+      <div class="pwd-dialog" role="dialog" aria-modal="true">
+        <div class="pwd-head">
+          <h2>修改口令</h2>
+          <button v-if="!pwdDone" class="pwd-close" title="关闭" @click="closePasswordDialog">
+            <AppIcon name="x" :size="14" />
+          </button>
+        </div>
+
+        <!-- 成功态：令牌已失效，必须重新登录 -->
+        <template v-if="pwdDone">
+          <p class="pwd-tip success">口令已修改，请使用新口令重新登录…</p>
+          <div class="pwd-actions">
+            <button class="pwd-btn primary" @click="emit('logout')">立即重新登录</button>
+          </div>
+        </template>
+
+        <template v-else>
+          <p class="pwd-tip">首次登录后请立即修改默认口令（admin123）。</p>
+
+          <label class="pwd-field">
+            <span>当前口令</span>
+            <input
+              v-model="pwdOld"
+              type="password"
+              autocomplete="current-password"
+              :disabled="pwdBusy"
+              @keyup.enter="submitPassword"
+            />
+          </label>
+          <label class="pwd-field">
+            <span>新口令</span>
+            <input
+              v-model="pwdNew"
+              type="password"
+              autocomplete="new-password"
+              placeholder="至少 6 位"
+              :disabled="pwdBusy"
+              @keyup.enter="submitPassword"
+            />
+          </label>
+          <label class="pwd-field">
+            <span>确认新口令</span>
+            <input
+              v-model="pwdConfirm"
+              type="password"
+              autocomplete="new-password"
+              :disabled="pwdBusy"
+              @keyup.enter="submitPassword"
+            />
+          </label>
+
+          <p v-if="pwdError" class="pwd-error">{{ pwdError }}</p>
+          <p class="pwd-note">修改成功后当前登录状态会失效，需要用新口令重新登录。</p>
+
+          <div class="pwd-actions">
+            <button class="pwd-btn" :disabled="pwdBusy" @click="closePasswordDialog">取消</button>
+            <button class="pwd-btn primary" :disabled="pwdBusy" @click="submitPassword">
+              {{ pwdBusy ? '提交中…' : '确认修改' }}
             </button>
           </div>
-
-          <!-- 成功态：令牌已失效，必须重新登录 -->
-          <template v-if="pwdDone">
-            <p class="pwd-tip success">口令已修改，请使用新口令重新登录…</p>
-            <div class="pwd-actions">
-              <button class="pwd-btn primary" @click="emit('logout')">立即重新登录</button>
-            </div>
-          </template>
-
-          <template v-else>
-            <p class="pwd-tip">首次登录后请立即修改默认口令（admin123）。</p>
-
-            <label class="pwd-field">
-              <span>当前口令</span>
-              <input
-                v-model="pwdOld"
-                type="password"
-                autocomplete="current-password"
-                :disabled="pwdBusy"
-                @keyup.enter="submitPassword"
-              />
-            </label>
-            <label class="pwd-field">
-              <span>新口令</span>
-              <input
-                v-model="pwdNew"
-                type="password"
-                autocomplete="new-password"
-                placeholder="至少 6 位"
-                :disabled="pwdBusy"
-                @keyup.enter="submitPassword"
-              />
-            </label>
-            <label class="pwd-field">
-              <span>确认新口令</span>
-              <input
-                v-model="pwdConfirm"
-                type="password"
-                autocomplete="new-password"
-                :disabled="pwdBusy"
-                @keyup.enter="submitPassword"
-              />
-            </label>
-
-            <p v-if="pwdError" class="pwd-error">{{ pwdError }}</p>
-            <p class="pwd-note">修改成功后当前登录状态会失效，需要用新口令重新登录。</p>
-
-            <div class="pwd-actions">
-              <button class="pwd-btn" :disabled="pwdBusy" @click="closePasswordDialog">取消</button>
-              <button class="pwd-btn primary" :disabled="pwdBusy" @click="submitPassword">
-                {{ pwdBusy ? '提交中…' : '确认修改' }}
-              </button>
-            </div>
-          </template>
-        </div>
+        </template>
       </div>
-    </Teleport>
-
+    </div>
+  </Teleport>
 </template>
 
 <style scoped>
