@@ -975,7 +975,24 @@ show_deploy_result() {
 # ---------------------------------------------------------------------------
 deploy_docker() {
     local root="$1"
+
+    # 记下进入前的目录，函数结束再切回。
+    # 为什么需要：compose 必须在项目目录下执行（它按当前目录找
+    # docker-compose.yml 与 .env），而 run_stream 的子进程继承当前目录。
+    # 但一直留在项目目录里会影响调用方后续的相对路径操作，所以进出要配对，
+    # 与 ps1 里的 Push-Location / Pop-Location 保持一致。
+    local _prev_dir
+    _prev_dir="$(pwd)"
     cd "$root" || die "无法进入项目目录：$root" ''
+
+    _deploy_docker_body "$@"
+    local _rc=$?
+    cd "$_prev_dir" 2>/dev/null || true
+    return $_rc
+}
+
+_deploy_docker_body() {
+    local root="$1"
 
     local files="docker-compose.yml"
     info '部署方式：Docker（MySQL + Redis）'

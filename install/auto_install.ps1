@@ -257,7 +257,18 @@ function Invoke-Streaming {
     $psi.RedirectStandardOutput = $false
     $psi.RedirectStandardError = $false
     $psi.CreateNoWindow = $false
-    if ($WorkingDirectory) { $psi.WorkingDirectory = $WorkingDirectory }
+    # 【工作目录必须显式给】
+    # Diagnostics.Process 的子进程默认继承「进程启动时」的目录，
+    # 而不是 PowerShell 当前的 $PWD —— Push-Location 对它毫无影响。
+    # 之前这里只在调用方传了 -WorkingDirectory 时才设置，于是
+    # docker compose 去原始目录里找 docker-compose.yml 而报
+    # "The system cannot find the file specified"。
+    # 现在：调用方没传就用 PowerShell 的当前位置，与 `& cmd` 的行为对齐。
+    if ($WorkingDirectory) {
+        $psi.WorkingDirectory = $WorkingDirectory
+    } else {
+        try { $psi.WorkingDirectory = (Get-Location).Path } catch { }
+    }
 
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo = $psi
@@ -1061,7 +1072,7 @@ function Invoke-DockerDeploy {
         # "unknown shorthand flag: 'f' in -f" —— 一次很典型的拼接漏项。
         $fullArgs = @('compose') + @($composeArgs) + $upArgs
         $r = Invoke-Streaming -FilePath 'docker' -Arguments $fullArgs `
-            -What '构建镜像并启动容器' -HeartbeatSec 5
+            -What '构建镜像并启动容器' -HeartbeatSec 5 -WorkingDirectory $Root
         if ($r.Code -ne 0) {
             # 输出是直接流到控制台的（本函数不重定向），因此这里没有可回放的
             # 尾部日志；把最后一行特别指出来，方便用户一眼看到失败原因。
@@ -1650,14 +1661,15 @@ function Build-Backend {
         Exit-WithError "找不到后端目录：$backendDir" '项目源码可能不完整，请删掉安装目录后重新运行本脚本。'
     }
 
-Write-Info '正在构建后端（mvn package，首次需要下载依赖，约 3~8 分钟）…'
-    Write-Info '下面会实时显示 Maven 输出；长时间没有新内容时会显示已运行时长。'
-    Push-Location $backendDir
-    try {
-        # 去掉 -q：静默模式下 Maven 只输出错误，用户看不到任何进展，
-        # 与「让用户知道还在跑」的目标相悖
-        $r = Invoke-Streaming -FilePath 'mvn' -Arguments @('-B', 'package', '-DskipTests') `
-            -What '编译打包后端' -HeartbeatSec 5
+        Write-Info '正在构建后端（mvn package，首次需要下载依赖，约 3~8 分钟）…'
+        Write-Info '下面会实时显示 Maven 输出；长时间没有新内容时会显示已运行时长。'
+        Push-Location $backendDir
+        try {
+            # 去掉 -q：静默模式下 Maven 只输出错误，用户看不到任何进展，
+            # 与「让用户知道还在跑」的目标相悖。
+            # -WorkingDirectory 必须显式传：子进程不继承 Push-Location。
+            $r = Invoke-Streaming -FilePath 'mvn' -Arguments @('-B', 'package', '-DskipTests') `
+                -What '编译打包后端' -HeartbeatSec 5 -WorkingDirectory $backendDir
         if ($r.Code -ne 0) {
             Write-Host ''
             Write-Host '  ---- 最近 40 行输出 ----' -ForegroundColor DarkGray
@@ -1698,13 +1710,13 @@ function Build-Frontend {
 
     Push-Location $frontendDir
     try {
-if (-not (Test-Path 'node_modules')) {
+        if (-not (Test-Path 'node_modules')) {
             Write-Info '正在安装前端依赖（npm install，约 1~3 分钟）…'
             Write-Info '下面会实时显示 npm 输出。'
             # 用国内镜像，否则干净机器上会卡在 registry.npmjs.org
             $r = Invoke-Streaming -FilePath 'npm' `
                 -Arguments @('install', '--registry=https://registry.npmmirror.com', '--no-audit', '--no-fund') `
-                -What '安装前端依赖' -HeartbeatSec 5
+                -What '安装前端依赖' -HeartbeatSec 5 -WorkingDirectory $frontendDir
             if ($r.Code -ne 0) {
                 Exit-WithError '前端依赖安装失败' @"
 常见原因：网络无法访问 npm 镜像。可手动执行看详细报错：
@@ -1719,7 +1731,7 @@ if (-not (Test-Path 'node_modules')) {
         Write-Info '正在构建前端（vite build）…'
         Write-Info '下面会实时显示构建输出。'
         $r2 = Invoke-Streaming -FilePath 'npm' -Arguments @('run', 'build') `
-            -What '构建前端' -HeartbeatSec 5
+            -What '构建前端' -HeartbeatSec 5 -WorkingDirectory $frontendDir
         if ($r2.Code -ne 0) {
             Write-Host ''
             @($r2.Output | Where-Object { $_ -and $_.Trim() } | Select-Object -Last 40) |
