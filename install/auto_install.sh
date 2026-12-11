@@ -52,6 +52,8 @@ REDIS_PASSWORD=""
 FRONTEND_PORT="8080"
 BIND_IP="127.0.0.1"
 API_KEY=""
+MAVEN_MIRROR_URL=""
+NPM_REGISTRY_URL=""
 CHECK_ONLY=0
 ASSUME_YES=0
 NO_CLONE=0
@@ -372,6 +374,8 @@ DeepSeek Harness 自动安装脚本
   --port PORT              对外访问端口（默认 8080）
   --bind IP                监听地址（默认 127.0.0.1）
   --api-key KEY            模型 API Key（可随后在设置中心配置）
+  --maven-mirror URL       Maven 镜像地址（默认阿里云公共仓库）
+  --npm-registry URL       npm 镜像地址（默认 npmmirror）
   --install-dir DIR        安装目录（默认 /opt/deepseek-harness）
   --repo URL               Git 仓库地址
   --branch NAME            分支（默认 master）
@@ -410,6 +414,8 @@ parse_args() {
             --port)            FRONTEND_PORT="$2"; shift 2 ;;
             --bind)            BIND_IP="$2"; shift 2 ;;
             --api-key)         API_KEY="$2"; shift 2 ;;
+            --maven-mirror)    MAVEN_MIRROR_URL="$2"; shift 2 ;;
+            --npm-registry)    NPM_REGISTRY_URL="$2"; shift 2 ;;
             --install-dir)     INSTALL_DIR="$2"; shift 2 ;;
             --repo)            REPO_URL="$2"; shift 2 ;;
             --archive)         ARCHIVE_URL="$2"; shift 2 ;;
@@ -1480,11 +1486,115 @@ assert_node() {
         fi
     fi
     ok "Node.js $(node --version 2>&1)"
+    # 装完立刻把 npm 源指向国内，避免后面 npm install 慢到超时
+    configure_npm_mirror
+}
+
+# ---------------------------------------------------------------------------
+# 配置国内镜像源（Maven / npm）
+# ---------------------------------------------------------------------------
+#
+# 为什么必须做：国内直连 Maven 中央仓库与 npm 官方源都很慢，
+# 首次构建光是下依赖就要十几分钟甚至超时失败。
+# 项目里 Docker 那条路早就配了（见 docker/Dockerfile.backend 的 MAVEN_MIRROR
+# 与 Dockerfile.frontend 的 NPM_REGISTRY），但本机直装这条路之前漏了 ——
+# 这就是「装了 maven/node 却还是慢」的原因。
+
+# Maven 加速：写 ~/.m2/settings.xml 的 <mirrors>。
+#
+# 两个关键决定：
+#   1) 只写用户级 settings.xml，不动项目 pom —— pom 是仓库共享文件，
+#      不该被安装脚本改；用户级配置对所有项目生效，更符合预期。
+#   2) 已存在 settings.xml 时**不覆盖**：只在确认「没有配置任何 mirror」时
+#      才补写，且先备份。用户可能配过私服/代理，盲覆盖会破坏他的环境。
+configure_maven_mirror() {
+    local m2dir="$HOME/.m2"
+    local settings="$m2dir/settings.xml"
+    local mirror_url="${MAVEN_MIRROR_URL:-https://maven.aliyun.com/repository/public}"
+
+    cmd_exists mvn || return 0
+
+    if [ -f "$settings" ]; then
+        # 已有 mirror 配置就尊重它，不再改动
+        if grep -q '<mirror>' "$settings" 2>/dev/null; then
+            info "Maven 已配置镜像，保持不变：$settings"
+            return 0
+        fi
+        # 文件存在但没有 mirror：备份后补写
+        cp "$settings" "$settings.bak.$(date +%Y%m%d%H%M%S)" 2>/dev/null
+        info '已有 settings.xml 但未配置镜像，备份后补充阿里云镜像'
+        if grep -q '</mirrors>' "$settings" 2>/dev/null; then
+            local tmp
+            tmp="$(mktemp)"
+            # 在 </mirrors> 之前插入 mirror 块
+            awk -v url="$mirror_url" '
+                /<\/mirrors>/ && !done {
+                    print "    <mirror>"
+                    print "      <id>aliyun-public</id>"
+                    print "      <name>Aliyun Public</name>"
+                    print "      <url>" url "</url>"
+                    print "      <mirrorOf>*</mirrorOf>"
+                    print "    </mirror>"
+                    done = 1
+                }
+                { print }
+            ' "$settings" > "$tmp" && mv "$tmp" "$settings"
+            ok '已为 Maven 补充阿里云镜像'
+            return 0
+        fi
+        # 没有 <mirrors> 段，走下面的重建逻辑
+    else
+        mkdir -p "$m2dir" 2>/dev/null
+    fi
+
+    cat > "$settings" <<EOF_SETTINGS
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 由 auto_install.sh 生成：把 Maven 中央仓库指向国内镜像。
+     如需改回官方仓库，删掉本文件或把 url 换成 https://repo.maven.apache.org/maven2 -->
+<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0">
+  <mirrors>
+    <mirror>
+      <id>aliyun-public</id>
+      <name>Aliyun Public</name>
+      <url>$mirror_url</url>
+      <mirrorOf>*</mirrorOf>
+    </mirror>
+  </mirrors>
+</settings>
+EOF_SETTINGS
+
+    ok "已配置 Maven 国内镜像：$mirror_url"
+}
+
+# npm 加速：写用户级 ~/.npmrc 的 registry。
+#
+# 为什么不用 --registry 传参（原来只在 npm install 那一条命令上带）：
+# 构建流程里还会跑 npm ci / npx vite preview / npm run build 等多条命令，
+# 逐条传参容易漏；写进 .npmrc 后对所有 npm/npx 命令一律生效。
+# 同样遵循「已有 registry 配置就不动」的原则。
+configure_npm_mirror() {
+    local npmrc="$HOME/.npmrc"
+    local registry_url="${NPM_REGISTRY_URL:-https://registry.npmmirror.com}"
+
+    cmd_exists npm || return 0
+
+    if [ -f "$npmrc" ] && grep -qE '^[[:space:]]*registry[[:space:]]*=' "$npmrc" 2>/dev/null; then
+        local cur
+        cur="$(grep -E '^[[:space:]]*registry[[:space:]]*=' "$npmrc" | head -n 1 | sed 's/.*=[[:space:]]*//')"
+        info "npm 已配置 registry=${cur}，保持不变"
+        return 0
+    fi
+
+    printf 'registry=%s\n' "$registry_url" >> "$npmrc" 2>/dev/null
+    ok "已配置 npm 国内镜像：$registry_url"
 }
 
 assert_maven() {
     if cmd_exists mvn; then
         ok "Maven 就绪：$(mvn -version 2>&1 | head -n 1)"
+        # 已装好的 Maven 也要检查镜像：用户机器上可能从没配过，
+        # 那样第一次 mvn package 会去官方中央仓库慢慢下
+        configure_maven_mirror
         return 0
     fi
     warn '未检测到 Maven，准备安装'
@@ -1504,6 +1614,7 @@ assert_maven() {
   RHEL/CentOS   : yum install -y maven'
     fi
     ok 'Maven 安装完成'
+    configure_maven_mirror
 }
 # ---------------------------------------------------------------------------
 # 本机直装：中间件选择与配置
@@ -1768,12 +1879,24 @@ build_frontend() {
     [ -d "$fe_dir" ] || die "找不到前端目录：$fe_dir" '项目源码可能不完整，请删掉安装目录后重新运行本脚本。'
 
     if [ ! -d "$fe_dir/node_modules" ]; then
-        info '正在安装前端依赖（npm install，约 1~3 分钟）…'
-        if ! (cd "$fe_dir" && run_stream '安装前端依赖' npm install --registry=https://registry.npmmirror.com --no-audit --no-fund); then
+        info '正在安装前端依赖（约 1~3 分钟）…'
+        # 镜像地址已由 assert_node 写进 ~/.npmrc，这里不用再逐条传 --registry
+        # （逐条传参容易漏掉 npx / npm ci 等其它命令）。
+        # 有 package-lock.json 时用 npm ci：按锁文件精确还原，也更稳。
+        local npm_args
+        if [ -f "$fe_dir/package-lock.json" ]; then
+            npm_args='ci --no-audit --no-fund'
+        else
+            npm_args='install --no-audit --no-fund'
+        fi
+        if ! (cd "$fe_dir" && run_stream '安装前端依赖' npm $npm_args); then
             die '前端依赖安装失败' \
 "常见原因：网络无法访问 npm 镜像。可手动执行看详细报错：
   cd \"$fe_dir\"
-  npm install --registry=https://registry.npmmirror.com"
+  npm config get registry        # 确认镜像地址
+  npm install                     # 或 npm ci
+如需更换镜像源：
+  npm config set registry https://registry.npmmirror.com"
         fi
     else
         info '前端依赖已存在，跳过 npm install'
