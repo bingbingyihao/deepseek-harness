@@ -253,13 +253,41 @@ function Invoke-Streaming {
     $exePath = $null
     $resolved = $null
 
-    # 先看是不是已给的绝对路径
-    if (Test-Path $FilePath -ErrorAction SilentlyContinue) {
-        $resolved = (Get-Item $FilePath).FullName
-    } else {
-        $cands = @(Get-Command $FilePath -All -ErrorAction SilentlyContinue)
+    # 【只接受「真·可执行文件」，绝不能落到目录或脚本上】
+    #
+    # 这里踩过一个坑：判断写成 `Test-Path $FilePath` 时，
+    # 因为 PowerShell 会把相对路径按当前目录解析，而本项目根目录下恰好有个
+    # docker/ 目录（放 Dockerfile 的）。于是 `docker` 命中了那个目录，
+    # 把目录路径交给 ProcessStartInfo 就报
+    #   「使用"0"个参数调用"Start"时发生异常:Access is denied」
+    # —— 报错信息完全看不出是「把目录当程序启动」。
+    #
+    # 现在的判定顺序：
+    #   1) PowerShell 的当前位置不能参与命令解析 —— 必须是「显式路径」才认，
+    #      即含路径分隔符或已有扩展名的才当文件路径处理；
+    #   2) 命中项必须是文件（-not PSIsContainer），目录一律跳过；
+    #   3) 优先从 PATH 里找（Get-Command），按 .exe > .cmd/.bat > 其它 挑载体。
+    $exePath = $null
+    $resolved = $null
+
+    $looksLikePath = ($FilePath -match '[\\/]') -or ($FilePath -match '\.[A-Za-z0-9]+$')
+
+    if ($looksLikePath) {
+        # 显式路径：必须存在且是文件
+        $item = Get-Item -LiteralPath $FilePath -ErrorAction SilentlyContinue
+        if ($item -and -not $item.PSIsContainer) {
+            $resolved = $item.FullName
+        } else {
+            Write-Warn "$What 启动失败：$FilePath 不是一个可执行文件"
+            return @{ Code = 1; Output = @() }
+        }
+    }
+
+    if (-not $resolved) {
+        $cands = @(Get-Command $FilePath -All -ErrorAction SilentlyContinue |
+                   Where-Object { $_.Source -and -not (Test-Path -LiteralPath $_.Source -PathType Container) })
         if (-not $cands -or $cands.Count -eq 0) {
-            Write-Warn "$What 启动失败：找不到命令 $FilePath"
+            Write-Warn "$What 启动失败：找不到命令 $FilePath（请确认它已安装并在 PATH 中）"
             return @{ Code = 1; Output = @() }
         }
         # 优先 .exe，其次 .cmd/.bat，最后才考虑 .ps1 之类
