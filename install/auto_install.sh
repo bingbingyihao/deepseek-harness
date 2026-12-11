@@ -1653,14 +1653,136 @@ configure_npm_mirror() {
     ok "已配置 npm 国内镜像：$registry_url"
 }
 
+# 取 Maven 的版本号（只要 x.y.z 里的大版本+中版本用于比较，如 3.6 / 3.9）。
+maven_version() {
+    cmd_exists mvn || { echo "0.0"; return; }
+    local out v
+    # mvn -version 在 JAVA_HOME 配错时会整段失败（只往 stderr 吐错误），
+    # 这时 grep 不到版本号。必须兜底成 0.0，否则后续 version_ge 拿到空串
+    # 会做出莫名其妙的比较结果，把「环境坏了」误判成「版本够用/不够用」。
+    out="$(mvn -version 2>&1 | head -n 1)"
+    v="$(printf '%s' "$out" | sed -n 's/^Apache Maven \([0-9]*\.[0-9]*\)\..*/\1/p')"
+    [ -z "$v" ] && v='0.0'
+    printf '%s\n' "$v"
+}
+
+# 版本比较：$1 >= $2 返回 0。入参形如 "3.6" "3.9"。
+version_ge() {
+    local a="${1:-0.0}" b="${2:-0.0}"
+    local a1="${a%%.*}" a2="${a#*.}"
+    local b1="${b%%.*}" b2="${b#*.}"
+    # 非数字一律当 0，避免 [ -gt ] 报错后走入意外分支
+    case "$a1" in ''|*[!0-9]*) a1=0 ;; esac
+    case "$a2" in ''|*[!0-9]*) a2=0 ;; esac
+    case "$b1" in ''|*[!0-9]*) b1=0 ;; esac
+    case "$b2" in ''|*[!0-9]*) b2=0 ;; esac
+    [ "$a1" -gt "$b1" ] && return 0
+    [ "$a1" -lt "$b1" ] && return 1
+    [ "$a2" -ge "$b2" ]
+}
+
+# 从 Apache 镜像装一份新版 Maven 到 /opt/maven，并链到 /usr/local/bin/mvn。
+#
+# 为什么需要：项目用的 maven-compiler-plugin:3.13.0 要求 Maven >= 3.6.3，
+# 而 Alibaba Cloud Linux 3 的 dnf 源里 maven 只到 3.6.2（且没有更新版本），
+# 于是构建报：
+#   The plugin maven-compiler-plugin:3.13.0 requires Maven version 3.6.3
+# 这类「差一个小版本」的报错同样很有误导性（看起来像插件问题）。
+# 发行版仓库指望不上时，直接从 Apache 镜像取官方二进制最省事。
+install_maven_binary() {
+    local ver="${MAVEN_VERSION:-3.9.16}"
+    local tarball="apache-maven-${ver}-bin.tar.gz"
+    local dest="/opt/maven"
+    local url base
+
+    require_root '安装新版本 Maven'
+
+    local -a bases=(
+        'https://mirrors.aliyun.com/apache/maven/maven-3'
+        'https://mirrors.tuna.tsinghua.edu.cn/apache/maven/maven-3'
+        'https://archive.apache.org/dist/maven/maven-3'
+    )
+
+    info "从 Apache 镜像下载 Maven ${ver}…"
+    local tmp="/tmp/${tarball}"
+    local got=0
+    for base in "${bases[@]}"; do
+        url="${base}/${ver}/binaries/${tarball}"
+        if curl -fL --connect-timeout 15 --max-time 300 -o "$tmp" "$url" 2>>"$LOG_FILE"; then
+            got=1
+            break
+        fi
+    done
+    if [ "$got" -ne 1 ]; then
+        warn '下载 Maven 二进制包失败'
+        rm -f "$tmp"
+        return 1
+    fi
+
+    rm -rf "$dest"
+    if ! tar -xzf "$tmp" -C /opt 2>>"$LOG_FILE"; then
+        warn '解压 Maven 失败'
+        rm -f "$tmp"
+        return 1
+    fi
+    mv "/opt/apache-maven-${ver}" "$dest" 2>/dev/null
+    rm -f "$tmp"
+
+    [ -x "$dest/bin/mvn" ] || { warn 'Maven 解压后找不到可执行文件'; return 1; }
+
+    # 链到 /usr/local/bin（优先于 /usr/bin），不动发行版自带的那个
+    ln -sf "$dest/bin/mvn" /usr/local/bin/mvn 2>/dev/null
+
+    # 清掉 shell 的命令路径缓存，否则本进程里可能还命中旧的 /usr/bin/mvn
+    hash -r 2>/dev/null || true
+
+    ok "Maven ${ver} 已安装到 $dest（/usr/local/bin/mvn）"
+    return 0
+}
+
+# 项目构建要求的最低 Maven 版本（maven-compiler-plugin:3.13.0 的硬要求）
+MAVEN_MIN_VERSION='3.6'
+
 assert_maven() {
     if cmd_exists mvn; then
-        # 先确保 Maven 用的是 JDK 17+（系统里可能同时装了 11 和 17，
-        # 且 /etc/java/maven.conf 可能把 JAVA_HOME 固定成 11）
+        local mv
+        mv="$(maven_version)"
+        if version_ge "$mv" "$MAVEN_MIN_VERSION"; then
+            # 先确保 Maven 用的是 JDK 17+（系统里可能同时装了 11 和 17，
+            # 且 /etc/java/maven.conf 可能把 JAVA_HOME 固定成 11）
+            ensure_maven_uses_jdk17
+            ok "Maven 就绪：$(mvn -version 2>&1 | head -n 1)"
+            # 已装好的 Maven 也要检查镜像：用户机器上可能从没配过，
+            # 那样第一次 mvn package 会去官方中央仓库慢慢下
+            configure_maven_mirror
+            return 0
+        fi
+        # 版本太低：发行版仓库常见（如 Alibaba Cloud Linux 3 只有 3.6.2），
+        # 而插件要求 >= 3.6.3。先试包管理器升级，不行再装官方二进制。
+        warn "当前 Maven $mv 低于项目要求（>= $MAVEN_MIN_VERSION），尝试升级"
+        require_root '升级 Maven'
+        if [ -n "$PKG_MANAGER" ]; then
+            $PKG_UPDATE >>"$LOG_FILE" 2>&1
+            case "$PKG_MANAGER" in
+                apt)     $PKG_INSTALL --only-upgrade maven >>"$LOG_FILE" 2>&1 || true ;;
+                dnf|yum) $PKG_INSTALL --best maven >>"$LOG_FILE" 2>&1 || true ;;
+                *)       ;; # 其它发行版不做包升级尝试
+            esac
+            hash -r 2>/dev/null || true
+        fi
+        mv="$(maven_version)"
+        if version_ge "$mv" "$MAVEN_MIN_VERSION"; then
+            ok "Maven 已升级到 $mv"
+        else
+            warn "包管理器里的 Maven 仍是 $mv（发行版仓库通常不提供更新版本）"
+            install_maven_binary || die 'Maven 版本过低且升级失败' \
+"当前 Maven $mv，项目要求 >= $MAVEN_MIN_VERSION。
+请手动安装新版 Maven 后重新运行，任选一种：
+  a) 从 Apache 镜像下载二进制解压到 /opt/maven，并把 bin 加入 PATH
+     https://mirrors.aliyun.com/apache/maven/maven-3/
+  b) 用 sdkman：curl -s https://get.sdkman.io | bash && sdk install maven"
+        fi
         ensure_maven_uses_jdk17
-        ok "Maven 就绪：$(mvn -version 2>&1 | head -n 1)"
-        # 已装好的 Maven 也要检查镜像：用户机器上可能从没配过，
-        # 那样第一次 mvn package 会去官方中央仓库慢慢下
         configure_maven_mirror
         return 0
     fi
@@ -1675,12 +1797,21 @@ assert_maven() {
         esac
     fi
     if ! cmd_exists mvn; then
-        die '本项目后端构建需要 Maven 3.6+' \
+        die '未安装 Maven，且自动安装失败' \
 '请安装 Maven 后重新运行：
   Debian/Ubuntu : apt-get install -y maven
   RHEL/CentOS   : yum install -y maven'
     fi
     ok 'Maven 安装完成'
+    # 包管理器装出来的版本可能仍低于要求，再校验一次
+    local mv2
+    mv2="$(maven_version)"
+    if ! version_ge "$mv2" "$MAVEN_MIN_VERSION"; then
+        warn "包管理器安装的 Maven $mv2 低于项目要求（>= $MAVEN_MIN_VERSION），改装官方二进制"
+        install_maven_binary || die 'Maven 版本过低且自动升级失败' \
+"当前 Maven $mv2，项目要求 >= $MAVEN_MIN_VERSION。
+请手动安装新版 Maven（https://mirrors.aliyun.com/apache/maven/maven-3/）"
+    fi
     # 新装的 maven 同样可能存在「默认 JDK 版本不对」的问题
     ensure_maven_uses_jdk17
     configure_maven_mirror
