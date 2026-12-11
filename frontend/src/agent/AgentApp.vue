@@ -45,6 +45,7 @@ import TaskProgressHost from '../components/TaskProgressHost.vue'
 import MessageItem from '../components/MessageItem.vue'
 import AppIcon from '../components/AppIcon.vue'
 import Composer from '../components/Composer.vue'
+import ChatSearchBar from '../components/ChatSearchBar.vue'
 import AgentSidebar from './AgentSidebar.vue'
 import { agentChatApi, streamAgentChat } from './api.js'
 import { agentPath, findByUuid, unwrapSessionList } from './shape.js'
@@ -59,6 +60,7 @@ import {
 import { fetchMe, isLoggedIn, logout } from '../utils/auth.js'
 import { showMessage } from '../utils/message.js'
 import { confirmDialog } from '../utils/modal.js'
+import { clearFind, findAndHighlight, highlightHit, scrollToHit } from '../utils/finder.js'
 
 // ---------- 登录态（照 App.vue 的 authChecking / needLogin 两态） ----------
 const authChecking = ref(true)
@@ -86,9 +88,7 @@ let streamAbort = null
 // ---------- 界面状态 ----------
 const navOpen = ref(false)
 const isMobile = ref(false)
-const searchOpen = ref(false)
 const modelMenuOpen = ref(false)
-const searchKeyword = ref('')
 const listEl = ref(null)
 // Composer 组件实例：用它暴露的 refreshContext / focus / discardDraft
 const composerEl = ref(null)
@@ -98,32 +98,196 @@ const sheet = ref('')
 
 const activeAgent = computed(() => agents.value.find((a) => a.id === activeAgentId.value) || null)
 
-// ---------- 会话内搜索（只搜已加载消息，与 App.vue 的 open-search 同语义） ----------
-const searchHits = computed(() => {
-  const q = searchKeyword.value.trim().toLowerCase()
-  if (!q) return []
-  const hits = []
-  messageList.value.forEach((m) => {
-    const text = String(m.content || '')
-    if (!text) return
-    const idx = text.toLowerCase().indexOf(q)
-    if (idx < 0) return
-    const start = Math.max(0, idx - 30)
-    const snippet = text.slice(start, Math.min(text.length, idx + q.length + 60))
-    hits.push({ id: m.id, role: m.role, snippet: (start > 0 ? '…' : '') + snippet })
-  })
-  return hits
-})
+// ============================================================
+// 会话内搜索（Ctrl/Cmd+F）
+// ------------------------------------------------------------
+// 与主页面（App.vue）和群聊（TeamChat.vue）用同一套实现：
+//   · UI 用 components/ChatSearchBar.vue（输入 + n/m 计数 + 上一个/下一个 + Esc 关闭）；
+//   · 高亮与定位用 utils/finder.js（直接给已渲染的 DOM 打 mark，不进入响应式数据）。
+//
+// 为什么不再沿用「按消息 content 过滤出一份命中清单」的老做法：
+//   那一版把搜索做成了浮层里的结果列表——正文上没有任何标记、没有 n/m 进度、
+//   也不能逐条跳转；而且只搜 m.content，过程行（思考 / 工具卡 / 多条 rows）里的
+//   文字一概搜不到，而长回复里真正想找的往往正是那些位置。
+// 换成同一套实现后，「在主页能搜到的东西」在 Agent 页也能搜到，交互按键也完全一致。
+// ============================================================
+const searchOpen = ref(false)
+const searchKeyword = ref('')
+const searchTotal = ref(0)
+const searchCurrent = ref(0) // 1 起；0 = 尚未定位
+const searchBarEl = ref(null) // 搜索条实例：切会话时用它清空输入框
+let searchTimer = 0
+// 抑制标志：我们自己打/清标记也会触发 MutationObserver，不拦住会「标记 → 观察器 → 再标记」自激
+let findSelfMutating = false
+let findObserver = null
 
-function toggleSearch() {
-  searchOpen.value = !searchOpen.value
-  if (!searchOpen.value) searchKeyword.value = ''
+/** 包一层「查找自身改 DOM」的操作：期间屏蔽 MutationObserver，避免自激。 */
+function withoutObserving(fn) {
+  findSelfMutating = true
+  try {
+    return fn()
+  } finally {
+    // 观察器回调是异步批量投递的：延到下一个微任务再解除，本次变化才会被忽略
+    Promise.resolve().then(() => {
+      findSelfMutating = false
+    })
+  }
 }
 
-function jumpToHit(hit) {
-  if (!hit?.id) return
-  const el = listEl.value?.querySelector(`[data-mid="${hit.id}"]`)
-  if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+/** 重新按当前关键词打点，并尽量保持原来定位到的那一项。 */
+function applySearchHighlight({ keepCurrent = true } = {}) {
+  const el = listEl.value
+  if (!el) return
+  if (!searchKeyword.value) {
+    withoutObserving(() => clearFind(el))
+    searchTotal.value = 0
+    searchCurrent.value = 0
+    return
+  }
+  const prev = keepCurrent ? searchCurrent.value : 0
+  const { total, wrapped } = withoutObserving(() => findAndHighlight(el, searchKeyword.value))
+  searchTotal.value = total
+  if (!total) {
+    searchCurrent.value = 0
+    return
+  }
+  // 夹在「已落标记」范围内：短关键词命中数超过上限时，尾部没有标记可定位
+  searchCurrent.value = Math.min(Math.max(prev || 1, 1), Math.max(wrapped, 1))
+  highlightHit(el, searchCurrent.value)
+}
+
+/** 展开搜索条（顶栏按钮 / Ctrl+F）。 */
+function openSearch() {
+  searchOpen.value = true
+}
+
+/** 顶栏按钮：展开 / 收起（两种宽度下的按钮共用）。 */
+function toggleSearch() {
+  if (searchOpen.value) closeSearch()
+  else openSearch()
+}
+
+/** 关闭搜索条并清除全部高亮。 */
+function closeSearch() {
+  searchOpen.value = false
+  searchKeyword.value = ''
+  searchTotal.value = 0
+  searchCurrent.value = 0
+  if (listEl.value) withoutObserving(() => clearFind(listEl.value))
+}
+
+/**
+ * 切换会话 / 清空消息后复位查找状态。
+ *
+ * <p>消息列表会被整块重建：旧会话的命中计数与「当前第 n 个」若留着，
+ * 会与新的 DOM 对不上（显示 3/6 但页面上一个 mark 都没有）。
+ * 搜索条本身保持展开，只清空输入框，避免「有关键词却显示无结果」的歧义。
+ */
+function resetFindState() {
+  if (searchTimer) {
+    clearTimeout(searchTimer)
+    searchTimer = 0
+  }
+  searchKeyword.value = ''
+  searchTotal.value = 0
+  searchCurrent.value = 0
+  if (listEl.value) withoutObserving(() => clearFind(listEl.value))
+  searchBarEl.value?.resetInput?.()
+}
+
+/** 搜索条输入变化：重新打点并定位到第一处。 */
+function onSearch(query) {
+  searchKeyword.value = String(query || '')
+  if (!searchKeyword.value) {
+    applySearchHighlight({ keepCurrent: false })
+    return
+  }
+  const el = listEl.value
+  if (!el) return
+  const { total } = withoutObserving(() => findAndHighlight(el, searchKeyword.value))
+  searchTotal.value = total
+  if (!total) {
+    searchCurrent.value = 0
+    return
+  }
+  searchCurrent.value = 1
+  scrollToHit(el, 1)
+}
+
+/** 上一个 / 下一个命中（step = -1 / 1），首尾循环。 */
+function onSearchStep(step) {
+  if (!searchTotal.value) return
+  const el = listEl.value
+  if (!el) return
+  // 以实际落标记的个数为循环长度：total 可能大于已标记数（超 finder 的 MAX_HITS 部分）
+  const marks = el.querySelectorAll('mark[data-dsw-find-hit]')
+  const span = marks.length || 1
+  const next = ((searchCurrent.value - 1 + step + span) % span) + 1
+  searchCurrent.value = next
+  scrollToHit(el, next)
+}
+
+/**
+ * 流式输出 / 展开折叠后重新打点。
+ *
+ * <p>只 debounce 一次并保持当前定位项：否则每来一个 token 都把高亮重建一遍，
+ * 既浪费性能，也会让「当前命中」在用户眼前乱跳。
+ */
+function scheduleSearchRefresh() {
+  if (!searchKeyword.value) return
+  if (searchTimer) return
+  searchTimer = setTimeout(() => {
+    searchTimer = 0
+    applySearchHighlight()
+  }, 400)
+}
+
+/**
+ * 监听消息区 DOM 变化后重打标记。
+ *
+ * <p>思考过程与工具结果用 v-show 折叠：展开后里面的文字应当能被搜到，
+ * 收起后这些命中又该消失。v-show 只改 style.display、不重建节点，
+ * 因此这里监听属性变化，变化后重建一次标记（与 App.vue 同一做法）。
+ */
+function startFindObserver() {
+  const el = listEl.value
+  if (!el || findObserver || typeof MutationObserver === 'undefined') return
+  findObserver = new MutationObserver(() => {
+    if (findSelfMutating) return // 本次变化由查找自身造成，忽略
+    if (!searchKeyword.value) return // 无搜索词时不做事
+    scheduleSearchRefresh()
+  })
+  findObserver.observe(el, {
+    childList: true,
+    subtree: true,
+    attributeFilter: ['style', 'class'],
+  })
+}
+
+function stopFindObserver() {
+  if (findObserver) {
+    findObserver.disconnect()
+    findObserver = null
+  }
+}
+
+// 消息内容变化（流式增量 / 整轮重载 / 补充插行）后重新打点，保持当前定位项
+watch(messageList, () => scheduleSearchRefresh(), { deep: true })
+
+// 消息区节点随登录态 / 视图切换重建：挂载后重新挂观察器，卸载后断开
+watch(listEl, (el) => {
+  if (el) startFindObserver()
+  else stopFindObserver()
+})
+
+/** 全局快捷键：Ctrl/Cmd+F 打开会话内搜索（接管浏览器自带查找）。 */
+function onGlobalKeydown(e) {
+  const key = String(e.key || '').toLowerCase()
+  const mod = (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey
+  if (mod && key === 'f') {
+    e.preventDefault()
+    openSearch()
+  }
 }
 
 // ---------- 地址栏路由 ----------
@@ -185,6 +349,7 @@ onMounted(async () => {
   window.addEventListener('resize', syncMobile)
   // 后退/前进：地址栏是唯一数据源，按它恢复视图（与 App.vue 的 popstate 处理同一思路）
   window.addEventListener('popstate', onPopState)
+  window.addEventListener('keydown', onGlobalKeydown)
   if (!isLoggedIn()) {
     authChecking.value = false
     needLogin.value = true
@@ -209,6 +374,14 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   window.removeEventListener('resize', syncMobile)
   window.removeEventListener('popstate', onPopState)
+  window.removeEventListener('keydown', onGlobalKeydown)
+  // 查找相关的观察器 / 防抖：组件销毁后不该继续持有
+  stopFindObserver()
+  if (searchTimer) {
+    clearTimeout(searchTimer)
+    searchTimer = 0
+  }
+  if (listEl.value) clearFind(listEl.value) // 拆掉 mark 标记，还原 DOM 文本节点
   stopStream()
 })
 
@@ -291,6 +464,7 @@ async function selectAgent(agentId) {
   activeAgentId.value = agentId
   activeSessionId.value = null
   messageList.value = []
+  resetFindState()
   readOnly.value = false
   headerTitle.value = ''
   navOpen.value = false
@@ -412,6 +586,7 @@ async function onNewSession() {
     if (session?.id) {
       activeSessionId.value = session.id
       messageList.value = []
+      resetFindState()
       readOnly.value = !!view?.readOnly
       headerTitle.value = session.title || ''
       // 输入草稿由 Composer 自己按会话维度管理与恢复，这里不再碰 input
@@ -442,6 +617,8 @@ async function openSession(sessionId, opts = {}) {
   try {
     const data = await agentChatApi.getSession(activeAgentId.value, sessionId)
     messageList.value = data.messages || []
+    // 消息列表整块换掉：旧的命中计数/高亮不能带过来（否则会显示 3/6 却一个标记都没有）
+    resetFindState()
     readOnly.value = !!data.readOnly
     headerTitle.value = data.session?.title || ''
     // 草稿由 Composer 按会话恢复
@@ -472,6 +649,7 @@ async function onDeleteSession(sessionId) {
     if (activeSessionId.value === sessionId) {
       activeSessionId.value = null
       messageList.value = []
+      resetFindState()
       headerTitle.value = ''
       readOnly.value = false
       // 地址栏退回「该 Agent 未选会话」，避免停在一个已删除的 uuid 上
@@ -507,7 +685,8 @@ async function onClearMessages() {
   try {
     await agentChatApi.clearMessages(activeAgentId.value, activeSessionId.value)
     messageList.value = []
-    searchOpen.value = false
+    // 消息已清空：命中计数与高亮一并复位（搜索条保持展开，只清空输入框）
+    resetFindState()
     showMessage('已清空会话记录')
   } catch (e) {
     showMessage(e.message || '清空失败', 'error')
@@ -1010,35 +1189,6 @@ function onOpenProfile() {
         </template>
       </header>
 
-      <!-- 会话内搜索面板：沿用老页面 ChatSearchBar 的视觉语言 -->
-      <div v-if="searchOpen" class="chat-search">
-        <AppIcon name="search" :size="14" />
-        <input
-          v-model="searchKeyword"
-          type="text"
-          placeholder="在本对话中搜索"
-          @keydown.esc.prevent="toggleSearch"
-        />
-        <span class="search-count">
-          {{ searchKeyword.trim() ? `${searchHits.length} 处` : '' }}
-        </span>
-        <button class="icon-btn" title="关闭搜索" @click="toggleSearch">
-          <AppIcon name="x" :size="14" />
-        </button>
-        <div v-if="searchKeyword.trim()" class="chat-search-hits">
-          <p v-if="!searchHits.length" class="search-empty">没有匹配内容</p>
-          <button
-            v-for="hit in searchHits"
-            :key="hit.id"
-            class="search-hit"
-            @click="jumpToHit(hit)"
-          >
-            <span class="search-hit-role">{{ hit.role === 'user' ? '我' : 'AI' }}</span>
-            <span class="search-hit-text">{{ hit.snippet }}</span>
-          </button>
-        </div>
-      </div>
-
       <!-- ===== 消息区：结构照 App.vue 的 chat-scroll / message-list / message-column ===== -->
       <div class="chat-scroll">
         <div ref="listEl" class="message-list">
@@ -1072,6 +1222,16 @@ function onOpenProfile() {
             </div>
           </div>
         </div>
+        <!-- 会话内搜索条：与主页面同一个组件（Ctrl+F 打开，Esc 关闭，进入即全选关键词） -->
+        <ChatSearchBar
+          ref="searchBarEl"
+          v-model="searchOpen"
+          :total="searchTotal"
+          :current="searchCurrent"
+          @search="onSearch"
+          @step="onSearchStep"
+          @close="closeSearch"
+        />
       </div>
 
       <!-- ===== 输入区：直接复用 Composer.vue =====
@@ -1424,87 +1584,6 @@ function onOpenProfile() {
   font-size: 14px;
   max-width: none;
 }
-
-/* ---------- 会话内搜索 ---------- */
-.chat-search {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 20px;
-  border-bottom: 1px solid var(--dsw-border);
-  background: var(--dsw-bg-surface);
-  color: var(--dsw-text-3);
-  z-index: 15;
-}
-
-.chat-search input {
-  flex: 1;
-  min-width: 0;
-  background: none;
-  border: none;
-  outline: none;
-  font-size: 13px;
-  color: var(--dsw-text-1);
-}
-
-.chat-search input::placeholder {
-  color: var(--dsw-text-3);
-}
-
-.search-count {
-  font-size: 11.5px;
-  color: var(--dsw-text-3);
-  white-space: nowrap;
-}
-
-.chat-search-hits {
-  position: absolute;
-  top: 100%;
-  left: 20px;
-  right: 20px;
-  max-height: 260px;
-  overflow-y: auto;
-  padding: 4px;
-  border-radius: var(--dsw-radius-md);
-  background: var(--dsw-bg-surface-2);
-  box-shadow: var(--dsw-shadow-pop);
-  z-index: 30;
-}
-
-.search-empty {
-  padding: 10px;
-  font-size: 12px;
-  color: var(--dsw-text-3);
-}
-
-.search-hit {
-  display: flex;
-  gap: 8px;
-  width: 100%;
-  padding: 6px 8px;
-  border-radius: var(--dsw-radius-sm);
-  text-align: left;
-  font-size: 12px;
-  color: var(--dsw-text-2);
-}
-
-.search-hit:hover {
-  background: var(--dsw-bg-hover);
-}
-
-.search-hit-role {
-  flex-shrink: 0;
-  color: var(--dsw-accent-hover);
-}
-
-.search-hit-text {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 @media (max-width: 768px) {
   .chat-header {
     padding: 10px 14px 8px;
