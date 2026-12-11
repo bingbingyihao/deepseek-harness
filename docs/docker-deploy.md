@@ -2,6 +2,10 @@
 
 用 Docker Compose 一条命令拉起整套服务（MySQL + 后端 + 前端/网关），不需要在宿主机装 JDK、Maven、Node、Nginx。
 
+> **装不上 MySQL？** 本文档以 MySQL 为默认形态；如果目标机器拉不到 / 装不了 MySQL，
+> 可以改用 H2 兜底模式（内嵌文件库，不需要 MySQL 容器）：
+> 见 [H2 兜底模式（没有 MySQL 时）](#h2-兜底模式没有-mysql-时)。
+
 ## 为什么用这套方案
 
 | 传统方式（`bash/*.sh`） | Docker 方式（本目录） |
@@ -270,6 +274,73 @@ HARNESS_TOKEN=<openssl rand -hex 32 生成的随机串>
 
 **`HARNESS_TOKEN` 必须设置**：不设等于把「文件读写 + 命令执行」接口对外开放。后端启动时也会在日志里打醒目告警。
 
+## H2 兜底模式（没有 MySQL 时）
+
+有些环境里 MySQL 就是装不上（内网镜像缺失、机器资源不够、客户不允许装数据库）。
+H2 是内嵌文件数据库：不需要 mysql 容器，数据落在后端自己目录下的一个文件里。
+
+### 启动
+
+```bash
+# 默认形态（MySQL）
+docker compose up -d --build
+
+# H2 兜底形态（不启动 mysql 容器）
+docker compose -f docker-compose.yml -f docker-compose.h2.yml up -d --build
+```
+
+停止时用同一组 `-f` 参数，否则 compose 会认为是另一套工程：
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.h2.yml down
+```
+
+### 它到底改了什么
+
+| 文件 | 作用 |
+| --- | --- |
+| `docker-compose.h2.yml` | 把 `mysql` 收进一个不启用的 profile，并覆盖后端的数据源与建表脚本 |
+| `docker-compose.yml` | 给 `backend.depends_on.mysql` 标了 `required: false`，否则 H2 模式下 compose 会以「依赖的服务未启用」拒绝启动 |
+
+后端会因此拿到 `HARNESS_DB_TYPE=h2`，从而：
+
+- 激活 `application-h2.yml`（数据源 + `schema-h2.sql`）；
+- 分页插件切到 H2 方言；
+- 启动日志明确打印 `当前为 H2 兜底模式` 与库文件路径。
+
+### 数据在哪、怎么备份
+
+H2 文件位于 `backend-data` 卷内的 `/data/db/harness.mv.db`，与 MySQL 模式共用同一个卷名。
+
+```bash
+# 备份（把库文件拷出来）
+docker compose -f docker-compose.yml -f docker-compose.h2.yml cp \
+  backend:/data/db/harness.mv.db ./h2-backup-$(date +%Y%m%d).mv.db
+
+# 彻底重来（会连卷一起删，数据不可恢复）
+docker compose -f docker-compose.yml -f docker-compose.h2.yml down -v
+```
+
+### 使用限制（重要）
+
+- **数据与 MySQL 不互通**：H2 里建的账号、聊出来的会话，切回 MySQL 后都不会带过去。
+  这是刻意的——H2 是应急通路，不该有机会污染正式库；
+- **单进程独占**：同一个 `.mv.db` 文件同一时刻只能被一个进程打开。
+  H2 模式下不要再另开一个后端指向同一个卷；
+- **不解决 Redis**：登录会话与限流仍然需要 Redis，因此本模式**仍需 redis 容器**。
+  让 Redis 也可选是另一个独立话题；
+- **适合单机/小规模**：H2 不是为多副本并发写的，请不要在这种模式下横向扩容后端。
+
+### 常见问题
+
+**启动后日志里出现 `UnknownHostException: mysql`**
+说明只设了 `HARNESS_DB_TYPE=h2`，但没带上覆盖文件——`SPRING_DATASOURCE_URL` 仍指向 mysql 容器名。
+必须用 `-f docker-compose.yml -f docker-compose.h2.yml` 两个文件一起启动。
+
+**`docker compose down` 之后 mysql 容器又出现了**
+`down` 没带 `-f` 参数，compose 按默认文件解析，自然认为 mysql 该在。用同一组 `-f` 关闭。
+
+
 ## 数据持久化
 
 | 卷 | 挂载点 | 内容 |
@@ -393,6 +464,7 @@ docker/
 └── nginx/
     └── default.conf.template    站点 + 反代 + SSE 配置模板
 docker-compose.yml               三服务编排（可加 --profile gmssh 启用第四个）
+docker-compose.h2.yml            H2 兜底模式覆盖文件（不启动 mysql 容器）
 .env.example                     环境变量模板
 bash/install_gmssh.sh            无 Docker 的 Linux：装成 systemd 服务
 scripts/install-gmssh.ps1        Windows：桌面客户端 / Docker 两种方式引导
