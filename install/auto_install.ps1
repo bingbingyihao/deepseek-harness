@@ -1881,7 +1881,8 @@ function Start-BackendProcess {
     param(
         [string]$JarPath,
         [string]$Root,
-        [hashtable]$EnvMap
+        [hashtable]$EnvMap,
+        [int]$BackendPort
     )
 
     $logDir = Join-Path $Root 'install\logs'
@@ -1926,7 +1927,7 @@ function Start-BackendProcess {
     $wrapper = @"
 $($envLines -join "`r`n")
 Set-Location '$workDir'
-& java -jar '$JarPath' *>&1 | Tee-Object -FilePath '$logPath' -Append
+& java -jar '$JarPath' '--server.port=$BackendPort' *>&1 | Tee-Object -FilePath '$logPath' -Append
 "@
     [IO.File]::WriteAllText($wrapperPath, $wrapper, (New-Object Text.UTF8Encoding($true)))
 
@@ -1946,7 +1947,8 @@ Set-Location '$workDir'
 function Start-FrontendProcess {
     param(
         [string]$Root,
-        [string]$DistDir
+        [string]$DistDir,
+        [int]$BackendPort
     )
 
     $frontendDir = Join-Path $Root 'frontend'
@@ -1956,7 +1958,10 @@ function Start-FrontendProcess {
 
     # vite preview 需要配置文件才能反代 /api，否则前端请求会 404
     $previewConfig = Join-Path $frontendDir 'vite.preview.config.mjs'
-    $backendUrl = "http://127.0.0.1:8080"
+    # 反代目标必须跟着后端实际端口走。原来这里硬编码 8080，
+    # 而后端 server.port 也是 8080，两者会和「前端自己的监听端口」撞在一起；
+    # 端口一改就彻底连不上，排查起来还很绕。
+    $backendUrl = "http://127.0.0.1:$BackendPort"
     $config = @"
 // 由 auto_install.ps1 生成：vite preview 托管 dist 并把 /api 反代到后端。
 // 直装模式不引入 Nginx，用这个文件替代生产网关的最小职责。
@@ -2062,13 +2067,24 @@ function Invoke-NativeDeploy {
         Initialize-Database -Root $Root -DbType $dbType
 
         # ---- 6. 启动 ----
+        #
+        # 【两个进程必须用不同端口】
+        # 后端 jar 内置 server.port=8080，而直装模式的前端（vite preview）
+        # 也要监听一个端口。若两者都用 8080 就会抢同一个端口：
+        # 后起的一方直接失败，或起来后把 API 反代到自己身上形成死循环。
+        # 这里让后端固定用 前端端口+1，前端监听用户指定的端口，
+        # 由前端把 /api 反代给后端 —— 与 Docker 方案（nginx → backend）一致。
+        $backendPort = $FrontendPort + 1
+        Write-Info "后端监听端口：$backendPort（前端 $FrontendPort 会把 /api 反代过去）"
+
         $envMap = Read-EnvFileToMap -Path $nativeEnv
-        $backendProc = Start-BackendProcess -JarPath $jarPath -Root $Root -EnvMap $envMap
+        $backendProc = Start-BackendProcess -JarPath $jarPath -Root $Root -EnvMap $envMap `
+            -BackendPort $backendPort
 
         $url = "http://127.0.0.1:$FrontendPort"
         # 后端要先起来，前端代理才有目标；先等后端健康检查通过
         Write-Info '等待后端就绪…'
-        $backendUrl = 'http://127.0.0.1:8080/api/v1/auth/health'
+        $backendUrl = "http://127.0.0.1:$backendPort/api/v1/auth/health"
         $backendReady = Wait-AppReady -Url $backendUrl -TimeoutSec 180
         if (-not $backendReady) {
             Write-Warn '后端启动较慢，继续启动前端（稍后可用）'
@@ -2076,7 +2092,8 @@ function Invoke-NativeDeploy {
             Write-Ok '后端已就绪'
         }
 
-        $frontendProc = Start-FrontendProcess -Root $Root -DistDir $distDir
+        $frontendProc = Start-FrontendProcess -Root $Root -DistDir $distDir `
+            -BackendPort $backendPort
 
         Write-Info '等待页面可访问…'
         $ready = Wait-AppReady -Url $url -TimeoutSec 120

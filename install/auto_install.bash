@@ -1552,6 +1552,7 @@ start_backend() {
     local root="$1"
     local jar="$2"
     local env_file="$3"
+    local backend_port="$4"
 
     local log_dir="$root/install/logs"
     local data_dir="$root/install/data"
@@ -1580,7 +1581,7 @@ start_backend() {
     # 用的，写死了 MySQL 数据源），只要工作目录是项目根，它就会把
     # application-h2.yml 的 H2 数据源整个覆盖掉 —— 表现是「选了 H2 却连 MySQL
     # 并报 Access denied」。改用 install/data（下面没有 config/）即可避开。
-    ( cd "$data_dir" && nohup java -jar "$jar" >>"$log_dir/backend.log" 2>&1 & echo $! > "$log_dir/backend.pid" )
+    ( cd "$data_dir" && nohup java -jar "$jar" "--server.port=$backend_port" >>"$log_dir/backend.log" 2>&1 & echo $! > "$log_dir/backend.pid" )
     local pid
     pid="$(cat "$log_dir/backend.pid" 2>/dev/null)"
     local pid=$!
@@ -1606,6 +1607,7 @@ start_frontend() {
     local log_dir="$root/install/logs"
     mkdir -p "$log_dir"
 
+    local backend_port="$4"
     local preview_config="$fe_dir/vite.preview.config.mjs"
     cat > "$preview_config" <<EOF
 // 由 auto_install.bash 生成：vite preview 托管 dist 并把 /api 反代到后端。
@@ -1619,7 +1621,7 @@ export default defineConfig({
     strictPort: true,
     proxy: {
       '/api': {
-        target: 'http://127.0.0.1:8080',
+        target: 'http://127.0.0.1:${backend_port}',
         changeOrigin: true,
       },
     },
@@ -1711,11 +1713,13 @@ deploy_native() {
 
     # ---- 6. 启动 ----
     local backend_pid
-    backend_pid="$(start_backend "$root" "$jar" "$env_file" | tail -n 1)"
+    local backend_port=$((FRONTEND_PORT + 1))
+    info "后端监听端口：$backend_port（前端 $FRONTEND_PORT 会把 /api 反代过去）"
+    backend_pid="$(start_backend "$root" "$jar" "$env_file" "$backend_port" | tail -n 1)"
 
     local backend_ready=0
     info '等待后端就绪…'
-    wait_app_ready 'http://127.0.0.1:8080/api/v1/auth/health' 180 && backend_ready=1
+    wait_app_ready "http://127.0.0.1:$backend_port/api/v1/auth/health" 180 && backend_ready=1
     if [ "$backend_ready" -eq 1 ]; then
         ok '后端已就绪'
     else
@@ -1723,7 +1727,7 @@ deploy_native() {
     fi
 
     local frontend_pid
-    frontend_pid="$(start_frontend "$root" | tail -n 1)"
+    frontend_pid="$(start_frontend "$root" "$backend_port" | tail -n 1)"
 
     local url="http://127.0.0.1:$FRONTEND_PORT"
     info '等待页面可访问…'
