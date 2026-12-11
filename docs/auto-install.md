@@ -53,7 +53,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\auto_install.ps1
    - 数据库：`MySQL`（未装则自动装）或 `H2`（零依赖）
    - 缓存：`Redis`（未装则自动装）或 `进程内`（零依赖）
 3. 如果检测到**已有** MySQL / Redis 在运行，会提示输入连接信息复用它们，而不是重复安装；
-4. 打包后端（`mvn package`）、构建前端（`vite build`）；
+4. 打包后端（先 `mvn spotless:apply` 格式化，再 `mvn package`）、构建前端（`vite build`）；
+   > 为什么要先格式化：pom 把 `spotless:check` 绑在 `validate` 阶段，校验不过就直接 BUILD FAILURE。
+   > 而 spotless 的 Java 格式含「行尾符」判定 —— Windows 上要求 CRLF，而 Gitee 的 zip 包是 LF，
+   > 于是一份代码没动，359 个文件也会全部被判违规。Docker 构建走 `-Dspotless.check.skip=true`，
+   > 本机直装按 `bash/start_backend.sh` 的既有做法先 `spotless:apply`。
 5. 建库 + 导入表结构（幂等）；
 6. 启动后端 jar 与前端 `vite preview`，输出访问地址。
 

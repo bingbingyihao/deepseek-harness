@@ -1433,7 +1433,30 @@ build_backend() {
     [ -d "$backend_dir" ] || die "找不到后端目录：$backend_dir" '项目源码可能不完整，请删掉安装目录后重新运行本脚本。'
 
     info '正在构建后端（mvn package，首次需要下载依赖，约 3~8 分钟）…'
+    # ---- 先格式化，再打包 ----
+    #
+    # 为什么必须先跑 spotless:apply：pom 把 spotless:check 绑在 validate 阶段，
+    # check 不通过就直接 BUILD FAILURE，根本走不到 compile。
+    # spotless 的 Java 格式包含「行尾符」判定：Windows 上要求 CRLF，
+    # 而从 Gitee 下的 zip 包是 LF —— 于是一份代码没动也会整片判为违规。
+    #
+    # 两种做法项目里都有先例：
+    #   · Docker 镜像构建用 -Dspotless.check.skip=true（容器内不改源码）；
+    #   · 本机跑（bash/start_backend.sh）用 mvn spotless:apply 先格式化。
+    # 直装模式用的是本机源码，按后者更合适。
+    info '正在格式化后端源码（spotless:apply，首次约 1~2 分钟）…'
+    info '这一步必须做：pom 在 validate 阶段就跑格式校验，不通过会直接构建失败。'
+    if ! (cd "$backend_dir" && run_stream '格式化后端源码' mvn -B spotless:apply); then
+        die '后端源码格式化失败' \
+"常见原因：
+  1) JDK 版本不足 17 —— spotless 用运行 Maven 的那个 JDK 解析源码，
+     低于 17 时 Java 14+ 的新语法会被判成语法错误；确认 java -version。
+  2) 源码不完整 —— 删掉安装目录重新下载源码后再试。
+完整日志见上面的日志文件路径。"
+    fi
+
     # 去掉 -q：静默模式下 Maven 只输出错误，看不到任何进展
+    info '正在构建后端（mvn package，首次需要下载依赖，约 3~8 分钟）…'
     info '下面会实时显示 Maven 输出；长时间没有新内容时会显示已运行时长。'
     if ! (cd "$backend_dir" && run_stream '编译打包后端' mvn -B package -DskipTests); then
         printf '\n'
@@ -1444,7 +1467,7 @@ build_backend() {
   1) JDK 版本不足 17（java -version 确认一下）；
   2) 依赖下载失败：检查网络，或配置 Maven 镜像；
   3) 内存不足：可设 MAVEN_OPTS=-Xmx1g。
-完整日志见上面的日志文件路径。"
+错误原因通常就在上方输出的最后几行；完整日志见上面的日志文件路径。"
     fi
 
     local jar

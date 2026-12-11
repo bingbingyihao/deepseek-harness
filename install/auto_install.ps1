@@ -1661,32 +1661,56 @@ function Build-Backend {
         Exit-WithError "找不到后端目录：$backendDir" '项目源码可能不完整，请删掉安装目录后重新运行本脚本。'
     }
 
-        Write-Info '正在构建后端（mvn package，首次需要下载依赖，约 3~8 分钟）…'
-        Write-Info '下面会实时显示 Maven 输出；长时间没有新内容时会显示已运行时长。'
         Push-Location $backendDir
         try {
+            # ---- 先格式化，再打包 ----
+            #
+            # 为什么必须先跑 spotless:apply：pom 把 spotless:check 绑在 validate
+            # 阶段，check 不通过就直接 BUILD FAILURE，根本走不到 compile。
+            # 而 spotless 的 Java 格式包含「行尾符」判定：在 Windows 上要求 CRLF，
+            # 而我们从 Gitee 下的 zip 包是 LF —— 于是 359 个源文件全部被判「需改动」，
+            # 一份代码没动也会构建失败。
+            #
+            # 两种处理方式，项目里都有先例：
+            #   · Docker 镜像构建用 -Dspotless.check.skip=true（容器内不改源码）；
+            #   · 本机跑（bash/start_backend.sh）用 mvn spotless:apply 先格式化。
+            # 直装模式用的是宿主机源码，按后者的做法更合适：既通过校验，
+            # 又让后续如果在 IDE 里打开这份代码不会满屏格式差异。
+            Write-Info '正在格式化后端源码（spotless:apply，首次约 1~2 分钟）…'
+            Write-Info '这一步必须做：pom 在 validate 阶段就跑格式校验，不通过会直接构建失败。'
+            $fmt = Invoke-Streaming -FilePath 'mvn' -Arguments @('-B', 'spotless:apply') `
+                -What '格式化后端源码' -HeartbeatSec 5 -WorkingDirectory $backendDir
+            if ($fmt.Code -ne 0) {
+                # 格式化失败通常意味着源码本身无法解析（如 JDK 版本不符），
+                # 这时继续打包也一定失败，直接报错更有指向性。
+                Exit-WithError '后端源码格式化失败' @"
+常见原因：
+  1) JDK 版本不足 17 —— spotless 用运行 Maven 的那个 JDK 解析源码，
+     低于 17 时 Java 14+ 的新语法会被判成语法错误；确认 java -version。
+  2) 源码不完整 —— 删掉安装目录重新下载源码后再试。
+完整日志见上面的日志文件路径。
+"@
+            }
+
+            Write-Info '正在构建后端（mvn package，首次需要下载依赖，约 3~8 分钟）…'
+            Write-Info '下面会实时显示 Maven 输出；长时间没有新内容时会显示已运行时长。'
             # 去掉 -q：静默模式下 Maven 只输出错误，用户看不到任何进展，
             # 与「让用户知道还在跑」的目标相悖。
             # -WorkingDirectory 必须显式传：子进程不继承 Push-Location。
             $r = Invoke-Streaming -FilePath 'mvn' -Arguments @('-B', 'package', '-DskipTests') `
                 -What '编译打包后端' -HeartbeatSec 5 -WorkingDirectory $backendDir
-        if ($r.Code -ne 0) {
-            Write-Host ''
-            Write-Host '  ---- 最近 40 行输出 ----' -ForegroundColor DarkGray
-            @($r.Output | Select-Object -Last 40) | ForEach-Object {
-                Write-Host "  $_" -ForegroundColor DarkGray
-            }
-            Exit-WithError '后端构建失败' @"
+            if ($r.Code -ne 0) {
+                Exit-WithError '后端构建失败' @"
 常见原因：
   1) JDK 版本不足 17（当前 java -version 确认一下）；
   2) 依赖下载失败：检查网络，或配置 Maven 镜像；
   3) 内存不足：Maven 默认堆可能不够，可设 MAVEN_OPTS=-Xmx1g。
-完整日志见上面的日志文件路径。
+错误原因通常就在上方输出的最后几行；完整日志见上面的日志文件路径。
 "@
+            }
+        } finally {
+            Pop-Location
         }
-    } finally {
-        Pop-Location
-    }
 
     $jar = Get-ChildItem -Path (Join-Path $backendDir 'target') -Filter '*.jar' -ErrorAction SilentlyContinue |
            Where-Object { $_.Name -notmatch '\.original$' } |
