@@ -138,6 +138,9 @@ services:
         required: false
       redis:
         condition: service_healthy
+        # 若用 HARNESS_CACHE_TYPE=memory（限流与会话走进程内），redis 可以不启动。
+        # 不写 required: false 的话，compose 会以「依赖的服务未启用」拒绝启动 backend。
+        required: false
     environment:
       TZ: ${TZ:-Asia/Shanghai}
       # 容器内监听全部网卡，否则同网络里的 frontend 访问不到（项目默认 127.0.0.1）
@@ -148,6 +151,10 @@ services:
       #   仅设这个变量不够 —— 还必须让 SPRING_DATASOURCE_URL 等指向 H2，
       #   否则后端仍会用下面的 MySQL 地址。
       HARNESS_DB_TYPE: ${HARNESS_DB_TYPE:-mysql}
+      # 【缓存开关】redis（默认）/ memory
+      #   memory = 限流与登录会话改用进程内实现，此时可以不启动 redis 容器。
+      #   代价：重启后需重新登录、限流额度清零、不能多副本（启动日志会警告）。
+      HARNESS_CACHE_TYPE: ${HARNESS_CACHE_TYPE:-redis}
       # 数据源指向 compose 内的 mysql 服务名（H2 模式下被 docker-compose.h2.yml 覆盖）
       DB_HOST: mysql
       DB_PORT: "3306"

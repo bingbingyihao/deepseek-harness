@@ -212,6 +212,58 @@ public class HarnessProperties {
     private Session session = new Session();
 
     /**
+     * 缓存与共享状态的存放位置（对应 {@code harness.cache.type}，环境变量
+     * {@code HARNESS_CACHE_TYPE}）。取值：
+     *
+     * <ul>
+     *   <li>{@value Cache#REDIS}（默认）：限流令牌桶与登录会话都放 Redis。
+     *       跨实例共享、重启不掉登录，是正式部署的唯一选择；</li>
+     *   <li>{@value Cache#MEMORY}：改用进程内实现，<b>不需要安装 Redis</b>。
+     *       代价是「重启即丢」与「不能多实例」——只适合单机、桌面版、
+     *       或「先把系统跑起来」的过渡阶段。</li>
+     * </ul>
+     *
+     * <p><b>为什么做成显式开关，而不是「连不上 Redis 就自动切内存」</b>：
+     * 自动降级会静默改变安全语义——限流计数与登录会话会在无人察觉的情况下
+     * 变成「一重启就清零 / 只对当前进程有效」。这种变化必须在部署方知情的前提下发生，
+     * 因此这里要求显式声明，并在启动日志里说清楚当前用的是哪种。
+     */
+    private Cache cache = new Cache();
+
+    /** 缓存/共享状态配置。 */
+    @Data
+    public static class Cache {
+
+        /** 用 Redis（默认）：跨实例共享 + 重启不掉登录。 */
+        public static final String REDIS = "redis";
+
+        /** 用进程内内存实现：不依赖任何外部中间件，但重启即丢、不跨实例。 */
+        public static final String MEMORY = "memory";
+
+        /**
+         * 存放位置：{@code redis} / {@code memory}。
+         *
+         * <p>非法值一律回落到 {@code redis}：这是历史行为，也是最安全的默认
+         * （不会被一个拼写错误悄悄降级成「重启掉登录」）。真正生效的类型会打在启动日志里。
+         */
+        private String type = REDIS;
+
+        /** 是否使用内存实现（供条件装配与启动告警共用的唯一判定入口）。 */
+        public boolean isMemory() {
+            return MEMORY.equalsIgnoreCase(type == null ? null : type.trim());
+        }
+
+        /**
+         * 规范化后的类型名（用于日志展示）。
+         *
+         * <p>把「非法值回落」这件事收在这里，避免调用方各写一遍三元表达式。
+         */
+        public String effectiveType() {
+            return isMemory() ? MEMORY : REDIS;
+        }
+    }
+
+    /**
      * 会话签名密钥（环境变量 {@code HARNESS_SESSION_SECRET}）。
      *
      * <p><b>与 {@code harness.auth-token} 的关系</b>：两者都能当会话签名密钥，

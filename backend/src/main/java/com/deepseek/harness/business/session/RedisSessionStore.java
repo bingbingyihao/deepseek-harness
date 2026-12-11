@@ -6,7 +6,6 @@ import java.util.Set;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
-import org.springframework.stereotype.Component;
 
 /**
  * Redis 会话存储实现。
@@ -36,7 +35,6 @@ import org.springframework.stereotype.Component;
  * 而故障必须是 503。这两者混淆会导致 Redis 抖动时全员被踢回登录页。
  */
 @Slf4j
-@Component
 public class RedisSessionStore implements SessionStore {
 
     /** 会话 key 前缀。 */

@@ -327,8 +327,8 @@ docker compose -f docker-compose.yml -f docker-compose.h2.yml down -v
   这是刻意的——H2 是应急通路，不该有机会污染正式库；
 - **单进程独占**：同一个 `.mv.db` 文件同一时刻只能被一个进程打开。
   H2 模式下不要再另开一个后端指向同一个卷；
-- **不解决 Redis**：登录会话与限流仍然需要 Redis，因此本模式**仍需 redis 容器**。
-  让 Redis 也可选是另一个独立话题；
+- **Redis 仍需要**：登录会话与限流默认依赖 Redis，因此本模式**仍需 redis 容器**。
+  如果连 Redis 也装不了，见下一节的「完全无中间件」组合。
 - **适合单机/小规模**：H2 不是为多副本并发写的，请不要在这种模式下横向扩容后端。
 
 ### 常见问题
@@ -340,6 +340,36 @@ docker compose -f docker-compose.yml -f docker-compose.h2.yml down -v
 **`docker compose down` 之后 mysql 容器又出现了**
 `down` 没带 `-f` 参数，compose 按默认文件解析，自然认为 mysql 该在。用同一组 `-f` 关闭。
 
+
+
+### 连 Redis 也不要（完全无中间件）
+
+如果目标机器既装不上 MySQL、也装不上 Redis，可以再加一个环境变量：
+
+```bash
+# 在 .env 里加一行（或直接 export）
+HARNESS_CACHE_TYPE=memory
+
+# 然后仍然用 H2 覆盖文件启动
+docker compose -f docker-compose.yml -f docker-compose.h2.yml up -d --build
+```
+
+此时限流令牌桶与登录会话都改在**进程内**，不再需要 redis 容器。
+
+| | 默认 | H2 | H2 + memory |
+| --- | --- | --- | --- |
+| MySQL 容器 | 需要 | 不需要 | 不需要 |
+| Redis 容器 | 需要 | 需要 | **不需要** |
+| 重启后登录态 | 保留 | 保留 | **丢失，需重新登录** |
+| 重启后限流计数 | 保留 | 保留 | **清零** |
+| 多副本部署 | 支持 | 支持 | **不支持** |
+
+⚠️ 最后两种模式的代价都是真实存在的，启动日志会打 WARN/ERROR 提醒。
+这套组合只适合**单机、自用、或临时把系统跑起来**；要对外提供服务时，
+请把 `HARNESS_CACHE_TYPE` 设回 `redis` 并部署 Redis。
+
+> 说明：`HARNESS_CACHE_TYPE` 是后端读取的环境变量，直接写在 `docker-compose.yml`
+> 的 backend 环境里，因此不需要新增覆盖文件，用 `.env` 或宿主机环境变量即可。
 
 ## 数据持久化
 
