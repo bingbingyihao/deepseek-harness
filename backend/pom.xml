@@ -46,10 +46,19 @@
             <version>${mybatis-plus.version}</version>
         </dependency>
 
-        <!-- MySQL Driver -->
+<!-- MySQL Driver -->
         <dependency>
             <groupId>com.mysql</groupId>
             <artifactId>mysql-connector-j</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+
+        <!-- H2：仅供「MySQL 装不上」时的兜底模式（harness.db.type=h2，见 application-h2.yml）。
+             与 MySQL 驱动同时打进 jar，靠开关决定连哪个库，因此代码里不出现任何 H2 专有 API。
+             版本由 spring-boot-starter-parent 统一管理，不手写 version。 -->
+        <dependency>
+            <groupId>com.h2database</groupId>
+            <artifactId>h2</artifactId>
             <scope>runtime</scope>
         </dependency>
 
@@ -123,14 +132,16 @@
             <resource>
                 <directory>src/main/resources</directory>
             </resource>
-            <!-- 桌面模式下后端通过 spring.sql.init 自动建库建表，需把 schema.sql 放到 classpath 根。
-                             顺带把「历史库补列」脚本也打进去：老库升级时要在容器/客户端里执行它，
-                             放在 classpath 里便于随包分发与排查（不参与自动执行）。 -->
+<!-- 桌面模式下后端通过 spring.sql.init 自动建库建表，需把 schema.sql 放到 classpath 根。
+                 schema-h2.sql 是 H2 兜底模式（harness.db.type=h2）用的等价脚本：
+                 表结构一致，但写成纯 ANSI 语法，因为 H2 解析不了 ENGINE/COLLATE/ROW_FORMAT/反引号。
+                 两份脚本都放 classpath 根，便于随包分发与排查；具体用哪份由 spring.sql.init.schema-locations 决定。 -->
             <resource>
                 <directory>doc</directory>
                 <targetPath>.</targetPath>
                 <includes>
                     <include>schema.sql</include>
+                    <include>schema-h2.sql</include>
                 </includes>
             </resource>
         </resources>

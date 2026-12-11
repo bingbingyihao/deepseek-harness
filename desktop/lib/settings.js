@@ -5,6 +5,13 @@ const fs = require('fs')
 const path = require('path')
 
 const DEFAULTS = {
+  // ---------------------------- 数据库类型 ----------------------------
+  // 'mysql'（默认）/ 'h2'。
+  //
+  // h2 是「这台机器装不上 MySQL」时的兜底模式：不再连外部数据库，改用内嵌 H2
+  // 文件库（落在 userData/db/harness.mv.db），后端自己建表。
+  // 代价：数据与 MySQL 不互通，切回 MySQL 后 H2 里的账号/会话不会带过去。
+  dbType: 'mysql',
   mysqlHost: '127.0.0.1',
   mysqlPort: 3306,
   mysqlUser: 'root',

@@ -5,6 +5,18 @@ server:
 spring:
   application:
     name: deepseek-harness-server
+  # ---------------------------- 数据库切换开关 ----------------------------
+  # HARNESS_DB_TYPE = mysql（默认）/ h2
+  #
+  # 这一行就是全部开关：它把环境变量的值直接当作 Spring profile 名，
+  # 取 h2 时自动加载 application-h2.yml（内含 H2 数据源与建表脚本位置）。
+  # 后端、桌面端、脚本都只认这一个变量，不再各写一套判断分支。
+  #
+  # 为什么不做「连不上 MySQL 就自动降级 H2」：静默换库会把数据写进一个
+  # 没人知道的文件里，事后想搬回去是另一场事故。必须由部署方显式声明，
+  # 且启动日志会打出生效的库类型与库地址（见 DbStartupReport）。
+  profiles:
+    active: ${HARNESS_DB_TYPE:mysql}
   # Redis：限流用令牌桶（跨实例共享 + 重启不清零）。
   # 登录态仍走无状态令牌，不依赖 Redis——迁移到 Redis 是后续分支的事。
   # 连不上 Redis 时：登录类接口 fail-closed（503），业务接口 fail-open（放行并告警），
@@ -68,6 +80,12 @@ deepseek:
 harness:
   auth-token: ${HARNESS_TOKEN:}
   auth-exempt-paths: []
+  # 生效的数据库类型：mysql（默认）/ h2。这里是"唯一事实来源"，
+  # 三处都读它：spring.profiles.active（决定加载哪份数据源配置）、
+  # MybatisPlusConfig（决定分页方言）、DbStartupReport（启动日志）。
+  # application-h2.yml 会把同一个值固定成 h2，因此运维不需要设两遍。
+  db:
+    type: ${HARNESS_DB_TYPE:mysql}
   # ---------------------------- 会话（见 docs/design/session-redis/） ----------------------------
   # 会话签名密钥。留空时按 session-secret → auth-token → 数据目录 .session.key 三级回落，
   # 最后一级是持久化的，因此「什么都不配」时重启也不会掉登录。

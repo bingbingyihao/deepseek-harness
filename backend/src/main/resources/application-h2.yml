@@ -1,0 +1,58 @@
+# ============================================================================
+# H2 兜底模式（harness.db.type = h2，等价于 HARNESS_DB_TYPE=h2）
+#
+# 用途只有一个：**目标机器上装不上 MySQL**时，让后端仍然能跑起来。
+# 它不是「另一个受支持的部署形态」，而是应急方案，因此：
+#
+#   1. 必须显式开启（HARNESS_DB_TYPE=h2），绝不自动降级——静默换库会把数据
+#      写进一个没人知道的文件里，事后要搬回去是另一场事故；
+#   2. 数据不与 MySQL 互通。切回 MySQL 时，H2 里的账号/会话不会带过去；
+#   3. 单 JVM 独占访问（H2 文件库一次只允许一个进程打开），
+#      因此不要同时开桌面客户端和 Docker 后端指向同一个库文件。
+#
+# 本文件只有在 profile = h2 时才被加载，MySQL 部署完全看不到它。
+# ============================================================================
+spring:
+  datasource:
+    # MODE=MySQL          让 AUTO_INCREMENT / INSERT IGNORE 这类写法更宽容，
+    #                     与 MySQL 版 SQL 的差异面更小。
+    # DATABASE_TO_LOWER   必须开：H2 默认把未加引号的标识符折成大写
+    #                     （chat_session → CHAT_SESSION），而 MyBatis 生成的 SQL
+    #                     是小写表名，不开会直接 Table "chat_session" not found。
+    # CASE_INSENSITIVE_IDENTIFIERS 同理，避免大小写混写时找不到表。
+    # DB_CLOSE_ON_EXIT=FALSE      交给连接池/JVM 正常关闭，
+    #                             避免 shutdown hook 里先关库、后关池报错。
+    # NON_KEYWORDS=DAY            把 DAY 从保留字降级为普通标识符。
+    #                             TokenUsageMapper 的按天聚合用的是 `AS day`
+    #                             （前端也读 item.day），而 DAY 在 H2 里是保留字，
+    #                             不放开就会抛 Syntax error "... AS [*]day ..."。
+    #                             用这个连接参数比改 SQL/改前端更划算：
+    #                             两个库共用同一条 SQL，MySQL 分支完全不受影响。
+    url: jdbc:h2:file:${HARNESS_DATA_DIR:${user.home}/.deepseek-harness}/db/harness;MODE=MySQL;DATABASE_TO_LOWER=TRUE;CASE_INSENSITIVE_IDENTIFIERS=TRUE;NON_KEYWORDS=DAY;DB_CLOSE_ON_EXIT=FALSE
+    driver-class-name: org.h2.Driver
+    # H2 内嵌库的账号没有实际意义（库文件本身的访问由文件系统权限决定），
+    # 仍保留固定值是为了让连接串完整、也便于用 H2 Console 手工排查。
+    username: sa
+    password: ""
+    hikari:
+      # H2 是单文件库、同进程内多连接共享，池子不必像 MySQL 那样给满 30；
+      # 但也不能太小：单会话最多 16 个并发生成 + 群并行 10 个，这里给 20 够用且更省内存。
+      maximum-pool-size: ${DB_POOL_SIZE:20}
+      minimum-idle: 2
+      connection-timeout: 30000
+      idle-timeout: 600000
+      max-lifetime: 1200000
+      pool-name: harness-pool-h2
+  sql:
+    init:
+      # 每次启动执行 schema-h2.sql。脚本全是 CREATE TABLE IF NOT EXISTS，
+      # 不含 DROP，因此重启不会清空已有数据。
+      mode: always
+      schema-locations: classpath:schema-h2.sql
+      encoding: UTF-8
+      continue-on-error: false
+
+logging:
+  level:
+    # H2 会把每条建表语句按 INFO 打出来，首次启动时刷屏且没信息量。
+    org.springframework.jdbc.datasource.init: WARN

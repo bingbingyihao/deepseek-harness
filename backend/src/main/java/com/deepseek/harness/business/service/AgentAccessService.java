@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Set;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 
 /**
@@ -275,7 +276,18 @@ public class AgentAccessService {
         unique.remove(null);
         for (Long userId : unique) {
             try {
-                grantMapper.grantIgnore(agentId, userId, operatorId);
+                // 语义是「已存在就当作成功」——重复发布/重复授权不该报错。
+                // 此前靠 MySQL 的 INSERT IGNORE 一步完成；为了让 H2 兜底模式
+                // （harness.db.type=h2）也能跑，改成「正常插入 + 捕获唯一键冲突」，
+                // 两种库的行为完全一致，也不依赖任何一方的专有话法。
+                AgentGrant grant = new AgentGrant();
+                grant.setAgentId(agentId);
+                grant.setUserId(userId);
+                grant.setGrantedBy(operatorId);
+                grantMapper.insert(grant);
+            } catch (DuplicateKeyException e) {
+                // 唯一键 (agent_id, user_id) 已存在：正是期望的结果，不算失败
+                log.debug("用户 {} 已有 Agent {} 的使用权限，跳过", userId, agentId);
             } catch (Exception e) {
                 // 单个失败不该中断整批：其余人的授权仍应成功，失败的那条留日志
                 log.warn("为用户 {} 授予 Agent {} 使用权限失败: {}", userId, agentId, e.getMessage());

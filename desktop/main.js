@@ -9,7 +9,7 @@ const net = require('net')
 const SettingsStore = require('./lib/settings')
 const { checkJava, checkMySql } = require('./lib/env-check')
 const { startProxyServer } = require('./lib/proxy')
-const { spawnBackend, waitBackendReady, stopBackend } = require('./lib/backend')
+const { spawnBackend, waitBackendReady, stopBackend, isH2 } = require('./lib/backend')
 
 app.setName('deepseek-harness')
 
@@ -97,11 +97,19 @@ async function boot() {
     return
   }
   // 2. 环境预检：MySQL 可达
+  //
+  //    H2 兜底模式跳过这一步：那正是「本机没有 MySQL」时才会选的模式，
+  //    在这里探测必然会失败，然后把用户挡在「无法连接 MySQL」的错误页上——
+  //    恰好是他选 H2 想绕开的问题。
   const settings = SettingsStore.load()
-  const mysqlOk = await checkMySql(settings.mysqlHost, settings.mysqlPort)
-  if (!mysqlOk) {
-    showError('mysql', `${settings.mysqlHost}:${settings.mysqlPort}`)
-    return
+  if (!isH2(settings)) {
+    const mysqlOk = await checkMySql(settings.mysqlHost, settings.mysqlPort)
+    if (!mysqlOk) {
+      showError('mysql', `${settings.mysqlHost}:${settings.mysqlPort}`)
+      return
+    }
+  } else {
+    console.log('[desktop] 数据库类型为 h2（兜底模式），跳过 MySQL 连通性预检')
   }
   // 3. 拉起后端 → 反代 → 打开主窗口
   await startRuntime()
@@ -403,6 +411,11 @@ function registerIpc() {
 
 function normalizeSettings(data = {}) {
   const s = { ...SettingsStore.load(), ...data }
+  // 数据库类型：只接受 mysql / h2，其余一律回落到 mysql。
+  // 不能「原样存下来」——一个拼错的 'h2db' 会让后端继续连 MySQL，
+  // 而用户在界面上明明选了 H2，排查时会完全摸不着头脑。
+  const dbType = String(s.dbType || 'mysql').trim().toLowerCase()
+  s.dbType = dbType === 'h2' ? 'h2' : 'mysql'
   s.mysqlHost = String(s.mysqlHost || '').trim()
   // mysqlHost 会原样拼进 JDBC URL：只允许主机名字符集（含 IPv6 字面量），
   // 禁止空白与 ? & ; # 等 URL 元字符，避免意外注入连接参数
