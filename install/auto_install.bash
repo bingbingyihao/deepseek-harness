@@ -1563,12 +1563,26 @@ start_backend() {
     # shellcheck disable=SC1090
     . "$env_file" 2>/dev/null || true
     set +a
+    # 数据目录要同时设这两个变量，它们服务于不同用途、名字并不统一：
+    #   · HARNESS_DATA_DIR          —— application-h2.yml 用它拼 H2 库文件路径
+    #   （jdbc:h2:file:${HARNESS_DATA_DIR}/db/harness）；
+    #   · DEEPSEEK_HARNESS_DATA_DIR —— 应用自身用它放 .secret.key 与临时会话目录。
+    # 只设后者会让 H2 库落到默认的 ~/.deepseek-harness，用户按安装目录找不到数据。
+    export HARNESS_DATA_DIR="$data_dir"
     export DEEPSEEK_HARNESS_DATA_DIR="$data_dir"
     export HARNESS_ADDRESS='127.0.0.1'
     export HARNESS_HTTP_PORT="$FRONTEND_PORT"
 
     info "正在启动后端（日志：$log_dir/backend.log）…"
-    nohup java -jar "$jar" >>"$log_dir/backend.log" 2>&1 &
+    # 【工作目录必须是干净目录，不能用项目根】
+    # Spring Boot 会自动加载 <工作目录>/config/ 下的外置配置，且优先级高于
+    # classpath 内的配置。本项目自带 config/backend/application.yml（给生产部署
+    # 用的，写死了 MySQL 数据源），只要工作目录是项目根，它就会把
+    # application-h2.yml 的 H2 数据源整个覆盖掉 —— 表现是「选了 H2 却连 MySQL
+    # 并报 Access denied」。改用 install/data（下面没有 config/）即可避开。
+    ( cd "$data_dir" && nohup java -jar "$jar" >>"$log_dir/backend.log" 2>&1 & echo $! > "$log_dir/backend.pid" )
+    local pid
+    pid="$(cat "$log_dir/backend.pid" 2>/dev/null)"
     local pid=$!
     sleep 3
 

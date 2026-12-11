@@ -1899,16 +1899,33 @@ function Start-BackendProcess {
             $envLines += "`$env:$k = '$($EnvMap[$k])'"
         }
     }
+    # 数据目录要同时设这两个变量，它们服务于不同用途、名字并不统一：
+    #   · HARNESS_DATA_DIR          —— application-h2.yml 用它拼 H2 库文件路径
+    #                                  （jdbc:h2:file:${HARNESS_DATA_DIR}/db/harness）；
+    #   · DEEPSEEK_HARNESS_DATA_DIR —— 应用自身用它放 .secret.key 与临时会话目录。
+    # 只设后者会让 H2 库落到默认的 ~/.deepseek-harness，用户按安装目录找不到数据。
+    $envLines += "`$env:HARNESS_DATA_DIR = '$dataDir'"
     $envLines += "`$env:DEEPSEEK_HARNESS_DATA_DIR = '$dataDir'"
     $envLines += "`$env:HARNESS_ADDRESS = '127.0.0.1'"
     $envLines += "`$env:HARNESS_HTTP_PORT = '$FrontendPort'"
 
     # 用一个小的包装脚本注入环境变量后启动 java：
     # Start-Process 的 -Environment 参数只有 PS 7+ 才有，PS 5.1 只能这样绕。
+    #
+    # 【工作目录必须是一个「干净的」目录，不能用项目根目录】
+    # Spring Boot 会自动加载 <工作目录>/config/ 下的外置配置文件，且优先级
+    # 高于 jar 内的 classpath 配置。而本项目自带 config/backend/application.yml
+    # （给 bash/start_backend.sh 那套生产部署用的，里面写死了 MySQL 数据源）。
+    # 于是只要工作目录是项目根，外置配置就会把 application-h2.yml 的 H2 数据源
+    # 整个覆盖掉 —— 表现就是「明明选了 H2，启动却去连 MySQL 并报
+    # Access denied for user 'root'@'localhost'」。
+    # 这里改用安装目录下的 data/ 作为工作目录：它只用来放 H2 库与密钥，
+    # 下面没有 config/，不会误加载任何外置配置。
+    $workDir = $dataDir
     $wrapperPath = Join-Path $logDir 'start-backend.ps1'
     $wrapper = @"
 $($envLines -join "`r`n")
-Set-Location '$Root'
+Set-Location '$workDir'
 & java -jar '$JarPath' *>&1 | Tee-Object -FilePath '$logPath' -Append
 "@
     [IO.File]::WriteAllText($wrapperPath, $wrapper, (New-Object Text.UTF8Encoding($true)))
