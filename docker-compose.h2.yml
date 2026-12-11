@@ -1,0 +1,82 @@
+# ============================================================================
+# H2 兜底模式覆盖文件（目标机器装不上 MySQL 时用）
+#
+# 用法（项目根目录）：
+#   docker compose -f docker-compose.yml -f docker-compose.h2.yml up -d --build
+#
+# 停止：
+#   docker compose -f docker-compose.yml -f docker-compose.h2.yml down
+#
+# ============================================================================
+# 为什么要单独一个覆盖文件，而不是在 docker-compose.yml 里写条件判断
+#
+#   Compose 不支持「根据变量决定某个 service 是否存在」。而 H2 模式下
+#   mysql 容器必须**完全不启动**（否则白占内存、白拉镜像，还可能在健康检查上
+#   卡住整条启动链）。用覆盖文件把 mysql 收进 profile，是最干净的表达方式：
+#   · 默认 `docker compose up` 仍是完整的 MySQL 部署，行为一字不变；
+#   · 加上本文件后 mysql 进入 profile，不被显式指定就不会启动；
+#   · backend 的 depends_on.mysql 已标 required: false（见主文件），
+#     因此「依赖的服务未启动」不会拦住 backend。
+#
+# 数据落在哪
+#
+#   H2 文件位于 backend-data 卷内（/data/db/harness.mv.db），与 MySQL 模式
+#   共用同一个卷名。好处是「切模式不用改卷」，代价是两种模式的数据彼此独立、
+#   互不可见——这是刻意的：H2 是应急通路，不该有机会污染正式库。
+#   要彻底重来：docker compose ... down -v（会连 vol​ume 一起删）。
+# ============================================================================
+
+services:
+  # --------------------------------------------------------------------------
+  # mysql：H2 模式下不启动
+  #
+  # 一个 profile 里只写一个不会自动启用的名字即可（如 h2-unused）。
+  # 这样 `docker compose -f ... -f docker-compose.h2.yml up` 时 mysql 被跳过；
+  # 而若有人真想在这种组合下带 MySQL，显式 --profile 也起得来。
+  # --------------------------------------------------------------------------
+  mysql:
+    profiles:
+      - h2-unused
+
+  # --------------------------------------------------------------------------
+  # backend：改指 H2
+  # --------------------------------------------------------------------------
+  backend:
+    environment:
+      # 后端据此激活 application-h2.yml（数据源 + 建表脚本都跟着换），
+      # 同时决定分页方言与启动日志里的库类型提示。
+      HARNESS_DB_TYPE: h2
+
+      # 下面几项必须显式覆盖：主文件里的 SPRING_DATASOURCE_URL 指向 mysql 容器名，
+      # 在 H2 模式下那个主机名根本解析不了（容器不存在），
+      # 后端会在启动阶段报 UnknownHostException 而不是「没配数据库」。
+      #
+      # MODE=MySQL                       对齐 MySQL 语法（AUTO_INCREMENT 等）
+      # DATABASE_TO_LOWER=TRUE           否则 H2 把表名折成大写，MyBatis 的小写查询找不到表
+      # CASE_INSENSITIVE_IDENTIFIERS     大小写混写也能命中
+      # NON_KEYWORDS=DAY                 放开保留字 day（按天聚合用 `AS day`）
+      # DB_CLOSE_ON_EXIT=FALSE           交给 JVM 正常关闭
+      SPRING_DATASOURCE_URL: jdbc:h2:file:/data/db/harness;MODE=MySQL;DATABASE_TO_LOWER=TRUE;CASE_INSENSITIVE_IDENTIFIERS=TRUE;NON_KEYWORDS=DAY;DB_CLOSE_ON_EXIT=FALSE
+      SPRING_DATASOURCE_DRIVER_CLASS_NAME: org.h2.Driver
+      # H2 内嵌库的账号没有实际意义（访问控制由卷文件的系统权限决定）
+      SPRING_DATASOURCE_USERNAME: sa
+      SPRING_DATASOURCE_PASSWORD: ""
+
+      # 建表脚本换成 H2 版（纯 ANSI 语法，H2 解析不了 MySQL 那份的 ENGINE/COLLATE/反引号）
+      SPRING_SQL_INIT_MODE: always
+      SPRING_SQL_INIT_SCHEMA_LOCATIONS: classpath:schema-h2.sql
+
+      # MySQL 专属变量在 H2 模式下没有意义，清空以免被误读
+      # （application-h2.yml 里已写死 sa/空口令，这里只是让环境更干净）
+      DB_HOST: ""
+      DB_PORT: ""
+      DB_USERNAME: ""
+      DB_PASSWORD: ""
+
+  # --------------------------------------------------------------------------
+  # frontend / redis / gmssh：完全沿用主文件，不需要覆盖
+  #
+  # 特别说明 redis：H2 只解决「没有 MySQL」，**不解决「没有 Redis」**。
+  # 登录会话与限流目前仍硬依赖 Redis，因此本模式仍需 redis 容器。
+  # 让 Redis 也可选用内存实现是后续独立分支的事。
+  # --------------------------------------------------------------------------

@@ -132,13 +132,23 @@ services:
     depends_on:
       mysql:
         condition: service_healthy
+        # H2 兜底模式（docker-compose.h2.yml）下 mysql 容器不会启动，
+        # 必须写 required: false，否则 compose 会以「依赖的服务未启用」拒绝启动 backend。
+        # MySQL 模式下 mysql 仍然存在且被健康检查门控，这个字段不影响原有行为。
+        required: false
       redis:
         condition: service_healthy
     environment:
       TZ: ${TZ:-Asia/Shanghai}
       # 容器内监听全部网卡，否则同网络里的 frontend 访问不到（项目默认 127.0.0.1）
       HARNESS_ADDRESS: 0.0.0.0
-      # 数据源指向 compose 内的 mysql 服务名
+      # 【数据库开关】mysql（默认）/ h2
+      #   h2 = 兜底模式：不连外部数据库，数据落在 backend-data 卷里的 H2 文件，
+      #   此时无需 mysql 容器（配合 docker-compose.h2.yml 使用，见该文件说明）。
+      #   仅设这个变量不够 —— 还必须让 SPRING_DATASOURCE_URL 等指向 H2，
+      #   否则后端仍会用下面的 MySQL 地址。
+      HARNESS_DB_TYPE: ${HARNESS_DB_TYPE:-mysql}
+      # 数据源指向 compose 内的 mysql 服务名（H2 模式下被 docker-compose.h2.yml 覆盖）
       DB_HOST: mysql
       DB_PORT: "3306"
       DB_USERNAME: ${DB_USERNAME:-root}
@@ -182,16 +192,6 @@ services:
       # 刻意不默认填 8081：没跑 gmssh 的用户会看到一个必然打不开的按钮，
       # 不如让「有没有这个入口」由部署方明确决定。
       HARNESS_GMSSH_URL: ${HARNESS_GMSSH_URL:-}
-      # 邮件：初始管理员账号与口令通过邮件投递给部署方（见 MailService / harness.mail.*）。
-      # 不配置也能启动，只是凭据不会发出去（也不会打印到控制台）。
-      HARNESS_MAIL_HOST: ${HARNESS_MAIL_HOST:-smtp.qq.com}
-      HARNESS_MAIL_PORT: ${HARNESS_MAIL_PORT:-465}
-      HARNESS_MAIL_USERNAME: ${HARNESS_MAIL_USERNAME:-}
-      HARNESS_MAIL_PASSWORD: ${HARNESS_MAIL_PASSWORD:-}
-      HARNESS_MAIL_TO: ${HARNESS_MAIL_TO:-}
-      HARNESS_MAIL_SSL: ${HARNESS_MAIL_SSL:-true}
-      HARNESS_MAIL_LOGIN_URL: ${HARNESS_MAIL_LOGIN_URL:-}
-      HARNESS_MAIL_ENABLED: ${HARNESS_MAIL_ENABLED:-true}
     volumes:
       # 主密钥与临时会话目录：必须持久化，否则容器重建后已存的服务器密码全部失效
       - backend-data:/data
