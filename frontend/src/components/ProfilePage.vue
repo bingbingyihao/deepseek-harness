@@ -12,6 +12,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import AppIcon from './AppIcon.vue'
 import { api } from '../api'
+import { changePassword } from '../utils/auth'
 
 const props = defineProps({
   // 当前登录用户（来自 /auth/me）。可能为 null——首次进入时还在加载。
@@ -41,6 +42,71 @@ async function checkHealth() {
     // 连不上就如实显示「未连接」；不提示错误——这只是个状态指示，
     // 真正的网络问题会在用户操作时以具体错误的形式告诉他。
     online.value = false
+  }
+}
+
+// ---------- 修改口令 ----------
+//
+// 默认管理员是固定的 admin / admin123（见后端 SysUserSeeder），因此「能自己改口令」
+// 是这套默认凭据得以成立的前提——没有这个入口，默认口令就只能靠直连数据库来改。
+//
+// 改密成功后后端会把 token_version +1，意味着**当前这枚令牌立即失效**。
+// 所以这里必须主动清掉本地登录态并回到登录页，而不是提示「修改成功」后
+// 让用户继续点别的按钮——那只会收到一串 401。
+const pwdOpen = ref(false)
+const pwdOld = ref('')
+const pwdNew = ref('')
+const pwdConfirm = ref('')
+const pwdBusy = ref(false)
+const pwdError = ref('')
+const pwdDone = ref(false)
+
+function openPasswordDialog() {
+  pwdOld.value = ''
+  pwdNew.value = ''
+  pwdConfirm.value = ''
+  pwdError.value = ''
+  pwdDone.value = false
+  pwdBusy.value = false
+  pwdOpen.value = true
+}
+
+function closePasswordDialog() {
+  // 改密成功后不允许用「关闭」逃回界面：此时令牌已失效，留着也是满屏 401
+  if (pwdDone.value) return
+  pwdOpen.value = false
+}
+
+/** 前端先做一次基础校验，把明显不合法的输入挡在请求之前（少一次往返、少一次失败计数）。 */
+function validatePasswordInput() {
+  if (!pwdOld.value) return '请输入当前口令'
+  if (!pwdNew.value) return '请输入新口令'
+  if (pwdNew.value.length < 6) return '新口令至少 6 位'
+  if (pwdNew.value.length > 72) return '新口令不能超过 72 位'
+  if (pwdNew.value !== pwdConfirm.value) return '两次输入的新口令不一致'
+  if (pwdNew.value === pwdOld.value) return '新口令不能与当前口令相同'
+  return ''
+}
+
+async function submitPassword() {
+  const problem = validatePasswordInput()
+  if (problem) {
+    pwdError.value = problem
+    return
+  }
+  pwdBusy.value = true
+  pwdError.value = ''
+  try {
+    await changePassword(pwdOld.value, pwdNew.value)
+    pwdDone.value = true
+    // 后端已让当前令牌失效：稍等用户看清提示再踢回登录页
+    setTimeout(() => emit('logout'), 1800)
+  } catch (e) {
+    // 429 / 503 / 400 的文案都由后端给出（「原口令不正确」「尝试次数过多」等），
+    // 直接展示比前端猜一套话术准确得多。
+    pwdError.value = e?.message || '修改失败，请稍后重试'
+  } finally {
+    pwdBusy.value = false
   }
 }
 
@@ -233,6 +299,10 @@ function modelWidth(item) {
           </span>
         </div>
 
+        <button type="button" class="menu-item" @click="openPasswordDialog">
+          <AppIcon name="unlock" :size="14" />
+          <span>修改口令</span>
+        </button>
         <button v-if="isAdmin" type="button" class="menu-item" @click="emit('open-admin')">
           <AppIcon name="shield" :size="14" />
           <span>管理后台</span>
@@ -378,6 +448,75 @@ function modelWidth(item) {
       </div>
     </div>
   </div>
+
+    <!-- 修改口令弹层 -->
+    <Teleport to="body">
+      <div v-if="pwdOpen" class="pwd-mask" @click.self="closePasswordDialog">
+        <div class="pwd-dialog" role="dialog" aria-modal="true">
+          <div class="pwd-head">
+            <h2>修改口令</h2>
+            <button v-if="!pwdDone" class="pwd-close" title="关闭" @click="closePasswordDialog">
+              <AppIcon name="x" :size="14" />
+            </button>
+          </div>
+
+          <!-- 成功态：令牌已失效，必须重新登录 -->
+          <template v-if="pwdDone">
+            <p class="pwd-tip success">口令已修改，请使用新口令重新登录…</p>
+            <div class="pwd-actions">
+              <button class="pwd-btn primary" @click="emit('logout')">立即重新登录</button>
+            </div>
+          </template>
+
+          <template v-else>
+            <p class="pwd-tip">首次登录后请立即修改默认口令（admin123）。</p>
+
+            <label class="pwd-field">
+              <span>当前口令</span>
+              <input
+                v-model="pwdOld"
+                type="password"
+                autocomplete="current-password"
+                :disabled="pwdBusy"
+                @keyup.enter="submitPassword"
+              />
+            </label>
+            <label class="pwd-field">
+              <span>新口令</span>
+              <input
+                v-model="pwdNew"
+                type="password"
+                autocomplete="new-password"
+                placeholder="至少 6 位"
+                :disabled="pwdBusy"
+                @keyup.enter="submitPassword"
+              />
+            </label>
+            <label class="pwd-field">
+              <span>确认新口令</span>
+              <input
+                v-model="pwdConfirm"
+                type="password"
+                autocomplete="new-password"
+                :disabled="pwdBusy"
+                @keyup.enter="submitPassword"
+              />
+            </label>
+
+            <p v-if="pwdError" class="pwd-error">{{ pwdError }}</p>
+            <p class="pwd-note">修改成功后当前登录状态会失效，需要用新口令重新登录。</p>
+
+            <div class="pwd-actions">
+              <button class="pwd-btn" :disabled="pwdBusy" @click="closePasswordDialog">取消</button>
+              <button class="pwd-btn primary" :disabled="pwdBusy" @click="submitPassword">
+                {{ pwdBusy ? '提交中…' : '确认修改' }}
+              </button>
+            </div>
+          </template>
+        </div>
+      </div>
+    </Teleport>
+
 </template>
 
 <style scoped>
@@ -947,5 +1086,132 @@ function modelWidth(item) {
   .stats {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+}
+
+/* ---------------- 修改口令弹层 ---------------- */
+.pwd-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 2000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(15, 20, 30, 0.45);
+  padding: 16px;
+}
+
+.pwd-dialog {
+  width: 100%;
+  max-width: 380px;
+  background: var(--surface, #fff);
+  border-radius: 12px;
+  padding: 18px 20px 16px;
+  box-shadow: 0 18px 48px rgba(15, 20, 30, 0.28);
+}
+
+.pwd-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+.pwd-head h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.pwd-close {
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  padding: 4px;
+  border-radius: 6px;
+  color: var(--text-muted, #667);
+}
+
+.pwd-close:hover {
+  background: rgba(0, 0, 0, 0.06);
+}
+
+.pwd-tip {
+  margin: 0 0 12px;
+  font-size: 12px;
+  color: var(--text-muted, #667);
+  line-height: 1.6;
+}
+
+.pwd-tip.success {
+  color: #1a7f37;
+  font-size: 13px;
+}
+
+.pwd-field {
+  display: block;
+  margin-bottom: 10px;
+}
+
+.pwd-field span {
+  display: block;
+  font-size: 12px;
+  color: var(--text-muted, #667);
+  margin-bottom: 4px;
+}
+
+.pwd-field input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 7px 9px;
+  font: inherit;
+  font-size: 13px;
+  border: 1px solid var(--border, #d7dae0);
+  border-radius: 6px;
+  background: var(--input-bg, #fff);
+}
+
+.pwd-field input:focus {
+  outline: none;
+  border-color: var(--accent, #4f6ef7);
+}
+
+.pwd-error {
+  margin: 4px 0 8px;
+  font-size: 12px;
+  color: #c0392b;
+}
+
+.pwd-note {
+  margin: 0 0 12px;
+  font-size: 11px;
+  color: var(--text-muted, #889);
+  line-height: 1.5;
+}
+
+.pwd-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.pwd-btn {
+  padding: 7px 16px;
+  font: inherit;
+  font-size: 13px;
+  border-radius: 6px;
+  border: 1px solid var(--border, #d7dae0);
+  background: #fff;
+  cursor: pointer;
+}
+
+.pwd-btn.primary {
+  background: var(--accent, #4f6ef7);
+  border-color: var(--accent, #4f6ef7);
+  color: #fff;
+}
+
+.pwd-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 </style>

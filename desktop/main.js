@@ -428,28 +428,6 @@ function normalizeSettings(data = {}) {
   s.mysqlPassword = s.mysqlPassword == null ? '' : String(s.mysqlPassword)
   s.apiKey = s.apiKey == null ? '' : String(s.apiKey).trim()
 
-  // ---------------- 邮件配置的规范化 ----------------
-  // 原则与 MySQL 那几项一致：非法/缺失一律回落到安全的默认值，绝不让脏值流到后端。
-  s.mailEnabled = s.mailEnabled === true || s.mailEnabled === 'true'
-  // SMTP 主机同样会拼进网络连接，只允许主机名字符集
-  s.mailHost = String(s.mailHost || '').trim()
-  if (!s.mailHost || !/^[0-9A-Za-z.\-_:[\]]+$/.test(s.mailHost)) {
-    s.mailHost = 'smtp.qq.com'
-  }
-  const mailPort = parseInt(s.mailPort, 10)
-  s.mailPort = Number.isInteger(mailPort) && mailPort > 0 && mailPort <= 65535 ? mailPort : 465
-  s.mailUsername = String(s.mailUsername || '').trim()
-  // 授权码原样保留（可能含空格，不能 trim 掉影响认证）；null 归一为空串
-  s.mailPassword = s.mailPassword == null ? '' : String(s.mailPassword)
-  // 收件人：支持逗号分隔多个，逐个去掉空白后重新拼接，顺手滤掉空项
-  s.mailTo = String(s.mailTo || '')
-    .split(',')
-    .map((x) => x.trim())
-    .filter((x) => x !== '')
-    .join(',')
-  s.mailSsl = s.mailSsl !== false && s.mailSsl !== 'false'
-  s.mailLoginUrl = String(s.mailLoginUrl || '').trim()
-
   s.configured = true
   return s
 }
