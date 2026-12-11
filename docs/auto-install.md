@@ -5,7 +5,7 @@
 | 平台 | 脚本 | 说明 |
 | --- | --- | --- |
 | Windows | `auto_install.ps1` | PowerShell 5.1+ / 7+ |
-| Linux | `auto_install.bash` | 需要 `bash`、`curl`（或 `wget`） |
+| Linux | `auto_install.sh` | 需要 `bash`、`curl`（或 `wget`） |
 
 脚本会依次完成：**检测环境 → 下载源码 → 安装缺失依赖 → 部署启动 → 输出访问地址**。
 重复执行是安全的（幂等），不会推翻已有环境。
@@ -16,8 +16,8 @@
 
 ```bash
 # 交互式安装（推荐首次使用）
-curl -fsSL https://gitee.com/bingbingyihao/deepseek-harness/raw/master/install/auto_install.bash -o auto_install.bash
-sudo bash auto_install.bash
+curl -fsSL https://gitee.com/bingbingyihao/deepseek-harness/raw/master/install/auto_install.sh -o auto_install.sh
+sudo bash auto_install.sh
 ```
 
 ### Windows
@@ -87,13 +87,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\auto_install.ps1
 
 ```bash
 # Docker，对外暴露
-sudo bash auto_install.bash --mode docker --yes --bind 0.0.0.0
+sudo bash auto_install.sh --mode docker --yes --bind 0.0.0.0
 
 # 直装 + 零外部依赖（H2 + 进程内缓存）
-sudo bash auto_install.bash --mode native --database h2 --cache memory --yes
+sudo bash auto_install.sh --mode native --database h2 --cache memory --yes
 
 # 只体检，不改动系统
-bash auto_install.bash --check-only --mode native
+bash auto_install.sh --check-only --mode native
 ```
 
 ```powershell

@@ -3,10 +3,10 @@
 # DeepSeek Harness —— 自动安装与启动脚本（Linux / Bash）
 #
 # 用法：
-#   sudo bash install/auto_install.bash
+#   sudo bash install/auto_install.sh
 #
 # 或者一条命令直接从远端拉取执行（无需先克隆仓库）：
-#   curl -fsSL https://gitee.com/bingbingyihao/deepseek-harness/raw/master/install/auto_install.bash | sudo bash
+#   curl -fsSL https://gitee.com/bingbingyihao/deepseek-harness/raw/master/install/auto_install.sh | sudo bash
 #
 # 支持两种部署方式：
 #   1) Docker   - 自动检测/安装 Docker + Compose，再 compose 一键起
@@ -60,10 +60,30 @@ FORCE_BUILD=0
 # ---------------------------------------------------------------------------
 # 输出
 # ---------------------------------------------------------------------------
+# 【必须用 $'...' 而不是 '...'】
+# 单引号里的 \033 只是「反斜杠+0+3+3」四个普通字符，printf '%s' 不会解释转义，
+# 于是终端上直接显示成字面量 \033[36m（服务器上看到的那堆怪字符就是它）。
+# $'...' 是 bash 的 ANSI-C quoting，会把 \033 解析成真正的 ESC 字节。
+# 另外只用「非空即上色」判断：即使 TERM 未设置也照常上色，
+# 避免某些环境（如非交互 ssh、TERM 为空）反而退化成打印一堆字面量。
 C_RESET=''; C_RED=''; C_GREEN=''; C_YELLOW=''; C_CYAN=''; C_GRAY=''; C_DCYAN=''; C_DYELLOW=''
-if [ -t 1 ] && [ "${TERM:-dumb}" != "dumb" ]; then
-    C_RESET='\033[0m'; C_RED='\033[31m'; C_GREEN='\033[32m'; C_YELLOW='\033[33m'
-    C_CYAN='\033[36m'; C_GRAY='\033[90m'; C_DCYAN='\033[36m'; C_DYELLOW='\033[33m'
+if [ -t 1 ]; then
+    C_RESET=$'\033[0m'; C_RED=$'\033[31m'; C_GREEN=$'\033[32m'; C_YELLOW=$'\033[33m'
+    C_CYAN=$'\033[36m'; C_GRAY=$'\033[90m'; C_DCYAN=$'\033[36m'; C_DYELLOW=$'\033[33m'
+fi
+
+# 兜底：把「已定义成字面量 \033」的情况纠正过来。
+# 上面的 $'...' 已能解决，这里再防一手（例如某些 shell 不认 $'...'），
+# 用 printf '%b' 现场解析一次，保证变量里存的是真 ESC。
+if [ -n "$C_CYAN" ] && [ "${C_CYAN#\\033}" != "$C_CYAN" ]; then
+    C_RESET=$(printf '%b' '\033[0m')
+    C_RED=$(printf '%b' '\033[31m')
+    C_GREEN=$(printf '%b' '\033[32m')
+    C_YELLOW=$(printf '%b' '\033[33m')
+    C_CYAN=$(printf '%b' '\033[36m')
+    C_GRAY=$(printf '%b' '\033[90m')
+    C_DCYAN=$(printf '%b' '\033[36m')
+    C_DYELLOW=$(printf '%b' '\033[33m')
 fi
 
 banner() {
@@ -310,7 +330,7 @@ usage() {
 DeepSeek Harness 自动安装脚本
 
 用法：
-  sudo bash install/auto_install.bash [选项]
+  sudo bash install/auto_install.sh [选项]
 
 选项：
   --mode docker|native     部署方式（不填则交互选择）
@@ -338,13 +358,13 @@ DeepSeek Harness 自动安装脚本
 
 示例：
   # 交互式安装（推荐首次使用）
-  sudo bash install/auto_install.bash
+  sudo bash install/auto_install.sh
 
   # 全自动 Docker 部署
-  sudo bash install/auto_install.bash --mode docker --yes --bind 0.0.0.0
+  sudo bash install/auto_install.sh --mode docker --yes --bind 0.0.0.0
 
   # 本机直装 + 内置 H2 + 进程内缓存（零外部依赖）
-  sudo bash install/auto_install.bash --mode native --database h2 --cache memory --yes
+  sudo bash install/auto_install.sh --mode native --database h2 --cache memory --yes
 EOF
 }
 
@@ -1072,7 +1092,7 @@ install_mysql() {
 '请任选其一：
   a) 手动安装 MySQL 8；
   b) 改用内置 H2 数据库（无需安装任何数据库）：
-     sudo bash install/auto_install.bash --mode native --database h2'
+     sudo bash install/auto_install.sh --mode native --database h2'
     fi
 
     $PKG_UPDATE >>"$LOG_FILE" 2>&1
@@ -1277,7 +1297,7 @@ resolve_mysql_config() {
   1) 服务已启动：systemctl status mysqld
   2) 端口可连通：ss -lntp | grep $DB_PORT
 仍不行可改用 H2（无需任何数据库）：
-  sudo bash install/auto_install.bash --mode native --database h2"
+  sudo bash install/auto_install.sh --mode native --database h2"
                 fi
                 ok 'MySQL 已可用'
                 ;;
@@ -1396,7 +1416,7 @@ write_native_env() {
     mkdir -p "$root/install" 2>/dev/null
 
     {
-        printf '# 由 auto_install.bash 生成：本机直装模式的运行配置\n'
+        printf '# 由 auto_install.sh 生成：本机直装模式的运行配置\n'
         printf '# 想改端口/数据库，重跑脚本并带上对应参数即可\n'
         printf '\n'
         printf 'HARNESS_DB_TYPE=%s\n' "$db_type"
@@ -1610,7 +1630,7 @@ start_frontend() {
     local backend_port="$4"
     local preview_config="$fe_dir/vite.preview.config.mjs"
     cat > "$preview_config" <<EOF
-// 由 auto_install.bash 生成：vite preview 托管 dist 并把 /api 反代到后端。
+// 由 auto_install.sh 生成：vite preview 托管 dist 并把 /api 反代到后端。
 // 直装模式不引入 Nginx，用这个文件替代生产网关的最小职责。
 import { defineConfig } from 'vite'
 

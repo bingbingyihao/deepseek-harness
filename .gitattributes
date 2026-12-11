@@ -27,7 +27,7 @@ bash/install_gmssh.sh text eol=lf
 #   调用自身与其它脚本，这个错会让人完全摸不着头脑。
 # .ps1：文件里写着中文，Windows PowerShell 5.1 把无 BOM 的 UTF-8 当 ANSI 读，
 #   中文会全部乱码甚至语法解析失败。BOM 由文件内容自带，这里只固定行尾。
-install/auto_install.bash text eol=lf
+install/auto_install.sh text eol=lf
 # .ps1 只固定行尾为 CRLF（Windows PowerShell 习惯）；文件内已自带 UTF-8 BOM，
 # 不用 working-tree-encoding —— 那会重写整个文件字节，容易把 BOM 弄丢。
 install/auto_install.ps1  text eol=crlf
