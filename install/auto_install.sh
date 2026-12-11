@@ -641,9 +641,41 @@ DOCKER_DAEMON=0
 DOCKER_COMPOSE=0
 DOCKER_COMPOSE_CMD=""
 
+# 判断当前 `docker` 是不是「真 Docker」而不是 podman 的 CLI 模拟器。
+#
+# 为什么必须查：RHEL/CentOS/Alibaba Cloud Linux 的仓库里，`dnf install docker`
+# 装的常常是 podman-docker —— 它提供一个叫 docker 的壳，把命令转给 podman。
+# 实测（阿里云 Linux 3）：
+#   $ docker --version
+#   Emulate Docker CLI using podman. Create /etc/containers/nodocker to quiet msg.
+#   podman version 4.9.4-rhel
+# 更坑的是 `docker info` 在 podman 下也会成功返回，于是「daemon 已在运行」
+# 被误判为真，接着 docker compose 必然失败，报错完全指不到根因。
+#
+# 返回 0 = 真 Docker；1 = 是 podman 模拟；2 = 没有 docker 命令
+docker_is_real() {
+    cmd_exists docker || return 2
+    local out
+    out="$(docker --version 2>&1)"
+    case "$out" in
+        *[Pp]odman*) return 1 ;;
+    esac
+    # podman-docker 还会在其它命令输出里带 emulation 提示，再兜一层
+    if docker info 2>&1 | grep -qi 'podman'; then
+        return 1
+    fi
+    return 0
+}
+
 detect_docker() {
     DOCKER_CLI=0; DOCKER_DAEMON=0; DOCKER_COMPOSE=0; DOCKER_COMPOSE_CMD=""
     cmd_exists docker || return 0
+
+    # 是 podman 模拟出来的 docker 就当作「不可用」，让 install_docker 去装真的
+    if ! docker_is_real; then
+        return 0
+    fi
+
     DOCKER_CLI=1
 
     if docker info >/dev/null 2>&1; then
@@ -673,42 +705,186 @@ install_docker() {
   https://docs.docker.com/engine/install/'
     fi
 
-    # 优先用官方一键脚本：它同时处理了源配置、依赖与 compose 插件，
-    # 在各发行版上比手写 apt/yum 命令更稳。国内网络下会走官方 CDN，
-    # 失败再退回包管理器安装（版本可能旧一些，但能用）。
-    info '使用官方安装脚本（get.docker.com）…'
-    if cmd_exists curl && curl -fsSL --connect-timeout 30 --max-time 120 \
+    # 先清掉 podman-docker：它与真 Docker 抢同一个 /usr/bin/docker，
+    # 留着会让后续所有 docker 命令都转到 podman 上，而 podman 不支持 compose 插件。
+    if rpm -q podman-docker >/dev/null 2>&1; then
+        warn '检测到 podman-docker（podman 的 docker 模拟器），先移除以免与真 Docker 冲突'
+        rpm -e podman-docker >>"$LOG_FILE" 2>&1 || true
+    fi
+
+    # 安装顺序（从「最可能装到真 Docker」到「兜底」）：
+    #   1) 官方安装脚本（能联网时最省事，自带 compose 插件）
+    #   2) 官方 apt/yum 源装 docker-ce（国内网络下比 get.docker.com 更通）
+    #   3) 发行版仓库（可能只有 podman-docker，所以放最后）
+    local installed=0
+
+    info '尝试 1/3：官方安装脚本（get.docker.com）…'
+    if cmd_exists curl && curl -fsSL --connect-timeout 15 --max-time 90 \
             https://get.docker.com -o /tmp/get-docker.sh 2>>"$LOG_FILE"; then
         if sh /tmp/get-docker.sh >>"$LOG_FILE" 2>&1; then
-            ok 'Docker 安装完成'
+            ok '官方脚本安装完成'
+            installed=1
         else
-            warn '官方脚本执行失败，改用包管理器安装'
-            $PKG_UPDATE >>"$LOG_FILE" 2>&1
-            case "$PKG_MANAGER" in
-                apt)    $PKG_INSTALL docker.io docker-compose-plugin >>"$LOG_FILE" 2>&1 ;;
-                dnf|yum) $PKG_INSTALL docker docker-compose-plugin >>"$LOG_FILE" 2>&1 ;;
-                zypper) $PKG_INSTALL docker docker-compose >>"$LOG_FILE" 2>&1 ;;
-                pacman) $PKG_INSTALL docker docker-compose >>"$LOG_FILE" 2>&1 ;;
-            esac
+            warn '官方脚本执行失败'
         fi
         rm -f /tmp/get-docker.sh
     else
-        warn '无法下载官方脚本，改用包管理器安装'
+        warn '下载不了官方脚本（网络受限，国内机器常见）'
+    fi
+
+    if [ "$installed" -eq 0 ]; then
+        info '尝试 2/3：使用官方软件源安装 docker-ce…'
+        install_docker_ce_from_official_repo && installed=1
+    fi
+
+    if [ "$installed" -eq 0 ]; then
+        info '尝试 3/3：使用发行版自带仓库…'
         $PKG_UPDATE >>"$LOG_FILE" 2>&1
         case "$PKG_MANAGER" in
-            apt)    $PKG_INSTALL docker.io >>"$LOG_FILE" 2>&1 ;;
-            dnf|yum) $PKG_INSTALL docker >>"$LOG_FILE" 2>&1 ;;
-            zypper) $PKG_INSTALL docker >>"$LOG_FILE" 2>&1 ;;
-            pacman) $PKG_INSTALL docker >>"$LOG_FILE" 2>&1 ;;
+            apt)
+                # Debian/Ubuntu 上 docker.io 就是真 Docker
+                $PKG_INSTALL docker.io >>"$LOG_FILE" 2>&1 && installed=1
+                $PKG_INSTALL docker-compose-plugin >>"$LOG_FILE" 2>&1 || true
+                ;;
+            dnf|yum)
+                # 注意：RHEL 系这里是 podman-docker，装完还要靠下面的检查兜底
+                $PKG_INSTALL docker >>"$LOG_FILE" 2>&1 && installed=1
+                ;;
+            zypper|pacman)
+                $PKG_INSTALL docker >>"$LOG_FILE" 2>&1 && installed=1
+                ;;
         esac
     fi
 
     start_docker_daemon
     detect_docker
 
-    if [ "$DOCKER_CLI" -ne 1 ]; then
-        die 'Docker 安装失败' '请手动安装后重新运行：https://docs.docker.com/engine/install/'
+    # 判断「装成功」的标准是真 Docker 可用，而不是命令存在
+    if ! docker_is_real; then
+        die 'Docker 安装失败（当前 docker 命令不是真正的 Docker Engine）' \
+"这台机器的软件源里 \"docker\" 指向 podman 的模拟器，不能用于本项目的 compose 部署。
+请手动安装 Docker Engine 后重新运行：
+  https://docs.docker.com/engine/install/
+或改用本机直装模式（不需要 Docker）：
+  sudo bash $0 --mode native --yes"
     fi
+
+    if [ "$DOCKER_COMPOSE" -ne 1 ]; then
+        info 'compose 插件缺失，尝试单独安装…'
+        install_compose_standalone || true
+        detect_docker
+    fi
+}
+
+# 用 Docker 官方软件源安装 docker-ce。
+#
+# 为什么值得单独写：阿里云等国内机器访问 get.docker.com 常超时，
+# 但访问 mirrors.aliyun.com 很快。官方源的包名是 docker-ce（不是 docker），
+# 这样才能避开发行版仓库里的 podman-docker。
+install_docker_ce_from_official_repo() {
+    case "$PKG_MANAGER" in
+        apt)
+            $PKG_UPDATE >>"$LOG_FILE" 2>&1
+            $PKG_INSTALL ca-certificates curl gnupg >>"$LOG_FILE" 2>&1
+            install -m 0755 -d /etc/apt/keyrings 2>/dev/null
+            if ! curl -fsSL --connect-timeout 15 --max-time 60 \
+                    https://mirrors.aliyun.com/docker-ce/linux/ubuntu/gpg \
+                    -o /etc/apt/keyrings/docker.asc 2>>"$LOG_FILE"; then
+                return 1
+            fi
+            chmod a+r /etc/apt/keyrings/docker.asc
+            local codename
+            codename="$(. /etc/os-release && echo "${VERSION_CODENAME:-jammy}")"
+            printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://mirrors.aliyun.com/docker-ce/linux/ubuntu %s stable\n' \
+                "$(dpkg --print-architecture)" "$codename" > /etc/apt/sources.list.d/docker.list
+            $PKG_UPDATE >>"$LOG_FILE" 2>&1
+            $PKG_INSTALL docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin \
+                >>"$LOG_FILE" 2>&1
+            ;;
+        dnf|yum)
+            $PKG_INSTALL dnf-plugins-core >>"$LOG_FILE" 2>&1 || $PKG_INSTALL yum-utils >>"$LOG_FILE" 2>&1
+            # 优先用阿里云镜像的 docker-ce 源
+            local repo_ok=0
+            if cmd_exists dnf; then
+                dnf config-manager --add-repo https://mirrors.aliyun.com/docker-ce/linux/centos/docker-ce.repo \
+                    >>"$LOG_FILE" 2>&1 && repo_ok=1
+            else
+                yum-config-manager --add-repo https://mirrors.aliyun.com/docker-ce/linux/centos/docker-ce.repo \
+                    >>"$LOG_FILE" 2>&1 && repo_ok=1
+            fi
+            [ "$repo_ok" -ne 1 ] && return 1
+
+            # 【必须带 --allowerasing】
+            # RHEL 系（含 Alibaba Cloud Linux 3）的系统预装了 runc/containers-common，
+            # 而 containerd.io 要求独占 runc，两者冲突时 dnf 会直接拒绝安装：
+            #   package containerd.io-1.6.x obsoletes runc provided by runc-4:1.2.9
+            #   package docker-ce requires containerd.io >= 1.6.24, but none of
+            #   the providers can be installed
+            # --allowerasing 允许 dnf 用 containerd 自带的 runc 替换系统包；
+            # 这同时会卸掉 podman（它们共用 runc/containers-common），正是我们想要的。
+            # 实测阿里云 Linux 3 上此参数可一次装成：docker-ce 26.1.3 + compose v2.27.0。
+            local pkgs='docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin'
+            if cmd_exists dnf; then
+                dnf install -y --allowerasing --nobest $pkgs >>"$LOG_FILE" 2>&1
+            else
+                yum install -y --allowerasing --nobest $pkgs >>"$LOG_FILE" 2>&1
+            fi
+
+            # 再补一次：有些镜像源的 compose 插件同步不全，单独装一遍
+            if ! docker compose version >/dev/null 2>&1; then
+                if cmd_exists dnf; then
+                    dnf install -y --allowerasing docker-compose-plugin >>"$LOG_FILE" 2>&1 || true
+                else
+                    yum install -y --allowerasing docker-compose-plugin >>"$LOG_FILE" 2>&1 || true
+                fi
+            fi
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+
+    detect_docker
+    [ "$DOCKER_CLI" -eq 1 ] && return 0
+
+    # 有时包装上了但 daemon 还没起，给一次机会
+    start_docker_daemon >/dev/null 2>&1
+    detect_docker
+    [ "$DOCKER_CLI" -eq 1 ]
+}
+
+# 兜底：直接下载 compose 单文件二进制放到 /usr/local/bin。
+#
+# 适用场景：Docker Engine 有了，但源里没有 docker-compose-plugin
+# （国内镜像源同步不全时很常见）。放 /usr/local/bin 是因为它在 PATH 里
+# 且优先级高于 /usr/bin，不会与包管理的文件冲突。
+install_compose_standalone() {
+    local arch ver url
+    arch="$(uname -m)"
+    case "$arch" in
+        x86_64|amd64) arch='x86_64' ;;
+        aarch64|arm64) arch='aarch64' ;;
+        *) warn "compose 单文件包暂不支持该架构：$arch"; return 1 ;;
+    esac
+
+    ver='v2.29.7'
+    # 先用国内加速地址，失败再回落到 GitHub 直连
+    for base in \
+        "https://ghfast.top/https://github.com/docker/compose/releases/download" \
+        "https://github.com/docker/compose/releases/download"; do
+        url="$base/$ver/docker-compose-linux-$arch"
+        info "下载 docker compose（$base）…"
+        if curl -fL --connect-timeout 15 --max-time 180 -o /usr/local/bin/docker-compose "$url" 2>>"$LOG_FILE"; then
+            chmod +x /usr/local/bin/docker-compose
+            if /usr/local/bin/docker-compose version >>"$LOG_FILE" 2>&1; then
+                ok 'docker compose（单文件版）安装完成'
+                return 0
+            fi
+        fi
+    done
+
+    warn 'compose 单文件版下载失败'
+    return 1
 }
 
 # 启动 daemon 并等它就绪。
@@ -764,8 +940,10 @@ assert_docker_ready() {
     fi
 
     if [ "$DOCKER_COMPOSE" -ne 1 ]; then
-        warn '未检测到 compose 插件，尝试安装'
+        warn '未检测到 compose，依次尝试三种安装方式'
         require_root '安装 docker compose'
+
+        # 1) 包管理器的 compose 插件（国内源经常没有这个包）
         if [ -z "$(docker compose version 2>/dev/null)" ]; then
             case "$PKG_MANAGER" in
                 apt)     $PKG_INSTALL docker-compose-plugin >>"$LOG_FILE" 2>&1 ;;
@@ -775,10 +953,22 @@ assert_docker_ready() {
             esac
         fi
         detect_docker
+
+        # 2) 单文件二进制（插件装不上时最可靠）
+        if [ "$DOCKER_COMPOSE" -ne 1 ]; then
+            install_compose_standalone || true
+            detect_docker
+        fi
+
         if [ "$DOCKER_COMPOSE" -ne 1 ]; then
             die '缺少 docker compose' \
-'请安装 compose 插件后重新运行：
-  https://docs.docker.com/compose/install/'
+'请手动安装 compose 后重新运行，任选一种：
+  a) 插件：https://docs.docker.com/compose/install/linux/
+  b) 单文件：
+     curl -fL https://ghfast.top/https://github.com/docker/compose/releases/download/v2.29.7/docker-compose-linux-x86_64 \
+       -o /usr/local/bin/docker-compose && chmod +x /usr/local/bin/docker-compose
+或改用本机直装模式（不需要 Docker）：
+  sudo bash install/auto_install.sh --mode native --yes'
         fi
     fi
 
@@ -824,16 +1014,61 @@ test_mirror() {
     docker pull "$mirror/redis:7-alpine" >/dev/null 2>&1
 }
 
+# 判断 docker daemon 是否配了 registry-mirrors 加速器。
+#
+# 【这里有个很容易写错的点，值得记下来】
+# 云厂商的专属加速器（如 https://xxxx.mirror.aliyuncs.com）**只能通过 daemon
+# 的 registry-mirrors 机制生效**，不能当作仓库地址前缀直接 pull。实测：
+#   docker pull qey1c4zz.mirror.aliyuncs.com/library/redis:7-alpine
+#     → manifest not found
+#   docker pull qey1c4zz.mirror.aliyuncs.com/redis:7-alpine
+#     → manifest not found
+#   docker pull redis:7-alpine            （走 daemon 加速器）
+#     → 正常
+# 所以「探测加速器是否可用」的正确方式，不是拿它的 URL 去 pull，
+# 而是配好 daemon 后直接 pull 官方名 docker.io/library/xxx —— 只要成功，
+# 就说明加速器在起作用。对应到本脚本：一旦发现 daemon 配了加速器，
+# 就把 docker.io/library 提到候选首位，而不是去试那些加速器 URL。
+has_daemon_mirror() {
+    local f=/etc/docker/daemon.json
+    [ -f "$f" ] || return 1
+    # 不依赖 jq：只要 registry-mirrors 段里出现了 http(s) 地址就算配了
+    sed -n '/registry-mirrors/,/]/p' "$f" 2>/dev/null \
+        | grep -qE 'https?://' 2>/dev/null
+}
+
 resolve_image_mirror() {
     local env_file="$1"
     local -a candidates=()
     local cur
     cur="$(env_get "$env_file" 'DOCKERHUB_MIRROR')"
+
+    # 顺序很重要：
+    #   1) 配了 daemon 加速器 → 用 docker.io/library（官方名，由 daemon 走加速器）
+    #   2) .env 里已有的值（尊重上次的选择）
+    #   3) 脚本内置的公共源（兜底）
+    local m
+    if has_daemon_mirror; then
+        info '检测到 daemon 已配置 registry-mirrors 加速器，优先走官方名（由 daemon 代理）'
+        candidates+=('docker.io/library')
+    fi
+
     [ -n "$cur" ] && candidates+=("$cur")
     candidates+=('docker.1ms.run/library' 'docker.m.daocloud.io/library' 'dockerproxy.net/library' 'docker.io/library')
 
+    # 去重（daemon 判断与 .env 里的值可能落到同一个）
+    local -a uniq=()
+    local c dup
+    for c in "${candidates[@]}"; do
+        dup=0
+        for m in "${uniq[@]}"; do
+            [ "$m" = "$c" ] && dup=1 && break
+        done
+        [ "$dup" -eq 0 ] && uniq+=("$c")
+    done
+    candidates=("${uniq[@]}")
+
     local chosen=""
-    local m
     for m in "${candidates[@]}"; do
         printf '  探测镜像源 %s ... ' "$m"
         if test_mirror "$m"; then
@@ -847,7 +1082,9 @@ resolve_image_mirror() {
     if [ -z "$chosen" ]; then
         die '所有镜像源都不可达' \
 '请检查本机网络 / 代理设置，或手动在 .env 里把 DOCKERHUB_MIRROR 改成你能访问的镜像站。
-可选项：docker.1ms.run/library 、dockerproxy.net/library 、docker.io/library（能直连 Docker Hub 时）'
+可选项：docker.1ms.run/library 、dockerproxy.net/library 、docker.io/library（能直连 Docker Hub 时）
+若你有云厂商给的专属加速器（如 https://xxxx.mirror.aliyuncs.com），
+建议写进 /etc/docker/daemon.json 的 registry-mirrors —— 脚本会优先使用它。'
     fi
 
     if [ "$cur" != "$chosen" ]; then
