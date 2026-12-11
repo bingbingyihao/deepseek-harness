@@ -1436,6 +1436,70 @@ java_major() {
     [ "$v" = "1" ] && echo 8 || echo "$v"
 }
 
+# 找到一个 JDK 17+ 的安装目录（用于设置 JAVA_HOME）。
+#
+# 为什么需要：系统里可能同时装了多个 JDK（阿里云 Linux 3 就预装 JDK 11），
+# 而 `java` 命令走 PATH 是 17、`mvn` 却可能因为 JAVA_HOME 未设置而用了 11
+# （详见 ensure_maven_uses_jdk17 的注释）。这里只负责把 17 的路径找出来。
+find_jdk17_home() {
+    local d v
+    # 常见安装位置逐个探；找到第一个 >=17 的就用
+    for d in /usr/lib/jvm/*/ /usr/java/*/ /opt/java/*/ /opt/jdk*/; do
+        [ -x "${d}bin/java" ] || continue
+        v="$("${d}bin/java" -version 2>&1 | head -n 1 \
+             | sed -n 's/.*version "\([0-9]*\)\(\.[0-9]*\)*.*/\1/p')"
+        [ -z "$v" ] && continue
+        if [ "$v" -ge 17 ] 2>/dev/null; then
+            # 去掉末尾斜杠后返回
+            printf '%s\n' "${d%/}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# 确保 Maven 用的是 JDK 17+，而不只是「java 命令是 17」。
+#
+# 【这里踩过一个很隐蔽的错，务必保留这段逻辑】
+# 测试机（Alibaba Cloud Linux 3）现象：
+#   java -version          → 17.0.21        ✅
+#   mvn -version           → Java 11.0.25   ❌
+#   echo $JAVA_HOME        → (空)
+# 原因：该发行版预装了 JDK 11，并把 /etc/java/maven.conf 写成
+#   JAVA_HOME=/usr/lib/jvm/jre-11-openjdk
+# 而 maven 启动脚本在 JAVA_HOME 为空时会 source 这个文件（/usr/share/maven/bin/mvn 第 38 行），
+# 于是 Maven 用 JDK 11 编译 —— JDK 11 不认识 Java 15+ 的文本块（"""），
+# spotless 直接报 "unclosed string literal"，报错信息完全指不到「JDK 版本不对」。
+#
+# 修法：显式 export JAVA_HOME 指向 JDK 17+，并传下去。
+ensure_maven_uses_jdk17() {
+    local mvn_java
+    mvn_java="$(mvn -version 2>&1 | sed -n 's/^Java version: \([0-9]*\).*/\1/p' | head -n 1)"
+
+    # Maven 用的已经是 17+ 就不用管
+    if [ -n "$mvn_java" ] && [ "$mvn_java" -ge 17 ] 2>/dev/null; then
+        return 0
+    fi
+
+    local jdk_home
+    if ! jdk_home="$(find_jdk17_home)"; then
+        warn "未找到 JDK 17 的安装目录，Maven 可能仍使用低版本 JDK（当前：${mvn_java:-未知}）"
+        return 0
+    fi
+
+    export JAVA_HOME="$jdk_home"
+    info "已把 JAVA_HOME 指向 JDK 17：$JAVA_HOME（原先 Maven 用的是 Java ${mvn_java:-未知}）"
+
+    # 校验一次，仍然不对就明确告警（不静默放过）
+    mvn_java="$(mvn -version 2>&1 | sed -n 's/^Java version: \([0-9]*\).*/\1/p' | head -n 1)"
+    if [ -n "$mvn_java" ] && [ "$mvn_java" -ge 17 ] 2>/dev/null; then
+        ok "Maven 现在使用 Java $mvn_java"
+    else
+        warn "设置 JAVA_HOME 后 Maven 仍是 Java ${mvn_java:-未知}，构建可能失败"
+        warn "可手动检查：/etc/java/maven.conf 与 ~/.mavenrc 是否固定了旧 JDK"
+    fi
+}
+
 assert_jdk17() {
     local major
     major="$(java_major)"
@@ -1591,6 +1655,9 @@ configure_npm_mirror() {
 
 assert_maven() {
     if cmd_exists mvn; then
+        # 先确保 Maven 用的是 JDK 17+（系统里可能同时装了 11 和 17，
+        # 且 /etc/java/maven.conf 可能把 JAVA_HOME 固定成 11）
+        ensure_maven_uses_jdk17
         ok "Maven 就绪：$(mvn -version 2>&1 | head -n 1)"
         # 已装好的 Maven 也要检查镜像：用户机器上可能从没配过，
         # 那样第一次 mvn package 会去官方中央仓库慢慢下
@@ -1614,6 +1681,8 @@ assert_maven() {
   RHEL/CentOS   : yum install -y maven'
     fi
     ok 'Maven 安装完成'
+    # 新装的 maven 同样可能存在「默认 JDK 版本不对」的问题
+    ensure_maven_uses_jdk17
     configure_maven_mirror
 }
 # ---------------------------------------------------------------------------
