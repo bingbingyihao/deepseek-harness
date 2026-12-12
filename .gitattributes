@@ -32,3 +32,42 @@ install/auto_install.sh text eol=lf
 # 不用 working-tree-encoding —— 那会重写整个文件字节，容易把 BOM 弄丢。
 install/auto_install.ps1  text eol=crlf
 docs/auto-install.md      text eol=lf
+
+# ============================================================
+# 源码行尾统一为 LF（配合 scripts/format.ps1 使用）
+#
+# 必要性：全局 core.autocrlf=true 时，格式化工具一旦把文件重写成 CRLF，
+# 工作区字节就全变了，git 会把整批文件标成 modified；但 git diff 比较的是
+# CRLF->LF 归一化后的内容，于是又显示"没有差异"——结果就是「一堆改动却
+# 提交不了」。这里显式声明源码为 LF，格式化工具和 git 就有了同一套规则：
+#   backend  - Spotless 的 <lineEndings>UNIX</lineEndings>（backend/pom.xml）
+#   frontend - .prettierrc / admin 的 "endOfLine": "lf"
+# 三处必须保持一致，否则假改动会重新出现。
+# ============================================================
+*.java   text eol=lf
+*.vue    text eol=lf
+*.js     text eol=lf
+*.jsx    text eol=lf
+*.cjs    text eol=lf
+*.mjs    text eol=lf
+*.ts     text eol=lf
+*.css    text eol=lf
+*.scss   text eol=lf
+*.less   text eol=lf
+*.html   text eol=lf
+*.json   text eol=lf
+*.yml    text eol=lf
+*.yaml   text eol=lf
+*.xml    text eol=lf
+*.md     text eol=lf
+*.sh     text eol=lf
+*.sql    text eol=lf
+
+# PowerShell 脚本按 Windows 习惯保持 CRLF（与上面 install/auto_install.ps1 一致）。
+# 显式声明可以避免 core.autocrlf=true 时 git 反复提示
+# "LF will be replaced by CRLF the next time Git touches it"。
+*.ps1    text eol=crlf
+
+# 无扩展名的配置文件需要单独声明，否则同样会被 core.autocrlf 反复改写。
+.prettierrc  text eol=lf
+.editorconfig text eol=lf

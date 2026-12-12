@@ -17,9 +17,6 @@ $script:RepoRoot = (Resolve-Path -Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location -Path $script:RepoRoot
 # ============================================================
 
-# cd to repo root (parent of the scripts directory)
-Set-Location -Path (Join-Path $PSScriptRoot "..")
-
 $Mode = "apply"
 if ($args.Count -ge 1 -and $args[0] -eq "check") {
     $Mode = "check"
@@ -56,7 +53,6 @@ else {
 }
 Set-Location $script:RepoRoot
 
-# ---------- 2/3 and 3/3. Vue projects (frontend and admin) ----------
 # ---------- 2/3 and 3/3. Vue projects (frontend and admin) ----------
 #
 # Both are independent Vite projects with their own package.json and

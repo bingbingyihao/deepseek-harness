@@ -163,6 +163,14 @@
                 <version>${spotless.version}</version>
                 <configuration>
                     <java>
+                        <!-- 强制写 LF，不要用默认的 GIT_ATTRIBUTES：
+                             Windows 上 .gitattributes 没给 *.java 指定 eol 时会退回
+                             PLATFORM_NATIVE（CRLF），格式化后文件行尾变 CRLF、字节全变，
+                             git 会把整批文件标成 modified，但 git diff 又因为 CRLF->LF
+                             归一化而显示为空 —— 结果就是「一堆改动却提交不了」。
+                             这里写死 UNIX，配合 .gitattributes 的 *.java text eol=lf，
+                             两处保持一致，格式化后工作区不再产生假改动。 -->
+                        <lineEndings>UNIX</lineEndings>
                         <palantirJavaFormat>
                             <version>2.50.0</version>
                         </palantirJavaFormat>
