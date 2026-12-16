@@ -1,7 +1,7 @@
 # tools · 发布物料生成工具
 
 这里放的是**生成官网演示物料**的一次性工具，不属于产品运行时，也不参与后端/前端构建。
-产物已提交到 `html/`（`index.html` / `harness-demo.mp4` / `demo-poster.jpg`），
+产物已提交到 `html/`（`index.html` / `404.html` / `harness-demo.mp4` / `demo-poster.jpg`），
 因此**日常开发不需要跑这里的任何脚本**。
 
 ## 目录
@@ -23,6 +23,10 @@ tools/
   caret.cjs          终端光标垂直对齐检查
   zoom.cjs           终端区域高清截图
   scrollbar.cjs      滚动条样式是否生效
+  browser.cjs        浏览器可执行文件探测（跨平台，各脚本共用）
+  check-404.cjs      404 页渲染自检：标题、链接、溢出、JS 错误
+  check-404-xss.cjs  404 页 XSS 防护验证（路径回显是否安全）
+  check-404-layout.cjs 404 页多视口布局检查
 ```
 
 ## 为什么视频用「逐帧渲染」而不是录屏
@@ -69,3 +73,33 @@ ffmpeg -y -i html/harness-demo.mp4 -vf "select=eq(n\,75)" -frames:v 1 html/demo-
 3. 重跑 `encode.cjs` 合成；
 4. 重新抽封面 `demo-poster.jpg`；
 5. 用 `audit-demo.cjs` / `measure.cjs` / `anchor.cjs` 复验官网。
+
+## 部署到 OSS（静态站）
+
+`html/` 是完整的发布目录，共 4 个文件：
+
+```
+html/index.html          官网首页
+html/404.html            404 页（与首页同一套视觉）
+html/harness-demo.mp4    演示视频
+html/demo-poster.jpg     视频封面
+```
+
+**OSS 上的两个必配项**（少一个就会出问题）：
+
+| 配置 | 位置 | 值 | 不配会怎样 |
+| --- | --- | --- | --- |
+| 静态网站托管 · 默认首页 | bucket → 数据管理 → 静态页面 | `index.html` | 访问 `/` 返回 403（根路径被当成 ListObjects，公共读桶无该权限） |
+| 静态网站托管 · 默认 404 页 | 同上 | `404.html` | 访问不存在的路径时显示 OSS 的原始 XML 报错 |
+
+> 关于那个经典的 403：错误信息是 `The bucket you access does not belong to you.`
+> 它**与归属无关**，是 OSS 为避免暴露桶存在性而给的模糊提示。
+> 真正的判断依据是：`/index.html` 能返回 200 就说明桶、区域、权限、域名绑定全都正常。
+
+若想确认部署是否正常，直接看这两个响应：
+
+```bash
+curl -s -o /dev/null -w "%{http_code} %{content_type}\n" https://<你的域名>/
+curl -s -o /dev/null -w "%{http_code} %{content_type}\n" -H "Range: bytes=0-1023" https://<你的域名>/harness-demo.mp4
+# 期望：200 text/html  和  206 video/mp4
+```

@@ -1,0 +1,452 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8"/>
+    <meta name="viewport" content="width=device-width, initial-scale=1"/>
+    <title>404 · 页面不存在 | Harness</title>
+    <meta name="description" content="你访问的页面不存在。返回 Harness 官网首页。"/>
+    <!-- 404 页不应被搜索引擎收录 -->
+    <meta name="robots" content="noindex"/>
+    <link rel="icon"
+          href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%237c5cff'/%3E%3Cpath d='M5 17V8l7 4.5L19 8v9' stroke='white' stroke-width='2' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"/>
+    <style>
+        /* ============================================================
+           404 页面
+           与官网 index.html 共用同一套配色与动效语言，保证从首页跳到
+           错误页时视觉不割裂。单文件、零外部依赖，可直接放 OSS。
+           ============================================================ */
+        :root {
+            --bg: #05060a;
+            --panel: rgba(255, 255, 255, .035);
+            --line: rgba(255, 255, 255, .09);
+            --line-strong: rgba(255, 255, 255, .16);
+            --text: #eef1f8;
+            --text-dim: #98a2b8;
+            --text-mute: #6b7488;
+            --violet: #7c5cff;
+            --violet-soft: #a78bfa;
+            --cyan: #22d3ee;
+            --mint: #34e8b0;
+            --font: "Inter", "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+            --mono: "JetBrains Mono", "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0
+        }
+
+        html {
+            scrollbar-color: rgba(124, 92, 255, .55) transparent;
+            scrollbar-width: thin
+        }
+
+        ::-webkit-scrollbar {
+            width: 10px
+        }
+
+        ::-webkit-scrollbar-track {
+            background: transparent
+        }
+
+        ::-webkit-scrollbar-thumb {
+            background-color: rgba(124, 92, 255, .45);
+            border-radius: 99px;
+            border: 2px solid transparent;
+            background-clip: content-box
+        }
+
+        ::-webkit-scrollbar-thumb:hover {
+            background-color: rgba(167, 139, 250, .85)
+        }
+
+        body {
+            margin: 0;
+            min-height: 100vh;
+            display: grid;
+            place-items: center;
+            padding: 40px 24px;
+            background: var(--bg);
+            color: var(--text);
+            font-family: var(--font);
+            font-size: 16px;
+            line-height: 1.7;
+            -webkit-font-smoothing: antialiased;
+            overflow-x: hidden
+        }
+
+        /* ---------- 背景：与首页一致的极光 + 网格 ---------- */
+        .aurora {
+            position: fixed;
+            inset: 0;
+            z-index: 0;
+            pointer-events: none;
+            overflow: hidden
+        }
+
+        .aurora span {
+            position: absolute;
+            display: block;
+            border-radius: 50%;
+            filter: blur(90px);
+            opacity: .42
+        }
+
+        .aurora .a1 {
+            width: 52vw;
+            height: 52vw;
+            left: -12vw;
+            top: -18vw;
+            background: radial-gradient(circle, #5b3df5, transparent 68%);
+            animation: drift1 26s ease-in-out infinite
+        }
+
+        .aurora .a2 {
+            width: 46vw;
+            height: 46vw;
+            right: -14vw;
+            top: -6vw;
+            background: radial-gradient(circle, #0891b2, transparent 68%);
+            animation: drift2 32s ease-in-out infinite
+        }
+
+        @keyframes drift1 {
+            0%, 100% {
+                transform: translate3d(0, 0, 0) scale(1)
+            }
+            50% {
+                transform: translate3d(6vw, 5vh, 0) scale(1.12)
+            }
+        }
+
+        @keyframes drift2 {
+            0%, 100% {
+                transform: translate3d(0, 0, 0) scale(1.05)
+            }
+            50% {
+                transform: translate3d(-7vw, 7vh, 0) scale(.94)
+            }
+        }
+
+        .grid-bg {
+            position: fixed;
+            inset: 0;
+            z-index: 0;
+            pointer-events: none;
+            background-image: linear-gradient(rgba(255, 255, 255, .028) 1px, transparent 1px),
+            linear-gradient(90deg, rgba(255, 255, 255, .028) 1px, transparent 1px);
+            background-size: 64px 64px;
+            mask-image: radial-gradient(ellipse 80% 60% at 50% 40%, #000 20%, transparent 78%);
+            -webkit-mask-image: radial-gradient(ellipse 80% 60% at 50% 40%, #000 20%, transparent 78%)
+        }
+
+        /* ---------- 内容 ---------- */
+        .wrap {
+            position: relative;
+            z-index: 1;
+            width: 100%;
+            max-width: 560px;
+            text-align: center
+        }
+
+        .logo {
+            display: inline-flex;
+            align-items: center;
+            gap: 11px;
+            font-weight: 700;
+            font-size: 17px;
+            letter-spacing: -.02em;
+            margin-bottom: 40px;
+            text-decoration: none;
+            color: inherit
+        }
+
+        .logo-mark {
+            width: 32px;
+            height: 32px;
+            border-radius: 10px;
+            display: grid;
+            place-items: center;
+            background: linear-gradient(135deg, var(--violet), #3b82f6 55%, var(--cyan));
+            box-shadow: 0 6px 22px rgba(124, 92, 255, .42);
+            flex: none
+        }
+
+        .logo-mark svg {
+            width: 17px;
+            height: 17px
+        }
+
+        /* 大号 404 数字：渐变 + 缓慢流动 */
+        .code {
+            font-family: var(--mono);
+            font-size: clamp(96px, 22vw, 168px);
+            font-weight: 800;
+            line-height: 1;
+            letter-spacing: -.06em;
+            background: linear-gradient(100deg, #a78bfa 0%, #818cf8 26%, #22d3ee 58%, #34e8b0 84%);
+            background-size: 220% 100%;
+            -webkit-background-clip: text;
+            background-clip: text;
+            color: transparent;
+            animation: shift 9s ease-in-out infinite;
+            user-select: none
+        }
+
+        @keyframes shift {
+            0%, 100% {
+                background-position: 0% 50%
+            }
+            50% {
+                background-position: 100% 50%
+            }
+        }
+
+        h1 {
+            margin-top: 22px;
+            font-size: clamp(22px, 4vw, 30px);
+            font-weight: 700;
+            letter-spacing: -.03em
+        }
+
+        p.desc {
+            margin-top: 14px;
+            color: var(--text-dim);
+            font-size: 15.5px;
+            line-height: 1.75
+        }
+
+        /* 把访问路径显示出来，便于用户发现是哪个链接失效 */
+        .path {
+            display: inline-block;
+            margin-top: 20px;
+            max-width: 100%;
+            padding: 8px 14px;
+            border-radius: 9px;
+            background: var(--panel);
+            border: 1px solid var(--line);
+            font-family: var(--mono);
+            font-size: 12.5px;
+            color: var(--text-mute);
+            word-break: break-all;
+            line-height: 1.5
+        }
+
+        .actions {
+            display: flex;
+            gap: 12px;
+            justify-content: center;
+            flex-wrap: wrap;
+            margin-top: 36px
+        }
+
+        .btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 9px;
+            height: 44px;
+            padding: 0 22px;
+            border-radius: 11px;
+            font-size: 14.5px;
+            font-weight: 600;
+            border: 1px solid transparent;
+            cursor: pointer;
+            text-decoration: none;
+            color: inherit;
+            transition: transform .2s, box-shadow .25s, background .25s, border-color .25s
+        }
+
+        .btn svg {
+            width: 16px;
+            height: 16px;
+            flex: none
+        }
+
+        .btn-primary {
+            background: linear-gradient(135deg, var(--violet), #4f46e5 60%, #0ea5e9);
+            color: #fff;
+            box-shadow: 0 8px 26px rgba(99, 71, 255, .36), inset 0 1px 0 rgba(255, 255, 255, .22)
+        }
+
+        .btn-primary:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 14px 34px rgba(99, 71, 255, .5), inset 0 1px 0 rgba(255, 255, 255, .28)
+        }
+
+        .btn-ghost {
+            background: var(--panel);
+            border-color: var(--line-strong)
+        }
+
+        .btn-ghost:hover {
+            background: rgba(255, 255, 255, .06);
+            transform: translateY(-2px);
+            border-color: rgba(255, 255, 255, .26)
+        }
+
+        /* 常用入口，减少用户二次迷失 */
+        .quick {
+            margin-top: 48px;
+            padding-top: 28px;
+            border-top: 1px solid var(--line);
+        }
+
+        .quick p {
+            font-size: 12.5px;
+            letter-spacing: .1em;
+            text-transform: uppercase;
+            color: var(--text-mute);
+            margin-bottom: 14px
+        }
+
+        .quick-links {
+            display: flex;
+            gap: 20px;
+            justify-content: center;
+            flex-wrap: wrap
+        }
+
+        .quick-links a {
+            font-size: 14px;
+            color: var(--text-dim);
+            text-decoration: none;
+            transition: color .2s
+        }
+
+        .quick-links a:hover {
+            color: var(--text)
+        }
+
+        /* 进场动画 */
+        .fade {
+            opacity: 0;
+            transform: translateY(18px);
+            animation: rise .7s cubic-bezier(.22, 1, .36, 1) forwards
+        }
+
+        .d1 {
+            animation-delay: .06s
+        }
+
+        .d2 {
+            animation-delay: .14s
+        }
+
+        .d3 {
+            animation-delay: .22s
+        }
+
+        .d4 {
+            animation-delay: .30s
+        }
+
+        .d5 {
+            animation-delay: .38s
+        }
+
+        @keyframes rise {
+            to {
+                opacity: 1;
+                transform: none
+            }
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+            * {
+                animation-duration: .01ms !important;
+                animation-iteration-count: 1 !important;
+                transition-duration: .01ms !important
+            }
+
+            .fade {
+                opacity: 1;
+                transform: none
+            }
+        }
+
+        @media (max-width: 480px) {
+            .actions .btn {
+                flex: 1 1 100%
+            }
+        }
+    </style>
+</head>
+<body>
+
+<div class="aurora"><span class="a1"></span><span class="a2"></span></div>
+<div class="grid-bg"></div>
+
+<div class="wrap">
+    <a class="logo fade" href="/">
+        <span class="logo-mark">
+            <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round"
+                 stroke-linejoin="round">
+                <path d="M4 17V7l8 5 8-5v10"/>
+            </svg>
+        </span>
+        Harness
+    </a>
+
+    <div class="code fade d1">404</div>
+    <h1 class="fade d2">这个页面不存在</h1>
+    <p class="desc fade d3">
+        链接可能已经失效，或者地址输错了一个字。<br/>
+        你可以回到首页，或者从下面的入口继续。
+    </p>
+
+    <!-- 显示用户实际访问的路径，方便判断是哪个链接坏了 -->
+    <div class="path fade d3" id="visitPath"></div>
+
+    <div class="actions fade d4">
+        <a class="btn btn-primary" href="/">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+                 stroke-linejoin="round">
+                <path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+                <path d="M9 22V12h6v10"/>
+            </svg>
+            返回首页
+        </a>
+        <a class="btn btn-ghost" href="/#demo">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+                 stroke-linejoin="round">
+                <circle cx="12" cy="12" r="10"/>
+                <path d="M10 8l6 4-6 4z"/>
+            </svg>
+            看演示视频
+        </a>
+    </div>
+
+    <div class="quick fade d5">
+        <p>常用入口</p>
+        <div class="quick-links">
+            <a href="/#features">核心能力</a>
+            <a href="/#security">安全与隔离</a>
+            <a href="/#deploy">一键部署</a>
+            <a href="/#compare">方案对比</a>
+        </div>
+    </div>
+</div>
+
+<script>
+    /* 显示实际访问路径。
+       为什么要在前端算：OSS 静态网站托管返回 404 页时不会把原始 URL 传进来，
+       只能靠 location 读；同时做一次转义，避免把 URL 里的内容当 HTML 插入。 */
+    (function () {
+        var el = document.getElementById('visitPath');
+        if (!el) return;
+
+        var raw = location.pathname + location.search;
+        // 纯文本赋值（不用 innerHTML），天然免疫 XSS
+        el.textContent = '访问的地址：' + decodeURI(raw);
+
+        // 太长时截断，避免撑破布局
+        if (raw.length > 120) {
+            el.textContent = '访问的地址：' + decodeURI(raw.slice(0, 120)) + '…';
+        }
+    })();
+</script>
+
+</body>
+</html>
