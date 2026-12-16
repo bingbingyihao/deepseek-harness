@@ -1,0 +1,439 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<title>Harness 产品演示 · 分镜场景</title>
+<!--
+  视频分镜场景页（横板 1920x1080）
+
+  设计说明：
+  - 这一页不是给人直接浏览的，而是给 render.cjs 逐帧截图用的「舞台」。
+    时间轴完全由 JS 驱动（window.__seek(t)），不用 CSS 动画的 wall-clock，
+    因为逐帧截图必须能精确停在第 t 秒，CSS transition 做不到这一点。
+  - 每个场景（scene）按时间区间显示，内部元素用 --p（0~1 进度）做动画。
+  - 所有动画都用「绝对时间 t」计算，因此任意帧可重复渲染，结果一致。
+-->
+<style>
+:root{
+  --bg:#05060a;
+  --text:#eef1f8;
+  --dim:#98a2b8;
+  --mute:#6b7488;
+  --violet:#7c5cff;
+  --violet-soft:#a78bfa;
+  --cyan:#22d3ee;
+  --mint:#34e8b0;
+  --amber:#ffb454;
+  --line:rgba(255,255,255,.10);
+  --font:"Inter","Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  --mono:"JetBrains Mono",Consolas,"Courier New",monospace;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:1920px;height:1080px;overflow:hidden;background:var(--bg);color:var(--text);font-family:var(--font)}
+#stage{position:relative;width:1920px;height:1080px;overflow:hidden}
+
+/* 背景层：常驻 */
+.bg-glow{position:absolute;border-radius:50%;filter:blur(120px);pointer-events:none}
+.g1{width:1100px;height:1100px;left:-320px;top:-420px;background:radial-gradient(circle,rgba(91,61,245,.55),transparent 70%)}
+.g2{width:900px;height:900px;right:-300px;top:-260px;background:radial-gradient(circle,rgba(8,145,178,.42),transparent 70%)}
+.g3{width:800px;height:800px;left:640px;bottom:-460px;background:radial-gradient(circle,rgba(124,58,237,.30),transparent 72%)}
+.bg-grid{
+  position:absolute;inset:0;
+  background-image:linear-gradient(rgba(255,255,255,.03) 1px,transparent 1px),
+                   linear-gradient(90deg,rgba(255,255,255,.03) 1px,transparent 1px);
+  background-size:80px 80px;
+  mask-image:radial-gradient(ellipse 75% 60% at 50% 40%,#000 25%,transparent 80%);
+  -webkit-mask-image:radial-gradient(ellipse 75% 60% at 50% 40%,#000 25%,transparent 80%);
+}
+
+/* 场景容器：默认隐藏，由 JS 控制显示 */
+.scene{position:absolute;inset:0;display:flex;flex-direction:column;justify-content:center;padding:0 140px;opacity:0}
+
+/* 通用文字 */
+.eyebrow{font-size:22px;letter-spacing:.22em;text-transform:uppercase;color:var(--violet-soft);font-weight:600;margin-bottom:26px}
+.h1{font-size:96px;line-height:1.08;letter-spacing:-.045em;font-weight:750}
+.h2{font-size:72px;line-height:1.12;letter-spacing:-.04em;font-weight:720}
+.sub{font-size:32px;line-height:1.6;color:var(--dim);font-weight:400}
+.grad{
+  background:linear-gradient(100deg,#a78bfa,#818cf8 30%,#22d3ee 65%,#34e8b0);
+  -webkit-background-clip:text;background-clip:text;color:transparent;
+}
+.brand{display:flex;align-items:center;gap:18px;font-size:34px;font-weight:750;letter-spacing:-.02em}
+.brand-mark{width:64px;height:64px;border-radius:20px;display:grid;place-items:center;
+  background:linear-gradient(135deg,var(--violet),#3b82f6 55%,var(--cyan));
+  box-shadow:0 16px 50px rgba(124,92,255,.5)}
+.brand-mark svg{width:34px;height:34px}
+
+/* 卡片 */
+.card{
+  background:rgba(255,255,255,.045);border:1px solid var(--line);border-radius:26px;
+  backdrop-filter:blur(20px);
+}
+.pill{display:inline-flex;align-items:center;gap:12px;padding:12px 26px;border-radius:999px;
+  background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.16);font-size:24px;color:var(--dim)}
+.dot{width:12px;height:12px;border-radius:50%;background:var(--mint)}
+
+/* 终端 */
+.term{
+  border-radius:22px;border:1px solid rgba(255,255,255,.16);overflow:hidden;
+  background:linear-gradient(170deg,rgba(19,22,34,.97),rgba(9,11,18,.99));
+  box-shadow:0 50px 110px -30px rgba(0,0,0,.95),inset 0 1px 0 rgba(255,255,255,.07);
+}
+.term-bar{display:flex;align-items:center;gap:11px;height:56px;padding:0 22px;
+  border-bottom:1px solid var(--line);background:rgba(255,255,255,.03)}
+.term-bar i{width:14px;height:14px;border-radius:50%}
+.term-bar i:nth-child(1){background:#ff5f57}
+.term-bar i:nth-child(2){background:#febc2e}
+.term-bar i:nth-child(3){background:#28c840}
+.term-title{margin-left:12px;font-family:var(--mono);font-size:20px;color:var(--mute)}
+.term-body{padding:30px 34px;font-family:var(--mono);font-size:25px;line-height:1.85}
+.tl{display:flex;gap:14px;align-items:center;white-space:nowrap}
+.prompt{color:var(--mint)}
+.cmd{color:#dbe2f5}
+.ok{color:var(--mint)}
+.warn{color:var(--amber)}
+.dim2{color:var(--mute)}
+.caret{display:inline-block;width:13px;height:26px;background:var(--cyan);align-self:center}
+
+/* 分镜专用 */
+.center{align-items:center;text-align:center}
+.row{display:flex;gap:34px;align-items:stretch}
+.col{flex:1}
+
+/* 对齐网格用的小工具 */
+.abs{position:absolute}
+</style>
+</head>
+<body>
+<div id="stage">
+  <div class="bg-grid"></div>
+  <div class="bg-glow g1"></div>
+  <div class="bg-glow g2"></div>
+  <div class="bg-glow g3"></div>
+
+  <!-- ============ 场景 1：开场品牌（0~4s） ============ -->
+  <section class="scene" data-scene="s1">
+    <div style="text-align:center">
+      <div id="s1-brand" class="brand" style="justify-content:center;font-size:56px">
+        <span class="brand-mark">
+          <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4 17V7l8 5 8-5v10"/></svg>
+        </span>
+        Harness
+      </div>
+      <div id="s1-tag" class="h2" style="margin-top:52px;font-size:82px">
+        小公司的<span class="grad">内网 AI Agent 平台</span>
+      </div>
+      <div id="s1-sub" class="sub" style="margin-top:40px;font-size:36px">
+        多人协作 · 数据不出内网 · 一键部署运维
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 场景 2：痛点（4~11s） ============ -->
+  <section class="scene" data-scene="s2">
+    <div class="eyebrow">问题是同一个</div>
+    <div class="h2">公司想用 Agent，<br/>卡的往往不是模型</div>
+    <div class="row" style="margin-top:70px">
+      <div class="card col pain" style="padding:44px 40px">
+        <div style="font-family:var(--mono);color:#ff7b72;font-size:24px;font-weight:700">✕ 第一关</div>
+        <div style="font-size:38px;font-weight:700;margin-top:20px">代码不敢上传</div>
+        <div style="font-size:26px;color:var(--dim);margin-top:16px;line-height:1.6">核心业务代码、客户数据一旦离开公司网络就失去控制</div>
+      </div>
+      <div class="card col pain" style="padding:44px 40px">
+        <div style="font-family:var(--mono);color:#ff7b72;font-size:24px;font-weight:700">✕ 第二关</div>
+        <div style="font-size:38px;font-weight:700;margin-top:20px">同事没法统一用</div>
+        <div style="font-size:26px;color:var(--dim);margin-top:16px;line-height:1.6">每人装一个客户端，权限没法收口，出问题查不到是谁</div>
+      </div>
+      <div class="card col pain" style="padding:44px 40px">
+        <div style="font-family:var(--mono);color:#ff7b72;font-size:24px;font-weight:700">✕ 第三关</div>
+        <div style="font-size:38px;font-weight:700;margin-top:20px">装不上也养不起</div>
+        <div style="font-size:26px;color:var(--dim);margin-top:16px;line-height:1.6">没有专职运维，装完不会升级，出故障只能重启</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 场景 3：一条命令部署（11~20s） ============ -->
+  <section class="scene" data-scene="s3">
+    <div class="eyebrow">部署</div>
+    <div class="h2" style="margin-bottom:56px">一条命令，装进公司内网</div>
+    <div class="term" style="width:1640px">
+      <div class="term-bar"><i></i><i></i><i></i><span class="term-title">ops@intranet: ~/harness</span></div>
+      <div class="term-body">
+        <div class="tl step" data-step="0"><span class="prompt">$</span><span class="cmd">sudo bash auto_install.sh</span></div>
+        <div class="tl step" data-step="1"><span class="dim2">→ 环境检测：JDK 17 ✓ · Docker ✓</span></div>
+        <div class="tl step" data-step="2"><span class="dim2">→ 生成随机管理员口令 · 强制 HTTPS</span></div>
+        <div class="tl step" data-step="3"><span class="ok">✓ MySQL / Redis 已就绪（容器内网隔离）</span></div>
+        <div class="tl step" data-step="4"><span class="ok">✓ 后端 8080 · 前端 443 已启动</span></div>
+        <div class="tl step" data-step="5"><span class="ok">✓ 数据目录：/opt/harness（不出网）</span></div>
+        <div class="tl step" data-step="6"><span class="prompt">$</span><span class="cmd">harness status</span><span class="caret"></span></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 场景 4：多用户与权限（20~28s） ============ -->
+  <section class="scene" data-scene="s4">
+    <div class="eyebrow">管理</div>
+    <div class="h2">一个后台，<span class="grad">管住所有人</span></div>
+    <div class="row" style="margin-top:64px;gap:30px">
+      <div class="card col" style="padding:42px 38px">
+        <div style="font-size:26px;color:var(--mute);letter-spacing:.1em">MEMBER</div>
+        <div style="font-size:36px;font-weight:700;margin-top:18px">张三</div>
+        <div class="pill" style="margin-top:20px;font-size:22px">
+          <span class="dot" style="background:var(--cyan)"></span>只读权限
+        </div>
+        <div style="font-size:24px;color:var(--dim);margin-top:24px;line-height:1.6">看得到自己被授权的 Agent，改不了别人的配置</div>
+      </div>
+      <div class="card col" style="padding:42px 38px">
+        <div style="font-size:26px;color:var(--mute);letter-spacing:.1em">MEMBER</div>
+        <div style="font-size:36px;font-weight:700;margin-top:18px">李四</div>
+        <div class="pill" style="margin-top:20px;font-size:22px">
+          <span class="dot"></span>全部允许
+        </div>
+        <div style="font-size:24px;color:var(--dim);margin-top:24px;line-height:1.6">写操作需审批，改动有 diff 预览与版本快照</div>
+      </div>
+      <div class="card col" style="padding:42px 38px;border-color:rgba(124,92,255,.4);background:rgba(124,92,255,.10)">
+        <div style="font-size:26px;color:var(--violet-soft);letter-spacing:.1em">ADMIN</div>
+        <div style="font-size:36px;font-weight:700;margin-top:18px">管理员</div>
+        <div class="pill" style="margin-top:20px;font-size:22px">
+          <span class="dot" style="background:var(--violet-soft)"></span>统管全站
+        </div>
+        <div style="font-size:24px;color:var(--dim);margin-top:24px;line-height:1.6">建号、授权 Agent、限流、审计，一处收口</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 场景 5：团队协作（28~36s） ============ -->
+  <section class="scene" data-scene="s5">
+    <div class="eyebrow">协作</div>
+    <div class="h2">说一句话，<span class="grad">组长自己点将</span></div>
+    <div class="row" style="margin-top:64px;align-items:center">
+      <div style="flex:0 0 520px">
+        <div class="card" style="padding:40px 38px">
+          <div style="font-size:24px;color:var(--mute);letter-spacing:.1em">组长 AGENT</div>
+          <div style="font-size:30px;line-height:1.65;margin-top:20px;color:var(--text)">
+            “拆一下这个需求，能并行的并行，做完汇总告诉我。”
+          </div>
+        </div>
+      </div>
+      <div style="flex:0 0 90px;text-align:center;color:var(--mint);font-size:52px">→</div>
+      <div style="flex:1;display:flex;flex-direction:column;gap:22px">
+        <div class="card worker" style="padding:28px 34px;display:flex;align-items:center;gap:20px">
+          <span class="dot" style="background:var(--cyan)"></span>
+          <span style="font-size:30px;font-weight:650">研究员</span>
+          <span style="font-size:24px;color:var(--dim);margin-left:auto">查资料 · 并行中</span>
+        </div>
+        <div class="card worker" style="padding:28px 34px;display:flex;align-items:center;gap:20px">
+          <span class="dot" style="background:var(--amber)"></span>
+          <span style="font-size:30px;font-weight:650">实施</span>
+          <span style="font-size:24px;color:var(--dim);margin-left:auto">写代码 · 并行中</span>
+        </div>
+        <div class="card worker" style="padding:28px 34px;display:flex;align-items:center;gap:20px">
+          <span class="dot" style="background:var(--violet-soft)"></span>
+          <span style="font-size:30px;font-weight:650">审核</span>
+          <span style="font-size:24px;color:var(--dim);margin-left:auto">查边界 · 并行中</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 场景 6：安全（36~44s） ============ -->
+  <section class="scene" data-scene="s6">
+    <div class="eyebrow">安全默认值</div>
+    <div class="h2">能执行命令的 Agent，<br/>每一层边界都得<span class="grad">默认安全</span></div>
+    <div class="row" style="margin-top:56px;gap:24px">
+      <div class="card sec col" style="padding:34px 32px">
+        <div style="font-family:var(--mono);font-size:22px;color:var(--violet-soft)">01</div>
+        <div style="font-size:30px;font-weight:700;margin-top:16px">归属校验回 404</div>
+        <div style="font-size:23px;color:var(--dim);margin-top:14px;line-height:1.6">403 等于承认数据存在，可被枚举</div>
+      </div>
+      <div class="card sec col" style="padding:34px 32px">
+        <div style="font-family:var(--mono);font-size:22px;color:var(--violet-soft)">02</div>
+        <div style="font-size:30px;font-weight:700;margin-top:16px">子进程环境白名单</div>
+        <div style="font-size:23px;color:var(--dim);margin-top:14px;line-height:1.6">不继承宿主密钥，读不到 API Key</div>
+      </div>
+      <div class="card sec col" style="padding:34px 32px">
+        <div style="font-family:var(--mono);font-size:22px;color:var(--violet-soft)">03</div>
+        <div style="font-size:30px;font-weight:700;margin-top:16px">凭证加密落库</div>
+        <div style="font-size:23px;color:var(--dim);margin-top:14px;line-height:1.6">AES-GCM 密文，永不下发给模型</div>
+      </div>
+      <div class="card sec col" style="padding:34px 32px">
+        <div style="font-family:var(--mono);font-size:22px;color:var(--violet-soft)">04</div>
+        <div style="font-size:30px;font-weight:700;margin-top:16px">限流状态放 Redis</div>
+        <div style="font-size:23px;color:var(--dim);margin-top:14px;line-height:1.6">重启不清零，跨实例共享令牌桶</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 场景 7：结尾 CTA（44~50s） ============ -->
+  <section class="scene center" data-scene="s7">
+    <div class="brand" style="justify-content:center;font-size:48px">
+      <span class="brand-mark">
+        <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4 17V7l8 5 8-5v10"/></svg>
+      </span>
+      Harness
+    </div>
+    <div class="h1" style="margin-top:56px;font-size:88px">
+      让公司里每个人<br/><span class="grad">都能安全地用上 Agent</span>
+    </div>
+    <div class="sub" style="margin-top:44px;font-size:34px">
+      装在你自己的服务器上 · 数据始终不出内网
+    </div>
+  </section>
+</div>
+
+<script>
+/* ============================================================
+  时间轴引擎
+  ------------------------------------------------------------
+  核心约束：render.cjs 会为每一帧调用 window.__seek(t)，
+  因此所有动画必须是 t 的纯函数 —— 不能依赖 Date.now()，
+  也不能用 CSS transition（无法精确定位到某一帧）。
+
+  每个场景声明 [start, end)，场景内元素按「相对进度」计算：
+    p = clamp((t - start - delay) / dur, 0, 1)
+  再用 easeOutCubic 平滑。
+  ============================================================ */
+(function () {
+  'use strict';
+
+  var TOTAL = 50; // 视频总时长（秒）
+
+  /* 场景时间区间 */
+  var SCENES = [
+    { key: 's1', start: 0, end: 4 },
+    { key: 's2', start: 4, end: 11 },
+    { key: 's3', start: 11, end: 20 },
+    { key: 's4', start: 20, end: 28 },
+    { key: 's5', start: 28, end: 36 },
+    { key: 's6', start: 36, end: 44 },
+    { key: 's7', start: 44, end: 50 }
+  ];
+
+  function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+  function easeOut(p) { return 1 - Math.pow(1 - p, 3); }
+  function easeInOut(p) { return p < 0.5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2; }
+
+  /* 计算某元素在时刻 t 的进度：从 delay 秒后开始，持续 dur 秒 */
+  function prog(t, start, delay, dur) {
+    return clamp((t - start - delay) / dur, 0, 1);
+  }
+
+  /* 淡入 + 上移 */
+  function fadeUp(el, p, dist, fromZero) {
+    if (!el) return;
+    var e = easeOut(p);
+    el.style.opacity = e;
+    el.style.transform = 'translateY(' + (1 - e) * (dist || 40) + 'px)';
+    if (fromZero) el.style.transform = 'none';
+  }
+
+  /* 淡出（用于场景收尾） */
+  function fadeOut(el, p) {
+    if (!el) return;
+    el.style.opacity = 1 - p;
+  }
+
+  var stage = document.getElementById('stage');
+  var nodes = {};
+  SCENES.forEach(function (s) {
+    nodes[s.key] = document.querySelector('[data-scene="' + s.key + '"]');
+  });
+
+  window.__seek = function (t) {
+    /* ---- 全局：背景缓慢漂移（用 t 的正弦，纯函数） ---- */
+    var g1 = document.querySelector('.g1'), g2 = document.querySelector('.g2'), g3 = document.querySelector('.g3');
+    g1.style.transform = 'translate(' + Math.sin(t / 9) * 40 + 'px,' + Math.cos(t / 11) * 30 + 'px)';
+    g2.style.transform = 'translate(' + Math.cos(t / 10) * 46 + 'px,' + Math.sin(t / 8) * 26 + 'px)';
+    g3.style.transform = 'translate(' + Math.sin(t / 12) * 36 + 'px,' + Math.cos(t / 9) * 34 + 'px)';
+
+    /* ---- 场景可见性 ---- */
+    SCENES.forEach(function (s) {
+      var el = nodes[s.key];
+      if (!el) return;
+      var visible = t >= s.start && t < s.end;
+      el.style.display = visible ? 'flex' : 'none';
+      if (!visible) return;
+
+      /* 进入 0.5s 淡入，离开 0.4s 淡出 */
+      var inP = clamp((t - s.start) / 0.5, 0, 1);
+      var outP = clamp((t - (s.end - 0.4)) / 0.4, 0, 1);
+      el.style.opacity = Math.min(easeOut(inP), 1 - outP);
+    });
+
+    /* ---- 场景 1：品牌 ---- */
+    if (t >= 0 && t < 4) {
+      var s1 = 0;
+      fadeUp(document.getElementById('s1-brand'), prog(t, s1, 0.15, 0.8), 30);
+      fadeUp(document.getElementById('s1-tag'), prog(t, s1, 0.75, 0.9), 40);
+      fadeUp(document.getElementById('s1-sub'), prog(t, s1, 1.5, 0.9), 30);
+    }
+
+    /* ---- 场景 2：痛点卡依次浮起 ---- */
+    if (t >= 4 && t < 11) {
+      var pains = document.querySelectorAll('[data-scene="s2"] .pain');
+      pains.forEach(function (el, i) {
+        fadeUp(el, prog(t, 4, 0.5 + i * 0.32, 0.8), 50);
+      });
+    }
+
+    /* ---- 场景 3：终端逐行输出 ---- */
+    if (t >= 11 && t < 20) {
+      var steps = document.querySelectorAll('[data-scene="s3"] .step');
+      steps.forEach(function (el, i) {
+        // 命令行先出，之后每 0.75s 出一行
+        var delay = i === 0 ? 0.5 : 1.3 + (i - 1) * 0.78;
+        var p = prog(t, 11, delay, 0.45);
+        el.style.opacity = easeOut(p);
+        el.style.transform = 'translateX(' + (1 - easeOut(p)) * -16 + 'px)';
+      });
+      // 光标闪烁：2Hz，纯函数
+      var caret = document.querySelector('[data-scene="s3"] .caret');
+      if (caret) {
+        var lastStepDone = t > 11 + 1.3 + 5 * 0.78;
+        caret.style.opacity = lastStepDone ? (Math.floor((t - 11) * 2) % 2 === 0 ? 1 : 0) : 0;
+      }
+    }
+
+    /* ---- 场景 4：三张权限卡 ---- */
+    if (t >= 20 && t < 28) {
+      var cards4 = document.querySelectorAll('[data-scene="s4"] .col');
+      cards4.forEach(function (el, i) {
+        fadeUp(el, prog(t, 20, 0.45 + i * 0.3, 0.8), 46);
+      });
+    }
+
+    /* ---- 场景 5：协作，worker 依次亮起 ---- */
+    if (t >= 28 && t < 36) {
+      var workers = document.querySelectorAll('[data-scene="s5"] .worker');
+      workers.forEach(function (el, i) {
+        var p = prog(t, 28, 0.9 + i * 0.45, 0.7);
+        var e = easeOut(p);
+        el.style.opacity = e;
+        el.style.transform = 'translateX(' + (1 - e) * 40 + 'px)';
+        el.style.borderColor = p > 0.6 ? 'rgba(52,232,176,.45)' : 'rgba(255,255,255,.10)';
+      });
+    }
+
+    /* ---- 场景 6：安全四条 ---- */
+    if (t >= 36 && t < 44) {
+      var secs = document.querySelectorAll('[data-scene="s6"] .sec');
+      secs.forEach(function (el, i) {
+        fadeUp(el, prog(t, 36, 0.5 + i * 0.26, 0.75), 44);
+      });
+    }
+
+    /* ---- 场景 7：结尾 ---- */
+    if (t >= 44 && t < 50) {
+      var s7 = document.querySelectorAll('[data-scene="s7"] > *');
+      s7.forEach(function (el, i) {
+        fadeUp(el, prog(t, 44, 0.2 + i * 0.4, 0.9), 36);
+      });
+    }
+  };
+
+  window.__TOTAL__ = TOTAL;
+  window.__READY__ = true;
+})();
+</script>
+</body>
+</html>

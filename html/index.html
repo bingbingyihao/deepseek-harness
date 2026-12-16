@@ -1,0 +1,2313 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8"/>
+    <meta name="viewport" content="width=device-width, initial-scale=1"/>
+    <title>Harness · 小公司的内网 AI Agent 平台</title>
+    <!-- 内联 SVG favicon：避免额外请求与 404，内网离线部署也无需外部资源 -->
+    <link rel="icon"
+          href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%237c5cff'/%3E%3Cpath d='M5 17V8l7 4.5L19 8v9' stroke='white' stroke-width='2' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"/>
+    <meta name="description"
+          content="Harness 是一个可自托管的多人协作 AI Agent 平台：多用户与权限、团队协作、数据不出内网、一键部署、一键运维。专为小公司内网打造。"/>
+    <style>
+        /* ============================================================
+   Harness 官网 · 样式
+   设计约束：单文件、零外部依赖（不引入 CDN 字体/框架），
+   便于直接放进 html/ 由后端静态托管或单独部署
+   ============================================================ */
+        :root {
+            --bg: #05060a;
+            --bg-soft: #0a0c14;
+            --panel: rgba(255, 255, 255, .035);
+            --panel-strong: rgba(255, 255, 255, .06);
+            --line: rgba(255, 255, 255, .09);
+            --line-strong: rgba(255, 255, 255, .16);
+            --text: #eef1f8;
+            --text-dim: #98a2b8;
+            --text-mute: #6b7488;
+            --violet: #7c5cff;
+            --violet-soft: #a78bfa;
+            --cyan: #22d3ee;
+            --mint: #34e8b0;
+            --amber: #ffb454;
+            --radius: 18px;
+            --radius-lg: 26px;
+            --maxw: 1180px;
+            --font: "Inter", "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+            --mono: "JetBrains Mono", "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+        }
+
+        * {
+            box-sizing: border-box
+        }
+
+        html {
+            scroll-behavior: smooth;
+            /* 滚动条本体配色（Firefox / 新版 Chromium 支持），与深色主题一致 */
+            scrollbar-color: rgba(124, 92, 255, .55) transparent;
+            scrollbar-width: thin
+        }
+
+        /* WebKit 滚动条：默认白色滚动条在深色页面上很扎眼，这里换成细窄的紫色滑块。
+           用 transparent 边框 + background-clip 做出「悬浮胶囊」效果，滑块不顶满槽宽。 */
+        ::-webkit-scrollbar {
+            width: 10px;
+            height: 10px
+        }
+
+        ::-webkit-scrollbar-track {
+            background: transparent
+        }
+
+        ::-webkit-scrollbar-thumb {
+            background-color: rgba(124, 92, 255, .45);
+            border-radius: 99px;
+            border: 2px solid transparent;
+            background-clip: content-box;
+            transition: background-color .2s ease
+        }
+
+        ::-webkit-scrollbar-thumb:hover {
+            background-color: rgba(167, 139, 250, .85)
+        }
+
+        ::-webkit-scrollbar-thumb:active {
+            background-color: rgba(167, 139, 250, 1)
+        }
+
+        ::-webkit-scrollbar-corner {
+            background: transparent
+        }
+
+        body {
+            margin: 0;
+            background: var(--bg);
+            color: var(--text);
+            font-family: var(--font);
+            font-size: 16px;
+            line-height: 1.7;
+            -webkit-font-smoothing: antialiased;
+            overflow-x: hidden;
+        }
+
+        a {
+            color: inherit;
+            text-decoration: none
+        }
+
+        h1, h2, h3, h4 {
+            margin: 0;
+            line-height: 1.2;
+            letter-spacing: -.02em;
+            font-weight: 650
+        }
+
+        p {
+            margin: 0
+        }
+
+        code, kbd {
+            font-family: var(--mono)
+        }
+
+        /* ---------- 背景：极光网格 ---------- */
+        .aurora {
+            position: fixed;
+            inset: 0;
+            z-index: 0;
+            pointer-events: none;
+            overflow: hidden
+        }
+
+        .aurora span {
+            position: absolute;
+            display: block;
+            border-radius: 50%;
+            filter: blur(90px);
+            opacity: .42
+        }
+
+        .aurora .a1 {
+            width: 52vw;
+            height: 52vw;
+            left: -12vw;
+            top: -18vw;
+            background: radial-gradient(circle, #5b3df5, transparent 68%);
+            animation: drift1 26s ease-in-out infinite
+        }
+
+        .aurora .a2 {
+            width: 46vw;
+            height: 46vw;
+            right: -14vw;
+            top: -6vw;
+            background: radial-gradient(circle, #0891b2, transparent 68%);
+            animation: drift2 32s ease-in-out infinite
+        }
+
+        .aurora .a3 {
+            width: 40vw;
+            height: 40vw;
+            left: 32vw;
+            top: 38vh;
+            background: radial-gradient(circle, #7c3aed, transparent 70%);
+            opacity: .26;
+            animation: drift3 38s ease-in-out infinite
+        }
+
+        @keyframes drift1 {
+            0%, 100% {
+                transform: translate3d(0, 0, 0) scale(1)
+            }
+            50% {
+                transform: translate3d(6vw, 5vh, 0) scale(1.12)
+            }
+        }
+
+        @keyframes drift2 {
+            0%, 100% {
+                transform: translate3d(0, 0, 0) scale(1.05)
+            }
+            50% {
+                transform: translate3d(-7vw, 7vh, 0) scale(.94)
+            }
+        }
+
+        @keyframes drift3 {
+            0%, 100% {
+                transform: translate3d(0, 0, 0)
+            }
+            50% {
+                transform: translate3d(-5vw, -6vh, 0)
+            }
+        }
+
+        .grid-bg {
+            position: fixed;
+            inset: 0;
+            z-index: 0;
+            pointer-events: none;
+            background-image: linear-gradient(rgba(255, 255, 255, .028) 1px, transparent 1px),
+            linear-gradient(90deg, rgba(255, 255, 255, .028) 1px, transparent 1px);
+            background-size: 64px 64px;
+            mask-image: radial-gradient(ellipse 80% 60% at 50% 0%, #000 20%, transparent 78%);
+            -webkit-mask-image: radial-gradient(ellipse 80% 60% at 50% 0%, #000 20%, transparent 78%);
+        }
+
+        .noise {
+            position: fixed;
+            inset: 0;
+            z-index: 0;
+            pointer-events: none;
+            opacity: .022;
+            background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)'/%3E%3C/svg%3E");
+        }
+
+        /* ---------- 布局 ---------- */
+        .wrap {
+            position: relative;
+            z-index: 1
+        }
+
+        .container {
+            width: 100%;
+            max-width: var(--maxw);
+            margin: 0 auto;
+            padding: 0 28px
+        }
+
+        section {
+            padding: 110px 0;
+            position: relative;
+            /* 锚点跳转时为固定导航（78px）让出高度，否则区块标题会被导航遮住上半截 */
+            scroll-margin-top: 96px
+        }
+
+        .eyebrow {
+            display: inline-flex;
+            align-items: center;
+            gap: 9px;
+            font-size: 12.5px;
+            font-weight: 600;
+            letter-spacing: .13em;
+            text-transform: uppercase;
+            color: var(--violet-soft);
+            margin-bottom: 20px;
+        }
+
+        .eyebrow::before {
+            content: "";
+            width: 22px;
+            height: 1px;
+            background: linear-gradient(90deg, transparent, var(--violet-soft))
+        }
+
+        .h2 {
+            font-size: clamp(28px, 3.6vw, 46px);
+            letter-spacing: -.03em
+        }
+
+        .sub {
+            color: var(--text-dim);
+            font-size: clamp(15px, 1.35vw, 17.5px);
+            margin-top: 18px;
+            max-width: 660px
+        }
+
+        /* ---------- 导航 ---------- */
+        .nav {
+            position: fixed;
+            top: 0;
+            left: 0;
+            right: 0;
+            z-index: 100;
+            transition: background .35s ease, border-color .35s ease, backdrop-filter .35s ease;
+            border-bottom: 1px solid transparent;
+        }
+
+        .nav.scrolled {
+            background: rgba(5, 6, 10, .78);
+            backdrop-filter: blur(18px) saturate(160%);
+            border-bottom-color: var(--line);
+        }
+
+        .nav-inner {
+            display: flex;
+            align-items: center;
+            gap: 14px;
+            height: 72px;
+            max-width: var(--maxw);
+            margin: 0 auto;
+            padding: 0 28px
+        }
+
+        .logo {
+            display: flex;
+            align-items: center;
+            gap: 11px;
+            font-weight: 700;
+            font-size: 17px;
+            letter-spacing: -.02em
+        }
+
+        .logo-mark {
+            width: 32px;
+            height: 32px;
+            border-radius: 10px;
+            display: grid;
+            place-items: center;
+            background: linear-gradient(135deg, var(--violet), #3b82f6 55%, var(--cyan));
+            box-shadow: 0 6px 22px rgba(124, 92, 255, .42);
+            flex: none;
+        }
+
+        .logo-mark svg {
+            width: 17px;
+            height: 17px
+        }
+
+        .nav-links {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            margin-left: 26px
+        }
+
+        .nav-links a {
+            font-size: 14px;
+            color: var(--text-dim);
+            padding: 8px 13px;
+            border-radius: 9px;
+            transition: color .2s, background .2s;
+        }
+
+        .nav-links a:hover {
+            color: var(--text);
+            background: var(--panel-strong)
+        }
+
+        .nav-right {
+            margin-left: auto;
+            display: flex;
+            align-items: center;
+            gap: 11px
+        }
+
+        /* ---------- 按钮 ---------- */
+        .btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 9px;
+            height: 44px;
+            padding: 0 21px;
+            border-radius: 11px;
+            font-size: 14.5px;
+            font-weight: 600;
+            border: 1px solid transparent;
+            cursor: pointer;
+            transition: transform .2s, box-shadow .25s, background .25s, border-color .25s;
+            white-space: nowrap;
+        }
+
+        .btn svg {
+            width: 16px;
+            height: 16px;
+            flex: none
+        }
+
+        .btn-primary {
+            background: linear-gradient(135deg, var(--violet), #4f46e5 60%, #0ea5e9);
+            color: #fff;
+            box-shadow: 0 8px 26px rgba(99, 71, 255, .36), inset 0 1px 0 rgba(255, 255, 255, .22);
+        }
+
+        .btn-primary:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 14px 34px rgba(99, 71, 255, .5), inset 0 1px 0 rgba(255, 255, 255, .28)
+        }
+
+        .btn-ghost {
+            background: var(--panel);
+            color: var(--text);
+            border-color: var(--line-strong)
+        }
+
+        .btn-ghost:hover {
+            background: var(--panel-strong);
+            transform: translateY(-2px);
+            border-color: rgba(255, 255, 255, .26)
+        }
+
+        .btn-sm {
+            height: 38px;
+            padding: 0 16px;
+            font-size: 13.5px;
+            border-radius: 10px
+        }
+
+        /* ---------- Hero ---------- */
+        .hero {
+            padding: 150px 0 90px;
+            position: relative;
+            /* 首屏撑满一屏，避免下方出现大片空洞 */
+            min-height: 100vh;
+            display: flex;
+            align-items: center
+        }
+
+        .hero > .container {
+            width: 100%
+        }
+
+        .hero-grid {
+            display: grid;
+            grid-template-columns:minmax(0, 1.02fr) minmax(0, .98fr);
+            gap: 56px;
+            align-items: center
+        }
+
+        .badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 10px;
+            height: 34px;
+            padding: 0 15px 0 7px;
+            border-radius: 999px;
+            background: var(--panel);
+            border: 1px solid var(--line-strong);
+            font-size: 13px;
+            color: var(--text-dim);
+            margin-bottom: 26px;
+            backdrop-filter: blur(10px);
+        }
+
+        .badge b {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            height: 22px;
+            padding: 0 10px;
+            border-radius: 999px;
+            background: linear-gradient(135deg, rgba(124, 92, 255, .9), rgba(34, 211, 238, .75));
+            color: #fff;
+            font-size: 11.5px;
+            font-weight: 700;
+            letter-spacing: .04em;
+        }
+
+        .dot-live {
+            width: 6px;
+            height: 6px;
+            border-radius: 50%;
+            background: var(--mint);
+            box-shadow: 0 0 0 0 rgba(52, 232, 176, .7);
+            animation: pulse 2s infinite
+        }
+
+        @keyframes pulse {
+            0% {
+                box-shadow: 0 0 0 0 rgba(52, 232, 176, .6)
+            }
+            70% {
+                box-shadow: 0 0 0 9px rgba(52, 232, 176, 0)
+            }
+            100% {
+                box-shadow: 0 0 0 0 rgba(52, 232, 176, 0)
+            }
+        }
+
+        .hero h1 {
+            font-size: clamp(38px, 5.1vw, 66px);
+            letter-spacing: -.042em;
+            line-height: 1.06;
+            font-weight: 720;
+        }
+
+        .grad {
+            background: linear-gradient(100deg, #a78bfa 0%, #818cf8 26%, #22d3ee 58%, #34e8b0 84%);
+            background-size: 220% 100%;
+            -webkit-background-clip: text;
+            background-clip: text;
+            color: transparent;
+            animation: shift 9s ease-in-out infinite;
+        }
+
+        @keyframes shift {
+            0%, 100% {
+                background-position: 0% 50%
+            }
+            50% {
+                background-position: 100% 50%
+            }
+        }
+
+        .hero p.lead {
+            margin-top: 24px;
+            font-size: clamp(15.5px, 1.42vw, 18px);
+            color: var(--text-dim);
+            max-width: 560px;
+            line-height: 1.75;
+        }
+
+        .hero-actions {
+            display: flex;
+            gap: 13px;
+            margin-top: 36px;
+            flex-wrap: wrap
+        }
+
+        .hero-meta {
+            display: flex;
+            gap: 30px;
+            margin-top: 44px;
+            flex-wrap: wrap
+        }
+
+        .meta-item .k {
+            font-size: 22px;
+            font-weight: 700;
+            letter-spacing: -.02em
+        }
+
+        .meta-item .v {
+            font-size: 12.5px;
+            color: var(--text-mute);
+            margin-top: 2px;
+            letter-spacing: .03em
+        }
+
+        /* ---------- Hero 视觉：终端 + 浮动卡片 ---------- */
+        .hero-visual {
+            position: relative;
+            perspective: 1400px;
+            padding-bottom: 106px
+        }
+
+        .terminal {
+            border-radius: var(--radius-lg);
+            border: 1px solid var(--line-strong);
+            background: linear-gradient(170deg, rgba(19, 22, 34, .96), rgba(9, 11, 18, .98));
+            box-shadow: 0 40px 90px -24px rgba(0, 0, 0, .9), 0 0 0 1px rgba(255, 255, 255, .03), inset 0 1px 0 rgba(255, 255, 255, .07);
+            overflow: hidden;
+            transform: rotateY(-7deg) rotateX(3deg) translateZ(0);
+            animation: floaty 7s ease-in-out infinite;
+        }
+
+        @keyframes floaty {
+            0%, 100% {
+                transform: rotateY(-7deg) rotateX(3deg) translateY(0)
+            }
+            50% {
+                transform: rotateY(-5deg) rotateX(2deg) translateY(-12px)
+            }
+        }
+
+        .term-bar {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            height: 44px;
+            padding: 0 16px;
+            border-bottom: 1px solid var(--line);
+            background: rgba(255, 255, 255, .028);
+        }
+
+        .term-bar i {
+            width: 11px;
+            height: 11px;
+            border-radius: 50%;
+            background: #3a3f52
+        }
+
+        .term-bar i:nth-child(1) {
+            background: #ff5f57
+        }
+
+        .term-bar i:nth-child(2) {
+            background: #febc2e
+        }
+
+        .term-bar i:nth-child(3) {
+            background: #28c840
+        }
+
+        .term-title {
+            margin-left: 8px;
+            font-size: 12px;
+            color: var(--text-mute);
+            font-family: var(--mono)
+        }
+
+        .term-body {
+            padding: 20px 20px 26px;
+            font-family: var(--mono);
+            font-size: 13px;
+            line-height: 1.95
+        }
+
+        .term-line {
+            display: flex;
+            gap: 10px;
+            white-space: pre-wrap;
+            word-break: break-all
+        }
+
+        .term-line .prompt {
+            color: var(--mint);
+            flex: none
+        }
+
+        .term-line .cmd {
+            color: #d7dcf0
+        }
+
+        .term-out {
+            color: var(--text-mute);
+            padding-left: 0
+        }
+
+        .ok {
+            color: var(--mint)
+        }
+
+        .warn {
+            color: var(--amber)
+        }
+
+        .dim {
+            color: var(--text-mute)
+        }
+
+        .caret {
+            display: inline-block;
+            width: 8px;
+            height: 15px;
+            background: var(--cyan);
+            /* 注意：.term-line 是 flex 容器，caret 作为 flex item 时 vertical-align 无效，
+               会被默认的 align-items: stretch / flex-start 顶到行首，看起来偏上。
+               这里用 align-self 让它在行高内垂直居中。 */
+            align-self: center;
+            animation: blink 1.05s step-end infinite
+        }
+
+        @keyframes blink {
+            50% {
+                opacity: 0
+            }
+        }
+
+        .float-card {
+            position: absolute;
+            border-radius: 15px;
+            border: 1px solid var(--line-strong);
+            background: rgba(16, 19, 30, .9);
+            backdrop-filter: blur(16px);
+            box-shadow: 0 22px 50px -18px rgba(0, 0, 0, .85);
+            padding: 13px 16px;
+            font-size: 12.5px;
+            z-index: 3;
+        }
+
+        .float-card .fc-top {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            color: var(--text);
+            font-weight: 600;
+            margin-bottom: 5px
+        }
+
+        .float-card .fc-sub {
+            color: var(--text-mute);
+            font-size: 11.5px;
+            font-family: var(--mono)
+        }
+
+        .fc-ico {
+            width: 22px;
+            height: 22px;
+            border-radius: 7px;
+            display: grid;
+            place-items: center;
+            flex: none
+        }
+
+        /*
+ * 浮卡定位约束：浮卡不能压住终端里的命令行文字。
+ * 早先把 fc-2 / fc-3 放在终端内部底部，实测会盖住 8 处文本行
+ * （"✓ 数据目录…"、"$ harness status" 等），看起来像文字被切断。
+ * 现在 fc-1 留在右上角外沿（那里是终端内部留白），fc-2 / fc-3 移到终端下方，
+ * 由 .hero-visual 的 padding-bottom 预留出的空间承载。
+ */
+        .fc-1 {
+            top: -18px;
+            right: -10px;
+            animation: floaty2 6s ease-in-out infinite
+        }
+
+        .fc-2 {
+            bottom: 6px;
+            left: 6px;
+            animation: floaty2 7.4s ease-in-out .6s infinite
+        }
+
+        .fc-3 {
+            bottom: 6px;
+            right: 6px;
+            animation: floaty2 8s ease-in-out 1.2s infinite
+        }
+
+        @keyframes floaty2 {
+            0%, 100% {
+                transform: translateY(0)
+            }
+            50% {
+                transform: translateY(-13px)
+            }
+        }
+
+        /* ---------- 滚动揭示 ---------- */
+        .reveal {
+            opacity: 0;
+            transform: translateY(26px);
+            transition: opacity .75s cubic-bezier(.16, 1, .3, 1), transform .75s cubic-bezier(.16, 1, .3, 1)
+        }
+
+        .reveal.in {
+            opacity: 1;
+            transform: none
+        }
+
+        .d1 {
+            transition-delay: .08s
+        }
+
+        .d2 {
+            transition-delay: .16s
+        }
+
+        .d3 {
+            transition-delay: .24s
+        }
+
+        .d4 {
+            transition-delay: .32s
+        }
+
+        .d5 {
+            transition-delay: .4s
+        }
+
+        .d6 {
+            transition-delay: .48s
+        }
+
+        /* ---------- 痛点 ---------- */
+        .pain-grid {
+            display: grid;
+            grid-template-columns:repeat(3, 1fr);
+            gap: 18px;
+            margin-top: 52px
+        }
+
+        .pain {
+            padding: 26px;
+            border-radius: var(--radius);
+            border: 1px solid var(--line);
+            background: linear-gradient(170deg, rgba(255, 255, 255, .045), rgba(255, 255, 255, .012));
+            transition: border-color .3s, transform .3s, background .3s;
+        }
+
+        .pain:hover {
+            border-color: var(--line-strong);
+            transform: translateY(-4px);
+            background: linear-gradient(170deg, rgba(255, 255, 255, .07), rgba(255, 255, 255, .02))
+        }
+
+        .pain .x {
+            color: #ff7b72;
+            font-family: var(--mono);
+            font-size: 13px;
+            font-weight: 700;
+            letter-spacing: .05em
+        }
+
+        .pain h4 {
+            margin-top: 12px;
+            font-size: 16.5px
+        }
+
+        .pain p {
+            margin-top: 9px;
+            color: var(--text-dim);
+            font-size: 14px;
+            line-height: 1.68
+        }
+
+        /* ---------- 滚动进场动画 ---------- */
+        .reveal {
+            opacity: 0;
+            transform: translateY(26px);
+            transition: opacity .8s cubic-bezier(.22, 1, .36, 1), transform .8s cubic-bezier(.22, 1, .36, 1)
+        }
+
+        .reveal.in {
+            opacity: 1;
+            transform: none
+        }
+
+        .d1 {
+            transition-delay: .09s
+        }
+
+        .d2 {
+            transition-delay: .18s
+        }
+
+        .d3 {
+            transition-delay: .27s
+        }
+
+        .d4 {
+            transition-delay: .36s
+        }
+
+        .d5 {
+            transition-delay: .45s
+        }
+
+        /* ---------- 核心能力 ---------- */
+        .feature-grid {
+            display: grid;
+            grid-template-columns:repeat(3, 1fr);
+            gap: 18px;
+            margin-top: 56px
+        }
+
+        .feature {
+            position: relative;
+            padding: 28px 26px 30px;
+            border-radius: var(--radius);
+            background: var(--panel);
+            border: 1px solid var(--line);
+            transition: transform .4s cubic-bezier(.22, 1, .36, 1), border-color .4s, background .4s;
+            overflow: hidden;
+        }
+
+        .feature::after {
+            content: "";
+            position: absolute;
+            inset: 0;
+            border-radius: inherit;
+            pointer-events: none;
+            background: radial-gradient(340px circle at var(--mx, 50%) var(--my, 0%), rgba(124, 92, 255, .16), transparent 62%);
+            opacity: 0;
+            transition: opacity .4s;
+        }
+
+        .feature:hover {
+            transform: translateY(-5px);
+            border-color: var(--line-strong);
+            background: linear-gradient(170deg, rgba(255, 255, 255, .07), rgba(255, 255, 255, .018))
+        }
+
+        .feature:hover::after {
+            opacity: 1
+        }
+
+        .f-ico {
+            width: 42px;
+            height: 42px;
+            border-radius: 12px;
+            display: grid;
+            place-items: center;
+            margin-bottom: 18px;
+            background: rgba(124, 92, 255, .13);
+            color: var(--violet-soft);
+            border: 1px solid rgba(124, 92, 255, .24);
+        }
+
+        .f-ico svg {
+            width: 20px;
+            height: 20px
+        }
+
+        .f-ico.cyan {
+            background: rgba(34, 211, 238, .12);
+            color: var(--cyan);
+            border-color: rgba(34, 211, 238, .24)
+        }
+
+        .f-ico.mint {
+            background: rgba(52, 232, 176, .12);
+            color: var(--mint);
+            border-color: rgba(52, 232, 176, .24)
+        }
+
+        .f-ico.amber {
+            background: rgba(255, 180, 84, .12);
+            color: var(--amber);
+            border-color: rgba(255, 180, 84, .24)
+        }
+
+        .feature h3 {
+            font-size: 17px;
+            letter-spacing: -.01em
+        }
+
+        .feature p {
+            margin-top: 10px;
+            color: var(--text-dim);
+            font-size: 14px;
+            line-height: 1.68
+        }
+
+        .f-tags {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 7px;
+            margin-top: 16px
+        }
+
+        .f-tag {
+            font-family: var(--mono);
+            font-size: 11.5px;
+            color: var(--text-mute);
+            padding: 3px 9px;
+            border-radius: 6px;
+            background: rgba(255, 255, 255, .045);
+            border: 1px solid var(--line);
+        }
+
+        /* ---------- 双栏（安全 / 部署） ---------- */
+        .split {
+            display: grid;
+            grid-template-columns:minmax(0, .94fr) minmax(0, 1.06fr);
+            gap: 64px;
+            align-items: center;
+            margin-top: 20px
+        }
+
+        .split.rev {
+            grid-template-columns:minmax(0, 1.06fr) minmax(0, .94fr)
+        }
+
+        .sec-list {
+            margin-top: 32px;
+            display: flex;
+            flex-direction: column;
+            gap: 2px
+        }
+
+        .sec-item {
+            display: flex;
+            gap: 16px;
+            padding: 17px 0;
+            border-bottom: 1px solid var(--line);
+            transition: padding-left .3s ease;
+        }
+
+        .sec-item:last-child {
+            border-bottom: 0
+        }
+
+        .sec-item:hover {
+            padding-left: 8px
+        }
+
+        .sec-num {
+            flex: none;
+            width: 26px;
+            height: 26px;
+            border-radius: 8px;
+            display: grid;
+            place-items: center;
+            font-family: var(--mono);
+            font-size: 12.5px;
+            font-weight: 700;
+            background: rgba(124, 92, 255, .14);
+            color: var(--violet-soft);
+            border: 1px solid rgba(124, 92, 255, .22);
+            margin-top: 2px;
+        }
+
+        .sec-item h4 {
+            font-size: 15.5px;
+            letter-spacing: -.01em
+        }
+
+        .sec-item p {
+            color: var(--text-dim);
+            font-size: 13.8px;
+            line-height: 1.66;
+            margin-top: 6px
+        }
+
+        /* 可视化卡片：双层隔离 */
+        .iso-card {
+            padding: 26px;
+            border-radius: var(--radius-lg);
+            border: 1px solid var(--line-strong);
+            background: linear-gradient(165deg, rgba(255, 255, 255, .06), rgba(255, 255, 255, .015));
+            backdrop-filter: blur(14px);
+            position: relative;
+            overflow: hidden;
+        }
+
+        .iso-card::before {
+            content: "";
+            position: absolute;
+            width: 280px;
+            height: 280px;
+            right: -90px;
+            top: -110px;
+            background: radial-gradient(circle, rgba(52, 232, 176, .18), transparent 66%);
+            filter: blur(30px);
+        }
+
+        .iso-row {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            padding: 12px 14px;
+            border-radius: 11px;
+            background: rgba(255, 255, 255, .035);
+            border: 1px solid var(--line);
+            margin-bottom: 9px;
+            font-size: 13.5px;
+            transition: background .3s, transform .3s;
+        }
+
+        .iso-row:hover {
+            background: rgba(255, 255, 255, .06);
+            transform: translateX(3px)
+        }
+
+        .iso-row:last-child {
+            margin-bottom: 0
+        }
+
+        .iso-bullet {
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+            flex: none
+        }
+
+        .iso-k {
+            color: var(--text-dim);
+            font-family: var(--mono);
+            font-size: 12px
+        }
+
+        .iso-v {
+            margin-left: auto;
+            font-family: var(--mono);
+            font-size: 12px;
+            color: var(--mint)
+        }
+
+        .iso-v.warn {
+            color: var(--amber)
+        }
+
+        .iso-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            margin-bottom: 18px
+        }
+
+        .iso-head span {
+            font-size: 12.5px;
+            letter-spacing: .1em;
+            text-transform: uppercase;
+            color: var(--text-mute);
+            font-weight: 600
+        }
+
+        /* 终端 */
+        .term {
+            border-radius: var(--radius);
+            border: 1px solid var(--line-strong);
+            overflow: hidden;
+            background: #07080d;
+            box-shadow: 0 30px 70px -30px rgba(0, 0, 0, .9);
+        }
+
+        .term-bar {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            padding: 12px 16px;
+            background: rgba(255, 255, 255, .035);
+            border-bottom: 1px solid var(--line);
+        }
+
+        .term-bar i {
+            width: 11px;
+            height: 11px;
+            border-radius: 50%;
+            display: block
+        }
+
+        .term-bar i:nth-child(1) {
+            background: #ff5f57
+        }
+
+        .term-bar i:nth-child(2) {
+            background: #febc2e
+        }
+
+        .term-bar i:nth-child(3) {
+            background: #28c840
+        }
+
+        .term-title {
+            margin-left: 10px;
+            font-family: var(--mono);
+            font-size: 12px;
+            color: var(--text-mute)
+        }
+
+        .term-body {
+            padding: 20px;
+            font-family: var(--mono);
+            font-size: 13px;
+            line-height: 2;
+            color: #c9d2e4;
+            overflow-x: auto
+        }
+
+        .term-body .c {
+            color: var(--text-mute)
+        }
+
+        .term-body .g {
+            color: var(--mint)
+        }
+
+        .term-body .v {
+            color: var(--violet-soft)
+        }
+
+        .term-body .y {
+            color: var(--amber)
+        }
+
+        /* ---------- 架构分层 ---------- */
+        .arch {
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+            margin-top: 52px
+        }
+
+        .arch-layer {
+            display: grid;
+            grid-template-columns:170px 1fr;
+            gap: 22px;
+            align-items: center;
+            padding: 22px 24px;
+            border-radius: var(--radius);
+            background: var(--panel);
+            border: 1px solid var(--line);
+            transition: transform .35s cubic-bezier(.22, 1, .36, 1), border-color .35s, background .35s;
+        }
+
+        .arch-layer:hover {
+            transform: translateX(6px);
+            border-color: var(--line-strong);
+            background: var(--panel-strong)
+        }
+
+        .arch-label {
+            font-size: 13.5px;
+            font-weight: 650;
+            letter-spacing: -.01em
+        }
+
+        .arch-label span {
+            display: block;
+            font-family: var(--mono);
+            font-size: 11px;
+            color: var(--text-mute);
+            font-weight: 400;
+            margin-top: 4px;
+            letter-spacing: .04em
+        }
+
+        .arch-chips {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px
+        }
+
+        .chip {
+            font-size: 12.5px;
+            padding: 6px 12px;
+            border-radius: 8px;
+            background: rgba(255, 255, 255, .045);
+            border: 1px solid var(--line);
+            color: var(--text-dim);
+            transition: color .25s, border-color .25s, background .25s;
+        }
+
+        .chip:hover {
+            color: var(--text);
+            border-color: rgba(124, 92, 255, .4);
+            background: rgba(124, 92, 255, .12)
+        }
+
+        .chip.hi {
+            color: var(--violet-soft);
+            border-color: rgba(124, 92, 255, .3);
+            background: rgba(124, 92, 255, .1)
+        }
+
+        /* ---------- 对比表 ---------- */
+        .compare {
+            width: 100%;
+            border-collapse: collapse;
+            margin-top: 48px;
+            font-size: 14px
+        }
+
+        .compare th, .compare td {
+            text-align: left;
+            padding: 16px 18px;
+            border-bottom: 1px solid var(--line)
+        }
+
+        .compare thead th {
+            font-size: 12.5px;
+            letter-spacing: .09em;
+            text-transform: uppercase;
+            color: var(--text-mute);
+            font-weight: 600;
+            border-bottom-color: var(--line-strong);
+        }
+
+        .compare thead th:nth-child(2) {
+            color: var(--violet-soft)
+        }
+
+        .compare td:first-child {
+            color: var(--text-dim);
+            font-size: 13.5px
+        }
+
+        .compare tbody tr {
+            transition: background .25s
+        }
+
+        .compare tbody tr:hover {
+            background: rgba(255, 255, 255, .028)
+        }
+
+        .compare .yes {
+            color: var(--mint);
+            font-weight: 600
+        }
+
+        .compare .no {
+            color: var(--text-mute)
+        }
+
+        .compare .partial {
+            color: var(--amber)
+        }
+
+        .compare td:nth-child(2) {
+            background: rgba(124, 92, 255, .045)
+        }
+
+        /* ---------- CTA ---------- */
+        .cta {
+            position: relative;
+            text-align: center;
+            padding: 78px 40px;
+            border-radius: var(--radius-lg);
+            border: 1px solid var(--line-strong);
+            overflow: hidden;
+            background: linear-gradient(165deg, rgba(124, 92, 255, .16), rgba(34, 211, 238, .07) 55%, rgba(255, 255, 255, .02));
+        }
+
+        .cta::before {
+            content: "";
+            position: absolute;
+            width: 560px;
+            height: 560px;
+            left: 50%;
+            top: -300px;
+            transform: translateX(-50%);
+            background: radial-gradient(circle, rgba(124, 92, 255, .34), transparent 64%);
+            filter: blur(50px);
+            pointer-events: none;
+        }
+
+        .cta h2 {
+            font-size: clamp(26px, 3.2vw, 40px);
+            letter-spacing: -.03em;
+            position: relative
+        }
+
+        .cta p {
+            color: var(--text-dim);
+            margin-top: 16px;
+            position: relative;
+            font-size: 16px
+        }
+
+        .cta-actions {
+            display: flex;
+            gap: 13px;
+            justify-content: center;
+            margin-top: 34px;
+            position: relative;
+            flex-wrap: wrap
+        }
+
+        /* ---------- 页脚 ---------- */
+        .footer {
+            border-top: 1px solid var(--line);
+            padding: 52px 0 40px;
+            margin-top: 40px
+        }
+
+        .footer-inner {
+            display: flex;
+            justify-content: space-between;
+            gap: 40px;
+            flex-wrap: wrap
+        }
+
+        .footer-brand {
+            max-width: 320px
+        }
+
+        .footer-brand p {
+            color: var(--text-mute);
+            font-size: 13.5px;
+            margin-top: 14px;
+            line-height: 1.7
+        }
+
+        .footer-cols {
+            display: flex;
+            gap: 64px;
+            flex-wrap: wrap
+        }
+
+        .footer-col h5 {
+            font-size: 12.5px;
+            letter-spacing: .09em;
+            text-transform: uppercase;
+            color: var(--text-mute);
+            margin: 0 0 14px;
+            font-weight: 600
+        }
+
+        .footer-col a {
+            display: block;
+            color: var(--text-dim);
+            font-size: 13.5px;
+            padding: 5px 0;
+            transition: color .2s
+        }
+
+        .footer-col a:hover {
+            color: var(--text)
+        }
+
+        .footer-bottom {
+            margin-top: 44px;
+            padding-top: 24px;
+            border-top: 1px solid var(--line);
+            display: flex;
+            justify-content: space-between;
+            gap: 18px;
+            flex-wrap: wrap;
+            color: var(--text-mute);
+            font-size: 12.5px;
+        }
+
+        /* ---------- 演示视频 ---------- */
+.demo-frame {
+            position: relative;
+            margin-top: 52px;
+            border-radius: var(--radius-lg);
+            border: 1px solid var(--line-strong);
+            background: linear-gradient(165deg, rgba(255, 255, 255, .07), rgba(255, 255, 255, .015));
+            padding: 14px;
+            box-shadow: 0 44px 90px -40px rgba(0, 0, 0, .95);
+            overflow: hidden
+        }
+
+        .demo-frame::before {
+            content: "";
+            position: absolute;
+            width: 620px;
+            height: 620px;
+            left: 50%;
+            top: -380px;
+            transform: translateX(-50%);
+            background: radial-gradient(circle, rgba(124, 92, 255, .3), transparent 66%);
+            filter: blur(60px);
+            pointer-events: none
+        }
+
+        /* 16:9 自适应：视频按容器宽度等比缩放，不写死高度 */
+        .demo-video {
+            position: relative;
+            display: block;
+            width: 100%;
+            aspect-ratio: 16/9;
+            border-radius: 14px;
+            background: #07080d;
+            object-fit: cover
+        }
+
+        /* 视频未加载/不支持时的兜底提示（不依赖 JS） */
+        .demo-fallback {
+            position: absolute;
+            inset: 14px;
+            display: none;
+            place-items: center;
+            text-align: center;
+            border-radius: 14px;
+            background: rgba(7, 8, 13, .92);
+            color: var(--text-dim);
+            font-size: 14px;
+            padding: 24px
+        }
+
+        .demo-frame.no-video .demo-fallback {
+            display: grid
+        }
+
+        /* 播放按钮：未播放时盖在画面上，纯视觉装饰 + 真实 video controls 兜底 */
+        .demo-play {
+            position: absolute;
+            left: 50%;
+            top: 50%;
+            width: 88px;
+            height: 88px;
+            margin: -44px 0 0 -44px;
+            border-radius: 50%;
+            display: grid;
+            place-items: center;
+            background: rgba(124, 92, 255, .92);
+            border: 0;
+            cursor: pointer;
+            box-shadow: 0 18px 46px rgba(99, 71, 255, .55);
+            transition: transform .25s ease, opacity .3s ease, background .25s ease;
+            z-index: 2
+        }
+
+        .demo-play:hover {
+            transform: scale(1.08);
+            background: rgba(139, 110, 255, 1)
+        }
+
+        .demo-play svg {
+            width: 34px;
+            height: 34px;
+            margin-left: 5px
+        }
+
+        .demo-frame.playing .demo-play {
+            opacity: 0;
+            pointer-events: none
+        }
+
+        /* 视频下方的要点条 */
+        .demo-facts {
+            display: flex;
+            gap: 10px;
+            flex-wrap: wrap;
+            margin-top: 22px;
+            justify-content: center
+        }
+
+        .demo-fact {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            font-size: 13px;
+            color: var(--text-dim);
+            padding: 8px 15px;
+            border-radius: 999px;
+            background: rgba(255, 255, 255, .04);
+            border: 1px solid var(--line)
+        }
+
+        .demo-fact b {
+            color: var(--mint);
+            font-family: var(--mono);
+            font-size: 12px
+        }
+
+        /* ---------- 响应式 ---------- */
+        @media (max-width: 980px) {
+            .hero-grid {
+                grid-template-columns:1fr;
+                gap: 44px
+            }
+
+            .hero {
+                padding: 126px 0 70px
+            }
+
+            .feature-grid {
+                grid-template-columns:repeat(2, 1fr)
+            }
+
+            .split, .split.rev {
+                grid-template-columns:1fr;
+                gap: 40px
+            }
+
+            .arch-layer {
+                grid-template-columns:1fr;
+                gap: 14px
+            }
+
+            .nav-links {
+                display: none
+            }
+
+            section {
+                padding: 82px 0
+            }
+        }
+
+        @media (max-width: 640px) {
+            .container, .nav-inner {
+                padding: 0 18px
+            }
+
+            .feature-grid {
+                grid-template-columns:1fr
+            }
+
+            .compare {
+                font-size: 12.5px
+            }
+
+            .compare th, .compare td {
+                padding: 12px 10px
+            }
+
+            .cta {
+                padding: 54px 22px
+            }
+
+            .hero-meta {
+                gap: 22px
+            }
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+            * {
+                animation-duration: .01ms !important;
+                animation-iteration-count: 1 !important;
+                transition-duration: .01ms !important
+            }
+
+            .reveal {
+                opacity: 1;
+                transform: none
+            }
+        }
+    </style>
+</head>
+<body>
+
+<div class="aurora"><span class="a1"></span><span class="a2"></span><span class="a3"></span></div>
+<div class="grid-bg"></div>
+<div class="noise"></div>
+
+<div class="wrap">
+
+    <!-- ======================= 导航 ======================= -->
+    <nav class="nav" id="nav">
+        <div class="nav-inner">
+            <a class="logo" href="#top">
+      <span class="logo-mark">
+        <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round"
+             stroke-linejoin="round">
+          <path d="M4 7h16M4 12h10M4 17h7"/>
+        </svg>
+      </span>
+                Harness
+            </a>
+            <div class="nav-links">
+                <a href="#pain">为什么自建</a>
+                <a href="#demo">演示视频</a>
+                <a href="#features">核心能力</a>
+                <a href="#arch">内网架构</a>
+                <a href="#deploy">一键部署</a>
+                <a href="#compare">方案对比</a>
+            </div>
+            <div class="nav-right">
+                <a class="btn btn-ghost btn-sm" href="#deploy">查看文档</a>
+                <a class="btn btn-primary btn-sm" href="#cta">免费试用</a>
+            </div>
+        </div>
+    </nav>
+
+    <!-- ======================= Hero ======================= -->
+    <header class="hero" id="top">
+        <div class="container hero-grid">
+            <div>
+                <div class="badge reveal">
+                    <b><span class="dot-live"></span>开源</b>
+                    可自托管 · 专为小公司内网打造
+                </div>
+                <h1 class="reveal d1">
+                    让小公司在内网<br/>
+                    <span class="grad">拥有一支 AI 团队</span>
+                </h1>
+                <p class="lead reveal d2">
+                    Harness 是一个可自托管的多人协作 AI Agent 平台。装在你自己的服务器上，
+                    多人共享、按人授权、任务分工并行——<strong style="color:var(--text)">代码与数据始终不出内网</strong>。
+                </p>
+                <div class="hero-actions reveal d3">
+                    <a class="btn btn-primary" href="#deploy">
+                        一行命令部署
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"
+                             stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M5 12h14M13 6l6 6-6 6"/>
+                        </svg>
+                    </a>
+                    <a class="btn btn-ghost" href="#features">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
+                             stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M8 5v14l11-7z"/>
+                        </svg>
+                        看它能做什么
+                    </a>
+                </div>
+                <div class="hero-meta reveal d4">
+                    <div class="meta-item">
+                        <div class="k" data-count="27">0</div>
+                        <div class="v">内置工具</div>
+                    </div>
+                    <div class="meta-item">
+                        <div class="k" data-count="0" data-suffix=" 行">0</div>
+                        <div class="v">业务数据出网</div>
+                    </div>
+                    <div class="meta-item">
+                        <div class="k" data-count="1" data-suffix=" 台">0</div>
+                        <div class="v">服务器即可</div>
+                    </div>
+                    <div class="meta-item">
+                        <div class="k">MIT/Apache</div>
+                        <div class="v">全栈开源</div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="hero-visual reveal d2">
+                <div class="terminal">
+                    <div class="term-bar"><i></i><i></i><i></i><span class="term-title">ops@intranet: ~/harness</span>
+                    </div>
+                    <div class="term-body">
+                        <div class="term-line"><span class="prompt">$</span><span class="cmd">curl -fsSL your-git/install.sh | sudo bash</span>
+                        </div>
+                        <div class="term-line"><span class="term-out dim">→ 检测环境：JDK 17 ✓ Docker ✓</span></div>
+                        <div class="term-line"><span class="term-out dim">→ 生成随机管理员口令 · 强随机</span></div>
+                        <div class="term-line"><span class="term-out ok">✓ MySQL / Redis 已就绪（容器内网隔离）</span>
+                        </div>
+                        <div class="term-line"><span class="term-out ok">✓ 后端 8080 · 前端 443 已启动</span></div>
+                        <div class="term-line"><span class="term-out ok">✓ 数据目录：/opt/harness（不出网）</span></div>
+                        <div class="term-line"><span class="term-out warn">! 管理员账号：admin / 见 .env.local</span>
+                        </div>
+                        <div class="term-line"><span class="prompt">$</span><span class="cmd">harness status</span><span
+                                class="caret"></span></div>
+                    </div>
+                </div>
+
+                <div class="float-card fc-1">
+                    <div class="fc-top"><span class="fc-ico"
+                                              style="background:rgba(52,232,176,.16);color:var(--mint)">✓</span>数据不出内网
+                    </div>
+                    <div class="fc-sub">egress: 0 req/h</div>
+                </div>
+                <div class="float-card fc-2">
+                    <div class="fc-top"><span class="fc-ico"
+                                              style="background:rgba(124,92,255,.2);color:var(--violet-soft)">3</span>团队并行
+                    </div>
+                    <div class="fc-sub">组长派发中…</div>
+                </div>
+                <div class="float-card fc-3">
+                    <div class="fc-top"><span class="fc-ico"
+                                              style="background:rgba(34,211,238,.16);color:var(--cyan)">◎</span>按人授权
+                    </div>
+                    <div class="fc-sub">张三 · 只读</div>
+                </div>
+            </div>
+        </div>
+    </header>
+
+    <!-- ======================= 痛点 ======================= -->
+    <section id="pain">
+        <div class="container">
+            <div class="eyebrow reveal">Why self-hosted</div>
+            <h2 class="h2 reveal d1">公有云 Agent 很好<br/>但它过不了公司这三关</h2>
+            <p class="sub reveal d2">
+                小公司想用 AI Agent，卡点往往不是模型能力，而是「代码能不能传上去」「同事怎么统一管」「谁来装着维护」。
+            </p>
+            <div class="pain-grid">
+                <div class="pain reveal d1">
+                    <div class="x">✕ 第一关</div>
+                    <h4>代码不敢上传</h4>
+                    <p>核心业务代码、客户数据、内网地址——一旦离开公司网络就失去控制，安全和合规都过不去。</p>
+                </div>
+                <div class="pain reveal d2">
+                    <div class="x">✕ 第二关</div>
+                    <h4>同事没法统一用</h4>
+                    <p>给每人装一个客户端，配置各写一份，权限没法收口，出了问题查不到是谁、改了什么。</p>
+                </div>
+                <div class="pain reveal d3">
+                    <div class="x">✕ 第三关</div>
+                    <h4>装不上也养不起</h4>
+                    <p>没有专职运维。装完不会升级，出故障只能重启；半年后没人敢动那台机器。</p>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- ======================= 演示视频 ======================= -->
+    <section id="demo">
+        <div class="container">
+            <div class="eyebrow reveal">Live demo</div>
+            <h2 class="h2 reveal d1">两分钟，看清它怎么用</h2>
+            <p class="sub reveal d2">
+                从一条命令装进内网，到同事在浏览器里领到自己的 Agent，再到组长拆活并行。
+            </p>
+
+            <div class="demo-frame reveal d3" id="demoFrame">
+                <!-- playsinline + preload=metadata：手机上不会自动全屏，首屏也不会抢带宽 -->
+                <video class="demo-video" id="demoVideo" controls playsinline preload="metadata"
+                       poster="demo-poster.jpg"
+                       aria-label="Harness 产品演示视频">
+                    <source src="harness-demo.mp4" type="video/mp4"/>
+                </video>
+                <div class="demo-fallback">
+                    <div>
+                        <strong style="color:var(--text)">演示视频未能加载</strong>
+                        <p style="margin-top:8px">请确认 <code style="font-family:var(--mono)">harness-demo.mp4</code>
+                            与页面在同一目录下。</p>
+                    </div>
+                </div>
+                <button class="demo-play" id="demoPlay" type="button" aria-label="播放演示视频">
+                    <svg viewBox="0 0 24 24" fill="#fff">
+                        <path d="M8 5.5v13l11-6.5z"/>
+                    </svg>
+                </button>
+            </div>
+
+            <div class="demo-facts reveal d4">
+                <span class="demo-fact"><b>01</b>一条命令部署</span>
+                <span class="demo-fact"><b>02</b>按人授权 Agent</span>
+                <span class="demo-fact"><b>03</b>组长拆活并行</span>
+                <span class="demo-fact"><b>04</b>数据不出内网</span>
+            </div>
+        </div>
+    </section><!-- ======================= 核心能力 ======================= -->
+    <section id="features">
+        <div class="container">
+            <div class="eyebrow reveal">Capabilities</div>
+            <h2 class="h2 reveal d1">一个平台，把「用 Agent」<br/>变成公司里的一件普通事</h2>
+            <p class="sub reveal d2">
+                不是给每个人发一个客户端，而是公司内部署一套服务：同事用浏览器打开就能用，管理员在一个后台里管所有人。
+            </p>
+
+            <div class="feature-grid">
+                <div class="feature reveal d1">
+                    <div class="f-ico">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+                             stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/>
+                            <circle cx="9" cy="7" r="4"/>
+                            <path d="M23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/>
+                        </svg>
+                    </div>
+                    <h3>多用户与权限</h3>
+                    <p>账号、登录、随机初始管理员口令、按人授权的 Agent
+                        与工作区。每个人只看到自己的会话，管理员在后台统管。</p>
+                    <div class="f-tags"><span class="f-tag">sys_user</span><span class="f-tag">agent_grant</span><span
+                            class="f-tag">后台管理</span></div>
+                </div>
+
+                <div class="feature reveal d2">
+                    <div class="f-ico mint">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+                             stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                            <path d="m9 12 2 2 4-4"/>
+                        </svg>
+                    </div>
+                    <h3>数据不出内网</h3>
+                    <p>
+                        服务部署在你自己的机器上，工作区、会话、附件全部落在本地磁盘，可对接内网自建的模型端点。外网出口由你决定。</p>
+                    <div class="f-tags"><span class="f-tag">self-hosted</span><span class="f-tag">本地落盘</span><span
+                            class="f-tag">SSRF 防护</span></div>
+                </div>
+
+                <div class="feature reveal d3">
+                    <div class="f-ico cyan">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+                             stroke-linecap="round" stroke-linejoin="round">
+                            <rect x="2" y="3" width="20" height="14" rx="2"/>
+                            <path d="M8 21h8M12 17v4"/>
+                        </svg>
+                    </div>
+                    <h3>浏览器直接打开</h3>
+                    <p>前后端一体，同事不用装任何客户端。手机、平板也能打开查看进度、审批写操作，随时把任务推下去。</p>
+                    <div class="f-tags"><span class="f-tag">零客户端</span><span class="f-tag">响应式</span><span
+                            class="f-tag">SSE 流式</span></div>
+                </div>
+
+                <div class="feature reveal d1">
+                    <div class="f-ico amber">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+                             stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M12 3v18M3 12h18"/>
+                            <circle cx="12" cy="12" r="9"/>
+                        </svg>
+                    </div>
+                    <h3>一键部署</h3>
+                    <p>一条命令完成环境检测、依赖安装、建库建表、服务拉起。Docker 与裸机两种方式，重复执行安全幂等。</p>
+                    <div class="f-tags"><span class="f-tag">docker compose</span><span class="f-tag">auto_install</span><span
+                            class="f-tag">幂等</span></div>
+                </div>
+
+                <div class="feature reveal d2">
+                    <div class="f-ico">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+                             stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>
+                        </svg>
+                    </div>
+                    <h3>一键运维</h3>
+                    <p>启动、停止、维护模式、Nginx 同步、HTTPS 配置都有脚本。维护页不会把用户挡在门外，升级不用手动改配置。</p>
+                    <div class="f-tags"><span class="f-tag">start/stop</span><span class="f-tag">maintenance</span><span
+                            class="f-tag">nginx</span></div>
+                </div>
+
+                <div class="feature reveal d3">
+                    <div class="f-ico mint">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+                             stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+                            <path d="M8 9h8M8 13h5"/>
+                        </svg>
+                    </div>
+                    <h3>团队协作</h3>
+                    <p>建一个群，组长 agent 拆解任务、按需派生角色并行开工，全部在同一工作目录里干活，产物彼此可见。</p>
+                    <div class="f-tags"><span class="f-tag">team_group</span><span
+                            class="f-tag">多 Agent 编排</span><span class="f-tag">并行</span></div>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- ======================= 安全与隔离 ======================= -->
+    <section id="security">
+        <div class="container">
+            <div class="split">
+                <div>
+                    <div class="eyebrow reveal">Security first</div>
+                    <h2 class="h2 reveal d1">安全不是补丁<br/>是每一层的默认值</h2>
+                    <p class="sub reveal d2">
+                        能执行命令、能读写文件的 Agent，放在公司内网就等于一个有权力的同事。所以每一处边界都得是默认安全的。
+                    </p>
+
+                    <div class="sec-list">
+                        <div class="sec-item reveal d1">
+                            <div class="sec-num">01</div>
+                            <div>
+                                <h4>归属校验一律 404，不回 403</h4>
+                                <p>403 等于承认「这条数据存在」，可被用来枚举 id。越权访问与不存在返回同一个结果。</p>
+                            </div>
+                        </div>
+                        <div class="sec-item reveal d2">
+                            <div class="sec-num">02</div>
+                            <div>
+                                <h4>「我的」与「我能用的」分开命名</h4>
+                                <p>写操作只认 user_id =
+                                    我；运行期才允许回落到共享配置。避免一次误改改掉所有人的默认值。</p>
+                            </div>
+                        </div>
+                        <div class="sec-item reveal d3">
+                            <div class="sec-num">03</div>
+                            <div>
+                                <h4>命令与文件限制在工作区内</h4>
+                                <p>子进程环境变量走白名单，不继承宿主的密钥；工作区目录边界由工具层统一校验。</p>
+                            </div>
+                        </div>
+                        <div class="sec-item reveal d4">
+                            <div class="sec-num">04</div>
+                            <div>
+                                <h4>凭证加密存放，永不下发给模型</h4>
+                                <p>远程服务器密码以 AES-GCM 密文落库，接口只回「已配置」布尔值，模型看不到明文。</p>
+                            </div>
+                        </div>
+                        <div class="sec-item reveal d5">
+                            <div class="sec-num">05</div>
+                            <div>
+                                <h4>限流状态放 Redis，重启不清零</h4>
+                                <p>进程内计数器重启即归零，等于给攻击者留了后门。令牌桶跨实例共享，登录失败按次扣减。</p>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="iso-card reveal d2">
+                    <div class="iso-head"><span>Isolation matrix</span><span class="dot-live"></span></div>
+                    <div class="iso-row"><span class="iso-bullet"
+                                               style="background:var(--mint)"></span><span>用户 → 会话</span><span
+                            class="iso-v">user_id 隔离</span></div>
+                    <div class="iso-row"><span class="iso-bullet"
+                                               style="background:var(--mint)"></span><span>会话 → 工作区</span><span
+                            class="iso-v">目录边界</span></div>
+                    <div class="iso-row"><span class="iso-bullet" style="background:var(--mint)"></span><span>子进程 → 宿主环境</span><span
+                            class="iso-v">白名单</span></div>
+                    <div class="iso-row"><span class="iso-bullet" style="background:var(--mint)"></span><span>凭证 → 模型上下文</span><span
+                            class="iso-v">不可见</span></div>
+                    <div class="iso-row"><span class="iso-bullet" style="background:var(--cyan)"></span><span>远程图片 → 内网地址</span><span
+                            class="iso-v">SSRF 拦截</span></div>
+                    <div class="iso-row"><span class="iso-bullet" style="background:var(--amber)"></span><span>公共端点 → 写操作</span><span
+                            class="iso-v warn">审批闸门</span></div>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- ======================= 一键部署 ======================= -->
+    <section id="deploy">
+        <div class="container">
+            <div class="split rev">
+                <div class="term reveal d1">
+                    <div class="term-bar"><i></i><i></i><i></i><span class="term-title">deploy.sh</span></div>
+                    <div class="term-body">
+                        <span class="c"># 一条命令，把平台装进公司内网</span><br/>
+                        <span class="v">$</span> sudo bash auto_install.sh<br/>
+                        <span class="g">✓</span> 检测环境 · JDK 17 / Node 18<br/>
+                        <span class="g">✓</span> 安装依赖 · MySQL / Redis<br/>
+                        <span class="g">✓</span> 建库建表 · 24 张表就绪<br/>
+                        <span class="g">✓</span> 打包后端 · mvn package<br/>
+                        <span class="g">✓</span> 构建前端 · vite build<br/>
+                        <span class="g">✓</span> 拉起服务 · docker compose up<br/>
+                        <span class="y">→</span> 访问地址 http://10.0.0.12:8080<br/>
+                        <span class="c"># 重复执行安全幂等，不会推翻已有环境</span>
+                    </div>
+                </div>
+
+                <div>
+                    <div class="eyebrow reveal">One-click ops</div>
+                    <h2 class="h2 reveal d1">装得上，也养得起</h2>
+                    <p class="sub reveal d2">
+                        小公司没有专职运维。所以安装、启动、停止、维护、升级都必须是一条命令的事，而不是一份需要读懂的手册。
+                    </p>
+
+                    <div class="sec-list">
+                        <div class="sec-item reveal d1">
+                            <div class="sec-num">→</div>
+                            <div>
+                                <h4>装：自动检测，缺什么补什么</h4>
+                                <p>JDK、Maven、Node、Docker 逐层探测；已装 MySQL / Redis 时提示复用而不是重复安装。</p>
+                            </div>
+                        </div>
+                        <div class="sec-item reveal d2">
+                            <div class="sec-num">→</div>
+                            <div>
+                                <h4>跑：Docker 与裸机两种姿势</h4>
+                                <p>Docker 一键编排五件套；裸机直装则自己选 MySQL/H2、Redis/进程内，零依赖也能起。</p>
+                            </div>
+                        </div>
+                        <div class="sec-item reveal d3">
+                            <div class="sec-num">→</div>
+                            <div>
+                                <h4>护：维护模式不赶人</h4>
+                                <p>开启维护后，普通请求转到维护页，管理员仍可进入处理问题，不用靠「先停服再修」。</p>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- ======================= 架构 ======================= -->
+    <section id="arch">
+        <div class="container">
+            <div class="eyebrow reveal">Architecture</div>
+            <h2 class="h2 reveal d1">单体架构，反而最适合内网</h2>
+            <p class="sub reveal d2">
+                不拆微服务、不引入消息队列。一台机器、一个 jar、一个前端静态站——运维面越小，小公司越养得住。
+            </p>
+
+            <div class="arch">
+                <div class="arch-layer reveal d1">
+                    <div class="arch-label">接入层<span>access</span></div>
+                    <div class="arch-chips">
+                        <span class="chip hi">Nginx 反代</span><span class="chip">SSE 免缓冲</span><span class="chip">HTTPS</span><span
+                            class="chip">维护模式</span><span class="chip">CORS 白名单</span>
+                    </div>
+                </div>
+                <div class="arch-layer reveal d2">
+                    <div class="arch-label">应用层<span>spring boot</span></div>
+                    <div class="arch-chips">
+                        <span class="chip hi">会话与 SSE 网关</span><span class="chip">工具循环</span><span
+                            class="chip">审批闸门</span><span class="chip">多 Agent 编排</span><span
+                            class="chip">限流</span>
+                    </div>
+                </div>
+                <div class="arch-layer reveal d3">
+                    <div class="arch-label">能力层<span>tools</span></div>
+                    <div class="arch-chips">
+                        <span class="chip hi">文件读写</span><span class="chip">命令执行</span><span
+                            class="chip">git</span><span class="chip">MCP</span><span class="chip">图片识别</span><span
+                            class="chip">对象存储</span><span class="chip">远程服务器</span>
+                    </div>
+                </div>
+                <div class="arch-layer reveal d4">
+                    <div class="arch-label">数据层<span>storage</span></div>
+                    <div class="arch-chips">
+                        <span class="chip hi">MySQL / H2</span><span class="chip">Redis（限流）</span><span class="chip">本地工作区</span><span
+                            class="chip">S3 兼容存储</span>
+                    </div>
+                </div>
+                <div class="arch-layer reveal d5">
+                    <div class="arch-label">模型层<span>llm</span></div>
+                    <div class="arch-chips">
+                        <span class="chip hi">OpenAI 兼容</span><span class="chip">内网自建端点</span><span
+                            class="chip">多提供商切换</span><span class="chip">识图模型</span>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- ======================= 对比 ======================= -->
+    <section id="compare">
+        <div class="container">
+            <div class="eyebrow reveal">Comparison</div>
+            <h2 class="h2 reveal d1">它该和谁比</h2>
+            <p class="sub reveal d2">
+                如果你只是一个人写代码，市面上的 IDE 插件都很好用。但如果要让整个团队在公司内网一起用，问题就变了。
+            </p>
+
+            <table class="compare">
+                <thead>
+                <tr>
+                    <th>关注点</th>
+                    <th>Harness</th>
+                    <th>IDE 插件类</th>
+                    <th>公有云 Agent</th>
+                </tr>
+                </thead>
+                <tbody>
+                <tr>
+                    <td>代码与数据位置</td>
+                    <td class="yes">自己机器</td>
+                    <td class="partial">本地，配置分散</td>
+                    <td class="no">厂商云</td>
+                </tr>
+                <tr>
+                    <td>多人账号与权限</td>
+                    <td class="yes">内置</td>
+                    <td class="no">无</td>
+                    <td class="partial">有，但不在你手上</td>
+                </tr>
+                <tr>
+                    <td>给同事授权 Agent</td>
+                    <td class="yes">发布 + 按人授权</td>
+                    <td class="no">无</td>
+                    <td class="partial">受套餐限制</td>
+                </tr>
+                <tr>
+                    <td>使用方式</td>
+                    <td class="yes">浏览器打开</td>
+                    <td class="no">需装客户端</td>
+                    <td class="partial">浏览器</td>
+                </tr>
+                <tr>
+                    <td>能否私有化部署</td>
+                    <td class="yes">Docker / 裸机</td>
+                    <td class="no">不支持</td>
+                    <td class="no">通常不支持</td>
+                </tr>
+                <tr>
+                    <td>能否改代码对接内部系统</td>
+                    <td class="yes">全源码</td>
+                    <td class="partial">插件扩展</td>
+                    <td class="no">封闭</td>
+                </tr>
+                <tr>
+                    <td>运维成本</td>
+                    <td class="partial">一台机器</td>
+                    <td class="yes">零</td>
+                    <td class="yes">零</td>
+                </tr>
+                <tr>
+                    <td>数据合规与审计</td>
+                    <td class="yes">自己掌控</td>
+                    <td class="partial">难统一</td>
+                    <td class="no">依赖厂商</td>
+                </tr>
+                </tbody>
+            </table>
+        </div>
+    </section>
+
+    <!-- ======================= CTA ======================= -->
+    <section id="start">
+        <div class="container">
+            <div class="cta reveal">
+                <h2>把 Agent 放进内网，<br/>让全公司一起用</h2>
+                <p>一台服务器，一条命令，一个后台。剩下的交给它。</p>
+                <div class="cta-actions">
+                    <a class="btn btn-primary" href="https://gitee.com/bingbingyihao/deepseek-harness" target="_blank"
+                       rel="noopener">
+                        <svg viewBox="0 0 24 24" fill="currentColor">
+                            <path d="M12 .5C5.73.5.5 5.73.5 12a11.5 11.5 0 0 0 7.86 10.92c.58.1.79-.25.79-.56v-2c-3.2.7-3.88-1.37-3.88-1.37-.53-1.34-1.3-1.7-1.3-1.7-1.06-.72.08-.71.08-.71 1.17.08 1.79 1.2 1.79 1.2 1.04 1.79 2.73 1.27 3.4.97.1-.76.4-1.27.73-1.56-2.56-.29-5.25-1.28-5.25-5.7 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11 11 0 0 1 5.8 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.12 3.05.74.81 1.18 1.84 1.18 3.1 0 4.43-2.69 5.4-5.26 5.69.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 23.5 12C23.5 5.73 18.27.5 12 .5z"/>
+                        </svg>
+                        查看源码
+                    </a>
+                    <a class="btn btn-ghost" href="#deploy">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+                             stroke-linecap="round" stroke-linejoin="round">
+                            <polyline points="4 17 10 11 4 5"/>
+                            <line x1="12" y1="19" x2="20" y2="19"/>
+                        </svg>
+                        部署指引
+                    </a>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- ======================= 页脚 ======================= -->
+    <footer class="footer">
+        <div class="container">
+            <div class="footer-inner">
+                <div class="footer-brand">
+                    <div class="logo">
+          <span class="logo-mark">
+            <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.1" stroke-linecap="round"
+                 stroke-linejoin="round"><path d="M4 17V9l4-3 4 3v8"/><circle cx="18" cy="8" r="2.4"/><path
+                    d="M18 10.4V17"/></svg>
+          </span>
+                        Harness
+                    </div>
+                    <p>可自托管、多用户的 AI Agent 平台。为小公司内网设计：数据留在自己机器上，同事用浏览器一起用。</p>
+                </div>
+                <div class="footer-cols">
+                    <div class="footer-col">
+                        <h5>产品</h5>
+                        <a href="#features">核心能力</a>
+                        <a href="#security">安全与隔离</a>
+                        <a href="#deploy">一键部署</a>
+                        <a href="#arch">架构</a>
+                    </div>
+                    <div class="footer-col">
+                        <h5>文档</h5>
+                        <a href="https://gitee.com/bingbingyihao/deepseek-harness" target="_blank"
+                           rel="noopener">源码仓库</a>
+                        <a href="#deploy">自动安装</a>
+                        <a href="#compare">方案对比</a>
+                    </div>
+                    <div class="footer-col">
+                        <h5>联系</h5>
+                        <a href="#start">私有化部署咨询</a>
+                        <a href="#start">技术支持</a>
+                    </div>
+                </div>
+            </div>
+            <div class="footer-bottom">
+                <span>© <span id="year">2025</span> Harness · 开源项目</span>
+                <span>自托管 · 数据不出内网</span>
+            </div>
+        </div>
+    </footer>
+
+</div><!-- /.wrap -->
+
+<script>
+    /* ============================================================
+   交互脚本 · 零依赖
+   1) 导航滚动后加毛玻璃背景
+   2) IntersectionObserver 驱动进场动画（只播一次）
+   3) 卡片光晕跟随鼠标
+   4) 首屏数字滚动
+   ============================================================ */
+    (function () {
+        'use strict';
+
+        /* ---- 1. 导航背景 ---- */
+        var nav = document.querySelector('.nav');
+
+        function onScroll() {
+            if (!nav) return;
+            if (window.scrollY > 12) nav.classList.add('scrolled');
+            else nav.classList.remove('scrolled');
+        }
+
+        window.addEventListener('scroll', onScroll, {passive: true});
+        onScroll();
+
+        /* ---- 2. 进场动画 ---- */
+        var reveals = document.querySelectorAll('.reveal');
+        if ('IntersectionObserver' in window) {
+            var io = new IntersectionObserver(function (entries) {
+                entries.forEach(function (e) {
+                    if (e.isIntersecting) {
+                        e.target.classList.add('in');
+                        io.unobserve(e.target);
+                    }
+                });
+            }, {threshold: 0.12, rootMargin: '0px 0px -8% 0px'});
+            reveals.forEach(function (el) {
+                io.observe(el);
+            });
+        } else {
+            /* 老浏览器兜底：直接显示，避免停留在 opacity:0 的不可见状态 */
+            reveals.forEach(function (el) {
+                el.classList.add('in');
+            });
+        }
+
+        /* ---- 3. 卡片光晕 ---- */
+        document.querySelectorAll('.feature').forEach(function (card) {
+            card.addEventListener('mousemove', function (ev) {
+                var r = card.getBoundingClientRect();
+                card.style.setProperty('--mx', (ev.clientX - r.left) + 'px');
+                card.style.setProperty('--my', (ev.clientY - r.top) + 'px');
+            });
+        });
+
+        /* ---- 4. 数字滚动 ---- */
+        var counters = document.querySelectorAll('[data-count]');
+
+        function animateCount(el) {
+            var target = parseFloat(el.getAttribute('data-count'));
+            var suffix = el.getAttribute('data-suffix') || '';
+            var dur = 1100;
+            var start = null;
+
+            function step(ts) {
+                if (start === null) start = ts;
+                var p = Math.min((ts - start) / dur, 1);
+                var eased = 1 - Math.pow(1 - p, 3);
+                var val = target * eased;
+                el.textContent = (Number.isInteger(target) ? Math.round(val) : val.toFixed(1)) + suffix;
+                if (p < 1) requestAnimationFrame(step);
+            }
+
+            requestAnimationFrame(step);
+        }
+
+        if ('IntersectionObserver' in window) {
+            var cio = new IntersectionObserver(function (entries) {
+                entries.forEach(function (e) {
+                    if (e.isIntersecting) {
+                        animateCount(e.target);
+                        cio.unobserve(e.target);
+                    }
+                });
+            }, {threshold: 0.5});
+            counters.forEach(function (el) {
+                cio.observe(el);
+            });
+        }
+
+        /* ---- 5. 演示视频 ---- */
+        (function initDemoVideo() {
+            var frame = document.getElementById('demoFrame');
+            var video = document.getElementById('demoVideo');
+            var play = document.getElementById('demoPlay');
+            if (!frame || !video) return;
+
+            /* 视频文件缺失或解码失败时，显示兜底文案而不是留一块黑框。
+               error 事件在 <source> 上触发，因此要监听 source 的子级。 */
+            function markMissing() {
+                frame.classList.add('no-video');
+            }
+            video.addEventListener('error', markMissing);
+            var src = video.querySelector('source');
+            if (src) src.addEventListener('error', markMissing);
+
+            /* 封面按钮：点击后开始播放并让按钮淡出 */
+            if (play) {
+                play.addEventListener('click', function () {
+                    video.play().then(function () {
+                        frame.classList.add('playing');
+                    }).catch(function () {
+                        /* 自动播放被浏览器策略拦截时，交还给原生 controls */
+                        video.controls = true;
+                    });
+                });
+            }
+            video.addEventListener('play', function () {
+                frame.classList.add('playing');
+            });
+
+            /* 播完回退到封面态，方便重复观看 */
+            video.addEventListener('ended', function () {
+                frame.classList.remove('playing');
+            });
+        })();
+
+        /* ---- 6. 年份 ---- */
+        var y = document.getElementById('year');
+        if (y) y.textContent = new Date().getFullYear();
+    })();
+</script>
+</body>
+</html>
