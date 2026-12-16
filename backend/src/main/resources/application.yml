@@ -31,32 +31,15 @@ spring:
       # 2 秒足够一次 GETEVAL，超过就按故障降级处理。
       timeout: 2s
       connect-timeout: 2s
-  datasource:
-    # 连接信息支持环境变量覆盖：默认值仅用于本机开发，避免口令被硬编码带进生产。
-    url: jdbc:mysql://${DB_HOST:localhost}:${DB_PORT:3306}/deepseek_harness
-    driver-class-name: com.mysql.cj.jdbc.Driver
-    username: ${DB_USERNAME:root}
-    password: ${DB_PASSWORD:123456}
-    # 连接池必须与两处并发上限对齐，否则会出现「任务在跑、但一直卡在等连接」——
-    # 表象是模型不吐字、命令不返回，日志里却没有任何报错，最难排查。
-    #
-    #   单会话并发生成：ChatStreamService.MAX_CONCURRENT_RUNS = 16
-    #   单群并行成员：  harness.team-max-parallel       = 10
-    #
-    # 两批同时打满时最多 26 个执行线程各自取连接，所以池子按 30 给：
-    # 留几个余量给心跳、SSE 断连清理、前端轮询（会话列表/上下文占用）这些零散查询。
-    # 注意 MySQL 的 max_connections 默认 151，30 远在其下；若你调大了上面两个并发上限，
-    # 这里要同步调大（经验值：并发上限之和 + 5）。
-    hikari:
-      maximum-pool-size: ${DB_POOL_SIZE:30}
-      minimum-idle: 5
-      # 取连接超时：给足排队时间，宁可慢一点也不要直接报「无法获取连接」
-      connection-timeout: 30000
-      # 空闲连接与最长存活都远短于 MySQL 的 wait_timeout（默认 8h），
-      # 避免从池里拿到一个已被服务端掐断的死连接
-      idle-timeout: 600000
-      max-lifetime: 1200000
-      pool-name: harness-pool
+  # 【为什么 MySQL 数据源要单独成段并用 on-profile 限定】
+  #   Spring Boot 的属性优先级：**无 profile 的 application.yml 高于** profile 专属文件
+  #   （application-h2.yml）。只要 spring.datasource 在这里被无条件定义，
+  #   它的 url/driver 就会把 application-h2.yml 里的 H2 配置整体覆盖掉：
+  #   实测表现为 profile 已激活为 h2、h2 配置文件也确实被加载，但连接池名
+  #   仍是 harness-pool，最终去连 3306 并启动失败（错在很远的地方，极难排查）。
+  #   把这段移到文件末尾的独立文档并声明 on-profile: mysql 后，两套数据源互斥，
+  #   切到 h2 时这段完全不生效，H2 配置才真正接管。
+  #   默认 spring.profiles.active 仍是 mysql，因此默认部署行为不变。
   jackson:
     date-format: yyyy-MM-dd HH:mm:ss
     time-zone: Asia/Shanghai
@@ -224,3 +207,52 @@ harness:
 logging:
   level:
     com.deepseek.harness: INFO
+# ============================================================================
+# MySQL 数据源（默认形态，on-profile: mysql）
+#
+# 为什么单独成一个文档段而不是写在上面 spring: 里：
+#   Spring Boot 的属性优先级是「无 profile 的 application.yml 高于
+#   profile 专属文件（application-h2.yml）」。如果 spring.datasource 被无条件
+#   定义在上面，两套数据源会同时存在、彼此覆盖，切到 h2 时表现是：profile
+#   已经是 h2、application-h2.yml 也确认被加载，但连接池名仍是 harness-pool
+#   （MySQL 版），最终去连 3306 失败。拆成独立文档 + on-profile: mysql 后，
+#   两套数据源互斥，语义上不再打架。
+#
+#   ⚠ 但实测表明「仅靠这里拆分」仍不足以保证切库成功（外置 config、加载顺序
+#   等因素仍可能让 MySQL 配置胜出）。因此 install/auto_install.sh 在启动选了
+#   H2 的实例时，还会用环境变量 SPRING_DATASOURCE_* 强制覆盖 —— 环境变量
+#   优先级高于任何 yml，那才是最终生效的保险。
+#
+# 默认 spring.profiles.active 仍是 mysql，所以默认部署行为完全不变。
+# ============================================================================
+---
+spring:
+  config:
+    activate:
+      on-profile: mysql
+  datasource:
+    # 连接信息支持环境变量覆盖：默认值仅用于本机开发，避免口令被硬编码带进生产。
+    url: jdbc:mysql://${DB_HOST:localhost}:${DB_PORT:3306}/deepseek_harness
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    username: ${DB_USERNAME:root}
+    password: ${DB_PASSWORD:123456}
+    # 连接池必须与两处并发上限对齐，否则会出现「任务在跑、但一直卡在等连接」——
+    # 表象是模型不吐字、命令不返回，日志里却没有任何报错，最难排查。
+    #
+    #   单会话并发生成：ChatStreamService.MAX_CONCURRENT_RUNS = 16
+    #   单群并行成员：  harness.team-max-parallel       = 10
+    #
+    # 两批同时打满时最多 26 个执行线程各自取连接，所以池子按 30 给：
+    # 留几个余量给心跳、SSE 断连清理、前端轮询（会话列表/上下文占用）这些零散查询。
+    # 注意 MySQL 的 max_connections 默认 151，30 远在其下；若你调大了上面两个并发上限，
+    # 这里要同步调大（经验值：并发上限之和 + 5）。
+    hikari:
+      maximum-pool-size: ${DB_POOL_SIZE:30}
+      minimum-idle: 5
+      # 取连接超时：给足排队时间，宁可慢一点也不要直接报「无法获取连接」
+      connection-timeout: 30000
+      # 空闲连接与最长存活都远短于 MySQL 的 wait_timeout（默认 8h），
+      # 避免从池里拿到一个已被服务端掐断的死连接
+      idle-timeout: 600000
+      max-lifetime: 1200000
+      pool-name: harness-pool

@@ -11,8 +11,21 @@
 #      因此不要同时开桌面客户端和 Docker 后端指向同一个库文件。
 #
 # 本文件只有在 profile = h2 时才被加载，MySQL 部署完全看不到它。
+#
+# ⚠ 实测结论（避免误判）：光靠本文件**不足以**把数据源切成 H2。
+#   即使这里声明了 spring.config.activate.on-profile: h2、且启动日志确认
+#   profile=h2 生效，spring.datasource 仍可能被更高优先级的来源覆盖，
+#   表现是连接池名依旧是 harness-pool（MySQL 版）、最终去连 3306 失败。
+#   真正可靠的落点是在启动时用环境变量 SPRING_DATASOURCE_* 覆盖
+#   （环境变量优先级高于任何 yml），见 install/auto_install.sh 的
+#   start_backend() 里「选了 H2 就必须用环境变量把数据源钉死」那段。
+#   本文件的 on-profile 仍然保留：它让配置语义正确、也让 IDE 里看得懂，
+#   但不要把它当成唯一切库手段。
 # ============================================================================
 spring:
+  config:
+    activate:
+      on-profile: h2
   datasource:
     # MODE=MySQL          让 AUTO_INCREMENT / INSERT IGNORE 这类写法更宽容，
     #                     与 MySQL 版 SQL 的差异面更小。

@@ -1661,24 +1661,38 @@ maven_version() {
     # 这时 grep 不到版本号。必须兜底成 0.0，否则后续 version_ge 拿到空串
     # 会做出莫名其妙的比较结果，把「环境坏了」误判成「版本够用/不够用」。
     out="$(mvn -version 2>&1 | head -n 1)"
-    v="$(printf '%s' "$out" | sed -n 's/^Apache Maven \([0-9]*\.[0-9]*\)\..*/\1/p')"
-    [ -z "$v" ] && v='0.0'
+    # 必须保留三段版本号：maven-compiler-plugin:3.13.0 要求 Maven >= 3.6.3，
+    # 而发行版仓库常见的是 3.6.2 —— 只取前两段会把两者都当成 "3.6" 判为合格，
+    # 于是跳过升级，构建时才报 "requires Maven version 3.6.3"（错在很远的地方）。
+    v="$(printf '%s' "$out" | sed -n 's/^Apache Maven \([0-9][0-9.]*\).*/\1/p')"
+    [ -z "$v" ] && v='0.0.0'
     printf '%s\n' "$v"
 }
 
-# 版本比较：$1 >= $2 返回 0。入参形如 "3.6" "3.9"。
+# 版本比较：$1 >= $2 返回 0。入参形如 "3.6.2" "3.9.3"（不足三段的按 0 补齐）。
 version_ge() {
-    local a="${1:-0.0}" b="${2:-0.0}"
-    local a1="${a%%.*}" a2="${a#*.}"
-    local b1="${b%%.*}" b2="${b#*.}"
+    local a="${1:-0.0.0}" b="${2:-0.0.0}"
+    # 用 IFS 拆成三段；缺的段补 0，保证 3.6 与 3.6.0 等价
+    local a1 a2 a3 b1 b2 b3
+    IFS=. read -r a1 a2 a3 <<EOF
+$a
+EOF
+    IFS=. read -r b1 b2 b3 <<EOF
+$b
+EOF
     # 非数字一律当 0，避免 [ -gt ] 报错后走入意外分支
     case "$a1" in ''|*[!0-9]*) a1=0 ;; esac
     case "$a2" in ''|*[!0-9]*) a2=0 ;; esac
+    case "$a3" in ''|*[!0-9]*) a3=0 ;; esac
     case "$b1" in ''|*[!0-9]*) b1=0 ;; esac
     case "$b2" in ''|*[!0-9]*) b2=0 ;; esac
+    case "$b3" in ''|*[!0-9]*) b3=0 ;; esac
+
     [ "$a1" -gt "$b1" ] && return 0
     [ "$a1" -lt "$b1" ] && return 1
-    [ "$a2" -ge "$b2" ]
+    [ "$a2" -gt "$b2" ] && return 0
+    [ "$a2" -lt "$b2" ] && return 1
+    [ "$a3" -ge "$b3" ]
 }
 
 # 从 Apache 镜像装一份新版 Maven 到 /opt/maven，并链到 /usr/local/bin/mvn。
@@ -1740,8 +1754,10 @@ install_maven_binary() {
     return 0
 }
 
-# 项目构建要求的最低 Maven 版本（maven-compiler-plugin:3.13.0 的硬要求）
-MAVEN_MIN_VERSION='3.6'
+# 项目构建要求的最低 Maven 版本
+# maven-compiler-plugin:3.13.0 硬要求 >= 3.6.3，
+# 而 Alibaba Cloud Linux 3 / RHEL 系仓库里常见的是 3.6.2（差一个补丁号也不行）。
+MAVEN_MIN_VERSION='3.6.3'
 
 assert_maven() {
     if cmd_exists mvn; then
@@ -2103,7 +2119,24 @@ build_frontend() {
     fi
 
     info '正在构建前端（vite build）…'
-    if ! (cd "$fe_dir" && run_stream '构建前端' npm run build); then
+    # 【为什么必须显式调大 Node 堆】
+    #   vite build 打包本项目前端（Monaco + v-edit-diff 等）峰值内存约 2GB，
+    #   而 Node 在 64 位机器上的默认老生代上限是 2GB 左右，在 2 核小内存机器上
+    #   实测会直接崩：FATAL ERROR: Ineffective mark-compacts near heap limit
+    #   Allocation failed - JavaScript heap out of memory。
+    #   这不是内存真的不够（机器有 7G 可用），而是 Node 自己的默认上限太低，
+    #   所以这里按机器可用内存给一个上限，而不是无脑写死大值（小机器也要能跑）。
+    local node_heap_mb=2048
+    local mem_avail_mb
+    mem_avail_mb=$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)
+    if [ "${mem_avail_mb:-0}" -gt 0 ] 2>/dev/null; then
+        # 取可用内存的一半，限制在 [1024, 4096] 区间
+        node_heap_mb=$((mem_avail_mb / 2))
+        [ "$node_heap_mb" -lt 1024 ] && node_heap_mb=1024
+        [ "$node_heap_mb" -gt 4096 ] && node_heap_mb=4096
+    fi
+    info "Node 堆上限设为 ${node_heap_mb}MB（可用内存 ${mem_avail_mb:-未知}MB）"
+    if ! (cd "$fe_dir" && NODE_OPTIONS="--max-old-space-size=${node_heap_mb}" run_stream '构建前端' npm run build); then
         printf '\n'
         tail -n 30 "$LOG_FILE" | sed 's/^/  /'
         die '前端构建失败' '完整日志见上面的日志文件路径。'
@@ -2177,6 +2210,28 @@ start_backend() {
     export DEEPSEEK_HARNESS_DATA_DIR="$data_dir"
     export HARNESS_ADDRESS='127.0.0.1'
     export HARNESS_HTTP_PORT="$FRONTEND_PORT"
+
+    # 【关键】选了 H2 就必须用环境变量把数据源钉死成 H2。
+    #
+    # 为什么只设 HARNESS_DB_TYPE=h2 不够：
+    #   它只让 profile 变成 h2、并加载 application-h2.yml，但那份文件里的
+    #   spring.datasource.* 并不会真正覆盖 MySQL 配置，实测连接池名始终是
+    #   harness-pool（MySQL 版），最终去连 3306 报 connection refused。
+    #   原因有两层：
+    #     1) 本项目自带 config/backend/application.yml（生产用，写死 MySQL），
+    #        作为外置配置优先级高于 classpath 里的 application-h2.yml；
+    #     2) 即便没有外置文件，无 profile 的 application.yml 与 profile 专属文件
+    #        在同名属性上也存在覆盖顺序问题。
+    #   环境变量 SPRING_DATASOURCE_* 的优先级高于一切 yml，所以在这里兜底最可靠。
+    if [ "${DB_TYPE:-}" = 'h2' ] || [ "${HARNESS_DB_TYPE:-}" = 'h2' ]; then
+        export SPRING_DATASOURCE_URL="jdbc:h2:file:$data_dir/db/harness;MODE=MySQL;DATABASE_TO_LOWER=TRUE;CASE_INSENSITIVE_IDENTIFIERS=TRUE;NON_KEYWORDS=DAY;DB_CLOSE_ON_EXIT=FALSE"
+        export SPRING_DATASOURCE_DRIVER_CLASS_NAME='org.h2.Driver'
+        export SPRING_DATASOURCE_USERNAME='sa'
+        export SPRING_DATASOURCE_PASSWORD=''
+        export SPRING_SQL_INIT_MODE='always'
+        export SPRING_SQL_INIT_SCHEMA_LOCATIONS='classpath:schema-h2.sql'
+        mkdir -p "$data_dir/db"
+    fi
 
     info "正在启动后端（日志：$log_dir/backend.log）…"
     # 【工作目录必须是干净目录，不能用项目根】
