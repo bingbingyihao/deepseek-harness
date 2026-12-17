@@ -59,6 +59,22 @@ ASSUME_YES=0
 NO_CLONE=0
 FORCE_BUILD=0
 
+# ---- HTTPS / 自签名证书 / 跨域白名单（由 harness-https-helper.sh 实现） ----
+# HTTPS_MODE：off=不启用（默认，行为与历史版本一致）｜self=自签名｜cert=用已有证书
+HTTPS_MODE=""
+HTTPS_PORT="443"
+SSL_CERT_FILE=""
+SSL_KEY_FILE=""
+SSL_CN=""
+CERT_DIR="/etc/deepseek-harness/ssl"
+# 用户用 --domain 声明的对外访问地址，逗号累积
+DOMAIN_LIST=""
+# 安装时计算出来、要注入给后端的白名单（逗号分隔）
+CORS_ORIGINS=""
+ALLOWED_HOSTS=""
+# helper 脚本路径（与本文件同目录）
+HELPER_SH="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)/harness-https-helper.sh"
+
 # ---------------------------------------------------------------------------
 # 输出
 # ---------------------------------------------------------------------------
@@ -373,6 +389,14 @@ DeepSeek Harness 自动安装脚本
   --redis-password PASS    Redis 口令
   --port PORT              对外访问端口（默认 8080）
   --bind IP                监听地址（默认 127.0.0.1）
+  --https                  启用 HTTPS（自动生成自签名证书）
+  --https-port PORT        HTTPS 端口（默认 443；被占用时换 8443 等）
+  --ssl-cert FILE          使用已有证书（与 --ssl-key 同时给）
+  --ssl-key FILE           使用已有私钥
+  --ssl-cn NAME            自签名证书的 CN/SAN（默认取 --domain 或本机 IP）
+  --domain ORIGIN          声明对外访问地址，自动加入跨域白名单
+                           可重复：--domain 1.2.3.4 --domain agent.example.com
+                           也接受完整 Origin：--domain https://1.2.3.4:8443
   --api-key KEY            模型 API Key（可随后在设置中心配置）
   --maven-mirror URL       Maven 镜像地址（默认阿里云公共仓库）
   --npm-registry URL       npm 镜像地址（默认 npmmirror）
@@ -394,6 +418,25 @@ DeepSeek Harness 自动安装脚本
 
   # 本机直装 + 内置 H2 + 进程内缓存（零外部依赖）
   sudo bash install/auto_install.sh --mode native --database h2 --cache memory --yes
+
+  # 同上 + 自签名 HTTPS（用非 443 端口，避免与已有服务抢端口）
+  sudo bash install/auto_install.sh --mode native --database h2 --cache memory --yes \\
+       --https --https-port 8443 --domain 192.168.1.10
+
+  # 用自己签发的证书 + 自定义端口
+  sudo bash install/auto_install.sh --mode native --database h2 --cache memory --yes \\
+       --ssl-cert /path/fullchain.pem --ssl-key /path/privkey.pem \\
+       --https-port 8443 --domain agent.example.com
+
+关于端口冲突：
+  默认 --port 8080（前端）、后端自动用 8081、HTTPS 用 443。
+  若这些端口在这台机器上已被占用，脚本会在安装前提示，不会强抢。
+  换端口即可：--port 9080 --https-port 9443
+
+关于已有服务：
+  脚本只新增 /etc/nginx/conf.d/deepseek-harness.conf 一个文件，
+  不修改/不删除任何已有 nginx 配置，只做 reload（不断开已有连接），
+  也不会改动机器上已有的 MySQL / Redis（会提示复用）。
 EOF
 }
 
@@ -413,6 +456,12 @@ parse_args() {
             --redis-password)  REDIS_PASSWORD="$2"; shift 2 ;;
             --port)            FRONTEND_PORT="$2"; shift 2 ;;
             --bind)            BIND_IP="$2"; shift 2 ;;
+            --https)           HTTPS_MODE="self"; shift ;;
+            --https-port)      HTTPS_PORT="$2"; shift 2 ;;
+            --ssl-cert)        SSL_CERT_FILE="$2"; HTTPS_MODE="cert"; shift 2 ;;
+            --ssl-key)         SSL_KEY_FILE="$2"; HTTPS_MODE="cert"; shift 2 ;;
+            --ssl-cn)          SSL_CN="$2"; shift 2 ;;
+            --domain)          DOMAIN_LIST="${DOMAIN_LIST:+$DOMAIN_LIST,}$2"; shift 2 ;;
             --api-key)         API_KEY="$2"; shift 2 ;;
             --maven-mirror)    MAVEN_MIRROR_URL="$2"; shift 2 ;;
             --npm-registry)    NPM_REGISTRY_URL="$2"; shift 2 ;;
@@ -2211,6 +2260,18 @@ start_backend() {
     export HARNESS_ADDRESS='127.0.0.1'
     export HARNESS_HTTP_PORT="$FRONTEND_PORT"
 
+    # 【跨域白名单必须显式注入】
+    # 不注入的后果（实测踩过）：浏览器请求会带 Origin，后端 LocalAccessFilter
+    # 做精确匹配，命中不了就返回「非法的 Origin 来源，已拒绝本次跨站请求」。
+    # 表现极具迷惑性：页面能正常打开，但点「登录」毫无反应。
+    # 白名单由 compute_access_lists 在主流程里算好（含用户 --domain、本机 IP、回环）。
+    if [ -n "${CORS_ORIGINS:-}" ]; then
+        export HARNESS_CORS_ALLOWED_ORIGINS="$CORS_ORIGINS"
+    fi
+    if [ -n "${ALLOWED_HOSTS:-}" ]; then
+        export HARNESS_ALLOWED_HOSTS="$ALLOWED_HOSTS"
+    fi
+
     # 【关键】选了 H2 就必须用环境变量把数据源钉死成 H2。
     #
     # 为什么只设 HARNESS_DB_TYPE=h2 不够：
@@ -2332,10 +2393,53 @@ EOF
     STARTED_FRONTEND_PID="$pid"
 }
 
+# ---------------------------------------------------------------------------
+# 计算跨域 / Host 白名单（委托给 harness-https-helper.sh 的 lists 子命令）
+# ---------------------------------------------------------------------------
+# 为什么需要：后端 Origin 校验是**精确匹配**（含 scheme + 端口），
+# 差一个字符就被拒，症状是「页面能打开、登录点不动」（实测踩过）。
+# 用户通常只填 IP 或只填域名，所以把常见写法都补齐，减少他们手工配错的机会。
+#
+# 为什么委托给 helper：这段逻辑（scheme/端口/完整Origin/裸主机 的排列组合）
+# 很容易写错，放在 helper 里只有一份实现，主脚本和手工调用走同一套判断。
+compute_access_lists() {
+    [ -x "$HELPER_SH" ] || [ -f "$HELPER_SH" ] || {
+        warn "找不到 $HELPER_SH，跨域白名单将使用默认值"
+        return 0
+    }
+
+    local args=(lists --port "$FRONTEND_PORT")
+    if [ -n "$HTTPS_MODE" ] && [ "$HTTPS_MODE" != 'off' ]; then
+        args=(lists --https-port "$HTTPS_PORT")
+    fi
+    [ -n "$DOMAIN_LIST" ] && args+=(--domains "$DOMAIN_LIST")
+
+    local out
+    out="$(bash "$HELPER_SH" "${args[@]}" 2>/dev/null)"
+    if [ -z "$out" ]; then
+        warn '计算跨域白名单失败，将只放行本机回环地址'
+        return 0
+    fi
+    CORS_ORIGINS="$(printf '%s' "$out" | cut -f1)"
+    ALLOWED_HOSTS="$(printf '%s' "$out" | cut -f2)"
+}
+
 # 本机直装总流程
 deploy_native() {
     local root="$1"
     cd "$root" || die "无法进入项目目录：$root" ''
+
+    # ---- 0. 冲突预检（只读，不修改任何东西） ----
+    # 客户的生产服务器上常常已经跑着宝塔/网站/数据库，
+    # 所以在动手之前先把「会不会撞端口、会不会影响已有站点」讲清楚。
+    # 这里只报警不改动；真正会写文件的是后面的 Nginx 步骤，
+    # 且那些步骤委托给 helper，已保证只增不改、只 reload 不 restart。
+    if [ "$CHECK_ONLY" -ne 1 ]; then
+        local _bk=$((FRONTEND_PORT + 1))
+        local _pf_args=(preflight --http-port "$FRONTEND_PORT" --backend-port "$_bk")
+        [ -n "$HTTPS_MODE" ] && [ "$HTTPS_MODE" != 'off' ] && _pf_args+=(--https-port "$HTTPS_PORT")
+        bash "$HELPER_SH" "${_pf_args[@]}" 2>/dev/null || true
+    fi
 
     # ---- 1. 构建工具链 ----
     # check-only 时主流程已打印过结论，这里不能再去安装，
@@ -2396,7 +2500,14 @@ deploy_native() {
         info '缓存：进程内（无需 Redis）'
     fi
 
-    # ---- 3. 写运行配置 ----
+    # ---- 3. 计算跨域白名单（必须在启动后端之前） ----
+    # 后端启动时读 HARNESS_CORS_ALLOWED_ORIGINS / HARNESS_ALLOWED_HOSTS，
+    # 所以要赶在 start_backend 之前算好，否则注入不进去。
+    compute_access_lists
+    info "跨域白名单：${CORS_ORIGINS:-（空）}"
+    info "Host 白名单：${ALLOWED_HOSTS:-（空）}"
+
+    # ---- 4. 写运行配置 ----
     write_native_env "$root" "$db_type" "$cache_type"
     local env_file="$NATIVE_ENV_FILE"
 
@@ -2433,12 +2544,96 @@ deploy_native() {
     local ready=0
     wait_app_ready "$url" 120 && ready=1
 
+    # ---- HTTPS 网关（可选，只在指定了 --https / --ssl-cert 时启用） ----
+    # 直装模式默认用 vite preview（仅 HTTP）。启用 HTTPS 时叠加一层 Nginx：
+    # vite preview 仍跑在内部端口，用户只访问 Nginx 暴露的 HTTPS 端口。
+    # 所有 Nginx 操作都委托给 harness-https-helper.sh，它承诺不碰已有站点。
+    if [ -n "$HTTPS_MODE" ] && [ "$HTTPS_MODE" != 'off' ]; then
+        printf '\n'
+        info '正在配置 HTTPS 网关…'
+
+        # a) 证书：自签名就生成，用已有证书就校验配对
+        if [ "$HTTPS_MODE" = 'cert' ]; then
+            if [ -z "$SSL_CERT_FILE" ] || [ -z "$SSL_KEY_FILE" ]; then
+                die '使用已有证书时必须同时提供 --ssl-cert 与 --ssl-key' ''
+            fi
+            [ -f "$SSL_CERT_FILE" ] || die "证书文件不存在：$SSL_CERT_FILE" ''
+            [ -f "$SSL_KEY_FILE" ] || die "私钥文件不存在：$SSL_KEY_FILE" ''
+            ok "使用已有证书：$SSL_CERT_FILE"
+        else
+            local cn="${SSL_CN:-}"
+            if [ -z "$cn" ] && [ -n "$DOMAIN_LIST" ]; then
+                cn="$(printf '%s' "$DOMAIN_LIST" | cut -d, -f1)"
+                cn="${cn#*://}"; cn="${cn%%/*}"; cn="${cn%%:*}"
+            fi
+            local cert_out
+            cert_out="$(bash "$HELPER_SH" cert ${cn:+--cn "$cn"} 2>/dev/null)"
+            SSL_CERT_FILE="$(printf '%s' "$cert_out" | sed -n '1p')"
+            SSL_KEY_FILE="$(printf '%s' "$cert_out" | sed -n '2p')"
+            [ -f "$SSL_CERT_FILE" ] || die '自签名证书生成失败' "请检查 openssl 是否可用"
+        fi
+
+        # b) Nginx 是否已安装（这台机器上可能本来就有，那就直接复用）
+        if ! command -v nginx >/dev/null 2>&1; then
+            info '未检测到 Nginx，正在安装…'
+            $PKG_UPDATE >>"$LOG_FILE" 2>&1
+            $PKG_INSTALL nginx >>"$LOG_FILE" 2>&1 || die 'Nginx 安装失败' "详见日志：$LOG_FILE"
+            ok 'Nginx 安装完成'
+        else
+            ok "复用已有的 Nginx（$(nginx -v 2>&1 | sed 's#.*/##')）"
+        fi
+
+        # c) 写入本站配置并平滑生效
+        if bash "$HELPER_SH" gateway \
+                --dist "$root/frontend/dist" \
+                --backend-port "$backend_port" \
+                --https-port "$HTTPS_PORT" \
+                --cert "$SSL_CERT_FILE" \
+                --key "$SSL_KEY_FILE" \
+                --hosts "${ALLOWED_HOSTS:-}"; then
+            local shown_ip
+            shown_ip="$(bash "$HELPER_SH" ip 2>/dev/null)"
+            [ -z "$shown_ip" ] && shown_ip='127.0.0.1'
+            if [ "$HTTPS_PORT" = '443' ]; then
+                url="https://${shown_ip}/"
+            else
+                url="https://${shown_ip}:${HTTPS_PORT}/"
+            fi
+            ok "HTTPS 已生效：$url"
+        else
+            warn 'HTTPS 网关配置失败，站点仍可通过 HTTP 访问'
+        fi
+    fi
+
     local pid_file="$root/install/logs/pids.txt"
     printf 'backend_pid=%s\nfrontend_pid=%s\n' "$backend_pid" "$frontend_pid" > "$pid_file"
 
     show_deploy_result "$url" "$ready" 'native' ''
     printf '  %s进程号已记录：%s%s\n' "$C_GRAY" "$pid_file" "$C_RESET"
     printf '  %s停止服务：kill %s %s%s\n' "$C_GRAY" "$backend_pid" "$frontend_pid" "$C_RESET"
+
+    # 把实际生效的跨域白名单打出来：
+    # 用户遇到「页面能开、登录没反应」时，第一眼要核对的就是这张表。
+    if [ -n "${CORS_ORIGINS:-}" ]; then
+        printf '\n'
+        printf '  %s已放行的跨域来源：%s\n' "$C_GRAY" "$C_RESET"
+        printf '%s\n' "$CORS_ORIGINS" | tr ',' '\n' | while IFS= read -r o; do
+            [ -n "$o" ] && printf '        %s\n' "$o"
+        done
+        printf '  %s换了访问地址（域名/端口）后需重跑脚本，并把新地址用 --domain 加进来。%s\n' \
+            "$C_DYELLOW" "$C_RESET"
+    fi
+
+    if [ -n "$HTTPS_MODE" ] && [ "$HTTPS_MODE" != 'off' ]; then
+        printf '\n'
+        if [ "$HTTPS_MODE" = 'self' ]; then
+            printf '  %s自签名证书：浏览器首次访问会提示「不安全」，点「高级 → 继续前往」即可。%s\n' \
+                "$C_DYELLOW" "$C_RESET"
+            printf '  %s正式环境建议改用自己签发的证书：--ssl-cert ... --ssl-key ...%s\n' \
+                "$C_DYELLOW" "$C_RESET"
+        fi
+    fi
+
     printf '\n'
     printf '  %s提示：直装模式用的是 vite preview，适合试用与内网验证。%s\n' "$C_DYELLOW" "$C_RESET"
     printf '  %s      长期运行建议改用 Docker 部署（自带 Nginx 与进程守护）。%s\n' "$C_DYELLOW" "$C_RESET"
