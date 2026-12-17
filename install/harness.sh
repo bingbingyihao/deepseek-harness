@@ -108,13 +108,15 @@ start_backend() {
     mkdir -p "$LOG_DIR" "$DATA_DIR"
     info "启动后端（端口 $BACKEND_PORT）…"
 
-    # 后端需要的环境变量在安装时已写进 .env；这里按需重新注入关键项。
-    local env_file="$APP_DIR/install/.env"
+    # 后端需要的环境变量在安装时已写进 .env.native（旧版可能叫 .env）；
+    # 两个名字都尝试载入，避免因文件名不一致导致重启后配置丢失。
     local had_allexport=0
     case "$-" in *a*) had_allexport=1 ;; esac
     set -a
     # shellcheck disable=SC1090
-    [ -f "$env_file" ] && . "$env_file" 2>/dev/null || true
+    [ -f "$APP_DIR/install/.env.native" ] && . "$APP_DIR/install/.env.native" 2>/dev/null || true
+    # shellcheck disable=SC1090
+    [ -f "$APP_DIR/install/.env" ] && . "$APP_DIR/install/.env" 2>/dev/null || true
     set +a
     [ "$had_allexport" -eq 1 ] && set -a
 
