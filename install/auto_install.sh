@@ -2324,14 +2324,24 @@ start_backend() {
     # 但后面的 kill -0 检查用的是外层 shell 的 PID，它启动完就退出了，
     # 于是脚本误报「后端启动失败（进程已退出）」—— 实际上后端好好地在监听端口。
     #
-    # 现在改为：在子 shell 里把 job 的 $! 写进文件，父 shell 只从文件读，
-    # 不再用 $! 覆盖。
-    ( cd "$data_dir" \
-      && nohup java -jar "$jar" "--server.port=$backend_port" >>"$log_dir/backend.log" 2>&1 &
-      echo $! > "$log_dir/backend.pid" )
-
-    local pid
-    pid="$(cat "$log_dir/backend.pid" 2>/dev/null)"
+    # 【PID 必须取 java 自己的，不能用子 shell 的 $!】
+    # 错误写法（之前就是）：
+    #     ( cd "$data_dir" && nohup java -jar ... & echo $! > pid文件 )
+    # 这里的 & 作用于「整个 ( … ) 子 shell 里 cd && java 这条链」，
+    # 于是 $! 拿到的是那个子 shell 的 PID，而 java 是它的子进程，
+    # 两者相差 1~2（实测 pip 文件记 21403、真实 java 是 21405）。
+    # 后果：kill -0 检查的是子 shell（启动完就退出）→ 误报启动失败；
+    #       停止脚本也杀不到真正的 java 进程。
+    #
+    # 正确写法：先 cd，再在**当前** shell 里后台起 java 并立刻捕获 $!。
+    # 用 pushd/popd 保证不污染调用方的当前目录（否则后续相对路径全乱）。
+    local _prev="$PWD"
+    cd "$data_dir" || true
+    nohup java -Xms256m -Xmx1024m -jar "$jar" "--server.port=$backend_port" \
+        >>"$log_dir/backend.log" 2>&1 &
+    local pid=$!
+    cd "$_prev" 2>/dev/null || true
+    echo "$pid" > "$log_dir/backend.pid"
 
     if [ -z "$pid" ]; then
         tail -n 20 "$log_dir/backend.log" | sed 's/^/  /'

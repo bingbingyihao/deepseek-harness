@@ -137,11 +137,17 @@ start_backend() {
         mkdir -p "$DATA_DIR/db"
     fi
 
-    # 工作目录必须是干净目录：项目根下有 config/，会被 Spring 当成外置配置优先加载
-    ( cd "$DATA_DIR" \
-      && nohup java -Xms256m -Xmx1024m -jar "$JAR" "--server.port=$BACKEND_PORT" \
-           >>"$LOG_DIR/backend.log" 2>&1 &
-      echo $! > "$LOG_DIR/backend.pid" )
+    # 工作目录必须是干净目录：项目根下有 config/，会被 Spring 当成外置配置优先加载。
+    # 【PID 取法】先 cd 再在当前 shell 后台起 java 并立刻捕获 $!；
+    # 不要写成 ( cd … && java … & echo $! )——那样拿到的是子 shell 的 PID，
+    # 与真实 java 相差 1~2，会导致 stop/status 全部判断错误（实测踩过）。
+    local _prev="$PWD"
+    cd "$DATA_DIR" || true
+    nohup java -Xms256m -Xmx1024m -jar "$JAR" "--server.port=$BACKEND_PORT" \
+        >>"$LOG_DIR/backend.log" 2>&1 &
+    local pid=$!
+    cd "$_prev" 2>/dev/null || true
+    echo "$pid" > "$LOG_DIR/backend.pid"
 
     local pid
     pid="$(cat "$LOG_DIR/backend.pid" 2>/dev/null)"
