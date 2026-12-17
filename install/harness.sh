@@ -109,8 +109,6 @@ start_backend() {
     info "启动后端（端口 $BACKEND_PORT）…"
 
     # 后端需要的环境变量在安装时已写进 .env；这里按需重新注入关键项。
-    # 注意：CORS 白名单等运行期参数已经不在这里设置——
-    # 它们由安装脚本写入 .env 并在下面 set -a 载入，避免两处维护。
     local env_file="$APP_DIR/install/.env"
     local had_allexport=0
     case "$-" in *a*) had_allexport=1 ;; esac
@@ -119,6 +117,42 @@ start_backend() {
     [ -f "$env_file" ] && . "$env_file" 2>/dev/null || true
     set +a
     [ "$had_allexport" -eq 1 ] && set -a
+
+    # 【白名单兜底：老版本安装漏写了 .env】
+    # 早期安装脚本没把 HARNESS_CORS_ALLOWED_ORIGINS 落盘，只在首次启动时以
+    # 环境变量形式存在。于是重启用本脚本拉起后端时，白名单丢回默认值，
+    # 浏览器访问 https://<IP>:<port> 一律 403「非法的 Origin 来源」。
+    # 这里做一次兜底推导：按当前 HTTPS 端口与本机 IP 重新拼一份，
+    # 让老安装也能正常重启（新版安装会写进 .env，走不到这个分支）。
+    if [ -z "${HARNESS_CORS_ALLOWED_ORIGINS:-}" ]; then
+        local _ip _scheme _port _origins='' _hosts=''
+        _ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+        [ -z "$_ip" ] && _ip='127.0.0.1'
+        if [ "$HTTPS_ENABLED" -eq 1 ]; then
+            _scheme='https'; _port="$HTTPS_PORT"
+        else
+            _scheme='http'; _port="$FRONTEND_PORT"
+        fi
+        local _h
+        for _h in "$_ip" '127.0.0.1' 'localhost'; do
+            _hosts="${_hosts:+$_hosts,}$_h"
+            _origins="${_origins:+$_origins,}${_scheme}://${_h}:${_port}"
+        done
+        # 公网 IP 往往与内网 IP 不同，尝试探测一次；失败也不影响
+        local _pub=''
+        for _u in 'https://ifconfig.me/ip' 'https://ipinfo.io/ip'; do
+            _pub="$(curl -fsS --connect-timeout 4 --max-time 6 "$_u" 2>/dev/null \
+                    | tr -d '[:space:]' | grep -oE '^[0-9]{1,3}(\.[0-9]{1,3}){3}' | head -n1)"
+            [ -n "$_pub" ] && break
+        done
+        if [ -n "$_pub" ]; then
+            _hosts="$_pub,$_hosts"
+            _origins="${_scheme}://${_pub}:${_port},${_origins}"
+        fi
+        export HARNESS_CORS_ALLOWED_ORIGINS="$_origins"
+        export HARNESS_ALLOWED_HOSTS="$_hosts"
+        warn '未在 .env 找到跨域白名单，已按当前地址临时推导（建议重跑安装脚本写入）'
+    fi
 
     export HARNESS_DATA_DIR="$DATA_DIR"
     export DEEPSEEK_HARNESS_DATA_DIR="$DATA_DIR"

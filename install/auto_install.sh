@@ -2824,6 +2824,19 @@ deploy_native() {
     write_native_env "$root" "$db_type" "$cache_type"
     local env_file="$NATIVE_ENV_FILE"
 
+    # 【必须把白名单持久化到 .env】
+    # 早期只在 start_backend 那次以环境变量形式注入，没落盘。
+    # 后果（实测）：用 harness.sh restart/start 重启后，
+    # 白名单环境变量丢失，后端退回默认值（只含 localhost:5173 等开发端口），
+    # 于是浏览器访问 https://<IP>:8443 一律 403「非法的 Origin 来源」，
+    # 表现又是「页面能打开、点登录没反应」。
+    # 写进 .env 后，harness.sh 的 set -a 载入即可，重启不再丢配置。
+    if [ -n "${CORS_ORIGINS:-}" ] && [ -f "$env_file" ]; then
+        env_set "$env_file" 'HARNESS_CORS_ALLOWED_ORIGINS' "$CORS_ORIGINS"
+        env_set "$env_file" 'HARNESS_ALLOWED_HOSTS' "${ALLOWED_HOSTS:-localhost,127.0.0.1}"
+        ok "跨域白名单已写入 $env_file（重启后不会丢失）"
+    fi
+
     # ---- 4. 打包 ----
     info '开始构建项目（后端 + 前端）…'
     build_backend "$root"
