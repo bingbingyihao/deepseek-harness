@@ -2327,23 +2327,57 @@ build_frontend() {
     ensure_postinstall_artifacts "$fe_dir"
 
     info '正在构建前端（vite build）…'
-    # 【为什么必须显式调大 Node 堆】
-    #   vite build 打包本项目前端（Monaco + v-edit-diff 等）峰值内存约 2GB，
-    #   而 Node 在 64 位机器上的默认老生代上限是 2GB 左右，在 2 核小内存机器上
-    #   实测会直接崩：FATAL ERROR: Ineffective mark-compacts near heap limit
-    #   Allocation failed - JavaScript heap out of memory。
-    #   这不是内存真的不够（机器有 7G 可用），而是 Node 自己的默认上限太低，
-    #   所以这里按机器可用内存给一个上限，而不是无脑写死大值（小机器也要能跑）。
-    local node_heap_mb=2048
-    local mem_avail_mb
+    # 【为什么要显式设置 Node 堆上限】
+    #   vite build 打包本项目前端（含 Monaco、diff 组件等）峰值需要约 2GB 堆。
+    #   Node 在 64 位机器上默认老生代上限虽接近 2GB，但那是「物理内存充裕」的假设下；
+    #   在小内存机器上不设限会直接崩：
+    #     FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory
+    #
+    # 【关键教训：上限绝不能超过实际可用内存】
+    #   早期版本把下限钉死为 1024MB，出现过一个自相矛盾的配置：
+    #     Node 堆上限设为 1024MB（可用内存 686MB）
+    #   —— 上限比可用内存还大，进程刚开始跑就被 OOM Killer 或 V8 自己终止，
+    #   日志里表现为「刚 transforming 就挂」，很容易误判成代码问题。
+    #
+    #   现在的策略：
+    #   1) 先取 MemAvailable 的 70% 作为上限（留 30% 给系统、npm、gc 等）；
+    #   2) 若算出来低于 vite 所需的合理下限（约 1200MB），说明这台机器内存不够，
+    #      明确报错并给出「加内存 / 加 swap」的指引，而不是硬跑然后 OOM；
+    #   3) 上限不超过 4096MB，避免大机器上给得过猛反而拖慢 GC。
+    local mem_avail_mb=0
     mem_avail_mb=$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)
+
+    local node_heap_mb=2048
     if [ "${mem_avail_mb:-0}" -gt 0 ] 2>/dev/null; then
-        # 取可用内存的一半，限制在 [1024, 4096] 区间
-        node_heap_mb=$((mem_avail_mb / 2))
-        [ "$node_heap_mb" -lt 1024 ] && node_heap_mb=1024
+        node_heap_mb=$((mem_avail_mb * 7 / 10))
         [ "$node_heap_mb" -gt 4096 ] && node_heap_mb=4096
     fi
-    info "Node 堆上限设为 ${node_heap_mb}MB（可用内存 ${mem_avail_mb:-未知}MB）"
+    info "可用内存 ${mem_avail_mb:-未知}MB，Node 堆上限设为 ${node_heap_mb}MB"
+
+    # 内存不足时提前给出可操作的结论，而不是让它在 2 分钟后 OOM
+    # 1200MB 是实测打包本项目前端的最低可行堆上限，低于此值必然失败。
+    if [ "${mem_avail_mb:-0}" -gt 0 ] 2>/dev/null && [ "$node_heap_mb" -lt 1200 ]; then
+        local swap_mb=0
+        swap_mb=$(awk '/SwapTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)
+        die "内存不足，无法构建前端（可用 ${mem_avail_mb}MB，至少需要约 1800MB）" \
+"本项目前端打包（Monaco 编辑器 + diff 组件）峰值需要约 2GB 内存，当前机器不够。
+
+三种解决办法，任选其一：
+
+  a) 临时加 swap（最快，不影响现有服务，推荐先试这个）：
+       sudo fallocate -l 4G /swapfile && sudo chmod 600 /swapfile
+       sudo mkswap /swapfile && sudo swapon /swapfile
+       echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+     然后重新执行安装脚本。
+
+  b) 升级服务器内存到 4GB 以上（长期最省心）。
+
+  c) 在有足够内存的机器上构建好后，把整个 frontend/dist 目录
+     复制到本机 \${fe_dir}/dist，再用 --no-clone 跳过构建。
+
+当前 swap：${swap_mb}MB"
+    fi
+
     if ! (cd "$fe_dir" && NODE_OPTIONS="--max-old-space-size=${node_heap_mb}" run_stream '构建前端' npm run build); then
         printf '\n'
         tail -n 30 "$LOG_FILE" | sed 's/^/  /'
