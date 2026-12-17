@@ -297,6 +297,28 @@ server {
         try_files \$uri \$uri/ /index.html;
     }
 
+    # ---- 管理后台（/admin/ 子路径）----
+    # 管理后台是独立构建的前端（base: '/admin/'），产物在 dist/admin/。
+    # 必须单独声明，原因有两个：
+    #   1) /admin（不带斜杠）不会自动映射到 /admin/index.html，
+    #      落到上面的 location / 会被 SPA 回退成用户端 index.html，
+    #      表现为「打开管理后台却看到用户端界面」；
+    #   2) 管理后台自身是前端路由，刷新子路径要回退到 /admin/index.html，
+    #      而不是主站的 /index.html。
+    location = /admin {
+        return 301 /admin/;
+    }
+
+    location /admin/ {
+        try_files \$uri \$uri/ /admin/index.html;
+    }
+
+    # 管理后台的静态资源也带 hash，可长缓存
+    location /admin/assets/ {
+        expires 1y;
+        add_header Cache-Control "public, immutable";
+    }
+
     location /assets/ {
         expires 1y;
         add_header Cache-Control "public, immutable";

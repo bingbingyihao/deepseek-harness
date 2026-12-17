@@ -2153,10 +2153,86 @@ build_backend() {
 }
 
 # 构建前端 dist
+# 构建管理后台，并同步到 frontend/public/admin。
+#
+# 为什么需要单独一个函数：
+#   admin/ 是独立的前端工程（自己的 package.json、vite 配置、dist），
+#   它的产物要求放在 /admin/ 子路径下（base: '/admin/'），
+#   所以不能和主前端合并构建。
+#   其 package.json 的 build 脚本已包含两步：
+#     vite build && node scripts/sync-to-frontend.mjs
+#   后者负责把 admin/dist 复制到 frontend/public/admin，
+#   主前端构建时 Vite 会再把 public/ 整个复制进 dist。
+#
+# 失败策略：管理后台失败不应阻断整站安装（用户端仍可用），
+#   但要明确告警，并告知如何单独补构建。
+build_admin() {
+    local root="$1"
+    local admin_dir="$root/admin"
+
+    if [ ! -d "$admin_dir" ]; then
+        warn '未找到 admin 目录，跳过管理后台构建（仅部署用户端）'
+        return 0
+    fi
+    [ -f "$admin_dir/package.json" ] || {
+        warn 'admin 目录缺少 package.json，跳过管理后台构建'
+        return 0
+    }
+
+    info '构建管理后台（/admin/）…'
+
+    if [ ! -d "$admin_dir/node_modules" ]; then
+        info '  安装管理后台依赖…'
+        local npm_args
+        if [ -f "$admin_dir/package-lock.json" ]; then
+            npm_args='ci --no-audit --no-fund'
+        else
+            npm_args='install --no-audit --no-fund'
+        fi
+        if ! (cd "$admin_dir" && NODE_OPTIONS="--max-old-space-size=2048" \
+                run_stream '安装管理后台依赖' npm $npm_args); then
+            warn '管理后台依赖安装失败，跳过（用户端不受影响）'
+            return 0
+        fi
+    fi
+
+    if ! (cd "$admin_dir" && NODE_OPTIONS="--max-old-space-size=2048" \
+            run_stream '构建管理后台' npm run build); then
+        warn '管理后台构建失败（用户端不受影响）'
+        info '  排查后可在安装目录手动补构建：'
+        info "    cd $admin_dir && npm install && npm run build"
+        return 0
+    fi
+
+    # 校验产物真的落地了：sync 脚本失败时 npm 仍可能返回 0
+    local published="$root/frontend/public/admin"
+    if [ -f "$published/index.html" ]; then
+        ok "管理后台已就绪：$published（访问路径 /admin/）"
+    else
+        warn "管理后台构建完成但未找到 $published/index.html"
+        info '  访问 /admin/ 可能不可用，请检查 admin/scripts/sync-to-frontend.mjs'
+    fi
+    return 0
+}
+
 build_frontend() {
     local root="$1"
     local fe_dir="$root/frontend"
     [ -d "$fe_dir" ] || die "找不到前端目录：$fe_dir" '项目源码可能不完整，请删掉安装目录后重新运行本脚本。'
+
+    # ---- 先构建管理后台（必须在主前端之前）----
+    # 【为什么这一步不能省】
+    # 管理后台（admin/）是独立的前端项目，它以 /admin/ 子路径提供，
+    # 构建产物需要同步到 frontend/public/admin，再由主前端构建时
+    # 一并复制进 dist（Vite 会自动复制 public/）。
+    #
+    # 而 .gitignore 里明确忽略 frontend/public/admin（属于构建中间产物），
+    # 因此「从仓库 clone 到新机器」时这个目录根本不存在。
+    # 早期安装脚本漏了这一步，后果是：
+    #   dist/admin 不存在 → Nginx 的 try_files 回退到主站 index.html
+    #   → 访问 /admin/ 看到的还是用户端界面（或白屏），管理后台完全不可用。
+    # 这个坑只有在新机器上全新建才会暴露，本机开发时因为之前构建过而看不出来。
+    build_admin "$root"
 
     if [ ! -d "$fe_dir/node_modules" ]; then
         info '正在安装前端依赖（约 1~3 分钟）…'
