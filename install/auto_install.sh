@@ -2980,6 +2980,8 @@ deploy_native() {
     printf 'HTTPS_ENABLED=%s\nHTTPS_PORT=%s\nBACKEND_PORT=%s\nFRONTEND_PORT=%s\n' \
         "$https_flag" "$HTTPS_PORT" "$backend_port" "$FRONTEND_PORT" > "$runtime_file"
     info "运行时配置已记录：$runtime_file"
+    # 管理脚本要有执行权限，否则用户 ./harness.sh 会 Permission denied（实测踩过）
+    [ -f "$root/install/harness.sh" ] && chmod +x "$root/install/harness.sh" 2>/dev/null || true
     info "日常运维用：$root/install/harness.sh {start|stop|restart|status|logs}"
 
     show_deploy_result "$url" "$ready" 'native' ''
