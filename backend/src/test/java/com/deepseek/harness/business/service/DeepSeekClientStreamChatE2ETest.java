@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.deepseek.harness.business.config.HarnessProperties;
 import com.deepseek.harness.common.BizException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
@@ -126,7 +127,7 @@ class DeepSeekClientStreamChatE2ETest {
 
     private DeepSeekClient.StreamOutcome call(
             int idleTimeoutSeconds, StringBuilder text, List<DeepSeekClient.ToolCallRef> calls) {
-        return new DeepSeekClient(new ObjectMapper())
+        return newClient(new ObjectMapper())
                 .streamChat(
                         endpoint(idleTimeoutSeconds),
                         List.of(Map.of("role", "user", "content", "hi")),
@@ -241,7 +242,7 @@ class DeepSeekClientStreamChatE2ETest {
             hanging.start();
             String hangUrl = "http://127.0.0.1:" + finalHanging.getAddress().getPort();
             DeepSeekClient.Endpoint ep = new DeepSeekClient.Endpoint(hangUrl, "k", "m", false, 30, 1);
-            DeepSeekClient client = new DeepSeekClient(new ObjectMapper());
+            DeepSeekClient client = newClient(new ObjectMapper());
 
             long start = System.currentTimeMillis();
             BizException e = assertThrows(
@@ -283,7 +284,7 @@ class DeepSeekClientStreamChatE2ETest {
         StringBuilder text = new StringBuilder();
         List<String> notices = new ArrayList<>();
 
-        DeepSeekClient.StreamOutcome outcome = new DeepSeekClient(new ObjectMapper())
+        DeepSeekClient.StreamOutcome outcome = newClient(new ObjectMapper())
                 .streamChat(
                         ep,
                         List.of(Map.of("role", "user", "content", "hi")),
@@ -301,5 +302,12 @@ class DeepSeekClientStreamChatE2ETest {
         assertEquals("重连成功", text.toString(), "重连后的响应应被正常读取");
         assertFalse(outcome.interrupted(), "重连成功的一轮不应判定为断流");
         assertFalse(notices.isEmpty(), "重试时应向用户下发提示，避免界面看起来像卡住");
+    }
+
+    /** 构造被测客户端：补安全配置参数，并手动触发 @PostConstruct 初始化。 */
+    private static DeepSeekClient newClient(ObjectMapper mapper) {
+        DeepSeekClient c = new DeepSeekClient(mapper, new HarnessProperties());
+        c.initHttpClient();
+        return c;
     }
 }

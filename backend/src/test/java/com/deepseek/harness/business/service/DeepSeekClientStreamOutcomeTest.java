@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.deepseek.harness.business.config.HarnessProperties;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -29,7 +30,12 @@ class DeepSeekClientStreamOutcomeTest {
     private final ObjectMapper mapper = new ObjectMapper();
 
     private DeepSeekClient client() {
-        return new DeepSeekClient(mapper);
+        // 第二个参数是安全配置；测试里不需要跳过证书校验，用默认值即可。
+        // @PostConstruct 不会在手动 new 时自动执行，这里显式调用一次，
+        // 否则 httpClient 会停留在 null。
+        DeepSeekClient c = new DeepSeekClient(mapper, new HarnessProperties());
+        c.initHttpClient();
+        return c;
     }
 
     /** 驱动真实解析逻辑（不联网）：喂入构造好的 SSE 文本。 */
