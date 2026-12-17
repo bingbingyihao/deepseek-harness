@@ -62,13 +62,21 @@ FORCE_BUILD=0
 # ---- HTTPS / 自签名证书 / 跨域白名单（由 harness-https-helper.sh 实现） ----
 # HTTPS_MODE：off=不启用（默认，行为与历史版本一致）｜self=自签名｜cert=用已有证书
 HTTPS_MODE=""
-HTTPS_PORT="443"
+# 【默认 8443 而不是 443】
+# 客户的生产服务器上 443 往往已被占用（宝塔面板、已有网站、控制台等）。
+# 用 8443 能最大限度避免「装完把别人的站点挤掉」。
+# 需要 443 时显式指定：--https-port 443
+HTTPS_PORT="8443"
+# 标记「用户是否显式传了 --https-port」：传了就尊重，不传才交互询问
+HTTPS_PORT_SET=0
 SSL_CERT_FILE=""
 SSL_KEY_FILE=""
 SSL_CN=""
 CERT_DIR="/etc/deepseek-harness/ssl"
 # 用户用 --domain 声明的对外访问地址，逗号累积
 DOMAIN_LIST=""
+# 自动探测到的公网 IP（安装时填，用于跨域白名单，避免用户漏配）
+PUBLIC_IP=""
 # 安装时计算出来、要注入给后端的白名单（逗号分隔）
 CORS_ORIGINS=""
 ALLOWED_HOSTS=""
@@ -390,13 +398,14 @@ DeepSeek Harness 自动安装脚本
   --port PORT              对外访问端口（默认 8080）
   --bind IP                监听地址（默认 127.0.0.1）
   --https                  启用 HTTPS（自动生成自签名证书）
-  --https-port PORT        HTTPS 端口（默认 443；被占用时换 8443 等）
+  --https-port PORT        HTTPS 端口（默认 8443；交互模式下会列出占用情况供选择）
   --ssl-cert FILE          使用已有证书（与 --ssl-key 同时给）
   --ssl-key FILE           使用已有私钥
   --ssl-cn NAME            自签名证书的 CN/SAN（默认取 --domain 或本机 IP）
   --domain ORIGIN          声明对外访问地址，自动加入跨域白名单
                            可重复：--domain 1.2.3.4 --domain agent.example.com
                            也接受完整 Origin：--domain https://1.2.3.4:8443
+                           不填时会自动探测本机公网 IP 并加入白名单
   --api-key KEY            模型 API Key（可随后在设置中心配置）
   --maven-mirror URL       Maven 镜像地址（默认阿里云公共仓库）
   --npm-registry URL       npm 镜像地址（默认 npmmirror）
@@ -457,7 +466,7 @@ parse_args() {
             --port)            FRONTEND_PORT="$2"; shift 2 ;;
             --bind)            BIND_IP="$2"; shift 2 ;;
             --https)           HTTPS_MODE="self"; shift ;;
-            --https-port)      HTTPS_PORT="$2"; shift 2 ;;
+            --https-port)      HTTPS_PORT="$2"; HTTPS_PORT_SET=1; shift 2 ;;
             --ssl-cert)        SSL_CERT_FILE="$2"; HTTPS_MODE="cert"; shift 2 ;;
             --ssl-key)         SSL_KEY_FILE="$2"; HTTPS_MODE="cert"; shift 2 ;;
             --ssl-cn)          SSL_CN="$2"; shift 2 ;;
@@ -2473,6 +2482,15 @@ require_helper() {
 # 为什么委托给 helper：这段逻辑（scheme/端口/完整Origin/裸主机 的排列组合）
 # 很容易写错，放在 helper 里只有一份实现，主脚本和手工调用走同一套判断。
 compute_access_lists() {
+    # 把自动探测到的公网 IP 并入 DOMAIN_LIST：
+    # 这是「用户不传 --domain 也能在浏览器里访问」的关键一步。
+    if [ -n "$PUBLIC_IP" ]; then
+        case ",${DOMAIN_LIST}," in
+            *",${PUBLIC_IP},"*) : ;;  # 已存在，不重复加
+            *) DOMAIN_LIST="${DOMAIN_LIST:+$DOMAIN_LIST,}$PUBLIC_IP" ;;
+        esac
+    fi
+
     if ! ensure_helper; then
         # 没 helper 也要保证「至少本机能访问」，否则装完直接不可用。
         # 这里用 bash 内联算一份最小可用集合，逻辑与 helper 对齐但只覆盖常见情况。
@@ -2526,6 +2544,165 @@ detect_local_ip_simple() {
     fi
     [ -z "$ip" ] && ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
     printf '%s' "${ip:-127.0.0.1}"
+}
+
+# ---------------------------------------------------------------------------
+# 交互式确定 HTTPS 端口
+# ---------------------------------------------------------------------------
+# 【为什么需要交互】
+#   客户的服务器上 443 经常已被占用（宝塔面板、已有网站、监控面板…）。
+#   如果脚本硬用 443，轻则装完访问不了、重则 nginx 起不来。
+#   这里在安装时问一次，并且**实时检测端口是否被占用**，
+#   让用户直接看到「哪个能用、哪个被谁占了」。
+#
+# 【什么时候问】
+#   只有「启用了 HTTPS」且「用户没显式传 --https-port」时才问。
+#   传了参数就尊重参数；--yes 非交互模式则直接用默认值。
+#   这样既能给人工安装提供便利，也不破坏自动化脚本。
+port_in_use() {
+    local port="$1"
+    if command -v ss >/dev/null 2>&1; then
+        ss -lnt 2>/dev/null | awk -v p=":$port" '$4 ~ p"$" {found=1} END {exit !found}'
+    else
+        return 1
+    fi
+}
+
+# 输出占用者描述（用于给用户看「是谁占着」）
+port_owner_of() {
+    local port="$1"
+    command -v ss >/dev/null 2>&1 || { printf ''; return; }
+    ss -lntp 2>/dev/null | awk -v p=":$port" '$4 ~ p"$" {print $6; exit}'
+}
+
+resolve_https_port() {
+    # 用户显式指定过就不问（命令行优先级最高）
+    if [ "$HTTPS_PORT_SET" -eq 1 ]; then
+        info "HTTPS 端口：$HTTPS_PORT（由 --https-port 指定）"
+        return 0
+    fi
+
+    # 先看默认值 8443 是否可用
+    local default_port="$HTTPS_PORT"
+    local default_ok=1
+    if port_in_use "$default_port"; then
+        default_ok=0
+        local who
+        who="$(port_owner_of "$default_port")"
+        warn "默认端口 $default_port 已被占用：${who:-未知进程}"
+    fi
+
+    # 非交互模式：用默认值继续（被占则提示如何换）
+    if [ "$ASSUME_YES" -eq 1 ]; then
+        if [ "$default_ok" -eq 0 ] && port_in_use "$default_port"; then
+            die "HTTPS 端口 $default_port 已被占用" \
+"非交互模式下不会自动改端口。请显式指定一个空闲端口后重跑：
+  --https-port 9443
+查看占用情况：ss -lntp | grep $default_port"
+        fi
+        info "HTTPS 端口：$default_port（非交互模式）"
+        return 0
+    fi
+
+    # 交互模式：给常用候选并逐一标注占用情况
+    printf '\n' >&2
+    printf '  %s请选择 HTTPS 端口（浏览器将通过 https://<你的地址>:<端口> 访问）%s\n' \
+        "$C_CYAN" "$C_RESET" >&2
+    local cands="8443 9443 443 4443"
+    local p mark
+    for p in $cands; do
+        if port_in_use "$p"; then
+            mark="已被占用（$(port_owner_of "$p")）"
+        else
+            mark="空闲"
+        fi
+        if [ "$p" = "$default_port" ]; then
+            printf '      %-6s %s  %s←默认%s\n' "$p" "$mark" "$C_GREEN" "$C_RESET" >&2
+        else
+            printf '      %-6s %s\n' "$p" "$mark" >&2
+        fi
+    done
+    printf '  %s提示：443 最规范，但常被已有服务占用；8443 通常最安全。%s\n' \
+        "$C_GRAY" "$C_RESET" >&2
+    printf '  %s端口 [默认 %s] : ' "$C_GRAY" "$default_port" >&2
+
+    local raw=''
+    read -r raw </dev/tty || raw=''
+    raw="$(printf '%s' "$raw" | tr -d '[:space:]')"
+
+    if [ -z "$raw" ]; then
+        HTTPS_PORT="$default_port"
+    else
+        case "$raw" in
+            *[!0-9]*)
+                warn "「$raw」不是合法端口号，改用默认 $default_port"
+                HTTPS_PORT="$default_port"
+                ;;
+            *)
+                if [ "$raw" -lt 1 ] || [ "$raw" -gt 65535 ]; then
+                    warn "端口 $raw 超出 1-65535，改用默认 $default_port"
+                    HTTPS_PORT="$default_port"
+                else
+                    HTTPS_PORT="$raw"
+                fi
+                ;;
+        esac
+    fi
+
+    # 最终确认一次：用户手输的端口也可能被占
+    if port_in_use "$HTTPS_PORT"; then
+        local who2
+        who2="$(port_owner_of "$HTTPS_PORT")"
+        die "端口 $HTTPS_PORT 已被占用：${who2:-未知进程}" \
+"请换一个空闲端口后重跑：
+  --https-port 9443
+查看占用：ss -lntp | grep $HTTPS_PORT"
+    fi
+    ok "HTTPS 端口已确定：$HTTPS_PORT"
+}
+
+# ---------------------------------------------------------------------------
+# 自动探测公网 IP
+# ---------------------------------------------------------------------------
+# 【为什么必须自动探测】
+#   用户装完后是在自己浏览器里访问，浏览器会自动带上
+#   Origin: https://<公网IP>:<端口>。如果这个 Origin 不在白名单里，
+#   后端会返回「非法的 Origin 来源」，症状就是「页面能打开、点登录没反应」。
+#   让用户手工 --domain 传公网 IP 太容易漏（而且很多人根本不知道自己的公网 IP），
+#   所以这里自动探测并加入白名单。
+#
+# 【探测顺序】多个服务商互为备份，任何一个可用即可。
+#   全部失败时不阻塞安装，只提示用户手工传 --domain。
+detect_public_ip() {
+    # 用户已显式声明过完整 Origin 时，也仍然探测——
+    # 因为用户可能只写了域名，而他还会用 IP 访问。
+    local ip=''
+    local url
+    for url in \
+        'https://api.ipify.org' \
+        'https://ifconfig.me/ip' \
+        'https://ipinfo.io/ip' \
+        'https://myip.ipip.net/s'; do
+        if cmd_exists curl; then
+            ip="$(curl -fsS --connect-timeout 5 --max-time 8 "$url" 2>/dev/null \
+                  | tr -d '[:space:]' | grep -oE '^[0-9]{1,3}(\.[0-9]{1,3}){3}' | head -n1)"
+        elif cmd_exists wget; then
+            ip="$(wget -q -T 8 -O - "$url" 2>/dev/null \
+                  | tr -d '[:space:]' | grep -oE '^[0-9]{1,3}(\.[0-9]{1,3}){3}' | head -n1)"
+        fi
+        if [ -n "$ip" ]; then
+            # 简单合法性校验，避免把错误响应当成 IP
+            case "$ip" in
+                *.*.*.*) ;;
+                *) ip=''; continue ;;
+            esac
+            PUBLIC_IP="$ip"
+            info "自动探测到公网 IP：$ip（已加入跨域白名单）"
+            return 0
+        fi
+    done
+    warn '未能自动探测公网 IP（网络受限），如果你用公网 IP 访问，请用 --domain 指定'
+    return 1
 }
 
 # 本机直装总流程
@@ -2604,7 +2781,14 @@ deploy_native() {
         info '缓存：进程内（无需 Redis）'
     fi
 
-    # ---- 3. 计算跨域白名单（必须在启动后端之前） ----
+    # ---- 3. 自动探测公网 IP（必须在算白名单之前） ----
+    # 用户在浏览器里访问时，Origin 带的是公网 IP；
+    # 不探测就会「页面能开、登录点不动」。探测失败不阻塞安装。
+    if [ "$CHECK_ONLY" -ne 1 ] && [ -z "$PUBLIC_IP" ]; then
+        detect_public_ip || true
+    fi
+
+    # ---- 4. 计算跨域白名单（必须在启动后端之前） ----
     # 后端启动时读 HARNESS_CORS_ALLOWED_ORIGINS / HARNESS_ALLOWED_HOSTS，
     # 所以要赶在 start_backend 之前算好，否则注入不进去。
     compute_access_lists
@@ -2651,6 +2835,15 @@ deploy_native() {
     # ---- HTTPS 网关（可选，只在指定了 --https / --ssl-cert 时启用） ----
     # 直装模式默认用 vite preview（仅 HTTP）。启用 HTTPS 时叠加一层 Nginx：
     # vite preview 仍跑在内部端口，用户只访问 Nginx 暴露的 HTTPS 端口。
+    #
+    # 【端口在这里才最终确定】
+    # 客户的生产机器上 443/8443 等端口可能已被宝塔、其它网站占用。
+    # 如果用户没显式传 --https-port，就在这里交互式问一次，
+    # 并实时检测端口占用情况——让用户一眼看到哪个能用。
+    # 非交互模式（--yes）直接取默认 8443，保持自动化可用。
+    if [ -n "$HTTPS_MODE" ] && [ "$HTTPS_MODE" != 'off' ]; then
+        resolve_https_port
+    fi
     # 所有 Nginx 操作都委托给 harness-https-helper.sh，它承诺不碰已有站点。
     if [ -n "$HTTPS_MODE" ] && [ "$HTTPS_MODE" != 'off' ]; then
         printf '\n'

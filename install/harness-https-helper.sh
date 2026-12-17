@@ -222,7 +222,7 @@ EOF
 # 子命令：gateway —— 配置 Nginx 站点（只增不改）
 # ---------------------------------------------------------------------------
 cmd_gateway() {
-    local dist='' backend_port='' https_port='443' cert='' key='' hosts=''
+    local dist='' backend_port='' https_port='8443' cert='' key='' hosts=''
     while [ $# -gt 0 ]; do
         case "$1" in
             --dist)         dist="$2"; shift 2 ;;
