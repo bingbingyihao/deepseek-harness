@@ -33,9 +33,22 @@ public final class InsecureTls {
     /**
      * 让 {@code builder} 信任所有证书，并关闭主机名校验。
      *
-     * <p>为什么连主机名一起关：内网端点常用 IP 直连，证书里通常没有该 IP 的 SAN。
-     * 只放宽证书链、保留主机名校验，依然会报前面那个错误——等于什么都没解决。
-     * 既然用户已显式声明跳过，就按他的意图处理。
+     * <p><b>为什么必须设系统属性</b>（这是实测踩出来的关键点）：
+     * JDK 的 {@code HttpClient} 在内部会**强制**把
+     * {@code SSLParameters.endpointIdentificationAlgorithm} 设成 {@code "HTTPS"}，
+     * 因此只调 {@code builder.sslParameters(...setEndpointIdentificationAlgorithm(null))}
+     * 是无效的 —— 仍会报
+     * {@code No subject alternative names matching IP address x.x.x.x found}。
+     *
+     * <p>真正生效的是系统属性 {@code jdk.internal.httpclient.disableHostnameVerification}，
+     * 但它**只在 HttpClient 类初始化时读取一次**。所以必须：
+     * <ol>
+     *   <li>在创建任何 HttpClient 之前设置（本方法在 @PostConstruct 里调用，满足）；</li>
+     *   <li>同时保留 sslContext(TrustAll)，否则证书链校验仍会失败。</li>
+     * </ol>
+     *
+     * <p>两种手段缺一不可：TrustAll 解决「证书不被信任」，
+     * 系统属性解决「证书里的域名/IP 与目标不匹配」。
      *
      * @param builder 待配置的 HttpClient.Builder
      * @param label   日志标识（如「模型 API」「图片识别」），便于定位是哪条链路
@@ -46,6 +59,11 @@ public final class InsecureTls {
             ctx.init(null, new TrustManager[] {new TrustAllManager()}, new SecureRandom());
             builder.sslContext(ctx);
 
+            // 这一行是「跳过主机名校验」真正生效的关键。
+            // JDK 只在 HttpClient 类初始化时读一次，必须在它被首次使用前设置。
+            System.setProperty("jdk.internal.httpclient.disableHostnameVerification", "true");
+
+            // 仍保留 SSLParameters 设置：对部分 JDK 版本/其他 HTTP 客户端实现有兜底作用
             SSLParameters params = new SSLParameters();
             params.setEndpointIdentificationAlgorithm(null);
             builder.sslParameters(params);
