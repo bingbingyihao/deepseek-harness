@@ -2353,18 +2353,27 @@ start_backend() {
 
 # 启动前端。
 #
-# 直装模式不引入 Nginx：用 vite preview 托管 dist 并把 /api 反代到后端。
-# 零额外依赖，代价是 preview 不是生产级网关，因此会提示长期使用建议用 Docker。
-# 启动前端（vite preview）。参数：$1=root  $2=backend_port
+# 两种部署形态，必须分开处理：
+#   · 纯 HTTP  ：用 vite preview 托管 dist 并把 /api 反代到后端；
+#   · 启用 HTTPS：由 Nginx 直接托管 dist 静态文件 + 反代 /api，
+#                 **不需要也不需要启动 vite preview**。
 #
-# 【位置参数踩过坑，别改成 $4】
-# 之前这里写的是 local backend_port="$4"，但调用方只传两个参数
-# （start_frontend "$root" "$backend_port"），于是 $4 是空的，
-# 生成的 vite.preview.config.mjs 里 target 变成 "http://127.0.0.1:"，
-# 端口缺省成 80 —— 前端页面能打开，但所有 /api 请求都报
-#   http proxy error: connect ECONNREFUSED 127.0.0.1:80
-# 这种「静态页正常、接口全挂」的表现很容易被误判成后端问题。
+# 【为什么这里要判断 HTTPS_MODE】
+#   早期调用方无条件执行 start_frontend，启用 HTTPS 后仍会拉起 vite preview，
+#   但 Nginx 已经占着对外端口、前端实际由 Nginx 服务，
+#   于是 vite preview 起不来（端口冲突）或起来也没人用，
+#   留下的 frontend_pid 指向一个已退出的进程。
+#   后果：pids.txt 里的 frontend_pid 失效，停止脚本杀不到东西、
+#   用户以为「前端没停」，运维时很迷惑。
+#   实测确认过：HTTPS 模式下 ps 里根本看不到 vite preview 进程。
 start_frontend() {
+    if [ -n "$HTTPS_MODE" ] && [ "$HTTPS_MODE" != 'off' ]; then
+        # HTTPS 模式：前端静态资源由 Nginx 托管，这里不做任何事，
+        # 并在 pids.txt 中把 frontend_pid 留空（表示「由 Nginx 服务」）。
+        info '前端由 Nginx 托管（HTTPS 模式，无需 vite preview）'
+        STARTED_FRONTEND_PID=''
+        return 0
+    fi
     local root="$1"
     local backend_port="$2"
     local fe_dir="$root/frontend"
@@ -2833,10 +2842,20 @@ deploy_native() {
     start_frontend "$root" "$backend_port"
     local frontend_pid="$STARTED_FRONTEND_PID"
 
+    # 【顺序陷阱，别调换】
+    # 纯 HTTP 时才检查 vite preview 的端口；
+    # 启用 HTTPS 时前端由 Nginx 托管，此时 8080 上根本没服务，
+    # 如果仍去探测 http://127.0.0.1:8080 必然失败，会误报「页面不可访问」。
+    # 正确做法：HTTPS 模式下把可用性检查推迟到 Nginx 配好之后（见下方）。
     local url="http://127.0.0.1:$FRONTEND_PORT"
-    info '等待页面可访问…'
     local ready=0
-    wait_app_ready "$url" 120 && ready=1
+    if [ -z "$HTTPS_MODE" ] || [ "$HTTPS_MODE" = 'off' ]; then
+        info '等待页面可访问…'
+        wait_app_ready "$url" 120 && ready=1
+    else
+        info 'HTTPS 模式：跳过 vite preview 端口探测，稍后在 Nginx 就绪后统一验证'
+        ready=1
+    fi
 
     # ---- HTTPS 网关（可选，只在指定了 --https / --ssl-cert 时启用） ----
     # 直装模式默认用 vite preview（仅 HTTP）。启用 HTTPS 时叠加一层 Nginx：
@@ -2908,6 +2927,18 @@ deploy_native() {
                 url="https://${shown_ip}:${HTTPS_PORT}/"
             fi
             ok "HTTPS 已生效：$url"
+            # 这里才真正能验证可用性：Nginx 已起来、静态文件与 /api 反代都通了。
+            # 用 -k 是因为自签名证书，curl 默认会拒绝。
+            local probe code=''
+            probe="https://127.0.0.1:${HTTPS_PORT}/"
+            code="$(curl -sk -o /dev/null -w '%{http_code}' --max-time 10 "$probe" 2>/dev/null)"
+            if [ "$code" = '200' ]; then
+                ok 'HTTPS 页面探测通过（200）'
+                ready=1
+            else
+                warn "HTTPS 页面探测异常（返回 ${code:-无响应}），请检查 Nginx"
+                ready=0
+            fi
         else
             warn 'HTTPS 网关配置失败，站点仍可通过 HTTP 访问'
         fi
