@@ -2497,9 +2497,14 @@ compute_access_lists() {
         return 0
     fi
 
+    # 【必须同时传 --port 与 --https-port】
+    # 早期写法在 HTTPS 时用 args=(lists --https-port ...) 整体覆盖，
+    # 把 --port 丢掉了。结果 helper 不知道 HTTP 端口，
+    # 只能拿 HTTPS 端口凑出 http://ip:443 这种无意义条目。
+    # 现在两个都传：--https-port 决定对外 scheme/端口，--port 用于生成 HTTP 排障入口。
     local args=(lists --port "$FRONTEND_PORT")
     if [ -n "$HTTPS_MODE" ] && [ "$HTTPS_MODE" != 'off' ]; then
-        args=(lists --https-port "$HTTPS_PORT")
+        args=(lists --port "$FRONTEND_PORT" --https-port "$HTTPS_PORT")
     fi
     [ -n "$DOMAIN_LIST" ] && args+=(--domains "$DOMAIN_LIST")
 

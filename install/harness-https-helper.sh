@@ -375,16 +375,21 @@ case "${1:-}" in
     # 计算白名单：输出 "origins<TAB>hosts"，供主脚本读取
     lists)
         shift
-        _scheme='http'; _port='8080'
+        _scheme='http'; _port='8080'; _http_port=''
         while [ $# -gt 0 ]; do
             case "$1" in
                 --https)      _scheme='https'; shift ;;
-                --port)       _port="$2"; shift 2 ;;
+                # --port 是前端 HTTP 端口：既用于生成 http:// 排障入口，
+                # 也在未启用 HTTPS 时作为对外端口
+                --port)       _http_port="$2"; [ -z "$_scheme_set" ] && _port="$2"; shift 2 ;;
                 --https-port) _port="$2"; _scheme='https'; shift 2 ;;
                 --domains)    _domains="$2"; shift 2 ;;
                 *) shift ;;
             esac
         done
+        # 启用 HTTPS 但没单独给 HTTP 端口时，用已有的 _port 兜底不合适（那是 https 端口），
+        # 退回到默认 8080——反正它只是排障入口，不参与正常访问。
+        [ -z "$_http_port" ] && _http_port='8080'
         _domains="${_domains:-}"
         _ip="$(detect_local_ip)"
         _o=''; _h=''
@@ -416,9 +421,13 @@ case "${1:-}" in
                 _o="${_o:+$_o,}${_scheme}://${_t}:${_port}"
             fi
         done
-        if [ "$_scheme" = 'https' ] && [ "$_port" != '80' ]; then
+        # 【HTTP 排障入口要用 HTTP 端口，不能用 HTTPS 端口】
+        # 早期写法直接复用 _port，导致启用 443 时生成 http://ip:443 这种
+        # 无意义条目（http 和 443 不搭），既混淆用户、也白占白名单位置。
+        # 正确做法：_http_port 由 --port 单独给出（主脚本会同时传 --port 与 --https-port）。
+        if [ "$_scheme" = 'https' ] && [ -n "$_http_port" ] && [ "$_http_port" != '80' ]; then
             for _t in "$_ip" '127.0.0.1'; do
-                _o="${_o:+$_o,}http://${_t}:${_port}"
+                _o="${_o:+$_o,}http://${_t}:${_http_port}"
             done
         fi
         _o="$(printf '%s' "$_o" | tr ',' '\n' | awk 'NF && !seen[$0]++' | paste -sd, -)"
