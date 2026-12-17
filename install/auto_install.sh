@@ -2916,6 +2916,18 @@ deploy_native() {
     local pid_file="$root/install/logs/pids.txt"
     printf 'backend_pid=%s\nfrontend_pid=%s\n' "$backend_pid" "$frontend_pid" > "$pid_file"
 
+    # 写下运行时配置，供 install/harness.sh（启停脚本）读取。
+    # 为什么要单独一个文件：启停脚本需要知道「是否启用了 HTTPS、监听哪个端口」，
+    # 否则它没法判断该启动 vite preview 还是 Nginx。
+    # 不把 pid 与它合并，是因为 pid 每次启停都会变、而这份配置是安装期决定的。
+    local runtime_file="$root/install/logs/.runtime"
+    local https_flag=0
+    if [ -n "$HTTPS_MODE" ] && [ "$HTTPS_MODE" != 'off' ]; then https_flag=1; fi
+    printf 'HTTPS_ENABLED=%s\nHTTPS_PORT=%s\nBACKEND_PORT=%s\nFRONTEND_PORT=%s\n' \
+        "$https_flag" "$HTTPS_PORT" "$backend_port" "$FRONTEND_PORT" > "$runtime_file"
+    info "运行时配置已记录：$runtime_file"
+    info "日常运维用：$root/install/harness.sh {start|stop|restart|status|logs}"
+
     show_deploy_result "$url" "$ready" 'native' ''
     printf '  %s进程号已记录：%s%s\n' "$C_GRAY" "$pid_file" "$C_RESET"
     printf '  %s停止服务：kill %s %s%s\n' "$C_GRAY" "$backend_pid" "$frontend_pid" "$C_RESET"
