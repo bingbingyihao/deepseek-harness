@@ -1,8 +1,11 @@
 package com.deepseek.harness.business.service;
 
+import com.deepseek.harness.business.config.HarnessProperties;
 import com.deepseek.harness.common.BizException;
+import com.deepseek.harness.common.InsecureTls;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.annotation.PostConstruct;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
@@ -36,6 +39,42 @@ import org.springframework.stereotype.Component;
 public class DeepSeekClient {
 
     private final ObjectMapper objectMapper;
+
+    /** 供读取「是否跳过模型 API 证书校验」的配置。 */
+    private final HarnessProperties harnessProperties;
+
+    /**
+     * 模型调用专用的 HttpClient，在 {@link #initHttpClient()} 里初始化。
+     *
+     * <p>不用字段直接赋值，是因为它要依赖注入进来的配置（是否跳过证书校验）：
+     * 字段初始化时 {@code harnessProperties} 尚未由构造器赋值。
+     */
+    private HttpClient httpClient;
+
+    /**
+     * 初始化 HttpClient（在依赖注入完成后执行）。
+     *
+     * <p>空闲连接保活时间由 JVM 启动参数 {@code -Djdk.httpclient.keepalive.timeout=15} 配置
+     * （桌面端见 {@code desktop/lib/backend.js}，Server 模式见 pom 的 spring-boot 插件 jvmArguments）：
+     * 模型网关/代理对空闲连接的回收往往更早，过长保活会让池中缓存对端已静默关闭（RST/丢弃）的
+     * 死连接，下次复用即触发 Connection reset。该属性由 JDK 的 HttpClient 在类初始化时读取，
+     * 因此不能在此处按实例临时设置（构建完再设置对已初始化的实现无效）。
+     *
+     * <p><b>关于 TLS 校验</b>：默认严格校验证书链与主机名。
+     * 内网自建端点常用自签证书或直接 IP + HTTPS，会报
+     * {@code No subject alternative names matching IP address x.x.x.x found}。
+     * 此时可通过 {@code HARNESS_LLM_INSECURE_SKIP_VERIFY=true} 关闭校验。
+     */
+    @PostConstruct
+    void initHttpClient() {
+        boolean insecure = harnessProperties != null && harnessProperties.isLlmInsecureSkipVerify();
+        HttpClient.Builder builder = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10));
+        if (insecure) {
+            // 统一在 InsecureTls 里实现，图片识别用的是同一套逻辑
+            InsecureTls.applyTrustAll(builder, "模型 API");
+        }
+        this.httpClient = builder.build();
+    }
 
     /** 模型调用的最大尝试次数（含首次）：覆盖连接类 IOException 与 429/5xx 可恢复状态。 */
     private static final int MAX_ATTEMPTS = 3;
@@ -71,9 +110,13 @@ public class DeepSeekClient {
      * 模型网关/代理对空闲连接的回收往往更早，过长保活会让池中缓存对端已静默关闭（RST/丢弃）的
      * 死连接，下次复用即触发 Connection reset。该属性由 JDK 的 HttpClient 在类初始化时读取，
      * 因此不能在此处按实例临时设置（构建完再设置对已初始化的实现无效）。
+     *
+     * <p><b>关于 TLS 校验</b>：默认严格校验证书链与主机名。
+     * 内网自建端点常用自签证书或直接 IP + HTTPS，会报
+     * {@code No subject alternative names matching IP address x.x.x.x found}。
+     * 此时可通过 {@code HARNESS_LLM_INSECURE_SKIP_VERIFY=true} 关闭校验。
+     * 由于该开关影响安全边界，这里在启动时打一条 WARN，避免「开了却不知道」。
      */
-    private final HttpClient httpClient =
-            HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
 
     /**
      * 一次模型调用使用的端点（由当前活跃模型提供商解析得到）。

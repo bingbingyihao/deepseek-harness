@@ -6,9 +6,11 @@ import com.deepseek.harness.business.pojo.entity.ModelProvider;
 import com.deepseek.harness.business.pojo.entity.VisionConfig;
 import com.deepseek.harness.business.tool.ToolContext;
 import com.deepseek.harness.common.BizException;
+import com.deepseek.harness.common.InsecureTls;
 import com.deepseek.harness.common.PublicHostGuard;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.annotation.PostConstruct;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -93,10 +95,36 @@ public class ImageRecognitionService {
      * 就能绕过那次校验拿回内网内容。校验与真实连接本就是两次 DNS 解析（存在固有时间窗），
      * 因此更不能额外打开重定向这条绕行通道。
      */
-    private final HttpClient httpClient = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(15))
-            .followRedirects(HttpClient.Redirect.NEVER)
-            .build();
+    /**
+     * 图片识别用的 HttpClient，在 {@link #initHttpClient()} 中初始化。
+     *
+     * <p>不用 final 字段直接赋值：它需要读取注入进来的配置（是否跳过证书校验），
+     * 而字段初始化阶段 {@code harnessProperties} 还没赋值。
+     *
+     * <p>{@code followRedirects(NEVER)} 是 SSRF 防护的一部分，不可改动（见上方注释）。
+     */
+    private HttpClient httpClient;
+
+    /**
+     * 初始化用于图片识别的 HttpClient。
+     *
+     * <p>与模型 API 共用同一个开关 {@code HARNESS_LLM_INSECURE_SKIP_VERIFY}：
+     * 内网 VL 模型同样常见自签证书 / IP 直连，证书报错方式也一模一样
+     * （{@code No subject alternative names matching IP address ... found}）。
+     *
+     * <p>{@code followRedirects(NEVER)} 是 SSRF 防护的一部分，不可改动 ——
+     * 详见上方字段注释。
+     */
+    @PostConstruct
+    void initHttpClient() {
+        HttpClient.Builder builder = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(15))
+                .followRedirects(HttpClient.Redirect.NEVER);
+        if (harnessProperties != null && harnessProperties.isLlmInsecureSkipVerify()) {
+            InsecureTls.applyTrustAll(builder, "图片识别");
+        }
+        this.httpClient = builder.build();
+    }
 
     /** 一次图片识别使用的端点与限额（由配置解析得到）。 */
     public record Endpoint(

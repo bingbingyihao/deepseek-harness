@@ -65,6 +65,19 @@ public class HarnessProperties {
     private List<String> commandEnvAllowKeys = List.of();
 
     /**
+     * 模型 API 调用时是否跳过 TLS 证书校验（默认 {@code false}，即严格校验）。
+     *
+     * <p><b>为什么需要这个开关</b>：内网自建的 OpenAI 兼容端点（vLLM、Ollama、各类网关）
+     * 常用自签证书，甚至直接用 IP + HTTPS。Java 默认会校验证书链与主机名，
+     * 于是报 {@code No subject alternative names matching IP address 1.2.3.4 found}
+     * —— 这类错误信息完全指不到「证书问题」，排查成本很高。
+     *
+     * <p><b>风险</b>：开启后无法防御中间人攻击，仅应在「目标是你自己掌控的内网服务」时使用。
+     * 因此默认关闭，且通过环境变量 {@code HARNESS_LLM_INSECURE_SKIP_VERIFY=true} 显式开启。
+     */
+    private boolean llmInsecureSkipVerify = false;
+
+    /**
      * 数据目录（存放凭证加密主密钥等本地敏感文件）；留空时用 {@code ${user.home}/.deepseek-harness}。
      *
      * <p>桌面版通过 {@code DEEPSEEK_HARNESS_DATA_DIR} 指向 Electron 的 userData 目录，与配置文件同处一地。
