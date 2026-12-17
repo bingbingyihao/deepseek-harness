@@ -2394,6 +2394,76 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# 获取 helper 脚本
+# ---------------------------------------------------------------------------
+# 【为什么需要这个函数】
+#   最省事的使用方式是「单文件 curl 下来直接跑」：
+#     curl -fsSL .../auto_install.sh -o auto_install.sh && bash auto_install.sh
+#   但这样只会下载主脚本，同目录的 harness-https-helper.sh 并不存在。
+#   实测确认：缺 helper 时跨域白名单会退化成默认值 → 装完「登录点不动」，
+#   而且只打一条 warn，用户很容易以为装成功了。
+#
+#   所以这里做三级兜底：
+#     1) 同目录已有（git clone / 解压安装包的正常情况）→ 直接用
+#     2) 没有 → 按主脚本的仓库地址去下载对应分支的 helper
+#     3) 下载也失败 → 若用户没要求 HTTPS，就优雅降级并**明确告知**；
+#        若用户要求了 HTTPS，则直接报错中止（不能假装成功）
+ensure_helper() {
+    [ -f "$HELPER_SH" ] && return 0
+
+    # 从主脚本自身推导仓库 raw 地址：
+    # REPO_URL 形如 https://gitee.com/<owner>/<repo>.git
+    local raw_base=""
+    case "$REPO_URL" in
+        *gitee.com/*)
+            raw_base="$(printf '%s' "$REPO_URL" \
+                | sed -e 's#^https\?://gitee.com/##' -e 's#\.git$##')"
+            raw_base="https://gitee.com/${raw_base}/raw/${BRANCH}/install"
+            ;;
+    esac
+
+    if [ -z "$raw_base" ]; then
+        return 1
+    fi
+
+    local url="$raw_base/harness-https-helper.sh"
+    info "正在下载辅助脚本：$url"
+    if cmd_exists curl; then
+        curl -fsSL --connect-timeout 20 --max-time 120 -o "$HELPER_SH" "$url" 2>>"$LOG_FILE" || true
+    elif cmd_exists wget; then
+        wget -q -T 120 -O "$HELPER_SH" "$url" 2>>"$LOG_FILE" || true
+    fi
+
+    if [ -f "$HELPER_SH" ] && [ -s "$HELPER_SH" ]; then
+        chmod +x "$HELPER_SH" 2>/dev/null || true
+        ok '辅助脚本已就绪'
+        return 0
+    fi
+    rm -f "$HELPER_SH" 2>/dev/null || true
+    return 1
+}
+
+# 需要 helper 却拿不到时的统一处理
+require_helper() {
+    if ensure_helper; then
+        return 0
+    fi
+    if [ -n "$HTTPS_MODE" ] && [ "$HTTPS_MODE" != 'off' ]; then
+        # 用户明确要 HTTPS，缺 helper 就不可能配好，必须中止而不是假装成功
+        die '启用 HTTPS 需要 harness-https-helper.sh，但下载失败' \
+"请任选一种方式后重试：
+  a) 手工下载到同目录：
+     curl -fsSL ${raw_hint:-https://gitee.com/bingbingyihao/deepseek-harness/raw/master/install/harness-https-helper.sh} \\
+       -o harness-https-helper.sh
+     sudo bash auto_install.sh --https ...
+  b) 改用完整仓库安装（helper 会一起带上）：
+     git clone $REPO_URL && cd deepseek-harness
+     sudo bash install/auto_install.sh --https ..."
+    fi
+    return 1
+}
+
+# ---------------------------------------------------------------------------
 # 计算跨域 / Host 白名单（委托给 harness-https-helper.sh 的 lists 子命令）
 # ---------------------------------------------------------------------------
 # 为什么需要：后端 Origin 校验是**精确匹配**（含 scheme + 端口），
@@ -2403,10 +2473,29 @@ EOF
 # 为什么委托给 helper：这段逻辑（scheme/端口/完整Origin/裸主机 的排列组合）
 # 很容易写错，放在 helper 里只有一份实现，主脚本和手工调用走同一套判断。
 compute_access_lists() {
-    [ -x "$HELPER_SH" ] || [ -f "$HELPER_SH" ] || {
-        warn "找不到 $HELPER_SH，跨域白名单将使用默认值"
+    if ! ensure_helper; then
+        # 没 helper 也要保证「至少本机能访问」，否则装完直接不可用。
+        # 这里用 bash 内联算一份最小可用集合，逻辑与 helper 对齐但只覆盖常见情况。
+        warn '辅助脚本不可用，使用内置的简化版白名单计算'
+        local ip
+        ip="$(detect_local_ip_simple)"
+        local scheme='http' port="$FRONTEND_PORT"
+        if [ -n "$HTTPS_MODE" ] && [ "$HTTPS_MODE" != 'off' ]; then
+            scheme='https'; port="$HTTPS_PORT"
+        fi
+        local o='' h='' host
+        for host in "$ip" '127.0.0.1' 'localhost'; do
+            h="${h:+$h,}$host"
+            if [ "$port" = '443' ] || [ "$port" = '80' ]; then
+                o="${o:+$o,}${scheme}://${host}"
+            else
+                o="${o:+$o,}${scheme}://${host}:${port}"
+            fi
+        done
+        CORS_ORIGINS="$o"
+        ALLOWED_HOSTS="$h"
         return 0
-    }
+    fi
 
     local args=(lists --port "$FRONTEND_PORT")
     if [ -n "$HTTPS_MODE" ] && [ "$HTTPS_MODE" != 'off' ]; then
@@ -2422,6 +2511,16 @@ compute_access_lists() {
     fi
     CORS_ORIGINS="$(printf '%s' "$out" | cut -f1)"
     ALLOWED_HOSTS="$(printf '%s' "$out" | cut -f2)"
+}
+
+# 简易本机 IP 探测（helper 不可用时的兜底，不依赖 helper）
+detect_local_ip_simple() {
+    local ip=''
+    if cmd_exists ip; then
+        ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1); exit}')"
+    fi
+    [ -z "$ip" ] && ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+    printf '%s' "${ip:-127.0.0.1}"
 }
 
 # 本机直装总流程
@@ -2551,6 +2650,11 @@ deploy_native() {
     if [ -n "$HTTPS_MODE" ] && [ "$HTTPS_MODE" != 'off' ]; then
         printf '\n'
         info '正在配置 HTTPS 网关…'
+
+        # 0) 先确保 helper 可用：HTTPS 的证书生成与 Nginx 配置都依赖它。
+        #    拿不到就中止，绝不「打条警告继续跑」——那样用户会以为装好了，
+        #    实际却访问不了，是更糟的体验。
+        require_helper
 
         # a) 证书：自签名就生成，用已有证书就校验配对
         if [ "$HTTPS_MODE" = 'cert' ]; then
