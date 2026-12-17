@@ -2215,6 +2215,53 @@ build_admin() {
     return 0
 }
 
+# 补跑被 npm 拦截的 postinstall 脚本，确保依赖的产物文件真实存在。
+#
+# 背景见 build_frontend 里的调用点注释。这里只处理「已知必须靠 postinstall
+# 才能用」的包，不做通用的遍历执行——那会扩大安全面，也没必要。
+#
+# 幂等：脚本本身是「复制覆盖」，重复执行结果一致。
+ensure_postinstall_artifacts() {
+    local fe_dir="$1"
+
+    # v-code-diff：缺 dist/index.es.js 就补跑
+    local vcd="$fe_dir/node_modules/v-code-diff"
+    if [ -d "$vcd" ]; then
+        if [ ! -f "$vcd/dist/index.es.js" ] || [ ! -f "$vcd/dist/index.cjs" ]; then
+            if [ -f "$vcd/scripts/postinstall.cjs" ]; then
+                info '补跑 v-code-diff 的安装脚本（npm 新版本默认拦截）…'
+                if (cd "$vcd" && node scripts/postinstall.cjs >>"$LOG_FILE" 2>&1); then
+                    if [ -f "$vcd/dist/index.es.js" ]; then
+                        ok 'v-code-diff 入口文件已生成'
+                    else
+                        warn 'v-code-diff 脚本执行成功但仍未生成 dist/index.es.js'
+                    fi
+                else
+                    warn 'v-code-diff 安装脚本执行失败，前端构建可能报找不到入口'
+                fi
+            else
+                warn "v-code-diff 缺少 scripts/postinstall.cjs，无法自动修复"
+            fi
+        else
+            info 'v-code-diff 入口文件已存在，跳过'
+        fi
+    fi
+
+    # vue-demi：它的 postinstall 自带 try/catch，失败也不影响主流程
+    local demi="$fe_dir/node_modules/vue-demi"
+    if [ -d "$demi" ]; then
+        if [ ! -f "$demi/lib/index.mjs" ]; then
+            if [ -f "$demi/scripts/postinstall.js" ]; then
+                info '补跑 vue-demi 的安装脚本（npm 新版本默认拦截）…'
+                (cd "$demi" && node scripts/postinstall.js >>"$LOG_FILE" 2>&1) || true
+                [ -f "$demi/lib/index.mjs" ] && ok 'vue-demi 已就绪' || warn 'vue-demi 可能未正确初始化'
+            fi
+        else
+            info 'vue-demi 已就绪，跳过'
+        fi
+    fi
+}
+
 build_frontend() {
     local root="$1"
     local fe_dir="$root/frontend"
@@ -2257,6 +2304,27 @@ build_frontend() {
     else
         info '前端依赖已存在，跳过 npm install'
     fi
+
+    # ---- 补跑被 npm 拦下的 postinstall 脚本 ----
+    # 【为什么必须做这一步】
+    # 新版 npm 出于供应链安全，默认**禁止第三方包执行 postinstall**，
+    # 只打一行 npm warn 就跳过。而本项目依赖里有两个包完全依赖它：
+    #
+    #   v-code-diff：包里没有顶层入口文件，真正的代码在 dist/v3/。
+    #     它靠 postinstall 把 dist/v3/index.es.js 复制到 dist/ 顶层，
+    #     并把里面的 'vue' 替换成 Vue 实际安装路径。
+    #     postinstall 没跑 → dist/index.es.js 不存在 →
+    #     vite build 直接报「Failed to resolve entry for package "v-code-diff"」。
+    #
+    #   vue-demi：同理，靠 postinstall 按 Vue 版本切换实现文件。
+    #
+    # 这个问题极隐蔽：`npm install` 是成功退出的（exit=0），
+    # 错误要到几十秒后的 vite build 才爆发，日志里那句 npm warn 很容易被忽略。
+    # 而且本机开发时因为早就装过、文件还在，根本复现不了，只有全新机器才暴露。
+    #
+    # 处理方式：不依赖 npm 的放行语法（各版本配置键不一样、还会收紧），
+    # 直接把这两个包的 postinstall 显式执行一遍，幂等且可控。
+    ensure_postinstall_artifacts "$fe_dir"
 
     info '正在构建前端（vite build）…'
     # 【为什么必须显式调大 Node 堆】
