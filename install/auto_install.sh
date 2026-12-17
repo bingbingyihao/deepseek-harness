@@ -60,8 +60,12 @@ NO_CLONE=0
 FORCE_BUILD=0
 
 # ---- HTTPS / 自签名证书 / 跨域白名单（由 harness-https-helper.sh 实现） ----
-# HTTPS_MODE：off=不启用（默认，行为与历史版本一致）｜self=自签名｜cert=用已有证书
-HTTPS_MODE=""
+# 【默认开启 HTTPS】
+# 这个 agent 平台上会传输模型 API Key 与对话内容，明文 HTTP 不合适，
+# 所以默认就走 HTTPS（自动生成自签名证书，用户无需准备任何东西）。
+#   想退回纯 HTTP（例如只在内网调试、不想装 Nginx）：--no-https
+# HTTPS_MODE 取值：self=自签名（默认）｜cert=用已有证书｜off=不启用
+HTTPS_MODE="self"
 # 【默认 8443 而不是 443】
 # 客户的生产服务器上 443 往往已被占用（宝塔面板、已有网站、控制台等）。
 # 用 8443 能最大限度避免「装完把别人的站点挤掉」。
@@ -397,7 +401,8 @@ DeepSeek Harness 自动安装脚本
   --redis-password PASS    Redis 口令
   --port PORT              对外访问端口（默认 8080）
   --bind IP                监听地址（默认 127.0.0.1）
-  --https                  启用 HTTPS（自动生成自签名证书）
+  --https                  启用 HTTPS（默认已开启，此参数可省略）
+  --no-https               关闭 HTTPS，只跑纯 HTTP（内网调试用）
   --https-port PORT        HTTPS 端口（默认 8443；交互模式下会列出占用情况供选择）
   --ssl-cert FILE          使用已有证书（与 --ssl-key 同时给）
   --ssl-key FILE           使用已有私钥
@@ -466,6 +471,7 @@ parse_args() {
             --port)            FRONTEND_PORT="$2"; shift 2 ;;
             --bind)            BIND_IP="$2"; shift 2 ;;
             --https)           HTTPS_MODE="self"; shift ;;
+            --no-https)        HTTPS_MODE="off"; shift ;;
             --https-port)      HTTPS_PORT="$2"; HTTPS_PORT_SET=1; shift 2 ;;
             --ssl-cert)        SSL_CERT_FILE="$2"; HTTPS_MODE="cert"; shift 2 ;;
             --ssl-key)         SSL_KEY_FILE="$2"; HTTPS_MODE="cert"; shift 2 ;;
