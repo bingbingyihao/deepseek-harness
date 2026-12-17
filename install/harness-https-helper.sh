@@ -380,8 +380,11 @@ case "${1:-}" in
             case "$1" in
                 --https)      _scheme='https'; shift ;;
                 # --port 是前端 HTTP 端口：既用于生成 http:// 排障入口，
-                # 也在未启用 HTTPS 时作为对外端口
-                --port)       _http_port="$2"; [ -z "$_scheme_set" ] && _port="$2"; shift 2 ;;
+                # 也在未启用 HTTPS 时作为对外端口。
+                # 注意：不要用「是否已设置过 _port」来判断 scheme——
+                # 脚本开了 set -u，引用未定义变量会直接报 unbound variable 退出，
+                # 之前的 _scheme_set 就是这么炸的。
+                --port)       _http_port="$2"; [ "$_scheme" = 'http' ] && _port="$2"; shift 2 ;;
                 --https-port) _port="$2"; _scheme='https'; shift 2 ;;
                 --domains)    _domains="$2"; shift 2 ;;
                 *) shift ;;
