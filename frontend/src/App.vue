@@ -41,6 +41,7 @@ import {
 import { confirmDialog } from './utils/modal.js'
 import { startTask, clearTasks } from './utils/taskProgress.js'
 import { useIsMobile } from './utils/device.js'
+import { resolveToolImage } from './utils/toolImage.js'
 import {
   findAndHighlight,
   clearFind,
@@ -3091,12 +3092,29 @@ async function onExplainCommand(command, refresh = false) {
   if (!sid) throw new Error('当前没有可用会话')
   return await api.explainCommand(sid, command, refresh)
 }
+
+/**
+ * 解析「待识别图片」的引用，取回可直接放进 <img src> 的地址。
+ *
+ * <p>取图细节（工作区路径 / 附件 / 公网 URL / 内联图四种）收在 utils/toolImage.js：
+ * Agent 页同样会渲染工具卡，两处各写一份必然漂移。
+ *
+ * <p>这里只负责补上 App 才知道的那一项：当前会话的工作区根目录。
+ *
+ * @param {{kind: string, ref?: string}} imageRef 后端随工具卡下发的图片引用
+ */
+async function onResolveToolImage(imageRef) {
+  return resolveToolImage(imageRef, { root: currentWorkspace.value?.path || '' })
+}
+
 // 供 MessageItem -> ToolCallCard 使用
 provide('onToolDecide', onToolDecide)
 // 供 ToolCallCard 的「AI 解释命令」使用
 provide('onExplainCommand', onExplainCommand)
 // 供 ToolCallCard 的「回填手动执行输出」使用
 provide('onManualOutput', onManualOutput)
+// 供 ToolCallCard 的「查看待识别图片」使用（见 onResolveToolImage）
+provide('onResolveToolImage', onResolveToolImage)
 
 // 浏览器前进 / 后退时同步路由（仅对话页与群聊；编辑器新标签页内无导航需求）
 function onPopState() {

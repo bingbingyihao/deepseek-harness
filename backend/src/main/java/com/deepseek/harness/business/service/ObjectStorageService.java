@@ -196,6 +196,95 @@ public class ObjectStorageService {
         return "/api/v1/attachments/" + key;
     }
 
+    /**
+     * 解析附件 key 的访问地址（<b>只读，不落库</b>）。
+     *
+     * <p>与 {@link #buildUrl(String, Long)} 的区别只有一点、但很关键：
+     * 那个方法会经 {@code getOrCreate} 在用户没有配置行时<b>插入一行</b>，
+     * 而这些记录只是「展示用的一条地址」——为了渲染一张图去建配置行是不可接受的。
+     *
+     * <p>没有可用配置时返回 {@code null}，由调用方决定怎么展示；
+     * 这里绝不抛异常：调用点在对话主流程里（拼工具卡），
+     * 一个地址算不出来不该让整轮对话失败。
+     *
+     * @param key 附件 key（如 {@code attachments/202601/x.png}）
+     * @param userId 当前用户 id（决定用谁的 publicBase；null 时只看历史全局行）
+     * @return 可直接放进 {@code <img src>} 的地址；无法解析时返回 null
+     */
+    public String resolveReadableUrl(String key, Long userId) {
+        if (!StringUtils.hasText(key)) {
+            return null;
+        }
+        try {
+            // 读方向：先「我的」，再回落到历史全局行（与 open() 的取配置口径一致）
+            ObjectStorage storage = pickReadableStorage(userId);
+            if (storage == null) {
+                return null;
+            }
+            if (StringUtils.hasText(storage.getPublicBase())) {
+                return trimTrailingSlash(storage.getPublicBase()) + "/" + key;
+            }
+            // 没有 publicBase：配了 endpoint + bucket 就推导 bucket 直链（bucket 需公开读），
+            // 否则退回后端代理下载路径（与 buildUrl 的后半段一致）
+            String direct = bucketDirectUrl(storage, key);
+            if (direct != null) {
+                return direct;
+            }
+            return "/api/v1/attachments/" + key;
+        } catch (Exception e) {
+            log.debug("解析附件 {} 的访问地址失败（忽略）: {}", key, e.getMessage());
+            return null;
+        }
+    }
+
+    /** 按访问风格推导 bucket 直链；配置不完整或无法推导时返回 null。 */
+    private String bucketDirectUrl(ObjectStorage storage, String key) {
+        if (!StringUtils.hasText(storage.getEndpoint()) || !StringUtils.hasText(storage.getBucket())) {
+            return null;
+        }
+        try {
+            URI endpoint = URI.create(storage.getEndpoint().trim());
+            String scheme = endpoint.getScheme();
+            String host = endpoint.getHost();
+            if (scheme == null || host == null) {
+                return null;
+            }
+            String authority = host + (endpoint.getPort() > 0 ? ":" + endpoint.getPort() : "");
+            String bucket = storage.getBucket().trim();
+            boolean pathStyle = storage.getPathStyle() == null || storage.getPathStyle() == 1;
+            String head =
+                    pathStyle ? scheme + "://" + authority + "/" + bucket : scheme + "://" + bucket + "." + authority;
+            return head + "/" + key;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
+     * 「可用于读取」的对象存储配置（<b>只读，不创建行、也不抛异常</b>）。
+     *
+     * <p>与 {@link #getOrCreateForRead()} 的区别：那个方法在表为空时会<b>插入</b>一行，
+     * 并且走的是「任取一个 user_id 非空的行」——那对「下载」够用，
+     * 但用在「展示一条图片地址」上会把别人的地址拼给当前用户。
+     * 这里严格按 {@code 我的 → 历史全局行（user_id IS NULL)} 取，取不到就返回 null。
+     */
+    private ObjectStorage pickReadableStorage(Long userId) {
+        if (userId != null) {
+            List<ObjectStorage> mine = selectMine(userId);
+            if (!mine.isEmpty()) {
+                return mine.get(0);
+            }
+        }
+        return mapper
+                .selectList(new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<ObjectStorage>()
+                        .isNull(ObjectStorage::getUserId)
+                        .orderByAsc(ObjectStorage::getId)
+                        .last("LIMIT 1"))
+                .stream()
+                .findFirst()
+                .orElse(null);
+    }
+
     /** 取「该用户已启用且配置完整」的对象存储配置（上传用）。 */
     private ObjectStorage requireEnabled(Long userId) {
         ObjectStorage storage = getOrCreate(userId);

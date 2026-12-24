@@ -486,8 +486,12 @@ public class AgentService {
         }
         AgentSaveDTO dto = new AgentSaveDTO();
         dto.setName(resolveAgentName(name, session.getTitle()));
-        // 权限取「会话实际生效值」：会话级覆盖优先，否则跟随全局
-        dto.setPermission(resolveSessionPermission(session.getPermission()));
+        // 权限取「会话实际生效值」：会话级覆盖优先，否则跟随该用户的默认配置
+        //
+        // 必须传会话归属人（= 当前用户），不能传 null：
+        // null 会读到历史全局行，与对话运行时的 userDefaultPermission(userId) 不是同一份数据，
+        // 转出来的 Agent 能力上限可能比原会话实际能做的更宽或更窄。
+        dto.setPermission(resolveSessionPermission(session.getPermission(), session.getUserId()));
         dto.setDefaultModel(resolveSessionModel(session));
         // 知识库位置由 agentId 决定，创建时自动建好；这里不需要再传父目录。
         AgentVO created = create(userId, dto);
@@ -564,16 +568,19 @@ public class AgentService {
      *
      * <p>读不到全局配置时回落「只读」——即便这一项判断失误，
      * 也只是让 Agent 比预期更保守，不会放大能力。
+     *
+     * @param sessionPermission 会话级权限覆盖（可为 null/非法值，表示「跟随用户默认」）
+     * @param ownerId 会话归属人 id；null 表示无用户上下文（保守地只读历史全局行）
      */
-    private String resolveSessionPermission(String sessionPermission) {
+    private String resolveSessionPermission(String sessionPermission, Long ownerId) {
         if (Permissions.isValid(sessionPermission)) {
             return sessionPermission;
         }
         try {
-            String global = configService.get(null).getPermission();
+            String global = configService.get(ownerId).getPermission();
             return Permissions.isValid(global) ? global : Permissions.READ_ONLY;
         } catch (Exception e) {
-            log.warn("读取全局权限失败，转 Agent 时按只读处理: {}", e.getMessage());
+            log.warn("读取用户默认权限失败，转 Agent 时按只读处理: {}", e.getMessage());
             return Permissions.READ_ONLY;
         }
     }

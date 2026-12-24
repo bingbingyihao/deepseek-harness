@@ -38,7 +38,7 @@ export default {
 //
 // 新增（Agent 页特有，但沿用既有排版语言）：
 //   顶部「当前 Agent」标识 + 模型下拉（用与 .pill 一致的样式）
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, provide, reactive, ref, watch } from 'vue'
 import LoginPage from '../components/LoginPage.vue'
 import FeedbackHost from '../components/FeedbackHost.vue'
 import TaskProgressHost from '../components/TaskProgressHost.vue'
@@ -60,6 +60,7 @@ import {
 import { fetchMe, isLoggedIn, logout } from '../utils/auth.js'
 import { showMessage } from '../utils/message.js'
 import { confirmDialog } from '../utils/modal.js'
+import { resolveToolImage } from '../utils/toolImage.js'
 import { clearFind, findAndHighlight, highlightHit, scrollToHit } from '../utils/finder.js'
 
 // ---------- 登录态（照 App.vue 的 authChecking / needLogin 两态） ----------
@@ -575,6 +576,18 @@ function onDocumentClick(e) {
 
 onMounted(() => document.addEventListener('click', onDocumentClick))
 onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick))
+
+/**
+ * 供 MessageItem -> ToolCallCard 的「查看待识别图片」使用。
+ *
+ * <p>Agent 页同样渲染 MessageItem，因此也会出现图片识别的工具卡。
+ * 不 provide 的话，点「查看待识别图片」会提示「当前页面不支持图片预览」——
+ * 那不是不可用，只是少接了一根线。取图逻辑与用户端共用 utils/toolImage.js，
+ * 这里只补上 Agent 页自己的那一项：当前会话的工作区根目录。
+ */
+provide('onResolveToolImage', (imageRef) =>
+  resolveToolImage(imageRef, { root: folderPath.value || '' })
+)
 
 async function onNewSession() {
   if (!activeAgentId.value || sending.value) return

@@ -79,6 +79,60 @@ public class ImageRecognitionService {
     /** data URL 前缀过长时的保护（防止畸形输入塞爆内存）。 */
     private static final int MAX_DATA_URL_CHARS = 64 * 1024 * 1024;
 
+    /**
+     * 识别请求的最大尝试次数（含首次）。
+     *
+     * <p>此前这里是「一枪打死」：与 {@code DeepSeekClient}（3 次尝试 + 响应头超时重试）不同，
+     * 图片识别只要上游抖一下就整次失败——表现为「跑了二十秒左右就失败」。
+     * 而失败里最常见的两类恰恰是可重试的：429 限流、502/503/504 网关抖动，
+     * 以及连接被重置这类 IOException。
+     *
+     * <p>为什么定 2 次而不是 3 次：识别本身就要十几秒，用户对「等更久」的容忍度很低；
+     * 失败即重试一次能覆盖绝大多数偶发抖动，再多就变成「等两分钟还是失败」。
+     */
+    private static final int MAX_ATTEMPTS = 2;
+
+    /** 重试前的基础退避（毫秒）：第 n 次失败后等待 base * 2^(n-1)。 */
+    private static final long RETRY_BASE_DELAY_MS = 1_000L;
+
+    /** 这些状态码是「上游临时问题」，值得重试；400/401/403 这类重试必然同样失败。 */
+    private static final Set<Integer> RETRYABLE_STATUS = Set.of(408, 429, 500, 502, 503, 504);
+
+    /**
+     * 发送给模型前允许的最长边（像素）。超过则等比缩小后再发送。
+     *
+     * <p>为什么需要它：多模态模型对<b>单图分辨率</b>有上限，且请求体是 base64 内联的，
+     * 长边 4000px 的屏幕长图 base64 后就是几 MB——先超请求体限制（400/413），
+     * 或者被模型直接拒绝。缩到 2048 对 OCR 与图表识别都还够用（绝大多数 VL 模型
+     * 的内部输入分辨率也就在这个量级，再大是被上游缩小、白付带宽）。
+     */
+    private static final int MAX_SEND_EDGE_PX = 2048;
+
+    /** JPEG 重编码质量：0.9 在 OCR 场景下与无损几乎无差，体积却能降一个量级。 */
+    private static final float RESIZE_JPEG_QUALITY = 0.9f;
+
+    /**
+     * 允许解码的最大像素数（约 4000 万，相当于 8000x5000）。
+     *
+     * <p><b>为什么必须有这道闸</b>：{@code ImageIO.read} 会把整张图解码进内存
+     * （每像素 4 字节）。一个 10MB 的 PNG 完全可能是「解压炸弹」——
+     * 几十 KB 的文件声明的尺寸却是 50000x50000，解码要 10GB 堆。
+     * 缩图只是优化，不能因为它把一个正常请求变成 OOM。
+     *
+     * <p>因此先用 {@code ImageReader} 读尺寸、判超限就<b>跳过缩图直接发原图</b>：
+     * 让上游去拒绝它，比在这条链路上把进程拖垮划算。
+     */
+    private static final long MAX_DECODE_PIXELS = 40_000_000L;
+
+    /**
+     * data URL 内联体积上限（字符）：超过就只提示、不再重试也不再加图。
+     *
+     * <p>为什么要有它：图片是以 base64 内联在请求体里的，单张 10MB 的图 base64 后约 13MB。
+     * 多数 OpenAI 兼容网关对请求体有 6~10MB 的限制，超限时返回 400/413 ——
+     * 而这类失败<b>重试也不会好</b>，白白再等一轮。
+     */
+    private static final int MAX_INLINE_PAYLOAD_WARN_CHARS = 8 * 1024 * 1024;
+
     private final ObjectMapper objectMapper;
     private final VisionConfigService visionConfigService;
     private final ProviderService providerService;
@@ -169,7 +223,11 @@ public class ImageRecognitionService {
                 StringUtils.hasText(config.getApiKey()) ? config.getApiKey().trim() : null;
         if (apiKey == null) {
             try {
-                ModelProvider active = providerService.active();
+                // 必须带 userId：无参的 active() 等价于 active(null)，它只匹配
+                // user_id IS NULL 的历史全局行，于是「图片识别没单独填 Key 时回退到
+                // 当前生效对话提供商」这条在多用户部署下基本必然取不到 —— 表现为
+                // 明明配了对话 Key 却报「未配置图片识别的 API Key」。
+                ModelProvider active = providerService.active(userId);
                 if (active != null && StringUtils.hasText(active.getApiKey())) {
                     apiKey = active.getApiKey().trim();
                 }
@@ -217,7 +275,9 @@ public class ImageRecognitionService {
         long maxBytes = (long) endpoint.maxImageMb() * 1024 * 1024;
         List<ImagePayload> payloads = new ArrayList<>(images.size());
         for (String image : images) {
-            payloads.add(loadImage(image, kind, ctx, maxBytes, endpoint.allowRemote()));
+            // 过大的图片先等比缩小再发送：请求体是 base64 内联的（4 倍膨胀），
+            // 超限时上游会以 400/413 拒绝——那类失败重试也没用，只能从源头避免
+            payloads.add(shrinkIfNeeded(loadImage(image, kind, ctx, maxBytes, endpoint.allowRemote())));
         }
 
         String effectivePrompt = StringUtils.hasText(prompt) ? prompt.trim() : DEFAULT_PROMPT;
@@ -445,6 +505,158 @@ public class ImageRecognitionService {
     private String toDataUrl(byte[] bytes, String mime) {
         return "data:" + mime + ";base64," + Base64.getEncoder().encodeToString(bytes);
     }
+
+    /**
+     * 若图片过大，等比缩小后再发送；任何失败都返回原图。
+     *
+     * <h2>为什么需要它</h2>
+     *
+     * <p>用户实际遇到的「图片识别二十秒左右就失败」，有一大类根因是<b>请求体过大</b>：
+     * 图片以 base64 内联在 JSON 里，4 倍膨胀。一张 4MB 的截图 → 5.3MB 的 base64 →
+     * 多数云端网关在 6~10MB 处直接返回 413/400。
+     *
+     * <p>缩到长边 ≤ {@link #MAX_SEND_EDGE_PX} 对 OCR 与图表识别几乎无损（VL 模型内部
+     * 输入分辨率通常也在这一量级），却能把体积降一个数量级。
+     *
+     * <h2>为什么失败要静默回退原图</h2>
+     *
+     * <p>JDK 内置 ImageIO 不认识 webp/avif 等格式（读出来是 null）、也不认识某些
+     * 扩展名的 bmp/tiff 变体。缩图只是「省钱省时间」的优化，<b>不能因为它失败而让
+     * 本该能识别的图识别不了</b>。因此这条路径上的一切异常都被吞掉并返回原图。
+     */
+    private ImagePayload shrinkIfNeeded(ImagePayload payload) {
+        String dataUrl = payload.dataUrl();
+        int comma = dataUrl.indexOf(',');
+        if (comma <= 0) {
+            return payload;
+        }
+        String base64 = dataUrl.substring(comma + 1);
+        // 已经足够小：不动它（避免无谓的重编码损失与耗时）
+        if (base64.length() <= 2 * 1024 * 1024) {
+            return payload;
+        }
+        try {
+            byte[] raw = Base64.getDecoder().decode(base64);
+            // 先只读尺寸，不整图解码：解压炸弹（小文件声明巨大尺寸）在这里就会被拦下，
+            // 而不是等到 ImageIO.read 把堆吃完
+            int[] size = probeImageSize(raw);
+            if (size == null) {
+                // 格式不被 ImageIO 支持（webp / 部分 tiff 变体）：只能原样发送
+                return payload;
+            }
+            int w = size[0];
+            int h = size[1];
+            int longest = Math.max(w, h);
+            if (longest <= MAX_SEND_EDGE_PX) {
+                // 尺寸本来就没超：体积大是内容复杂导致的，再缩就会伤 OCR，保持原图
+                return payload;
+            }
+            if ((long) w * h > MAX_DECODE_PIXELS) {
+                log.warn("图片 {} 尺寸过大（{}x{}，超过 {} 像素上限），跳过缩小直接按原图发送", payload.name(), w, h, MAX_DECODE_PIXELS);
+                return payload;
+            }
+            java.awt.image.BufferedImage image = javax.imageio.ImageIO.read(new java.io.ByteArrayInputStream(raw));
+            if (image == null) {
+                return payload;
+            }
+            double scale = (double) MAX_SEND_EDGE_PX / longest;
+            int targetW = Math.max(1, (int) Math.round(w * scale));
+            int targetH = Math.max(1, (int) Math.round(h * scale));
+            java.awt.image.BufferedImage scaled = scaleImage(image, targetW, targetH);
+            byte[] shrunk = encodeForSend(scaled);
+            if (shrunk == null || shrunk.length >= raw.length) {
+                return payload;
+            }
+            log.info(
+                    "图片 {} 过大（{}x{}，{}KB），已缩小到 {}x{}（{}KB）后再发送",
+                    payload.name(),
+                    w,
+                    h,
+                    raw.length / 1024,
+                    targetW,
+                    targetH,
+                    shrunk.length / 1024);
+            return new ImagePayload(toDataUrl(shrunk, "image/jpeg"), payload.name(), shrunk.length);
+        } catch (Exception e) {
+            log.debug("缩小图片 {} 失败（忽略，按原图发送）: {}", payload.name(), e.getMessage());
+            return payload;
+        }
+    }
+
+    /**
+     * 只读图片尺寸（不整图解码）；格式不支持或读取失败时返回 null。
+     *
+     * <p>用 {@code ImageReader} 而不是 {@code ImageIO.read}：后者会把整张图解码进内存，
+     * 面对「小文件、巨大尺寸」的图片会直接把堆吃掉。缩图是优化，不值得为它冒 OOM 的险。
+     */
+    private int[] probeImageSize(byte[] raw) {
+        try (javax.imageio.stream.ImageInputStream in =
+                javax.imageio.ImageIO.createImageInputStream(new java.io.ByteArrayInputStream(raw))) {
+            if (in == null) {
+                return null;
+            }
+            java.util.Iterator<javax.imageio.ImageReader> readers = javax.imageio.ImageIO.getImageReaders(in);
+            if (readers == null || !readers.hasNext()) {
+                return null;
+            }
+            javax.imageio.ImageReader reader = readers.next();
+            try {
+                reader.setInput(in, true, true);
+                return new int[] {reader.getWidth(0), reader.getHeight(0)};
+            } finally {
+                reader.dispose();
+            }
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
+     * 高质量等比缩放（双三次插值）。
+     *
+     * <p>用 {@code RenderingHints.VALUE_INTERPOLATION_BICUBIC} 而不是默认的双线性：
+     * 双线性在文字截图缩小时会产生明显锯齿，直接影响 OCR 结果——这条链路的目的
+     * 就是识别文字，缩图不能把字缩糊了。
+     */
+    private java.awt.image.BufferedImage scaleImage(java.awt.image.BufferedImage src, int targetW, int targetH) {
+        java.awt.image.BufferedImage out =
+                new java.awt.image.BufferedImage(targetW, targetH, java.awt.image.BufferedImage.TYPE_INT_RGB);
+        java.awt.Graphics2D g = out.createGraphics();
+        try {
+            // 白底：原图可能是带透明通道的 PNG，转 JPEG 后透明区会变黑，把白字吞掉
+            g.setColor(java.awt.Color.WHITE);
+            g.fillRect(0, 0, targetW, targetH);
+            g.setRenderingHint(
+                    java.awt.RenderingHints.KEY_INTERPOLATION, java.awt.RenderingHints.VALUE_INTERPOLATION_BICUBIC);
+            g.setRenderingHint(java.awt.RenderingHints.KEY_RENDERING, java.awt.RenderingHints.VALUE_RENDER_QUALITY);
+            g.drawImage(src, 0, 0, targetW, targetH, null);
+        } finally {
+            g.dispose();
+        }
+        return out;
+    }
+
+    /** 把缩放后的图像编码为 JPEG 字节（失败返回 null，由调用方回退原图）。 */
+    private byte[] encodeForSend(java.awt.image.BufferedImage image) {
+        try {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            javax.imageio.ImageWriter writer =
+                    javax.imageio.ImageIO.getImageWritersByFormatName("jpeg").next();
+            javax.imageio.ImageWriteParam param = writer.getDefaultWriteParam();
+            param.setCompressionMode(javax.imageio.ImageWriteParam.MODE_EXPLICIT);
+            param.setCompressionQuality(RESIZE_JPEG_QUALITY);
+            try (javax.imageio.stream.ImageOutputStream ios = javax.imageio.ImageIO.createImageOutputStream(out)) {
+                writer.setOutput(ios);
+                writer.write(null, new javax.imageio.IIOImage(image, null, null), param);
+            } finally {
+                writer.dispose();
+            }
+            return out.toByteArray();
+        } catch (Exception e) {
+            log.debug("编码缩小后的图片失败（忽略）: {}", e.getMessage());
+            return null;
+        }
+    }
     /**
      * 附件 key 归一化：允许直接粘贴附件返回的代理地址或绝对地址。
      *
@@ -507,17 +719,32 @@ public class ImageRecognitionService {
     // ---------------- 模型调用 ----------------
 
     /**
-     * 调用 OpenAI 兼容多模态接口（非流式）。
+     * 调用 OpenAI 兼容多模态接口（非流式），带有限次重试。
      *
      * <p>识别属于「拿到结果就用」的场景，非流式实现更简单也更稳（无需处理增量拼接），
      * 超时由配置项 timeout_seconds 控制。
+     *
+     * <h2>为什么必须重试</h2>
+     *
+     * <p>用户实际遇到的「跑了二十秒左右就失败」绝大多数不是超时，而是上游临时失败：
+     * 429 限流、502/504 网关抖动、连接被重置。对话侧有 {@code DeepSeekClient} 的
+     * 3 次尝试兜着，图片识别此前没有——一次抖动就等于整次识别失败。
+     * 这里补上与对话侧同口径的有限重试，只对「重试有意义」的失败生效。
      */
     private String callModel(
             Endpoint endpoint, List<ImagePayload> payloads, String prompt, Map<String, Object> usageOut) {
         List<Map<String, Object>> contentParts = new ArrayList<>();
         contentParts.add(Map.of("type", "text", "text", prompt));
+        long inlineChars = 0;
         for (ImagePayload payload : payloads) {
             contentParts.add(Map.of("type", "image_url", "image_url", Map.of("url", payload.dataUrl())));
+            if (payload.dataUrl() != null) {
+                inlineChars += payload.dataUrl().length();
+            }
+        }
+        if (inlineChars > MAX_INLINE_PAYLOAD_WARN_CHARS) {
+            // 只告警不阻断：部分自建端点（Ollama 等）没有体积限制，拦下反而误伤
+            log.warn("图片识别请求体的内联图片约 {} MB，多数云端网关会在 6~10MB 处拒绝；若失败请调小「设置-图片识别」里的单张图片大小上限", inlineChars / 1024 / 1024);
         }
 
         Map<String, Object> body = new LinkedHashMap<>();
@@ -547,24 +774,18 @@ public class ImageRecognitionService {
             throw new BizException(500, "构建图片识别请求失败: " + e.getMessage());
         }
 
-        HttpResponse<String> response;
-        try {
-            response = httpClient.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new BizException(502, "图片识别请求被中断");
-        } catch (IOException e) {
-            throw new BizException(502, "调用图片识别模型失败（" + endpoint.baseUrl() + "）: " + e.getMessage());
-        }
-
+        HttpResponse<String> response = sendWithRetry(endpoint, request);
         if (response.statusCode() != 200) {
             String detail = extractErrorMessage(response.body());
             log.error(
-                    "图片识别调用失败: url={}, status={}, body={}",
+                    "图片识别调用失败: model={}, url={}, status={}, body={}",
+                    endpoint.model(),
                     endpoint.baseUrl(),
                     response.statusCode(),
                     abbreviate(response.body()));
-            throw new BizException(502, "图片识别失败（HTTP " + response.statusCode() + "）" + detail);
+            // 错误文案里带上 HTTP 状态码与模型名：此前只有状态码，定位不到「是哪家模型拒的」
+            throw new BizException(
+                    502, "图片识别失败（HTTP " + response.statusCode() + "，模型 " + endpoint.model() + "）" + detail);
         }
 
         JsonNode root;
@@ -632,6 +853,96 @@ public class ImageRecognitionService {
             return StringUtils.hasText(message) ? "：" + abbreviate(message) : "";
         } catch (Exception e) {
             return "：" + abbreviate(body);
+        }
+    }
+
+    /**
+     * 发送请求并在「可重试的失败」上再试一次。
+     *
+     * <p><b>重试判据</b>（只有这两类）：
+     * <ul>
+     *   <li>HTTP 状态码 ∈ {@link #RETRYABLE_STATUS}（408/429/5xx 网关抖动）；</li>
+     *   <li>抛出 {@link IOException}（连接被重置/超时/上游挂断）——最后一次仍失败则按原样
+     *       包装成 502 抛出，错误文案与改造前保持一致（调用方与既有测试依赖它）。</li>
+     * </ul>
+     *
+     * <p><b>不重试的两类</b>，因为它们重试必然同样失败、只会让用户多等一轮：
+     * <ul>
+     *   <li>4xx（401/403/400）：Key 错、模型名错、请求体过大；</li>
+     *   <li>业务校验异常（SSRF 拦截、配置缺失）：本来就在发请求之前抛出，不会走到这里。</li>
+     * </ul>
+     *
+     * <p>中断（{@link InterruptedException}）立即退出并保留中断位——重试会把
+     * 「用户点了停止」变成「还要再等一轮」。
+     */
+    private HttpResponse<String> sendWithRetry(Endpoint endpoint, HttpRequest request) {
+        IOException lastIo = null;
+        HttpResponse<String> lastResponse = null;
+        for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+            try {
+                HttpResponse<String> response =
+                        httpClient.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                int status = response.statusCode();
+                // 成功，或「重试也不会好」的状态：直接返回给调用方按原逻辑处理
+                if (status == 200 || !RETRYABLE_STATUS.contains(status) || attempt == MAX_ATTEMPTS) {
+                    return response;
+                }
+                lastResponse = response;
+                log.warn(
+                        "图片识别返回 HTTP {}（第 {}/{} 次尝试），{} 后重试: model={}, url={}",
+                        status,
+                        attempt,
+                        MAX_ATTEMPTS,
+                        backoffMs(attempt) + "ms",
+                        endpoint.model(),
+                        endpoint.baseUrl());
+            } catch (InterruptedException e) {
+                // 保留中断位后交回上层：上层会包装成「图片识别请求被中断」
+                Thread.currentThread().interrupt();
+                throw new BizException(502, "图片识别请求被中断");
+            } catch (IOException e) {
+                lastIo = e;
+                // 本轮是「连不上/被挂断」，上一次那个 HTTP 响应已经不是最新状态了：
+                // 清掉它，让最终结论报真实的 IO 失败（否则会报一个过期的状态码误导排查）
+                lastResponse = null;
+                if (attempt == MAX_ATTEMPTS) {
+                    break;
+                }
+                log.warn(
+                        "调用图片识别模型失败（第 {}/{} 次尝试），{} 后重试: {}",
+                        attempt,
+                        MAX_ATTEMPTS,
+                        backoffMs(attempt) + "ms",
+                        e.getMessage());
+            }
+            sleepQuietly(backoffMs(attempt));
+        }
+        if (lastResponse != null) {
+            return lastResponse;
+        }
+        throw new BizException(
+                502, "调用图片识别模型失败（" + endpoint.baseUrl() + "）: " + (lastIo == null ? "未知错误" : lastIo.getMessage()));
+    }
+
+    /** 第 n 次失败后的退避毫秒数（指数退避，封顶 5s）。 */
+    private long backoffMs(int attempt) {
+        return Math.min(RETRY_BASE_DELAY_MS * (1L << Math.max(attempt - 1, 0)), 5_000L);
+    }
+
+    /**
+     * 静默退避等待。
+     *
+     * <p>被中断时<b>立即返回并保留中断位</b>：这里的等待只是重试节奏，
+     * 不该把「用户已停止」拖成「还要再等 2 秒」。
+     */
+    private void sleepQuietly(long millis) {
+        if (millis <= 0) {
+            return;
+        }
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
     /**

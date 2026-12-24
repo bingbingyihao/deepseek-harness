@@ -216,6 +216,18 @@ public class ChatStreamService {
     private final DeepSeekClient deepSeekClient;
     private final ImageRecognitionService imageRecognitionService;
     private final ObjectMapper objectMapper;
+
+    /**
+     * 对象存储（用于把图片识别的「附件 key」解析成可访问地址，随工具卡下发）。
+     *
+     * <p><b>字段注入而非构造参数</b>：理由与 {@link #versionControlService} 一致 ——
+     * 本类由 {@code @RequiredArgsConstructor} 生成构造器，多处单测直接
+     * {@code new ChatStreamService(...16 个 null)}；加一个构造参数会让它们全部编译失败。
+     * 为 null 时退化为「不解析地址」，只下发原始 key（前端仍能按 key 走代理下载）。
+     */
+    @Autowired(required = false)
+    private ObjectStorageService objectStorageService;
+
     private final MessageColumnLimits columnLimits;
     /** token 消耗记录（后台统计用）；写失败不影响对话，见 TokenUsageService.record。 */
     private final TokenUsageService tokenUsageService;
@@ -1610,8 +1622,8 @@ public class ChatStreamService {
         injectWorkMode(messages, workMode);
         // 本次运行生效的权限在开局即固定：会话级覆盖全局，避免运行中全局被改造成前后不一致
         run.effectivePermission = effectivePermission(sessionId, run.userId, run.agent);
-        // 服务器命令审批策略与权限一样在开局固定（同样读全局配置，不受会话覆盖影响）
-        run.remotePolicy = resolveRemotePolicy();
+        // 服务器命令审批策略与权限一样在开局固定：按发起人的配置取，不受会话覆盖影响
+        run.remotePolicy = resolveRemotePolicy(run.userId);
         Set<String> capabilities = Permissions.capabilitiesFor(run.effectivePermission);
         // 工具集 = 权限允许的类别 ∩ 当前模式允许的工具 ∩ Agent 工具白名单。
         // 三者串联，每一层都只做减法：没有任何一层能把工具加回来。
@@ -2027,7 +2039,11 @@ public class ChatStreamService {
                         continue;
                     }
                     long toolStart = System.currentTimeMillis();
-                    sendTool(run, call.id(), call.name(), title, "running", 0, null, command);
+                    // 图片识别：待识别图片的引用**要随 running 事件一起下发**。
+                    // 识别本身要十几秒（大图甚至更久），若只在 done 时给，用户在「执行中…」
+                    // 这段时间里什么都点不开——而那恰恰是他最想确认「它到底在看哪张图」的时候。
+                    List<Map<String, Object>> imageRefs = imageRefsOf(call.name(), call.arguments(), run.userId);
+                    sendTool(run, call.id(), call.name(), title, "running", 0, null, command, null, imageRefs);
 
                     ToolResult result = executeTool(run, call, toolContext);
                     long toolMs = System.currentTimeMillis() - toolStart;
@@ -2046,7 +2062,7 @@ public class ChatStreamService {
                     // 模型上下文、数据库三处共用这份文本，任一处失控都足以让本轮崩掉
                     String detail = truncateToolResult(run, call.name(), result.content());
                     String duration = String.format("%.1fs", toolMs / 1000.0);
-                    sendTool(run, call.id(), call.name(), title, "done", toolMs, detail, command);
+                    sendTool(run, call.id(), call.name(), title, "done", toolMs, detail, command, null, imageRefs);
 
                     Map<String, Object> card = new LinkedHashMap<>();
                     card.put("id", call.id());
@@ -2060,6 +2076,10 @@ public class ChatStreamService {
                     }
                     if (preview != null) {
                         card.put("preview", preview);
+                    }
+                    if (imageRefs != null) {
+                        // 落库时同样带这份引用：刷新/切会话后历史卡片仍能点开原图
+                        card.put("images", imageRefs);
                     }
                     roundCards.add(card);
                     // 落库 tool 结果消息（失败只提示不中断：工具已经真的执行完了，
@@ -2765,6 +2785,148 @@ public class ChatStreamService {
     }
 
     /**
+     * 图片识别调用的「图片来源引用」清单（供前端点击查看待识别原图）。
+     *
+     * <h2>为什么只存引用、不存内容</h2>
+     *
+     * <p>图片是 base64 内联在工具参数里的：一张 10MB 的图 base64 后约 13MB。
+     * 把它塞进工具卡（{@code chat_message.tools} 列）会直接撑爆列容量
+     * （见 {@link #MAX_DB_JSON_BYTES} 与 {@code MessageColumnLimits}），
+     * 也会让每次加载历史会话都拖回十几 MB 的 JSON。
+     *
+     * <p>因此这里只存「怎么再取到它」：工作区路径 / 附件 key / 公网 URL，
+     * 前端凭这些信息在用户点击时按需取图（见 {@code ToolCallCard.vue} 的图片预览）。
+     * data URL（粘贴的内联图）没有可回取的地址，只标一个 {@code inline} 让前端
+     * 给出「原图未保留」的说明，而不是默默什么都不显示。
+     *
+     * <h2>为什么每条引用都带一个 {@code url}</h2>
+     *
+     * <p>待识别的图片<b>常常不在本地</b>：附件在对象存储（OSS/COS/S3，靠 key 访问）、
+     * 或者干脆就是一个公网链接。前端拿到 key 或路径是没法直接放进 {@code <img src>} 的
+     * ——需要按当前用户的存储配置拼出可访问地址（publicBase 前缀 / bucket 直链 /
+     * 后端代理下载）。这一步只有后端知道配置，所以在下发时就解析好。
+     *
+     * <p>与 {@code ref} 并存而不是替换：{@code ref} 是「用户当初给了什么」（排查有用），
+     * {@code url} 是「现在能从哪儿取到」。解析不出来时 {@code url} 为空，前端会回退到旧逻辑。
+     *
+     * @param userId 当前对话的发起人（决定用谁的存储配置；null 时只看历史全局行）
+     * @return 非图片识别类工具、或参数里没有 images 时返回 null（不写这个字段）
+     */
+    private List<Map<String, Object>> imageRefsOf(String toolName, String arguments, Long userId) {
+        if (!RecognizeImageTool.NAME.equals(toolName) || arguments == null || arguments.isBlank()) {
+            return null;
+        }
+        try {
+            JsonNode node = objectMapper.readTree(arguments);
+            JsonNode images = node == null ? null : node.get("images");
+            if (images == null || images.isNull()) {
+                return null;
+            }
+            List<Map<String, Object>> refs = new ArrayList<>();
+            if (images.isArray()) {
+                for (JsonNode item : images) {
+                    collectImageRef(refs, item == null ? null : item.asText(""), userId);
+                }
+            } else if (images.isTextual()) {
+                collectImageRef(refs, images.asText(""), userId);
+            }
+            return refs.isEmpty() ? null : refs;
+        } catch (Exception e) {
+            // 参数可能是半截 JSON：卡片少一个字段不影响任何功能
+            log.debug("解析 {} 的图片引用失败（忽略）: {}", toolName, e.getMessage());
+            return null;
+        }
+    }
+
+    /** 把单个图片来源归一成 { kind, ref, url, name } 并收进清单（data URL 只留标记）。 */
+    private void collectImageRef(List<Map<String, Object>> out, String raw, Long userId) {
+        if (raw == null || raw.isBlank()) {
+            return;
+        }
+        String value = raw.trim();
+        Map<String, Object> ref = new LinkedHashMap<>();
+        String lower = value.toLowerCase(java.util.Locale.ROOT);
+        if (lower.startsWith("data:image/")) {
+            // base64 内容不入库：只标记「这是一张内联图」
+            ref.put("kind", "data");
+            ref.put("inline", true);
+            ref.put("name", "内联图片");
+            out.add(ref);
+            return;
+        }
+        if (lower.startsWith("http://") || lower.startsWith("https://")) {
+            // 公网链接：本身就是可直连的地址，直接当 url 用
+            ref.put("kind", "url");
+            ref.put("ref", value);
+            ref.put("url", value);
+            ref.put("name", ToolTitleFormatter.imageLabel(value));
+            out.add(ref);
+            return;
+        }
+        // 剩下两种：附件 key（attachments/202601/x.png）与工作区相对路径。
+        // 判据与 ImageRecognitionService#normalizeKind 保持一致，避免两边口径漂移。
+        boolean looksLikeAttachment = value.startsWith("attachments/")
+                || value.startsWith("/attachments/")
+                || value.contains("/api/v1/attachments/");
+        ref.put("kind", looksLikeAttachment ? "attachment" : "path");
+        ref.put("ref", value);
+        ref.put("name", ToolTitleFormatter.imageLabel(value));
+        if (looksLikeAttachment) {
+            // 附件在对象存储里：按当前用户的存储配置解析成可访问地址
+            String url = resolveAttachmentUrl(value, userId);
+            if (url != null && !url.isBlank()) {
+                ref.put("url", url);
+            }
+        }
+        out.add(ref);
+    }
+
+    /**
+     * 把附件 key 解析成客户端可直接访问的地址（publicBase / bucket 直链 / 后端代理路径）。
+     *
+     * <p>key 归一化与 {@code ObjectStorageService.normalizeKey} 保持同一套口径
+     * （去掉 {@code /api/v1/attachments/} 前缀与查询串），否则拼出来的地址会 404。
+     * 解析失败返回 null —— 这只影响「能不能直接看图」，不该让工具卡生成失败。
+     */
+    private String resolveAttachmentUrl(String rawKey, Long userId) {
+        if (objectStorageService == null) {
+            return null;
+        }
+        try {
+            String key = normalizeAttachmentKey(rawKey);
+            if (key.isEmpty()) {
+                return null;
+            }
+            return objectStorageService.resolveReadableUrl(key, userId);
+        } catch (Exception e) {
+            log.debug("解析附件 {} 的访问地址失败（忽略）: {}", rawKey, e.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * 附件 key 归一化：与 {@code ImageRecognitionService#normalizeAttachmentKey} 同一口径。
+     *
+     * <p>允许用户/模型给的是「代理地址」或「完整绝对地址」，这里统一裁成纯 key：
+     * {@code /api/v1/attachments/attachments/202601/x.png?t=1} → {@code attachments/202601/x.png}。
+     */
+    private static String normalizeAttachmentKey(String key) {
+        String value = key == null ? "" : key.trim();
+        int marker = value.indexOf("/api/v1/attachments/");
+        if (marker >= 0) {
+            value = value.substring(marker + "/api/v1/attachments/".length());
+        }
+        int query = value.indexOf('?');
+        if (query >= 0) {
+            value = value.substring(0, query);
+        }
+        while (value.startsWith("/")) {
+            value = value.substring(1);
+        }
+        return value;
+    }
+
+    /**
      * 「我来执行」回传给模型的文本。
      *
      * <p>三件事必须写清楚，缺一不可：
@@ -2836,6 +2998,28 @@ public class ChatStreamService {
             String detail,
             String command,
             Long askId) {
+        sendTool(run, id, name, title, status, ms, detail, command, askId, null);
+    }
+
+    /**
+     * 工具卡事件（可带 askId 与图片引用）。
+     *
+     * @param imageRefs 图片识别类工具的「待识别图片」引用清单（{kind, ref, url, name}），
+     *                  其它工具与无需展示时传 null（不会出现在事件里）。
+     *                  {@code url} 是后端按当前用户存储配置解析出的可访问地址，
+     *                  解析不出时该字段缺席（前端回退按 {@code ref} 取图）
+     */
+    private void sendTool(
+            Run run,
+            String id,
+            String name,
+            String title,
+            String status,
+            long ms,
+            String detail,
+            String command,
+            Long askId,
+            List<Map<String, Object>> imageRefs) {
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("id", id == null || id.isBlank() ? UUID.randomUUID().toString() : id);
         data.put("name", name);
@@ -2848,6 +3032,10 @@ public class ChatStreamService {
         }
         if (askId != null) {
             data.put("askId", askId);
+        }
+        if (imageRefs != null && !imageRefs.isEmpty()) {
+            // 只下发引用（路径/附件 key/URL），不下发 base64：见 imageRefsOf 的注释
+            data.put("images", imageRefs);
         }
         if ("done".equals(status)) {
             data.put("duration", String.format("%.1fs", ms / 1000.0));
@@ -3001,10 +3189,16 @@ public class ChatStreamService {
      *
      * <p>为什么不让异常冒泡：这是「要不要多问用户一句」的配置，
      * 读不到就退回逐条确认即可（方向是更严），不该因此让整轮对话起不来。
+     *
+     * <p><b>必须按发起人读</b>：审批策略已按用户隔离，读全表第一行会把别人的
+     * 放宽设置带进本轮对话（远程命令执行在生产服务器上，属于跨用户放宽权限）。
+     *
+     * @param userId 发起本轮对话的用户 id；null 表示无用户上下文（无头运行），
+     *               此时只读历史全局行，与隔离前行为一致
      */
-    private String resolveRemotePolicy() {
+    private String resolveRemotePolicy(Long userId) {
         try {
-            return RemotePolicies.normalize(configService.remotePolicy());
+            return RemotePolicies.normalize(configService.remotePolicy(userId));
         } catch (Exception e) {
             log.warn("解析服务器命令审批策略失败，按最保守的「{}」处理: {}", RemotePolicies.ASK_EACH, e.getMessage());
             return RemotePolicies.ASK_EACH;

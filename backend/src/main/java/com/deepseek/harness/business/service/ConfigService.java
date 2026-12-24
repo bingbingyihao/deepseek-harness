@@ -112,7 +112,8 @@ public class ConfigService {
                 cfg.getPreset(),
                 cfg.getPermission(),
                 thinking,
-                remotePolicy(),
+                // 审批策略同样按用户隔离：读的是「该用户自己那一行」，不是全表第一行
+                remotePolicy(userId),
                 gmsshUrl(),
                 buildOptions(provider, userId));
     }
@@ -372,7 +373,8 @@ public class ConfigService {
         // 直接 updateById 会改动那条共享数据，等于把别人的配置也一起改了。
         saveFor(cfg, userId);
         if (dto.getRemotePolicy() != null) {
-            saveRemotePolicy(dto.getRemotePolicy());
+            // 与其余配置项一致：写入「该用户自己那一行」，不碰历史全局行
+            saveRemotePolicy(dto.getRemotePolicy(), userId);
         }
         return get(userId);
     }
@@ -481,15 +483,37 @@ public class ConfigService {
     // ---------- 服务器命令执行审批策略（独立于会话权限） ----------
 
     /**
-     * 读取远程命令审批策略；读取失败或表未建时回落到最保守的「逐条确认」。
+     * 读取远程命令审批策略（无用户上下文：只读历史全局行，保持内部链路行为不变）。
      *
-     * <p>为什么不在这里抛异常：这是对话顶栏与设置页都要读的配置项，
-     * 为了一个「还没执行建表语句」的增量功能让整个设置页/对话界面报错是不划算的；
-     * 回落方向是<b>更严</b>（逐条确认），所以降级不会带来安全风险。
+     * <p>等价于 {@code remotePolicy(null)}，保留无参重载是为了「后台内部调用 / 无头运行」
+     * 这类本来就没有登录用户的场景，以及既有调用方与测试不必全部改签名。
      */
     public String remotePolicy() {
+        return remotePolicy(null);
+    }
+
+    /**
+     * 读取<b>该用户</b>的远程命令审批策略；读取失败或表未建时回落到最保守的「逐条确认」。
+     *
+     * <h2>为什么按用户读，而不是取全表第一行</h2>
+     *
+     * <p>此前这里是 {@code selectList(null).get(0)}（无条件读全表、取第一行），
+     * 于是「谁的行被取到」是不确定的：A 用户把策略放宽成「统一允许」后，
+     * B 用户的远程命令可能一起被放开，而 B 自己完全没做过这个动作——
+     * 远程命令执行在生产服务器上，这条属于<b>跨用户放宽权限</b>，必须按用户隔离。
+     *
+     * <h2>为什么没有自己的策略时不回落到历史全局行</h2>
+     *
+     * <p>这是已确认的设计决策（见 {@code docs/design/user-isolation/02-design.md} §7 决策 3）：
+     * 放宽策略是<b>强权限</b>，不能继承别人的设置。没有自己那一行就按最严格的
+     * {@link RemotePolicies#ASK_EACH} 处理，方向是更严，因此降级不带安全风险。
+     *
+     * @param userId 当前登录用户 id；传 null 表示「无用户上下文」（如内部链路），
+     *               此时只读历史全局行（{@code user_id IS NULL}），行为与隔离前一致
+     */
+    public String remotePolicy(Long userId) {
         try {
-            List<RemotePolicy> rows = remotePolicyMapper.selectList(null);
+            List<RemotePolicy> rows = remotePolicyMapper.selectList(RemotePolicyScope.of(userId));
             if (!rows.isEmpty()) {
                 return RemotePolicies.normalize(rows.get(0).getMode());
             }
@@ -499,25 +523,38 @@ public class ConfigService {
         return RemotePolicies.ASK_EACH;
     }
 
-    /** 该策略下是否需要逐条确认远程命令（供 ChatStreamService 的审批门控使用）。 */
+    /** 该策略下是否需要逐条确认远程命令（无用户上下文版本，等价于传 null）。 */
     public boolean remoteRequiresAsk(String riskLevel) {
-        return RemotePolicies.requiresAsk(remotePolicy(), riskLevel);
+        return RemotePolicies.requiresAsk(remotePolicy(null), riskLevel);
+    }
+
+    /** 该用户当前策略下是否需要逐条确认远程命令（供审批门控使用）。 */
+    public boolean remoteRequiresAsk(Long userId, String riskLevel) {
+        return RemotePolicies.requiresAsk(remotePolicy(userId), riskLevel);
     }
 
     /**
      * 写入策略（合法值白名单校验 + upsert）。
      *
      * <p>与权限一样是安全关键项：非法值直接 400，绝不写入一个会被解析成「放宽」的脏值。
+     *
+     * <p><b>写入的一定是「该用户自己那一行」</b>：无用户上下文（userId 为 null）时才写
+     * 历史全局行。绝不能因为「用户还没有自己的行」就改动那条 NULL 行——
+     * 那是所有用户的兜底数据，改它等于悄悄改了别人的审批策略。
+     *
+     * @param userId 当前登录用户 id；null 表示无用户上下文（写历史全局行）
      */
-    private void saveRemotePolicy(String policy) {
+    private void saveRemotePolicy(String policy, Long userId) {
         if (!RemotePolicies.isValid(policy)) {
             throw new BizException(400, "非法的服务器命令执行策略: " + policy);
         }
         try {
-            List<RemotePolicy> rows = remotePolicyMapper.selectList(null);
+            List<RemotePolicy> rows = remotePolicyMapper.selectList(RemotePolicyScope.of(userId));
             RemotePolicy row;
             if (rows.isEmpty()) {
                 row = new RemotePolicy();
+                // 归属由服务端写入（绝不接受前端传入）
+                row.setUserId(userId);
                 row.setMode(policy);
                 row.setUpdatedAt(LocalDateTime.now());
                 remotePolicyMapper.insert(row);
@@ -527,11 +564,35 @@ public class ConfigService {
                 row.setUpdatedAt(LocalDateTime.now());
                 remotePolicyMapper.updateById(row);
             }
-            log.info("服务器命令执行策略已更新为：{}", policy);
+            log.info("服务器命令审批策略已更新为：{}（userId={}）", policy, userId);
         } catch (Exception e) {
             // 写失败必须让用户知道（静默失败会让用户以为已经放宽，实际仍是逐条确认）
             log.warn("保存服务器命令审批策略失败: {}", e.getMessage());
             throw new BizException(500, "保存服务器命令执行策略失败（可能尚未执行 remote_policy 建表语句）：" + e.getMessage());
+        }
+    }
+
+    /**
+     * remote_policy 的查询范围（把「我的」与「无用户上下文」两种情况收在一处）。
+     *
+     * <p><b>这里只有一种语义</b>：按 {@code user_id} 精确匹配（userId 为 null 时匹配历史全局行）。
+     * 刻意<b>不</b>提供 {@code user_id = ? OR user_id IS NULL} 那种「我能用的」回落——
+     * 理由见 {@link #remotePolicy(Long)}：放宽策略是强权限，不继承别人的设置。
+     */
+    private static final class RemotePolicyScope {
+
+        private RemotePolicyScope() {}
+
+        static LambdaQueryWrapper<RemotePolicy> of(Long userId) {
+            LambdaQueryWrapper<RemotePolicy> q = new LambdaQueryWrapper<>();
+            if (userId == null) {
+                // 无用户上下文（内部链路）：只读升级前那条历史全局行
+                q.isNull(RemotePolicy::getUserId);
+            } else {
+                q.eq(RemotePolicy::getUserId, userId);
+            }
+            // 极端脏数据（同一 user_id 多行，唯一键被绕过）时取 id 最小的那条，行为确定
+            return q.orderByAsc(RemotePolicy::getId).last("LIMIT 1");
         }
     }
 

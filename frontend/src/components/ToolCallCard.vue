@@ -1,6 +1,7 @@
 <script setup>
-import { ref, computed, inject } from 'vue'
+import { ref, computed, inject, onBeforeUnmount, watch } from 'vue'
 import AppIcon from './AppIcon.vue'
+import ImageViewer from './ImageViewer.vue'
 import { renderMarkdown, copyText } from '../utils/markdown.js'
 
 const props = defineProps({
@@ -15,6 +16,8 @@ const onDecide = inject('onToolDecide', null)
 const onExplain = inject('onExplainCommand', null)
 // App.vue provide 的「回填手动执行输出」回调（status=manual 的远程卡片使用）
 const onManualOutput = inject('onManualOutput', null)
+// App.vue provide 的「解析待识别图片」回调（图片识别卡片点击查看原图）
+const onResolveToolImage = inject('onResolveToolImage', null)
 
 const expanded = ref(false)
 const alwaysAllow = ref(false) // 「本次任务都允许」勾选状态（仅 ask 卡片可见）
@@ -70,6 +73,145 @@ const manualSubmitted = ref(false)
 // 若只判断状态，本轮结束（以及刷新页面）后卡片仍会挂着「待你执行」和回填框，
 // 而那时 agent 早已走完，回填也不再有任何意义。
 const isManual = computed(() => props.tool.status === 'manual' && props.live)
+
+// ---------- 图片识别：查看待识别的图片 ----------
+//
+// 后端随工具卡下发一份「图片引用」清单（images: [{kind, ref, name}]），只存引用不存
+// base64——一张 10MB 的图 base64 后约 13MB，塞进消息表会把列容量撑爆。
+// 点击时才按引用去取图（见 App.vue 的 onResolveToolImage）。
+const imageRefs = computed(() => {
+  const list = props.tool?.images
+  return Array.isArray(list) ? list : []
+})
+// 是否是可查看的图片识别卡片（历史旧数据可能没有 images 字段）
+const hasImages = computed(() => imageRefs.value.length > 0)
+const imageOpen = ref(false)
+// 每张图的加载态：{ url, note, loading, error }
+const imageStates = ref([])
+let revokedUrls = []
+// 上一次加载时用的「引用指纹」：引用变了就重新取图。
+//
+// 为什么需要它：同一张卡会先后收到 running 与 done 两个事件（按 id 合并），
+// 两次都可能带 images；而 running 时后端解析地址可能失败（例如刚配好存储前），
+// done 时才带上 url。若只按「长度没变」判断就会永远沿用第一次的结果。
+let imageSig = ''
+
+/** 释放已创建的 object URL（附件图用）。 */
+function releaseImages() {
+  revokedUrls.forEach((u) => {
+    try {
+      u()
+    } catch {
+      /* 释放失败不影响展示 */
+    }
+  })
+  revokedUrls = []
+}
+
+/** 点开图片弹窗：逐个按引用取图。 */
+async function openImages() {
+  imageOpen.value = true
+  // 引用没变就别重新取（同一个卡片反复点开体验好）
+  const sig = JSON.stringify(imageRefs.value)
+  if (imageStates.value.length > 0 && sig === imageSig) return
+  imageSig = sig
+  // 引用变了：先把上一批 blob 地址释放掉，避免泄漏。
+  // 同时收掉放大层 —— 它引用的正是即将被释放的那批 object URL，
+  // 留着会显示成一张打不开的破图。
+  closeZoom()
+  releaseImages()
+  const list = imageRefs.value
+  imageStates.value = list.map(() => ({ url: '', note: '', loading: true, error: '' }))
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i]
+    if (!onResolveToolImage) {
+      imageStates.value[i] = {
+        url: '',
+        note: '',
+        loading: false,
+        error: '当前页面不支持图片预览',
+      }
+      continue
+    }
+    try {
+      const res = await onResolveToolImage(item)
+      if (res?.revoke) revokedUrls.push(res.revoke)
+      imageStates.value[i] = {
+        url: res?.url || '',
+        note: res?.note || '',
+        loading: false,
+        error: '',
+      }
+    } catch (e) {
+      imageStates.value[i] = {
+        url: '',
+        note: '',
+        loading: false,
+        error: e?.message || '图片加载失败',
+      }
+    }
+  }
+}
+
+/**
+ * 放大预览：把缩略图铺满屏幕看大图。
+ *
+ * <p>为什么不用「在新标签页打开」：那会跳出当前页面、丢掉刚看到的识别结果与上下文，
+ * 而用户想看大图的动机通常只是「这行字到底写的什么」——就地放大就够了。
+ */
+const zoomUrl = ref('')
+const zoomName = ref('')
+
+function openZoom(url, name) {
+  if (!url) return
+  zoomUrl.value = url
+  zoomName.value = name || ''
+}
+
+function closeZoom() {
+  zoomUrl.value = ''
+  zoomName.value = ''
+}
+
+function closeImages() {
+  imageOpen.value = false
+  // 关掉外层弹窗时，放大层也一起收掉（否则会留在屏幕上、没有任何东西可点）
+  zoomUrl.value = ''
+}
+
+/**
+ * Esc 关闭图片列表弹窗。
+ *
+ * <p>查看器（ImageViewer）自己处理它那一层的 Esc：它的优先级更高（后挂的监听），
+ * 所以按一次 Esc 先关大图、再按一次才关列表 —— 与人「按一次退一层」的直觉一致。
+ *
+ * <p>这里只在列表弹窗开着时挂监听：一段长对话里可能有几十张工具卡，
+ * 让每张都常驻一个 document 监听是白费。
+ */
+function onImagesKeydown(e) {
+  // 查看器开着时不插手：让它自己消费这次 Esc
+  if (e.key !== 'Escape' || zoomUrl.value) return
+  if (imageOpen.value) closeImages()
+}
+
+watch(imageOpen, (on) => {
+  if (on) document.addEventListener('keydown', onImagesKeydown)
+  else document.removeEventListener('keydown', onImagesKeydown)
+})
+
+onBeforeUnmount(() => {
+  document.removeEventListener('keydown', onImagesKeydown)
+  releaseImages()
+})
+
+// 弹窗已经开着时，引用从 running 更新到 done（后端此时才解析出可访问地址）：
+// 必须重新取一次，否则用户盯着看的那张图会一直停在「没有可回取的地址」。
+watch(
+  () => JSON.stringify(imageRefs.value),
+  () => {
+    if (imageOpen.value) openImages()
+  }
+)
 
 // ---------- 完整命令弹窗（查看完整命令 + AI 解释该命令） ----------
 const cmdOpen = ref(false)
@@ -156,6 +298,7 @@ const toolMeta = {
   functional_test: { icon: 'play', color: 'var(--dsw-green)' },
   builtin_workflow: { icon: 'sliders-h', color: 'var(--dsw-text-2)' },
   session_info: { icon: 'database', color: 'var(--dsw-amber)' },
+  recognize_image: { icon: 'image', color: 'var(--dsw-purple)' },
   process_status: { icon: 'terminal', color: 'var(--dsw-green)' },
   process_stop: { icon: 'terminal', color: 'var(--dsw-red)' },
   default: { icon: 'wrench', color: 'var(--dsw-text-2)' },
@@ -246,6 +389,18 @@ function submitManualOutput() {
       <button class="tool-cmd-btn" title="查看该命令的完整文本" @click="openCommand">
         <AppIcon name="eye" :size="13" />
         查看完整命令
+      </button>
+    </div>
+
+    <!-- 图片识别：查看本次待识别的原图（后端只存引用，点击才取图） -->
+    <div v-if="hasImages" class="tool-cmd-bar">
+      <button
+        class="tool-cmd-btn"
+        :title="`查看本次待识别的 ${imageRefs.length} 张图片`"
+        @click="openImages"
+      >
+        <AppIcon name="eye" :size="13" />
+        查看待识别图片（{{ imageRefs.length }}）
       </button>
     </div>
 
@@ -427,6 +582,64 @@ function submitManualOutput() {
       </div>
     </Transition>
   </Teleport>
+  <!-- 待识别图片预览弹窗：按需取图（后端只存引用，不存 base64） -->
+  <Teleport to="body">
+    <Transition name="cmd-fade">
+      <div v-if="imageOpen" class="cmd-mask" @click.self="closeImages">
+        <div class="cmd-card img-card">
+          <div class="cmd-head">
+            <span class="cmd-title">
+              <AppIcon name="image" :size="15" />
+              待识别的图片（{{ imageRefs.length }}）
+            </span>
+            <button class="cmd-close" title="关闭" @click="closeImages">
+              <AppIcon name="x" :size="15" />
+            </button>
+          </div>
+
+          <div class="cmd-scroll img-scroll">
+            <div v-for="(item, i) in imageRefs" :key="i" class="img-item">
+              <div class="img-item-head">
+                <span class="img-item-name">{{ item.name || `图片 ${i + 1}` }}</span>
+              </div>
+              <div v-if="imageStates[i]?.loading" class="img-loading">
+                <span class="spinner"></span>
+                正在加载图片…
+              </div>
+              <div v-else-if="imageStates[i]?.error" class="img-error">
+                <AppIcon name="x" :size="13" />
+                {{ imageStates[i].error }}
+              </div>
+              <p v-else-if="imageStates[i]?.note" class="img-note">
+                {{ imageStates[i].note }}
+              </p>
+              <!-- 缩略图本身就是放大入口：点一下看大图（不用再跳新标签页） -->
+              <button
+                v-else-if="imageStates[i]?.url"
+                class="img-thumb-btn"
+                type="button"
+                title="点击放大查看"
+                @click="openZoom(imageStates[i].url, item.name || `图片 ${i + 1}`)"
+              >
+                <img
+                  class="img-preview"
+                  :src="imageStates[i].url"
+                  :alt="item.name || `待识别图片 ${i + 1}`"
+                />
+              </button>
+            </div>
+            <p v-if="!imageRefs.length" class="img-note">这次调用没有需要展示的图片。</p>
+          </div>
+
+          <div class="cmd-foot">
+            <button class="cmd-btn ghost" @click="closeImages">关闭</button>
+          </div>
+        </div>
+      </div>
+    </Transition>
+  </Teleport>
+  <!-- 放大预览：点缩略图后在这里看大图（缩放/旋转/拖动由 ImageViewer 负责） -->
+  <ImageViewer :url="zoomUrl" :name="zoomName" @close="closeZoom" />
 </template>
 
 <style scoped>
@@ -1018,6 +1231,102 @@ function submitManualOutput() {
 .cmd-fade-leave-to .cmd-card {
   transform: scale(0.96);
 }
+
+/* ===== 待识别图片预览弹窗 ===== */
+/* 宽度 560px：480px 时缩略图两侧白边太空，760px 又像个大空白框；
+   这个宽度刚好放下常见比例（16:9 / 4:3）的截图而不显得空荡。 */
+.img-card {
+  width: 360px;
+}
+
+/* 弹窗正文沿用了 .cmd-scroll（命令正文用的底色与内距），
+   这里把内距收窄：图片贴边更紧凑，留出来的空间都给图本身。 */
+.img-scroll {
+  max-height: 60vh;
+  overflow-y: auto;
+  padding: 8px 12px;
+  background: var(--dsw-bg-surface);
+}
+
+.img-item {
+  padding: 8px 0;
+  border-bottom: 1px dashed var(--dsw-border);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.img-item:last-child {
+  border-bottom: none;
+}
+
+.img-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+
+.img-item-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--dsw-text-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 缩略图本身就是放大入口：整块可点，hover 时给一点「可点」的暗示 */
+.img-thumb-btn {
+  display: block;
+  padding: 0;
+  border: none;
+  background: none;
+  cursor: zoom-in;
+  border-radius: var(--dsw-radius-sm);
+  transition: opacity 0.13s;
+}
+
+.img-thumb-btn:hover .img-preview {
+  border-color: var(--dsw-border-accent);
+}
+
+.img-loading {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--dsw-text-2);
+  padding: 6px 0;
+}
+
+.img-error {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--dsw-red);
+  padding: 6px 0;
+}
+
+.img-note {
+  margin: 0;
+  padding: 6px 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--dsw-text-3);
+}
+
+.img-preview {
+  display: block;
+  max-width: 100%;
+  max-height: 44vh;
+  border-radius: var(--dsw-radius-sm);
+  border: 1px solid var(--dsw-border);
+  background: var(--dsw-bg-code);
+}
+
 /* ============================================================
    窄屏适配：工具卡与「完整命令」弹窗
    ------------------------------------------------------------
@@ -1103,6 +1412,18 @@ function submitManualOutput() {
   .cmd-scroll {
     padding: 12px 14px;
     max-height: 30dvh;
+  }
+
+  /* 图片预览弹窗：贴底 + 缩略图高度收紧，避免遮住整屏。
+     必须写在 .cmd-scroll 之后 —— 两者优先级相同、靠后者生效，
+     而 .img-scroll 与 .cmd-scroll 是同一个元素上的两个类。 */
+  .img-scroll {
+    max-height: 50dvh;
+    padding: 8px 10px;
+  }
+
+  .img-preview {
+    max-height: 34dvh;
   }
 
   .cmd-foot {
